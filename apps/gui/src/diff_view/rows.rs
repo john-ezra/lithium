@@ -13,35 +13,68 @@ use gpui::{
     AnyElement, App, ClickEvent, Context, Div, HighlightStyle, Hsla, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, StyledText, Window, div, prelude::FluentBuilder, px,
 };
+use gpui_component::Rope;
 use gpui_component::highlighter::{HighlightTheme, SyntaxHighlighter};
-use gpui_component::{ActiveTheme, Rope};
 use lithium_client::comments::{Comment, Side};
 use lithium_client::data::{Contents, FileDiff};
 use lithium_client::diff::{self, Half, Kind, Number, Row};
 use lithium_client::viewer::shown;
+use std::collections::HashMap;
 use std::ops::{Range, RangeInclusive};
-use std::sync::Arc;
+use std::rc::Rc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 /// What a click on a line does.
 pub type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
-/// The chosen file's change as laid out, kept until the file, the way it shows, its comments or the code colors
-/// change.
+/// A file's change and its code's colors, which come together, so that lines never show in another reading's colors.
+pub struct Colored {
+    pub file: Arc<FileDiff>,
+    /// The code colors it is in, or none while it is plain.
+    code: Option<Arc<HighlightTheme>>,
+    /// Each of the hunk's lines' colors, by its place among them.
+    lines: Vec<LineColors>,
+}
+
+impl Colored {
+    /// A long change takes many frames' time, so this is not for the app's thread.
+    pub fn of(file: Arc<FileDiff>, code: Arc<HighlightTheme>) -> Self {
+        let lines = match &file.contents {
+            Contents::Hunks(hunks) if diff::said(&file).is_none() => {
+                let hunked: Vec<_> = diff::lines(hunks).map(|(_, line)| line).collect();
+                color(&hunked, &file.path, &code)
+            }
+            _ => Vec::new(),
+        };
+        Self { file, code: Some(code), lines }
+    }
+
+    pub fn plain(file: Arc<FileDiff>) -> Self {
+        Self { file, code: None, lines: Vec::new() }
+    }
+
+    /// Whether it is `file` as it is now, in these colors.
+    pub fn is_of(&self, file: &FileDiff, code: &Arc<HighlightTheme>) -> bool {
+        self.is_in(code) && *self.file == *file
+    }
+
+    pub fn is_in(&self, code: &Arc<HighlightTheme>) -> bool {
+        self.code.as_ref().is_some_and(|of| Arc::ptr_eq(of, code))
+    }
+}
+
+/// The chosen file's change as laid out, kept until the file, the way it shows or its comments change.
 pub struct Laid {
-    pub file: usize,
-    pub path: String,
-    pub side_by_side: bool,
-    pub comments: Vec<Comment>,
-    code: Arc<HighlightTheme>,
+    pub colored: Rc<Colored>,
+    side_by_side: bool,
+    comments: Vec<Comment>,
     digits: usize,
     pub rows: Vec<Row>,
-    /// Each of the hunk's lines' colors, by its place among them.
-    colors: Vec<LineColors>,
     /// What changed within each of the hunk's lines that was rewritten in place, as the bytes of the line as it shows.
     within: Vec<Option<Range<usize>>>,
     /// The bytes of the hunks each of their lines' text is at, by its place among them.
     bytes: Vec<Range<usize>>,
-    pub selecting: Selecting,
+    pub selecting: Rc<Selecting>,
 }
 
 /// The text of a file's change, which its lines are selected in.
@@ -64,49 +97,32 @@ struct LineColors {
 }
 
 impl Laid {
-    pub fn of(
-        file: &FileDiff,
-        number: usize,
-        side_by_side: bool,
-        comments: Vec<Comment>,
-        selecting: Selecting,
-        cx: &App,
-    ) -> Self {
-        let code = cx.theme().highlight_theme.clone();
+    pub fn of(colored: Rc<Colored>, side_by_side: bool, comments: Vec<Comment>, selecting: Rc<Selecting>) -> Self {
+        let file = &colored.file;
         let laid_out = diff::lay_out(file, side_by_side, &comments);
-        let (bytes, colors, within) = match &file.contents {
+        let (bytes, within) = match &file.contents {
             Contents::Hunks(hunks) if diff::said(file).is_none() => {
                 let (bytes, hunked): (Vec<_>, Vec<_>) = diff::lines(hunks).unzip();
-                (bytes, color(&hunked, &file.path, &code), within(&hunked))
+                (bytes, within(&hunked))
             }
-            _ => (Vec::new(), Vec::new(), Vec::new()),
+            _ => (Vec::new(), Vec::new()),
         };
-        Self {
-            file: number,
-            path: file.path.clone(),
-            side_by_side,
-            comments,
-            code,
-            digits: laid_out.digits,
-            rows: laid_out.rows,
-            colors,
-            within,
-            bytes,
-            selecting,
-        }
+        Self { side_by_side, comments, digits: laid_out.digits, rows: laid_out.rows, within, bytes, selecting, colored }
     }
 
-    /// Whether it still shows the file as it is to show now.
-    pub fn fresh(&self, file: usize, side_by_side: bool, comments: &[Comment], cx: &App) -> bool {
-        (self.file, self.side_by_side, self.comments.as_slice()) == (file, side_by_side, comments)
-            && Arc::ptr_eq(&self.code, &cx.theme().highlight_theme)
+    pub fn path(&self) -> &str {
+        &self.colored.file.path
+    }
+
+    /// Whether it is this file laid out this way.
+    pub fn is_laid(&self, file: &Arc<FileDiff>, side_by_side: bool, comments: &[Comment]) -> bool {
+        (self.side_by_side, self.comments.as_slice()) == (side_by_side, comments) && self.colored.file == *file
     }
 
     /// Whether what is selected in it is still what `file` shows: the same file shown the same way, its hunks byte for
     /// byte as they were.
     pub fn selects_in(&self, file: &FileDiff, side_by_side: bool) -> bool {
-        (self.path.as_str(), self.side_by_side) == (file.path.as_str(), side_by_side)
-            && self.selecting.is_of(hunks(file))
+        (self.path(), self.side_by_side) == (file.path.as_str(), side_by_side) && self.selecting.is_of(hunks(file))
     }
 
     /// The first line among the rows from `top` on that are in sight, as the terminal looks among those on screen.
@@ -233,7 +249,7 @@ impl Laid {
     }
 
     fn spans(&self, at: usize, old: bool) -> &[(Range<usize>, HighlightStyle)] {
-        match self.colors.get(at) {
+        match self.colored.lines.get(at) {
             Some(colors) if old => &colors.old,
             Some(colors) => &colors.new,
             None => &[],
@@ -357,16 +373,22 @@ pub fn one_line(text: &str) -> String {
     clean(text).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Each language's highlighter, once made. Making one compiles the language's grammar queries, which takes longer than
+/// coloring most changes does.
+static HIGHLIGHTERS: LazyLock<Mutex<HashMap<String, SyntaxHighlighter>>> = LazyLock::new(Mutex::default);
+
 /// Each side's lines, as they show, read as one text in the language the path names, and its colors given back
 /// to each line.
 fn color(hunked: &[diff::HunkLine], path: &str, code: &HighlightTheme) -> Vec<LineColors> {
     let mut colored: Vec<LineColors> = hunked.iter().map(|_| LineColors::default()).collect();
     let language = language(path);
+    let highlighters = || HIGHLIGHTERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let made = highlighters().remove(&language);
+    let mut highlighter = made.unwrap_or_else(|| SyntaxHighlighter::new(&language));
     for old in [true, false] {
         let (at, lines): (Vec<usize>, Vec<String>) =
             diff::side(hunked, old).map(|(at, text)| (at, shown(text))).unzip();
         let text = lines.join("\n");
-        let mut highlighter = SyntaxHighlighter::new(&language);
         highlighter.update(None, &Rope::from(text.as_str()), None);
         let styles = highlighter.styles(&(0..text.len()), code);
         let mut start = 0;
@@ -392,6 +414,7 @@ fn color(hunked: &[diff::HunkLine], path: &str, code: &HighlightTheme) -> Vec<Li
             start = end + 1;
         }
     }
+    highlighters().insert(language, highlighter);
     colored
 }
 
