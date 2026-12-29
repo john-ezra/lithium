@@ -1,9 +1,10 @@
 #!/bin/sh
 # Builds what the iPhone app's Xcode project takes from the client library, into apps/ios/target/bridge: the bridge
 # crate for iPhone and for the simulator, packaged as LithiumBridge.xcframework; the Swift side of it, which UniFFI
-# writes from the library itself, in Swift; the app's icons and fonts, the Info.plist that registers the fonts, and
-# the notices the app carries. Run it before building the app, and again after a change to its fonts, Info.plist, the
-# bridge or the crates it is built from. It needs Xcode and rustup's iPhone targets.
+# writes from the library itself, in Swift; the app's icons and what its launch screen draws, in Icons.xcassets; its
+# fonts and the Info.plist that registers them; and the notices the app carries. Run it before building the app, and
+# again after a change to its fonts, Info.plist, the bridge or the crates it is built from. It needs Xcode and rustup's
+# iPhone targets.
 # bin/ios-bridge
 set -eu
 cd "$(dirname "$0")/.."
@@ -130,6 +131,29 @@ for icon in Arc:own/arc Asking:circle-alert Back:chevron-left Blocked:triangle-a
 CONTENTS
 done
 cp "$lucide/LICENSE-LUCIDE" "$out/Notices/licenses/Lucide"
+
+# What iOS draws from the tap on the app's icon until the app itself draws: the mark on the window's ground, in the
+# library's own colors and at the size the app draws the mark. Info.plist names the two. The alpha is written 1.000,
+# since a plain 1 compiles to 1 in 255, which iOS draws as black. iOS keeps the picture it draws from these until the
+# phone or simulator restarts, even where the app is deleted, so see a change on a simulator that has not had the app.
+mkdir "$catalog/LaunchGround.colorset" "$catalog/LaunchMark.imageset"
+cargo run --locked --quiet -p lithium-bridge --example launch > "$work/launch"
+grounds= marks=
+while read -r mode ground ink; do
+    sed "s/currentColor/#$ink/g; s/<svg /&width=\"52\" height=\"52\" /" ../gui/src/parts/lithium.svg \
+        > "$catalog/LaunchMark.imageset/$mode.svg"
+    only="\"appearances\" : [ { \"appearance\" : \"luminosity\", \"value\" : \"$mode\" } ], "
+    [ "$mode" = dark ] || only=
+    rgb=$(echo "$ground" | sed 's/\(..\)\(..\)\(..\)/"red" : "0x\1", "green" : "0x\2", "blue" : "0x\3"/')
+    grounds="$grounds${grounds:+,
+    }{ $only\"idiom\" : \"universal\", \"color\" : { \"color-space\" : \"srgb\", \"components\" : { $rgb, \"alpha\" : \"1.000\" } } }"
+    marks="$marks${marks:+,
+    }{ $only\"idiom\" : \"universal\", \"filename\" : \"$mode.svg\" }"
+done < "$work/launch"
+info='"info" : { "author" : "xcode", "version" : 1 }'
+echo "{ \"colors\" : [ $grounds ], $info }" > "$catalog/LaunchGround.colorset/Contents.json"
+echo "{ \"images\" : [ $marks ], $info, \"properties\" : { \"preserves-vector-representation\" : true } }" \
+    > "$catalog/LaunchMark.imageset/Contents.json"
 
 # The notices of what is in the library, the same crates for both, as bin/package-gui gathers the desktop app's.
 cp "$root/LICENSE.md" "$out/Notices/"
