@@ -38,6 +38,10 @@ final class PairsAndLists: XCTestCase {
 
         button(app, read).tap()
         XCTAssert(shown(app, "nothing was run or changed", within: 30), "the reply was not shown")
+        // Its line stands over the reply, which leaves it no room on a smaller phone.
+        if !button(app, "Worked for").isHittable {
+            app.swipeDown()
+        }
         button(app, "Worked for").tap()
         XCTAssert(shown(app, "Ran 1 command", within: 10), "the turn's work did not unfold")
         button(app, "Ran 1 command").tap()

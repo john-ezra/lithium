@@ -37,6 +37,9 @@ final class Showing: Identifiable {
     @ObservationIgnored private var places: [RowId: CGRect] = [:]
     /// How high what shows of the conversation is.
     @ObservationIgnored var height: CGFloat = 0
+    @ObservationIgnored private var scrolling = false
+    /// Its reader scrolled away from the end, and rests there.
+    @ObservationIgnored private var left = false
     /// The conversation changed since it was last asked for.
     @ObservationIgnored private var stale = false
     @ObservationIgnored private var asking = false
@@ -91,6 +94,7 @@ final class Showing: Identifiable {
     /// To the end, and following it from then on.
     func followEnd() {
         follows = true
+        left = false
         position.scrollTo(edge: .bottom)
     }
 
@@ -100,8 +104,21 @@ final class Showing: Identifiable {
         if end { follows = true }
     }
 
-    /// The scrolling came to rest.
+    /// What stands over its foot covers more of it, or less. SwiftUI can lose the end as the message box grows, where it
+    /// was followed.
+    func footed() {
+        if follows, !left, !scrolling { followEnd() }
+    }
+
+    /// The conversation scrolls, by its reader's finger or on its way to the end.
+    func scrolls() {
+        scrolling = true
+    }
+
+    /// The scrolling came to rest: at the end, which is followed from then on, or away from it, where its reader stays.
     func rested() {
+        scrolling = false
+        left = !atEnd
         if atEnd { followEnd() }
     }
 
