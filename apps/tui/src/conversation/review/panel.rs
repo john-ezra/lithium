@@ -135,10 +135,7 @@ impl Review {
     pub(super) fn wrap_approval(&mut self, app: &App, contents: &HashMap<ContentHash, FetchState>) {
         let room = self.panel_room();
         let Some(asking @ Open { answering: Answering::Approval(_), shown, .. }) = self.core.asking() else { return };
-        let title = match self.core.asker(asking) {
-            Some(asker) => format!("{}: {}", one_line(app, &asker), shown.text),
-            None => shown.text.clone(),
-        };
+        let title = self.core.asks(asking, |text| one_line(app, text));
         self.glance = Glance::new(app, shown, &title, contents, room);
     }
 
@@ -277,15 +274,14 @@ fn question_heading(
     theme: &Theme,
 ) -> Vec<Span<'static>> {
     let room = room.saturating_sub(2);
-    let asker = asker.map(|asker| one_line(app, asker)).filter(|asker| !asker.is_empty());
     if question::single(questions) {
-        let header = questions.first().map(|question| one_line(app, &question.header));
-        let parts: Vec<String> = [asker, header].into_iter().flatten().filter(|part| !part.is_empty()).collect();
-        return match parts.is_empty() {
+        let said = question::heading(asker, &questions[0], |text| one_line(app, text));
+        return match said.is_empty() {
             true => Vec::new(),
-            false => vec![cut_end(app, &parts.join(" · "), room).fg(theme.muted)],
+            false => vec![cut_end(app, &said, room).fg(theme.muted)],
         };
     }
+    let asker = asker.map(|asker| one_line(app, asker)).filter(|asker| !asker.is_empty());
     let lead = asker.map(|asker| format!("{asker} · ")).unwrap_or_default();
     let label = |at: usize, question: &Question| {
         cut_end(app, &question::tab_name(at, &one_line(app, &question.header)), TAB_MOST)

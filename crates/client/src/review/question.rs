@@ -298,14 +298,7 @@ pub fn hints(call: &Call, questions: &[Question]) -> Vec<Hint> {
     let enter = |does| Some(Hint::control("enter", does));
     let hints = match call.question(questions) {
         None => [tab, enter("submit"), Some(BACK), None],
-        Some(question) if call.writing() => {
-            let does = match () {
-                () if single => "submit",
-                () if question.several => "done",
-                () => "confirm",
-            };
-            [tab, enter(does), Some(BACK), None]
-        }
+        Some(question) if call.writing() => [tab, enter(gives(question, single)), Some(BACK), None],
         Some(question) => {
             let choose = match call.mark().and_then(|at| rows(question).get(at).copied()) {
                 None => Some(Hint::own("enter", "choose")),
@@ -332,6 +325,27 @@ pub fn hints(call: &Call, questions: &[Question]) -> Vec<Hint> {
         hints.push(STOP_TURN);
     }
     hints
+}
+
+/// What giving the user's own answer to the question does.
+pub fn gives(question: &Question, single: bool) -> &'static str {
+    match () {
+        () if single => "submit",
+        () if question.several => "done",
+        () => "confirm",
+    }
+}
+
+/// Over a lone question: whose it is where it is a task's, and its header. Empty where it has neither.
+pub fn heading(asker: Option<&str>, question: &Question, one_line: impl Fn(&str) -> String) -> String {
+    let parts = [asker.map(&one_line), Some(one_line(&question.header))];
+    parts.into_iter().flatten().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
+}
+
+/// A question on the review of its call: its header, or its text where it has none.
+pub fn named(question: &Question, one_line: impl Fn(&str) -> String) -> String {
+    let header = one_line(&question.header);
+    if header.is_empty() { one_line(&question.text) } else { header }
 }
 
 const BACK: Hint = Hint::control("esc", "back");
