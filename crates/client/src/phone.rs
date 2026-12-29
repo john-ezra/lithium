@@ -12,7 +12,7 @@ use lithium_remote::streams::{Streams, carry};
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::DuplexStream;
 use tokio::sync::Mutex;
 use tokio::task::AbortHandle;
@@ -68,6 +68,20 @@ pub fn pair(link: &str, name: &str) -> Result<PairedDaemon, String> {
         daemon_key: hex(&daemon.0),
         private_key: hex(&own.0),
     })
+}
+
+/// The user is waiting for the phone to forget the machine, and it does whatever the machine says.
+const FORGOTTEN_WITHIN: Duration = Duration::from_secs(5);
+
+/// Has the machine remove this phone, as `lithium pair --forget-phone` there does, where the phone's user forgets it:
+/// whether the machine said it has. Where it did not within a few seconds, as when it is out of reach, it may go on
+/// listing the phone, and the app forgets it all the same. Waits for the machine, as [`pair`] does. An app closes its
+/// [`crate::client::Client`] first, which would otherwise be told that the phone was removed.
+pub fn tell_forgotten(paired: &PairedDaemon) -> bool {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+    let (Ok(remote), Ok(runtime)) = (Remote::try_from(paired.clone()), runtime) else { return false };
+    let told = phone::leave(&remote.own, &remote.daemon, &remote.addresses);
+    runtime.block_on(async { tokio::time::timeout(FORGOTTEN_WITHIN, told).await }).is_ok_and(|told| told.is_ok())
 }
 
 /// The one connection to the paired daemon, made when a stream is first asked for and again after it breaks.

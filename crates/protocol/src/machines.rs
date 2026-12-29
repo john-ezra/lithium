@@ -34,11 +34,15 @@
 //! - [`PHONE_PAIRING`]: made as [`PAIRING`] is, keyed by a code made for a phone, which no other kind takes, as this
 //!   one takes no machine's code. The phone then sends its own name, as `{"name":..}`, and the target answers with
 //!   the machine's name and addresses, as `{"type":"welcome","name":..,"addresses":[..]}`, once it keeps the phone's
-//!   key, or `{"type":"refused","reason":..}`, as where another phone has the name this one would be kept under.
+//!   key, or `{"type":"refused","reason":..}`, as where another phone has since taken the name the user gave this one.
 //! - [`PHONE`]: made as a link is, by a phone whose key the target holds. The target's first message is one byte:
 //!   [`GRANTED`], or [`REFUSED`] to a phone its user has removed, after which it closes. Once granted, the phone alone
 //!   opens streams, which are framed and kept alive as a link's are. Each is a client's connection as the local socket
 //!   carries one, except that the target refuses whatever a phone may not ask.
+//! - [`PHONE_LEAVING`]: made as a link is, by a phone whose user has it forget the target, then an empty message to
+//!   confirm it. The target removes the phone whose key made the handshake, which nothing the phone sends can change,
+//!   and answers [`GRANTED`], as it does a phone it had already removed. A daemon from before this kind closes the
+//!   connection, as any does on a first byte it does not know.
 //!
 //! A phone is no member of the group. It belongs to the one daemon that paired with it, and the hub is not asked about
 //! it or told of it.
@@ -396,7 +400,7 @@ pub enum MachinesRequest {
         code: u64,
     },
     /// A code for a phone, good once and for five minutes, in place of any unused one for a phone of that name.
-    /// With no name, in place of any other unused one with none, and the phone is kept under its own for itself. Answered
+    /// With no name, in place of any other unused one with none, and the phone is kept under its own for itself, numbered where another phone has it. Answered
     /// with [`MachinesAnswer::Code`], or with [`MachinesAnswer::Refused`] where a paired phone has the name.
     AllowPhone {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -626,7 +630,8 @@ pub struct UnusedCode {
 /// A phone that works through this machine's daemon.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairedPhone {
-    /// As the user named it here, or its own name for itself where the user gave none. No other paired phone has it.
+    /// As the user named it here, or its own name for itself where the user gave none, numbered as
+    /// in "iPhone 2" where another had it. No other paired phone has it.
     pub name: String,
     /// The phone's own name for itself, as it said when it paired.
     pub device: String,
@@ -729,11 +734,14 @@ pub struct TailnetDevice {
     pub member: Option<String>,
 }
 
+/// In characters.
+pub const LONGEST_NAME: usize = 64;
+
 /// Of a machine or a phone. No control characters, since it is drawn in a terminal.
 pub fn name_fault(name: &str) -> Option<&'static str> {
     if name.is_empty() {
         Some("a name cannot be empty")
-    } else if name.chars().count() > 64 {
+    } else if name.chars().count() > LONGEST_NAME {
         Some("a name is at most 64 characters")
     } else if name.chars().any(char::is_control) {
         Some("a name cannot hold control characters")
@@ -759,6 +767,8 @@ pub const GROUP: u8 = 0x36;
 pub const PHONE_PAIRING: u8 = 0x17;
 
 pub const PHONE: u8 = 0x18;
+
+pub const PHONE_LEAVING: u8 = 0x19;
 
 /// What a daemon from before the hub decided kinds opens a group exchange with. It is read only far enough to name
 /// the member that needs updating.
