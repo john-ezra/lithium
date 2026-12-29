@@ -5,11 +5,12 @@
 use lithium_protocol::TerminalSize;
 use std::collections::VecDeque;
 
-/// Output bytes retained for followers before one that falls behind is resynced from the screen.
-const OUTPUT_RING_BYTES: usize = 2 << 20;
+/// Output bytes retained for followers before one that falls behind is resynced from the screen. A follower on a slow
+/// link is sent all of it before it catches up, so it stays below what a screen with a full history commonly takes.
+const OUTPUT_RING_BYTES: usize = 512 * 1024;
 
 /// Maximum raw output bytes coalesced into one `TerminalEvent::Output` frame, keeping multiplexed streams responsive.
-const MAX_OUTPUT_FRAME: usize = 64 * 1024;
+const MAX_OUTPUT_FRAME: usize = 16 * 1024;
 
 /// Initial non-empty allocation for a terminal's output ring, avoiding repeated tiny growths during normal typing
 /// while keeping idle terminals at zero heap bytes.

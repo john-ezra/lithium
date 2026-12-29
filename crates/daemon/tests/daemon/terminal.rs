@@ -152,7 +152,7 @@ use lithium_testing::running as runs;
 fn falling_behind(then: &str) -> String {
     let row = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde";
     let lines = "i=0; while [ $i -lt 120 ]; do echo \"line $i\"; i=$((i+1)); done";
-    format!("yes {row} | head -c 6000000; {lines}; {then}\r")
+    format!("yes {row} | head -c 3000000; {lines}; {then}\r")
 }
 
 async fn type_in(client: &mut Client, thread: ThreadId, text: &str) {
