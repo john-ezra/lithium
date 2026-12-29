@@ -1,15 +1,16 @@
 //! What every Lithium client must know of the daemons it reaches, apart from drawing: the link to each machine's daemon
 //! and bringing it back after a drop, which answer is to which request, and the one copy of what the daemons hold that
 //! the client follows, with each event folded in once, and the drafts typed for each thread, kept in memory. It also
-//! holds what every app does alike that is not drawing: the commands every app runs, the keys that run them, and where a
-//! key goes among what is shown, in [`keys`]; Lithium's palette and the user's choice of theme, in [`palette`] and
-//! [`theme`]; which columns show beside the page, in [`columns`]; how a thread stands, on its page and in a list, with
-//! its word, color and mark, in [`standing`]; what a conversation shows of a thread and how it folds the agent's work,
-//! in [`conversation`]; what a provider's limits and the group's usage come to, in [`limits`] and [`usage`]; each
-//! thread's workspace of panes, in [`panes`]; what the details column says beside the page, in [`details`]; where a
-//! file or web address a thread names leads, in [`addresses`]; which images show as pictures, how large, and how they
-//! are looked through large, in [`pictures`]; how a file shows in the read-only viewer, in [`viewer`]; and which
-//! program opens a file or an address for the user, in [`opener`].
+//! holds what every app does alike that is not drawing: the commands every app runs, the keys that run them, and where
+//! a key goes among what is shown, in [`keys`]; Lithium's palette and the user's choice of theme, in [`palette`] and
+//! [`theme`], and the tones the Panel look steps from that palette, in [`panel`]; which columns show beside the page,
+//! in [`columns`]; how a thread stands, on its page and in a list, with its word, color and mark, in [`standing`]; what
+//! a conversation shows of a thread and how it folds the agent's work, in [`conversation`]; what a provider's limits
+//! and the group's usage come to, in [`limits`] and [`usage`]; each thread's workspace of panes, in [`panes`]; what the
+//! details column says beside the page, in [`details`]; where a file or web address a thread names leads, in
+//! [`addresses`]; which images show as pictures, how large, and how they are looked through large, in [`pictures`]; how
+//! a file shows in the read-only viewer, in [`viewer`]; and which program opens a file or an address for the user, in
+//! [`opener`].
 //! An app holds views and input. A native app reaches the library through [`client::Client`], which runs it on a
 //! thread of its own; the terminal interface assembles it by hand, sends through [`daemons::Daemons`] and reads from it.
 //!
@@ -71,6 +72,7 @@ pub mod opener;
 pub mod page_bar;
 pub mod pairing;
 pub mod palette;
+pub mod panel;
 pub mod panes;
 pub mod phone;
 pub mod pictures;

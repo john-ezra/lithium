@@ -1,0 +1,15 @@
+[package]
+name = "lithium-bridge"
+description = "The Lithium iPhone app's bridge to the client library, which UniFFI carries to Swift"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["staticlib", "lib"]
+
+[dependencies]
+lithium-client = { path = "../../../crates/client" }
+# Writes the calls Swift makes into the library, and the library's side of them. Nothing in it opens a connection.
+uniffi = { workspace = true, default-features = false, features = ["macro-scaffolding"] }

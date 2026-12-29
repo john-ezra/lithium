@@ -1,0 +1,56 @@
+#!/bin/sh
+# Builds what the iPhone app's Xcode project takes from the client library, into apps/ios/target/bridge: the bridge
+# crate for iPhone and for the simulator, packaged as LithiumBridge.xcframework; the Swift side of it, which UniFFI
+# writes from the library itself, in Swift; and the notices the app carries, in Notices. Run it before building the app,
+# and again after a change to the bridge or the crates it is built from. It needs Xcode and rustup's iPhone targets.
+# bin/ios-bridge
+set -eu
+cd "$(dirname "$0")/.."
+root=$PWD
+cd apps/ios
+
+# The C that the library compiles is stamped with the oldest iOS it runs on, the app's own, and not the SDK's.
+IPHONEOS_DEPLOYMENT_TARGET=$(sed -n 's/^[[:space:]]*IPHONEOS_DEPLOYMENT_TARGET = \([0-9.]*\);$/\1/p' \
+    Lithium.xcodeproj/project.pbxproj | sort -u)
+case $IPHONEOS_DEPLOYMENT_TARGET in
+    '' | *[!0-9.]*)
+        echo "ios-bridge: the project should name one IPHONEOS_DEPLOYMENT_TARGET, and names '$IPHONEOS_DEPLOYMENT_TARGET'" >&2
+        exit 1
+        ;;
+esac
+export IPHONEOS_DEPLOYMENT_TARGET
+
+out=target/bridge
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# The paths of the sources, which a panic's message names, are given from Cargo's home and the repository, so that the
+# app carries nothing of the home it was built in.
+cargo_home=${CARGO_HOME:-$HOME/.cargo}
+export RUSTFLAGS="--remap-path-prefix=$cargo_home=cargo --remap-path-prefix=$root/="
+export CFLAGS="-ffile-prefix-map=$cargo_home=cargo"
+for target in aarch64-apple-ios aarch64-apple-ios-sim; do
+    cargo build --locked --release -p lithium-bridge --target "$target" --message-format=json-render-diagnostics \
+        > "$work/$target.jsonl"
+done
+unset RUSTFLAGS CFLAGS
+
+# UniFFI reads what the bridge exports from the library it built, so the two sides cannot disagree.
+cargo run --locked --quiet -p lithium-bindgen -- generate --language swift --metadata-no-deps --out-dir "$work/swift" \
+    target/aarch64-apple-ios-sim/release/liblithium_bridge.a
+mkdir "$work/headers"
+mv "$work/swift/lithium_bridgeFFI.h" "$work/headers/"
+mv "$work/swift/lithium_bridgeFFI.modulemap" "$work/headers/module.modulemap"
+
+rm -rf "$out"
+mkdir -p "$out/Notices/licenses"
+xcodebuild -create-xcframework -output "$out/LithiumBridge.xcframework" \
+    -library target/aarch64-apple-ios/release/liblithium_bridge.a -headers "$work/headers" \
+    -library target/aarch64-apple-ios-sim/release/liblithium_bridge.a -headers "$work/headers" > /dev/null
+mv "$work/swift" "$out/Swift"
+
+# The notices of what is in the library, the same crates for both, as bin/package-gui gathers the desktop app's.
+cp "$root/LICENSE.md" "$out/Notices/"
+(cd "$root" && bin/crate-notices) < "$work/aarch64-apple-ios.jsonl" > "$out/Notices/licenses/Rust"
+# The app carries the desktop app's face, and its license asks that its notice go wherever the face does.
+cp ../gui/fonts/inter/LICENSE "$out/Notices/licenses/Inter"

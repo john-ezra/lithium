@@ -1,8 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["apps/tui", "crates/update", "crates/protocol", "crates/local", "crates/remote", "crates/daemon", "crates/client", "crates/reach", "crates/testing"]
-# The desktop app is a workspace of its own, built with a newer Rust: see apps/gui.
-exclude = ["apps/gui"]
+# The desktop app is a workspace of its own, built with a newer Rust: see apps/gui. The iPhone app is one too, so that
+# UniFFI never enters this build: see apps/ios.
+exclude = ["apps/gui", "apps/ios"]
 
 [workspace.metadata]
 # The previous release workflow on main still reads this from dev until the first promotion.

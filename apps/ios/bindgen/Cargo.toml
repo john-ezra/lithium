@@ -1,0 +1,16 @@
+[package]
+name = "lithium-bindgen"
+description = "Writes the Swift side of the iPhone app's bridge from the library bin/ios-bridge builds"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/main.rs"
+
+[dependencies]
+# UniFFI's generator, which runs on the machine that builds the app and ships nothing. It runs `cargo metadata` on this
+# workspace to find the bridge's settings, and opens no connection of its own.
+uniffi = { workspace = true, features = ["cli"] }

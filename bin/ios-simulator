@@ -1,0 +1,20 @@
+#!/bin/sh
+# Prints the id of Lithium's own simulated iPhone, named "Lithium iPhone", and makes it first if there is none, on the
+# newest iOS the simulator has. bin/check-ios runs the app on it, and so can anyone, without touching a simulator
+# another project uses. It boots nothing and opens no window.
+# xcrun simctl boot "$(bin/ios-simulator)"
+set -eu
+name="Lithium iPhone"
+
+found=$(xcrun simctl list devices available | sed -n "s/^ *$name (\([0-9A-F-]*\)) .*/\1/p" | head -n 1)
+if [ -n "$found" ]; then
+    echo "$found"
+    exit 0
+fi
+runtime=$(xcrun simctl list runtimes available | grep -o 'com\.apple\.CoreSimulator\.SimRuntime\.iOS-[0-9-]*$' |
+    sort -t - -k 2,2n -k 3,3n | tail -n 1)
+if [ -z "$runtime" ]; then
+    echo "ios-simulator: the simulator has no iOS runtime; Xcode installs one under Settings > Components" >&2
+    exit 1
+fi
+xcrun simctl create "$name" com.apple.CoreSimulator.SimDeviceType.iPhone-17 "$runtime"
