@@ -55,6 +55,8 @@ pub mod said {
     pub const COPIED: &str = "Copied";
     /// After a step's line, where the step failed.
     pub const FAILED: &str = "failed";
+    /// Gives an answer of the user's own that they emptied, so that the question has none.
+    pub const CLEAR_ANSWER: &str = "Clear answer";
     /// What sends why an approval is denied, what goes on from a question that takes several, and what is said once an
     /// answer is on its way.
     pub const SEND_DENIAL: &str = "Send denial";

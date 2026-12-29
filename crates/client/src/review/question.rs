@@ -261,6 +261,11 @@ impl Call {
         }
     }
 
+    /// Writing ends with every answer as it was before it began.
+    pub fn abandon(&mut self) {
+        self.writing = false;
+    }
+
     /// Writing ends with `line` as the user's own answer to the question shown, in place of its choices; or, with none
     /// written, with no answer of the user's own. The words where there are some.
     fn keep(&mut self, line: &str) -> Option<String> {

@@ -15,7 +15,7 @@ use lithium_client::review::details::Details;
 use lithium_client::review::question::{self, Row};
 use lithium_client::review::{
     self, Answering, Answers, Decision, NOT_ANSWERED, OFFLINE, OWN_ANSWER, REVIEW, Review, Reviewed, SUBMIT, WHY_DENY,
-    unanswered, written,
+    unanswered,
 };
 use lithium_client::search::capitalized;
 use std::sync::Arc;
@@ -39,8 +39,8 @@ pub struct Request {
     pub writes: Option<Writes>,
 }
 
-/// The line the user writes in: what it says while it is empty, the button that gives what it holds and whether there is
-/// anything to give, and the button that leaves it.
+/// The line the user writes in: what it says while it is empty, the button that gives what it holds and whether that
+/// changes anything, and the button that leaves it with nothing changed.
 #[derive(uniffi::Record)]
 pub struct Writes {
     pub placeholder: String,
@@ -178,7 +178,7 @@ impl Reviewing {
 
     fn writes(&self, placeholder: &str, give: String) -> Writes {
         let (placeholder, back) = (placeholder.to_owned(), said::BACK.to_owned());
-        Writes { placeholder, give, gives: written(&self.line), back }
+        Writes { placeholder, give, gives: self.review.gives(&self.line), back }
     }
 
     fn request(&self, thread: &Thread, reachable: bool) -> Option<Request> {
@@ -269,8 +269,11 @@ impl Reviewing {
                         rows: rows.collect(),
                         next: (!single).then(|| said::NEXT.to_owned()),
                     });
-                    let gives = || capitalized(question::gives(shown, single));
-                    request.writes = call.writing().then(|| self.writes(OWN_ANSWER, gives()));
+                    let give = || match self.review.takes_back(&self.line) {
+                        true => said::CLEAR_ANSWER.to_owned(),
+                        false => capitalized(question::gives(shown, single)),
+                    };
+                    request.writes = call.writing().then(|| self.writes(OWN_ANSWER, give()));
                 }
             },
         }

@@ -210,8 +210,8 @@ impl Approval {
 /// Where the user writes why an approval is denied.
 pub const WHY_DENY: &str = "Why deny this request?";
 
-/// Whether `line` holds anything to give, as feedback or as an answer of the user's own.
-pub fn written(line: &str) -> bool {
+/// Whether `line` holds words, as feedback or as an answer of the user's own.
+fn written(line: &str) -> bool {
     !line.trim().is_empty()
 }
 
@@ -388,12 +388,13 @@ impl Reviewed {
 pub enum Tap {
     /// A response of an approval: sent, or feedback begins to be written.
     Decide(Decision),
-    /// From the words the user writes back to the responses or the choices, giving nothing: what is written stays with
-    /// the request, and an answer of the user's own that is empty is none.
+    /// From the line the user writes in back to the responses or the choices: what was written is dropped, and every
+    /// answer is as it was before.
     Back,
-    /// The words written: the denial goes with them, or they are the user's own answer to the question shown.
+    /// The words written: the denial goes with them, or they are the user's own answer to the question shown, which is
+    /// taken back where they are empty.
     Give,
-    /// The row at `row` of the question at `tab`.
+    /// The row at `row` of the question at `tab`, which drops what is written as [`Tap::Back`] does.
     Row {
         tab: usize,
         row: usize,
@@ -757,13 +758,17 @@ impl Review {
                 approval.selected = Some(at);
                 self.confirm_approval(line)
             }
-            (Answering::Approval(approval), Tap::Back) => {
+            (Answering::Approval(approval), Tap::Back) if approval.writing => {
                 approval.writing = false;
-                Reviewed::Taken
+                Reviewed::Writes(String::new())
             }
-            (Answering::Question(call), Tap::Back) if call.writing() => self.question_act(Act::Leave, line),
+            (Answering::Question(call), Tap::Back) if call.writing() => {
+                call.abandon();
+                Reviewed::Writes(String::new())
+            }
             (Answering::Approval(approval), Tap::Give) if approval.writing => self.confirm_approval(line),
             (Answering::Question(call), Tap::Row { tab, row }) if call.tab() == tab => {
+                call.abandon();
                 self.question_act(Act::Select(row), line)
             }
             (Answering::Question(call), Tap::Tab { tab, to }) if call.tab() == tab => {
@@ -780,6 +785,17 @@ impl Review {
             }
         }
         reviewed
+    }
+
+    /// Whether giving `line` changes anything: it holds words, or takes an answer back.
+    pub fn gives(&self, line: &str) -> bool {
+        written(line) || self.takes_back(line)
+    }
+
+    /// Whether `line` is the user's own answer to the question shown, emptied, which giving it takes back.
+    pub fn takes_back(&self, line: &str) -> bool {
+        let answering = self.asking.as_ref().map(|asking| &asking.answering);
+        matches!(answering, Some(Answering::Question(call)) if call.writing() && call.words().1) && !written(line)
     }
 
     /// What a tap sent goes under `ticket`, as [`Reviewed::send`] gave it.
