@@ -3,7 +3,7 @@ use super::*;
 use crate::keys_line::{self, NamedKeys};
 use crate::theme::BLOCK_SIDES;
 use lithium_client::review::question::{self, PICKED, TICKED, UNTICKED};
-use lithium_client::review::{Call, NOT_ANSWERED, OWN_ANSWER, PRIVATE_REQUEST, SUBMIT, WHY_DENY, unanswered};
+use lithium_client::review::{Call, NOT_ANSWERED, OWN_ANSWER, SUBMIT, WHY_DENY, unanswered};
 use opentui::widget::Input as Field;
 
 pub(super) struct Panel {
@@ -52,10 +52,6 @@ impl Panel {
 impl Review {
     fn panel_room(&self) -> usize {
         usize::from(self.room.width().saturating_sub(BLOCK_SIDES))
-    }
-
-    fn summary_title(&self, app: &App, request: &Open) -> String {
-        self.core.summary(request, |text| one_line(app, text))
     }
 
     fn summary(&self, app: &App, reachable: bool, title: &str, room: usize) -> Vec<Span<'static>> {
@@ -162,13 +158,10 @@ impl Review {
             panel.named.show(Vec::new());
             panel.answers.visible(false);
             panel.lines.under.visible(false);
-            let title = match (current, self.core.private(&requests.thread)) {
-                (Some((asking, _)), _) => self.summary_title(app, asking),
-                (_, Some((_, _, title))) => format!("{PRIVATE_REQUEST} · {}", one_line(app, title)),
-                _ => {
-                    panel.view.visible(false);
-                    return;
-                }
+            let asking = current.map(|(asking, _)| asking);
+            let Some(title) = self.core.waits(asking, &requests.thread, |text| one_line(app, text)) else {
+                panel.view.visible(false);
+                return;
             };
             panel.lines.line.set_text(self.summary(app, requests.reachable, &title, room)).height(1);
             panel.block.border_color(theme.warning).bg(theme.surface).padding_y(0);

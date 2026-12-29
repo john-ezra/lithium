@@ -28,6 +28,8 @@ pub struct StepLine {
     pub opened: bool,
     pub at_work: bool,
     pub failed: bool,
+    /// Its words count what failed already, so that where it failed a mark says so without a word.
+    pub counts_failed: bool,
 }
 
 /// What leads a line.
@@ -71,6 +73,7 @@ impl StepLine {
             opened: false,
             at_work: false,
             failed: false,
+            counts_failed: false,
         }
     }
 
@@ -115,8 +118,8 @@ impl StepLine {
         let heading = [Some(words::group_heading(tasks)), ran].into_iter().flatten().collect::<Vec<_>>().join(" · ");
         Self {
             aside: format!("· {}", words::group_standing(tasks)),
-            // The aside counts what failed; what marks the line draws the eye to it.
             failed: !active && tasks.iter().any(failed),
+            counts_failed: true,
             ..Self::new(Leads::fold(opened), &heading, opened || active)
         }
     }

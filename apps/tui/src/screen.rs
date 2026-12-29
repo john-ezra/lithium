@@ -1657,11 +1657,7 @@ impl Screen {
     fn ask_delegated(&mut self, app: &App, chat: Chat) {
         let Some(conversation) = self.page_of(chat).conversation().cloned() else { return };
         let Some(shown) = self.thread_of(chat) else { return };
-        let children = self.daemons.delegated(shown).into_iter().filter_map(|id| {
-            let at = ThreadAt::new(shown.machine, id);
-            self.daemons.follows(at).then(|| self.daemons.thread(at)).flatten()
-        });
-        let (delegated, private) = lithium_client::review::delegated(children);
+        let (delegated, private) = self.daemons.asks_under(shown);
         conversation.borrow_mut().set_delegated(app, delegated, private);
     }
 

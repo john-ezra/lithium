@@ -38,6 +38,7 @@ use lithium_client::conversation::Visibility;
 use lithium_client::conversation::commands::{title, toggles_read};
 use lithium_client::conversation::folding::Folding;
 use lithium_client::conversation::waiting::{self, Waiting};
+use lithium_client::conversation::words;
 use lithium_client::daemons::Since;
 use lithium_client::data::{ItemId, ItemKind, ItemState, Thread};
 use lithium_client::listing::settling;
@@ -267,8 +268,7 @@ impl Conversation {
 
     /// Ticks each second while a task shown runs, so that the time its card says it has run keeps counting.
     fn tick(&mut self, cx: &mut Context<Self>) {
-        let tasks = self.thread.iter().flat_map(|thread| &thread.tasks);
-        let running = tasks.into_iter().any(|task| task.ended.is_none());
+        let running = self.thread.as_ref().is_some_and(|thread| words::counts(&thread.tasks));
         match (running, self.ticking.is_some()) {
             (true, false) => {
                 self.ticking = Some(cx.spawn(async move |conversation, cx| {

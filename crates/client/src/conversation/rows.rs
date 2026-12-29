@@ -106,7 +106,7 @@ pub enum Shows {
         said: String,
     },
     /// A step's line, a run's, a fold's or a group's. `under` is the opening of what the agent last thought. A tap opens
-    /// or shuts it where `opens`.
+    /// or shuts it where `opens`, and does nothing elsewhere.
     Line {
         line: StepLine,
         under: Option<String>,
@@ -393,7 +393,8 @@ impl<'a> Making<'a> {
             }
             ItemKind::Setup => {
                 let (line, under) = lines::setup(item, thread, opened);
-                self.line(id, stands, line);
+                // One that runs shows all there is of it yet, whether it is opened or not.
+                self.push(id, stands, Shows::Line { line, under: None, opens: item.state != ItemState::Open });
                 if !under.is_empty() {
                     let failed = item.state == ItemState::Failed;
                     self.whole(item, Shows::Whole { given: Vec::new(), gave: under.join("\n"), failed });

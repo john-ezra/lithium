@@ -1402,7 +1402,7 @@ impl Activity {
 
     fn tick(&self, now: u64) {
         if let Some(start) = self.started {
-            self.time.set_text(words::elapsed(now.saturating_sub(start)));
+            self.time.set_text(activity::time(start, now));
         }
     }
 }

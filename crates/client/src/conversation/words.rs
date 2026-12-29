@@ -143,6 +143,11 @@ pub fn card_standing(task: &Task, now: u64) -> String {
     format!("{kind} · {state}{ran}")
 }
 
+/// Whether the time a card of `tasks` says goes on counting.
+pub fn counts(tasks: &[Task]) -> bool {
+    tasks.iter().any(|task| task.ended.is_none())
+}
+
 /// What a task card says the task runs on: its agent, its model, and the machine where that is not this one. `model`
 /// is the selected model's name, where the task selected one and its name is known.
 pub fn runs_on(task: &Task, model: Option<String>, machine: Option<&str>, line: impl Fn(&str) -> String) -> String {

@@ -123,8 +123,7 @@ impl Listing for Listed {
     }
 
     fn project_title(&self, at: ProjectAt) -> Option<String> {
-        let key = self.snapshot.group_of(at)?;
-        Some(group::group(&self.list.projects, self.key_of(), key)?.title().to_owned())
+        self.snapshot.project_title(at)
     }
 
     fn pickable(&self) -> Vec<PickableProject> {

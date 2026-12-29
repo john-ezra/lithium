@@ -52,6 +52,17 @@ pub enum Activity {
     },
 }
 
+/// The mark beside how the page's thread stands, where it has one: as its row in the list of threads marks it, `listed`,
+/// so that the two agree, but asking where it passes on a request of a thread under it. None of a thread at rest, nor
+/// while its daemon cannot be told of or is being caught up with, when none is known.
+pub fn marked(activity: &Activity, listed: Option<ThreadStanding>, current: bool) -> Option<ThreadStanding> {
+    match activity {
+        _ if !current => None,
+        Activity::NeedsInput { .. } => Some(ThreadStanding::In(ThreadState::Asking)),
+        _ => listed.filter(|stands| *stands != ThreadStanding::In(ThreadState::Idle)),
+    }
+}
+
 pub fn new_thread(starting: bool) -> Activity {
     if starting { Activity::Starting } else { Activity::Idle }
 }
