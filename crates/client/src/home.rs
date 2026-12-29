@@ -3,10 +3,12 @@
 //! most lately at work, of those on a machine a new thread goes to unasked; with no project, among the threads without
 //! one. Only a new thread nothing has placed yet is placed here, and one the user placed stays where they put it.
 
+use crate::client::Snapshot;
 use crate::daemons::MachinesListed;
 use crate::group::Group;
 use crate::keys::Command;
 use crate::machine::{Machine, ProjectAt, Roster};
+use crate::unsent::DraftOf;
 use serde::{Deserialize, Serialize};
 
 /// The project the user last sent a message in, as `interface.json` keeps it for every app on the machine. `machine`
@@ -88,6 +90,78 @@ impl Finding<'_> {
                 home(self.groups, self.last, None, self.avoided).or_else(|| self.alone.clone().filter(|_| !self.placed))
             }
         }
+    }
+}
+
+/// The placing of the new thread a page shows, for as long as it is home's to place: until it is in a project or the
+/// user has placed it, and again where its project goes with it in it.
+#[derive(Debug)]
+pub struct Placing {
+    homing: bool,
+    /// Where home last placed it, by which a place the user chose is told from home's own.
+    placed: Option<(Machine, String)>,
+    /// The project the new thread is in, which tells whether a project gone took it.
+    within: Option<ProjectAt>,
+}
+
+impl Default for Placing {
+    fn default() -> Self {
+        Self { homing: true, placed: None, within: None }
+    }
+}
+
+impl Placing {
+    /// Whether the new thread is home's to place.
+    pub fn homing(&self) -> bool {
+        self.homing
+    }
+
+    /// Where the app is now to move the new thread the page shows on `machine`, where home places it, noting whether
+    /// the user has. `alone` is the machine it starts on where there is no project to go to, if it then starts without
+    /// one, and `held` says that something else, as a setup under way, places it for now.
+    pub fn place(
+        &mut self,
+        snapshot: &Snapshot,
+        machine: Machine,
+        last: Option<&LastProject>,
+        alone: Option<Machine>,
+        held: bool,
+    ) -> Option<(Machine, String)> {
+        let list = snapshot.list();
+        let folder = snapshot.new_thread().choices.folder;
+        let here = (machine, folder.clone());
+        let project = list.project_in(machine, &folder).map(|project| ProjectAt::new(machine, project.id));
+        let gone = self.within.is_some() && project.is_none() && list.listed.contains(&machine);
+        if gone {
+            self.homing = true;
+        } else if !folder.is_empty() && self.placed.as_ref() != Some(&here) {
+            self.homing = false;
+        }
+        self.within = project;
+        // Whether a machine is one a new thread goes to is not known until its daemon has said its kind.
+        if !self.homing || !snapshot.draft(DraftOf::New).is_empty() || snapshot.reachability().is_none() {
+            return None;
+        }
+        if !gone && held {
+            return None;
+        }
+        let (groups, roster, avoided) = (snapshot.groups(&list), snapshot.roster(), snapshot.avoided());
+        let scratch = |machine| snapshot.offer(machine).and_then(|offer| offer.scratch);
+        let finding = Finding {
+            groups: &groups,
+            last: last.and_then(|last| last.at(&roster)),
+            avoided: &avoided,
+            unlisted: snapshot.unlisted(),
+            alone: alone.and_then(|machine| Some((machine, scratch(machine)?))),
+            placed: !gone && !folder.is_empty() && !avoided.contains(&machine),
+        };
+        // A new thread whose project went goes home, or else to no folder at all.
+        let found = finding.found().or_else(|| gone.then(|| (Machine::HERE, String::new())));
+        // Asked once: the library moves the new thread on its own thread, so the snapshot may not show it moved yet.
+        let found = found.filter(|found| *found != here && self.placed.as_ref() != Some(found))?;
+        self.homing = found.1.is_empty() || scratch(found.0).as_deref() == Some(found.1.as_str());
+        self.placed = Some(found.clone());
+        Some(found)
     }
 }
 

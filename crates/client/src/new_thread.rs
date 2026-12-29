@@ -125,10 +125,10 @@ impl NewThread {
         found.map(|branch| branch.name.clone())
     }
 
-    /// The worktree it would be made in, where it wants one.
-    pub fn worktree(&self, branches: Option<&BranchList>) -> Option<NewWorktree> {
+    /// The worktree it would be made in, where it wants one, started from `base`, as [`Self::base`] says.
+    pub fn worktree(&self, base: Option<String>) -> Option<NewWorktree> {
         let branch = Some(self.branch.trim().to_owned()).filter(|branch| !branch.is_empty());
-        self.worktree.then(|| NewWorktree { branch, base: self.base(branches) })
+        self.worktree.then_some(NewWorktree { branch, base })
     }
 
     /// To `folder` on a machine whose daemon `runs` some agents, keeping what was chosen of those.

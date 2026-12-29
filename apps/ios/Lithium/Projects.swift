@@ -34,8 +34,8 @@ struct Projects: View {
         }
     }
 
-    /// The heading, how many threads ask, the machine's name and each other machine of its group that is down, and the
-    /// menu that forgets the machine.
+    /// The heading, how many threads ask, the machine's name and each other machine of its group that is down, the button
+    /// that opens the new thread's page, and the menu that forgets the machine.
     private var head: some View {
         VStack(alignment: .leading, spacing: Size.unit) {
             HStack(spacing: Size.unit * 2) {
@@ -47,6 +47,17 @@ struct Projects: View {
                     Tag(said: asking)
                 }
                 Spacer()
+                if let start = page.newThread {
+                    Button {
+                        phone.startThread()
+                    } label: {
+                        Icon(name: "New", color: Color(look.palette.foreground))
+                            .frame(minWidth: Size.row, minHeight: Size.row)
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(start)
+                }
                 Menu {
                     Button(said.forget, role: .destructive) { forget() }
                 } label: {

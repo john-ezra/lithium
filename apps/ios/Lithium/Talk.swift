@@ -11,7 +11,6 @@ import SwiftUI
 /// and move its reader by as much.
 struct Talk: View {
     @Environment(\.look) private var look
-    @Environment(\.dismiss) private var dismiss
     @Environment(Phone.self) private var phone
     @Bindable var showing: Showing
     /// Where the conversation's room ends on the screen, and where what stands over its foot begins.
@@ -62,38 +61,13 @@ struct Talk: View {
 
     private var head: some View {
         let around = showing.around
-        return HStack(spacing: Size.unit) {
-            Button {
-                dismiss()
-            } label: {
-                Icon(name: "Back", color: Color(look.palette.muted))
-                    .frame(minWidth: Size.row, minHeight: Size.row)
-                    .contentShape(.rect)
-            }
-            .accessibilityLabel(said.back)
-            VStack(alignment: .leading, spacing: Size.unit / 2) {
-                Text(around?.title ?? "")
-                    .font(.sans(Size.text, relativeTo: .headline))
-                    .fontWeight(.emphasis)
-                    .foregroundStyle(Color(around?.titled == false ? look.palette.muted : look.palette.foreground))
-                Text(around?.on ?? "")
-                    .font(.sans(Size.small, relativeTo: .footnote))
-                    .foregroundStyle(Color(look.tones.note))
-            }
-            .lineLimit(1)
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: Size.unit * 2)
+        return Head(title: around?.title ?? "", titled: around?.titled != false, on: around?.on ?? "") {
             if let stands = around?.stands {
                 ThreadMark(mark: stands.mark, ink: stands.ink)
                     .accessibilityElement()
                     .accessibilityLabel(stands.word)
             }
         }
-        .padding(.leading, Size.unit)
-        .padding(.trailing, Size.reading)
-        .padding(.vertical, Size.unit * 1.5)
-        .overlay(alignment: .bottom) { Color(look.tones.line).frame(height: Size.hairline) }
     }
 
     private var conversation: some View {
@@ -165,10 +139,12 @@ struct Talk: View {
             if let asks = showing.around?.asks {
                 InRoom { Asking(asks: asks) }.padding(.top, Size.unit * 2)
             }
-            Activity(doing: showing.around?.activity, stops: showing.box?.stop, stop: showing.stop)
+            Activity(doing: showing.around?.activity, stops: showing.draft?.box?.stop) { showing.draft?.stop() }
                 .layoutPriority(1)
-            if showing.around?.writes == true {
-                Writing(showing: showing).layoutPriority(1)
+            if showing.around?.writes == true, let draft = showing.draft {
+                Writing(draft: draft) { showing.send(queued: $0) }
+                    .padding(.bottom, Size.unit * 2)
+                    .layoutPriority(1)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -249,7 +225,7 @@ private struct Activity: View {
 }
 
 /// How the link to the thread's own machine stands, where that is another than the phone is paired with and it is down.
-private struct AwayStanding: View {
+struct AwayStanding: View {
     @Environment(\.look) private var look
     let away: Away
 

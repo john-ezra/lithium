@@ -6,11 +6,14 @@
 //! lithium-ios-fixture <socket> seed <folder>     threads in projects made in new folders under <folder>
 //! lithium-ios-fixture <socket> start <folder> <first message>
 //! lithium-ios-fixture <socket> send <title> <message>   a message to the thread of that title
+//! lithium-ios-fixture <socket> runs <title>      of each thread of that title, a line each, the folder it was started in and
+//!                                               what it runs on: its agent, model, options and permissions
 //! lithium-ios-fixture <socket> unread            the titles of the threads with a reply not yet read, a line each
 //! lithium-ios-fixture <socket> link              a link that pairs a phone, as `lithium pair --phone` prints
 //! lithium-ios-fixture <socket> phones            the names of the phones paired now, a line each
 //! lithium-ios-fixture <socket> forget <name>     removes the phone, as `lithium pair --forget-phone` does
 
+use lithium_client::chooser::mode_name;
 use lithium_client::client::{Client, Notice, Observer, Outcome, Snapshot};
 use lithium_client::daemons::{Page, Shown};
 use lithium_client::data::OrganizeAction;
@@ -75,6 +78,7 @@ fn main() {
             fixture(socket).begin(folder, first);
         }
         [socket, "send", title, message] => fixture(socket).send(title, message),
+        [socket, "runs", title] => fixture(socket).runs(title),
         [socket, "unread"] => fixture(socket).unread(),
         [socket, "link"] => match on_the_machine(socket, async |link| link.make_phone_code(None).await) {
             MachinesResponse::Code { code, listening, .. } => println!("{}", code.phone_link(&listening)),
@@ -92,8 +96,8 @@ fn main() {
             }
         }
         _ => fail(
-            "lithium-ios-fixture <socket> seed <folder> | start <folder> <message> | send <title> <message> | unread | link | \
-             phones | forget <name>",
+            "lithium-ios-fixture <socket> seed <folder> | start <folder> <message> | send <title> <message> | runs <title> | \
+             unread | link | phones | forget <name>",
         ),
     }
 }
@@ -177,6 +181,20 @@ impl Fixture {
         // Only once the library has taken the message does the thread stand unsettled.
         self.until(|notice, _| matches!(notice, Notice::Answered { outcome: Outcome::Taken, .. }).then_some(()));
         self.taken(at);
+    }
+
+    /// As the daemon has each thread titled so, once it has listed its threads.
+    fn runs(&self, title: &str) {
+        let list = self.once(|snapshot| Some(snapshot.list()).filter(|list| !list.threads.is_empty()));
+        for (&at, _) in list.threads.iter().filter(|(_, thread)| thread.title == title) {
+            self.client.open(at);
+            let thread = self.once(|snapshot| Some(snapshot.thread(at)?.thread()));
+            let selection = thread.selection.clone().unwrap_or_default();
+            let options = selection.options.values().map(|value| value.label.as_str());
+            let runs_on = [thread.agent.as_str(), selection.model.as_deref().unwrap_or("no model")];
+            let runs_on: Vec<_> = runs_on.into_iter().chain(options).chain([mode_name(selection.mode)]).collect();
+            println!("{} {}", thread.folder, runs_on.join(" · "));
+        }
     }
 
     /// Waits for the agent's reply, and leaves the thread as `left` says.

@@ -31,7 +31,12 @@ private struct Root: View {
                     Projects(page: page)
                         .toolbarVisibility(.hidden, for: .navigationBar)
                         .background { SwipesBack() }
-                        .navigationDestination(for: Showing.self) { Talk(showing: $0) }
+                        .navigationDestination(for: Phone.Opened.self) { opened in
+                            switch opened {
+                            case .conversation(let showing): Talk(showing: showing)
+                            case .new(let starting): NewThreadPage(starting: starting)
+                            }
+                        }
                 }
                 .overlay(alignment: .bottom) { Replacing(pairing: phone.pairing, untold: phone.untold) }
             } else {

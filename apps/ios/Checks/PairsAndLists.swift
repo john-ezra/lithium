@@ -11,6 +11,9 @@ import XCTest
 /// appears with its answer. Back on the list the thread is no longer marked. The run then writes there itself: it sends a
 /// message and sees the reply, joins a turn that goes on until it is told something, stops another, and finds the words it
 /// left in the box when it comes back to them.
+/// It then starts a thread, `LITHIUM_BEGUN`, in another project than the one the page opens on, on a model, an effort and
+/// permissions it chooses, tapping Send twice, and sees it answered and listed. What was started, and that it was one
+/// thread, bin/check-ios asks the daemon.
 /// The new link is in the file `LITHIUM_ANEW` names, which bin/check-ios writes only once the machine lists the phone no
 /// more, as forgetting tells it to. The run copies it, as its user would from wherever the link reached the phone.
 final class PairsAndLists: XCTestCase {
@@ -21,6 +24,7 @@ final class PairsAndLists: XCTestCase {
         let started = try XCTUnwrap(asked["LITHIUM_STARTED"], "LITHIUM_STARTED names no thread")
         let read = try XCTUnwrap(asked["LITHIUM_READ"], "LITHIUM_READ names no thread")
         let sent = try XCTUnwrap(asked["LITHIUM_SENT"], "LITHIUM_SENT says nothing")
+        let begun = try XCTUnwrap(asked["LITHIUM_BEGUN"], "LITHIUM_BEGUN names no thread")
         let anew = try XCTUnwrap(asked["LITHIUM_ANEW"], "LITHIUM_ANEW names no file")
         let app = XCUIApplication()
         app.launch()
@@ -75,6 +79,23 @@ final class PairsAndLists: XCTestCase {
         XCTAssertEqual(box(app).value as? String, "Words left behind", "the box did not keep its words")
         app.buttons["Back"].tap()
 
+        app.buttons["New thread"].tap()
+        XCTAssert(shown(app, "What should we build in atlas?", within: 10), "the project last used was not offered")
+        choose(app, "comet", from: "What should we build in atlas?")
+        XCTAssert(shown(app, "What should we build in comet?", within: 10), "the project was not chosen")
+        choose(app, "first", from: "Choose model")
+        XCTAssert(app.buttons["High"].waitForExistence(timeout: 10), "the model chosen did not ask for its effort")
+        app.buttons["High"].tap()
+        XCTAssert(app.buttons["first"].waitForExistence(timeout: 10), "the model was not chosen")
+        choose(app, "Supervised", from: "Full access")
+        XCTAssert(button(app, "Supervised").waitForExistence(timeout: 10), "the permissions were not chosen")
+        box(app).tap()
+        box(app).typeText(begun)
+        app.buttons["Send"].doubleTap()
+        XCTAssert(answered(app, begun), "the first message was not answered")
+        app.buttons["Back"].tap()
+        XCTAssert(app.buttons[begun].waitForExistence(timeout: 10), "the thread started here was not listed")
+
         app.buttons["More"].tap()
         app.buttons["Forget this machine"].tap()
         app.buttons["Forget"].firstMatch.tap()
@@ -110,6 +131,15 @@ final class PairsAndLists: XCTestCase {
         }
         let comes = XCTNSPredicateExpectation(predicate: under, object: nil)
         return XCTWaiter.wait(for: [comes], timeout: 30) == .completed
+    }
+
+    /// Opens the chooser behind what says `opens`, and takes the choice that says `words`.
+    @MainActor
+    private func choose(_ app: XCUIApplication, _ words: String, from opens: String) {
+        app.buttons[opens].tap()
+        let choice = button(app, words)
+        XCTAssert(choice.waitForExistence(timeout: 10), "\(words) was not offered")
+        choice.tap()
     }
 
     /// Types `words` in the message box and taps the button that says `button`.

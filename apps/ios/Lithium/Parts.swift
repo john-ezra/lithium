@@ -37,6 +37,48 @@ struct Tag: View {
     }
 }
 
+/// The head of a page over the list: the way back, whose page it is and where that is, and what stands at its end.
+struct Head<Ends: View>: View {
+    @Environment(\.look) private var look
+    @Environment(\.dismiss) private var dismiss
+    let title: String
+    /// False where the title only says that there is none.
+    let titled: Bool
+    let on: String
+    @ViewBuilder let ends: Ends
+
+    var body: some View {
+        HStack(spacing: Size.unit) {
+            Button {
+                dismiss()
+            } label: {
+                Icon(name: "Back", color: Color(look.palette.muted))
+                    .frame(minWidth: Size.row, minHeight: Size.row)
+                    .contentShape(.rect)
+            }
+            .accessibilityLabel(said.back)
+            VStack(alignment: .leading, spacing: Size.unit / 2) {
+                Text(title)
+                    .font(.sans(Size.text, relativeTo: .headline))
+                    .fontWeight(.emphasis)
+                    .foregroundStyle(Color(titled ? look.palette.foreground : look.palette.muted))
+                Text(on)
+                    .font(.sans(Size.small, relativeTo: .footnote))
+                    .foregroundStyle(Color(look.tones.note))
+            }
+            .lineLimit(1)
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: Size.unit * 2)
+            ends
+        }
+        .padding(.leading, Size.unit)
+        .padding(.trailing, Size.reading)
+        .padding(.vertical, Size.unit * 1.5)
+        .overlay(alignment: .bottom) { Color(look.tones.line).frame(height: Size.hairline) }
+    }
+}
+
 /// A block set in what is read: a message, a card, a piece of code, on a ground of its own in a hairline.
 struct InBlock: ViewModifier {
     @Environment(\.look) private var look
