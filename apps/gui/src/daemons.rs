@@ -6,6 +6,7 @@
 use crate::reopen;
 use futures::StreamExt;
 use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use futures::channel::oneshot;
 use gpui::{App, AppContext, AsyncApp, Entity, EventEmitter, Global};
 use lithium_client::client::{Client, Notice, Observer, Snapshot, StartFailed};
 use lithium_client::down;
@@ -142,12 +143,15 @@ impl Observer for Forward {
 /// Starts the client, trying again quietly until this machine's daemon answers, and from then on has each notice
 /// bring the snapshot up to date and go to whatever hears it. Nothing is drawn again here: each view redraws itself
 /// from what it hears. With `on`, a linked machine's name, it opens on that machine. What the app an update replaced
-/// had typed, the client holds from its first snapshot.
-pub fn start(on: Option<String>, cx: &mut App) {
+/// had typed, the client holds from its first snapshot. It looks for no daemon until `settled` is, sent to or let go:
+/// the app first sets itself up, which can stop the daemon of an installation it takes over
+/// ([`lithium_client::local::set_up_installation`]).
+pub fn start(on: Option<String>, settled: oneshot::Receiver<()>, cx: &mut App) {
     let daemons = cx.new(|_| Daemons { client: None, failed: None, snapshot: Arc::default() });
     cx.set_global(Held(daemons.clone()));
     let typed = reopen::take_typed(cx);
     cx.spawn(async move |cx| {
+        _ = settled.await;
         let Some((client, mut notices)) = started(&daemons, on, typed, cx).await else { return };
         while let Some(notice) = notices.next().await {
             daemons.update(cx, |daemons, cx| {

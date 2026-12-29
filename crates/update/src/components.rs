@@ -207,7 +207,11 @@ impl Installer {
 }
 
 pub(crate) fn run(command: &mut Command) -> Result<String, String> {
-    let output = command.output().map_err(|e| format!("Cannot run the installer: {e}"))?;
+    answered(command.output().map_err(|e| format!("Cannot run the installer: {e}"))?)
+}
+
+/// What the installer said, or why it failed, which is the last thing it said of that.
+pub(crate) fn answered(output: std::process::Output) -> Result<String, String> {
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr);
         return Err(error.lines().last().unwrap_or("The installer failed").to_owned());

@@ -14,6 +14,7 @@ mod notified;
 mod quitting;
 mod reopening;
 mod routing;
+mod taking_over;
 mod workspace;
 
 use crate::Places;
@@ -30,6 +31,7 @@ use crate::parts::{self, Icon, Lit};
 use crate::shown::{PaneOf, Showing};
 use asks::Wanted;
 use confirming::{Asker, Confirming};
+use futures::channel::oneshot;
 use gpui::{
     App, AppContext, Bounds, Context, CursorStyle, Div, EntityId, FocusHandle, InputPreference, InteractiveElement,
     IntoElement, KeyUpEvent, Keystroke, KeystrokeEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement,
@@ -41,6 +43,7 @@ use lithium_client::daemons::Page;
 use lithium_client::keys::{PaneKeys, Press, Reaches};
 use lithium_client::launch::Request;
 use lithium_client::listing::BUTTONS;
+use lithium_client::local::SetUp;
 use lithium_client::machine::ThreadAt;
 use lithium_client::panes::Pane;
 use lithium_client::search::{self, Here, KeysOrigin, Offered, Standing};
@@ -52,10 +55,11 @@ use std::path::Path;
 const OVER_FROM: Pixels = px(104.);
 
 /// Opens the window, on the machine named `on` where one is, and once the library has started, what `request` asks.
-pub fn open(places: Places, on: Option<String>, request: Request, cx: &mut App) {
+pub fn open(places: Places, on: Option<String>, request: Request, set_up: SetUp, cx: &mut App) {
     keys::start(places.state.as_deref(), cx);
     cx.set_global(Showing::default());
-    daemons::start(on, cx);
+    let (settles, settled) = oneshot::channel();
+    daemons::start(on, settled, cx);
     crate::notify::start(places.state.as_deref(), cx);
     let state = places.state.clone();
     let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
@@ -66,7 +70,11 @@ pub fn open(places: Places, on: Option<String>, request: Request, cx: &mut App) 
         ..crate::launcher::window(cx)
     };
     cx.open_window(options, move |window, cx| {
-        let shell = cx.new(|cx| Shell::new(state.as_deref(), request, window, cx));
+        let shell = cx.new(|cx| {
+            let mut shell = Shell::new(state.as_deref(), request, settles, window, cx);
+            shell.settle(set_up, window, cx);
+            shell
+        });
         cx.new(|cx| gpui_component::Root::new(shell, window, cx))
     })
     .detach_and_log_err(cx);
@@ -114,11 +122,19 @@ pub struct Shell {
     workspace: workspace::Workspace,
     /// What the app was started to open, until the library has started.
     launch: Option<Request>,
+    /// Let go once the app is set up, which is when it looks for its daemon ([`taking_over`]).
+    settles: Option<oneshot::Sender<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Shell {
-    fn new(state: Option<&Path>, request: Request, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        state: Option<&Path>,
+        request: Request,
+        settles: oneshot::Sender<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut features = Features::default();
         features::register(&mut features, window, cx);
         let shell = cx.weak_entity();
@@ -168,6 +184,7 @@ impl Shell {
             focused: None,
             workspace: workspace::Workspace::new(state),
             launch: Some(request),
+            settles: Some(settles),
             _subscriptions: subscriptions,
         };
         Self::ask_before_closing(window, cx);
