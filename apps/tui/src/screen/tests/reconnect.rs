@@ -90,7 +90,7 @@ fn once_the_link_is_back_each_thread_followed_is_opened_again_and_shows_what_hap
     app.press("enter");
     let other = settled(&app);
 
-    let open = |id| ClientMessage::Open(request::Open { thread: ThreadId(id) });
+    let open = |id| ClientMessage::Open(request::Open { thread: ThreadId(id), held: None });
     assert_eq!(sent_down, [open(4), open(1)]);
     assert_eq!(sent_back.len(), 2, "{sent_back:?}");
     assert!(sent_back.contains(&open(1)) && sent_back.contains(&open(4)), "{sent_back:?}");
@@ -148,7 +148,7 @@ fn a_reply_lost_as_the_link_drops_leaves_the_question_asking_and_the_words_writt
 
     assert!(caught_up.contains("? Which library? · asking"), "{caught_up}");
     assert!(reviewed.contains("3. Neither"), "the words written are gone:\n{reviewed}");
-    let open = ClientMessage::Open(request::Open { thread: THREAD });
+    let open = ClientMessage::Open(request::Open { thread: THREAD, held: None });
     assert_eq!(sent_at_once, [reply.clone(), open.clone()]);
     assert_eq!(thread_requests(&sent.borrow()), [reply.clone(), open, reply]);
 }
@@ -176,7 +176,7 @@ fn questions_replied_to_while_the_link_was_down_show_the_next_once_caught_up_wit
     assert!(!caught_up.contains("no longer has"), "the copy held was let go:\n{caught_up}");
     assert_eq!(
         sent_at_once,
-        [ClientMessage::Open(request::Open { thread: THREAD })],
+        [ClientMessage::Open(request::Open { thread: THREAD, held: None })],
         "a key acted the moment the thread was caught up"
     );
     let reply = ClientMessage::Reply(request::Reply {
@@ -223,7 +223,7 @@ fn reconnecting_requires_review_again_before_answering() {
     app.press("enter");
     app.press("enter");
 
-    let open = ClientMessage::Open(request::Open { thread: THREAD });
+    let open = ClientMessage::Open(request::Open { thread: THREAD, held: None });
     assert_eq!(sent_catching_up, std::slice::from_ref(&open));
     assert!(boxed(&catching_up).contains("Too soon"), "{catching_up}");
     assert_eq!(sent_at_once, sent_catching_up, "an answer key acted the moment the thread was caught up");
@@ -249,7 +249,7 @@ fn a_thread_the_daemon_opens_again_of_another_start_than_the_one_shown_is_anothe
     assert_eq!(rows(&let_go)[0], "new thread · project · test idle", "{let_go}");
     assert!(!boxed(&let_go).contains("Typed for the earlier thread"), "{let_go}");
     assert!(!let_go.contains("Earlier answer") && !let_go.contains("Another store's"), "{let_go}");
-    let open = ClientMessage::Open(request::Open { thread: THREAD });
+    let open = ClientMessage::Open(request::Open { thread: THREAD, held: None });
     assert_eq!(sent_then, [open, start(Some("test"), PROJECT)]);
 
     let (app, sent) = screen();
@@ -266,7 +266,7 @@ fn a_thread_the_daemon_opens_again_of_another_start_than_the_one_shown_is_anothe
     assert_eq!(rows(&other)[0], "Another store's question · test idle", "{other}");
     assert!(other.contains("Its answer") && !other.contains("Earlier answer"), "{other}");
     assert!(!boxed(&other).contains("Typed for"), "what was typed for the thread let go went to another:\n{other}");
-    let open = ClientMessage::Open(request::Open { thread: THREAD });
+    let open = ClientMessage::Open(request::Open { thread: THREAD, held: None });
     assert_eq!(thread_requests(&sent.borrow()), [open.clone(), open], "choosing the other only opens it");
 }
 
@@ -293,7 +293,7 @@ fn a_thread_the_daemon_does_not_have_is_forgotten_and_its_number_is_free_for_a_t
     assert!(!forgotten.contains("Earlier answer"), "{forgotten}");
     assert!(!chosen.contains("Earlier answer"), "the thread forgotten showed for the daemon's:\n{chosen}");
     assert_eq!(rows(&opened)[0], "Made anew · test idle", "{opened}");
-    let open = ClientMessage::Open(request::Open { thread: THREAD });
+    let open = ClientMessage::Open(request::Open { thread: THREAD, held: None });
     assert_eq!(thread_requests(&sent.borrow()[..before]), [open.clone(), open.clone()]);
     assert_eq!(thread_requests(&sent.borrow()[before..]), [open]);
 }
@@ -316,7 +316,10 @@ fn a_thread_started_with_the_number_of_one_forgotten_is_asked_for_once_on_the_ne
 
     let first = message(THREAD, "A new question");
     assert_eq!(unnamed(&thread_requests(&sent.borrow()[starting..before])), [start(Some("test"), PROJECT), first]);
-    assert_eq!(thread_requests(&sent.borrow()[before..]), [ClientMessage::Open(request::Open { thread: THREAD })]);
+    assert_eq!(
+        thread_requests(&sent.borrow()[before..]),
+        [ClientMessage::Open(request::Open { thread: THREAD, held: None })]
+    );
 }
 
 #[test]
@@ -336,7 +339,7 @@ fn a_message_the_link_did_not_send_is_sent_again_by_its_name_once_the_link_is_ba
     assert!(!down.contains("Not taken") && boxed(&down).contains("Typed after"), "{down}");
     assert_eq!(
         unnamed(&thread_requests(&sent.borrow())),
-        [ClientMessage::Open(request::Open { thread: THREAD }), message(THREAD, "Not taken")]
+        [ClientMessage::Open(request::Open { thread: THREAD, held: None }), message(THREAD, "Not taken")]
     );
     assert!(!boxed(&caught_up).contains("Not taken"), "{caught_up}");
 }
@@ -416,7 +419,10 @@ fn a_message_the_daemon_could_not_keep_is_back_in_the_box_saying_so_and_is_not_s
 
     assert!(boxed(&told).contains("Not kept"), "{told}");
     assert!(told.contains(&reason), "{told}");
-    assert_eq!(thread_requests(&sent.borrow()[1..]), [ClientMessage::Open(request::Open { thread: THREAD })]);
+    assert_eq!(
+        thread_requests(&sent.borrow()[1..]),
+        [ClientMessage::Open(request::Open { thread: THREAD, held: None })]
+    );
     for frame in [&caught_up, &ended] {
         assert_eq!(frame.matches("Not kept").count(), 1, "{frame}");
         assert!(!frame.contains("may have arrived") && !frame.contains("It may"), "{frame}");

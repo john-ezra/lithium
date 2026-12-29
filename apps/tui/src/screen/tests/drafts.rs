@@ -194,7 +194,10 @@ fn going_back_to_a_thread_shows_at_once_what_happened_while_away_and_what_was_ty
     let again = settled(&app);
 
     let look = |id| ClientMessage::Look(request::Look { thread: ThreadId(id) });
-    assert_eq!(unnamed(&sent.borrow()), [ClientMessage::Open(request::Open { thread: ThreadId(4) }), look(1), look(4)]);
+    assert_eq!(
+        unnamed(&sent.borrow()),
+        [ClientMessage::Open(request::Open { thread: ThreadId(4), held: None }), look(1), look(4)]
+    );
     assert!(!opened.contains("Half a thought"), "what was typed for one thread shows in another:\n{opened}");
     assert!(!away.contains("Answered while away"), "{away}");
     assert_eq!(rows(&back)[0], "Earlier question · project · test working", "{back}");

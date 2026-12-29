@@ -79,8 +79,9 @@ private struct Message: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Size.unit) {
             if let sentBy {
-                Text(sentBy).italic().font(.sans(Size.small, relativeTo: .footnote)).foregroundStyle(
-                    Color(look.tones.note))
+                Text(sentBy)
+                    .font(.sans(Size.small, relativeTo: .footnote, face: .italic))
+                    .foregroundStyle(Color(look.tones.note))
             }
             if !text.isEmpty {
                 Text(verbatim: text).lineSpacing(Size.unit).textSelection(.enabled)
@@ -339,8 +340,7 @@ private struct Delegated: View {
                 HStack(spacing: Size.unit * 2) {
                     ThreadMark(mark: card.mark, ink: ink(tone: card.markTone))
                     Text(verbatim: card.name)
-                        .font(.sans(Size.step, relativeTo: .subheadline))
-                        .fontWeight(.emphasis)
+                        .font(.sans(Size.step, relativeTo: .subheadline, face: .title))
                         .foregroundStyle(Color(look.palette.foreground))
                         .lineLimit(1)
                     Spacer(minLength: 0)
@@ -417,33 +417,35 @@ private struct Reads: View {
         case .text(let spans):
             text(spans, at: quiet ? Size.step : Size.text).lineSpacing(Size.unit)
         case .heading(let level, let spans):
-            text(spans, at: quiet ? Size.step : Size.heading(level))
-                .fontWeight(.strong)
+            text(spans, at: quiet ? Size.step : Size.heading(level), face: .heading)
                 .padding(.top, Size.unit)
                 .accessibilityAddTraits(.isHeader)
         case .code(let language, let code):
             Code(language: language, code: code, copies: copies)
         case .table(let columns, let head, let rows):
-            TableOf(columns: columns, head: head, rows: rows) { text($0, at: Size.step) }
+            TableOf(columns: columns, head: head, rows: rows) { text($0, at: Size.step, face: $1) }
         case .rule:
             Color(look.tones.line).frame(height: Size.hairline).padding(.vertical, Size.unit * 2)
         }
     }
 
-    private func text(_ spans: [Span], at size: CGFloat) -> some View {
-        Text(spans.reduce(into: AttributedString()) { $0 += written($1, at: size) })
-            .font(.sans(size, relativeTo: .body))
+    private func text(_ spans: [Span], at size: CGFloat, face: SansFace = .regular) -> some View {
+        Text(spans.reduce(into: AttributedString()) { $0 += written($1, at: size, face: face) })
             .foregroundStyle(Color(quiet || block.quoted > 0 ? look.palette.muted : look.palette.foreground))
             .textSelection(.enabled)
     }
 
-    private func written(_ span: Span, at size: CGFloat) -> AttributedString {
+    private func written(_ span: Span, at size: CGFloat, face: SansFace) -> AttributedString {
         var said = AttributedString(span.text)
-        var font: Font = span.code ? .mono(size - 2, relativeTo: .body) : .sans(size, relativeTo: .body)
-        if span.strong { font = font.weight(.strong) }
-        if span.slanted { font = font.italic() }
-        said.font = font
-        if span.code { said.backgroundColor = Color(look.tones.chosen) }
+        let weight: SansFace = span.strong ? .strong : face
+        if span.code {
+            var font = Font.mono(size - 2, relativeTo: .body)
+            if weight == .heading || weight == .strong { font = font.bold() }
+            said.font = span.slanted ? font.italic() : font
+            said.backgroundColor = Color(look.tones.chosen)
+        } else {
+            said.font = Font.sans(size, relativeTo: .body, face: span.slanted ? weight.slanted : weight)
+        }
         if span.struck { said.strikethroughStyle = .single }
         if let link = span.link.flatMap(URL.init(string:)) {
             said.link = link
@@ -509,12 +511,12 @@ private struct TableOf<Words: View>: View {
     let columns: [Side]
     let head: [Cell]
     let rows: [Cells]
-    let words: ([Span]) -> Words
+    let words: ([Span], SansFace) -> Words
 
     var body: some View {
         ScrollView(.horizontal) {
             Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
-                row(head, on: look.tones.hover).fontWeight(.emphasis)
+                row(head, on: look.tones.hover, face: .emphasis)
                 ForEach(Array(rows.enumerated()), id: \.offset) { _, cells in
                     Color(look.tones.line).frame(height: Size.hairline).gridCellUnsizedAxes(.horizontal)
                     row(cells.cells, on: look.tones.pane)
@@ -527,10 +529,10 @@ private struct TableOf<Words: View>: View {
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
     }
 
-    private func row(_ cells: [Cell], on ground: Rgba) -> some View {
+    private func row(_ cells: [Cell], on ground: Rgba, face: SansFace = .regular) -> some View {
         GridRow {
             ForEach(Array(cells.enumerated()), id: \.offset) { at, cell in
-                words(cell.spans)
+                words(cell.spans, face)
                     .frame(maxWidth: widest, alignment: side(at))
                     .padding(.horizontal, Size.unit * 3)
                     .padding(.vertical, Size.unit * 1.5)

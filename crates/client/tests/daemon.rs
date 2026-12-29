@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 struct Woken(Mutex<Sender<()>>);
 
@@ -395,13 +396,15 @@ fn drawn(item: &Item) -> (ItemId, ItemState, String) {
 #[test]
 fn a_streamed_reply_drawn_only_where_each_change_names_it_shows_what_the_thread_holds_after_each() {
     let places = Places::new("changes");
-    let daemon = Daemon::start(&places);
+    // Slow enough that the reply is told in several parts, however the daemon groups its pieces.
+    let writing = || Box::new(TestAgent::new(Duration::from_millis(5)));
+    let daemon = Daemon::with_agents(&places, Agents::new().register("test", move |_, _| writing()));
     let mut client = Client::new(&places);
     let id = client.begun(&places, "alpha");
     let mut drawn = Drawn::of(&client.daemons.thread(id).unwrap());
     client.send(id, "second");
 
-    let (copy, mut drawn_at, mut changes) =
+    let (copy, mut drawn_at, mut partly_told) =
         (client.daemons.copy(id).unwrap(), client.daemons.copy(id).unwrap().revision(), 0);
     loop {
         client.step();
@@ -414,15 +417,16 @@ fn a_streamed_reply_drawn_only_where_each_change_names_it_shows_what_the_thread_
         let thread = client.daemons.thread(id).unwrap();
         for change in hints {
             drawn.redraw(&thread, change);
-            changes += 1;
         }
         assert_eq!(drawn.0, Drawn::of(&thread).0, "drawn apart from the thread after a step");
+        let told = thread.items.get(3).map_or(0, |reply| reply.text.len());
+        partly_told += u32::from(0 < told && told < lithiumd::REPLY.len());
         if thread.running_turn.is_none() && thread.items.len() == 4 && thread.items.last().is_some_and(replied) {
             break;
         }
     }
 
-    assert!(changes > lithiumd::REPLY.split_inclusive(' ').count(), "the reply did not come a piece at a time");
+    assert!(partly_told > 1, "the reply did not come in parts");
     daemon.stop();
 }
 

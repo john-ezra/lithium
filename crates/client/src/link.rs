@@ -11,8 +11,9 @@ use lithium_protocol::machines::{
 };
 use lithium_protocol::{
     ADD_CHECKOUT, ASSIGN_CHECKOUT, Call, ClientLine, ClientMessage, DaemonLine, DecodeError, Ended, Failure, Hello,
-    PROTOCOL_VERSION, PROVIDER_SIGN_IN, Project, ProjectId, Replied, Replies, RequestId, SendId, StreamNumbers,
-    Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate, Workspace, WorkspaceUpdate, decode, encode, request,
+    Incoming, PROTOCOL_VERSION, PROVIDER_SIGN_IN, Project, ProjectId, Replied, Replies, RequestId, SendId,
+    StreamNumbers, Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate, Workspace, WorkspaceUpdate, decode, encode,
+    request,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -20,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
@@ -95,6 +96,14 @@ impl Route {
         }
     }
 
+    /// What a link to the daemon itself says first.
+    fn hello(&self) -> Hello {
+        match &self.0 {
+            Through::Local(..) => Hello::current(),
+            Through::Paired(_) => Hello::over_network(),
+        }
+    }
+
     /// Who answers there, as an error names it.
     fn answerer(&self) -> String {
         match &self.0 {
@@ -164,8 +173,25 @@ async fn open_local(path: &Path, user: &LocalUser) -> Result<(Reader, Writer), C
     Ok((Box::new(reader), Box::new(writer)))
 }
 
+/// The daemon's lines, each whole, whatever parts it came in.
+struct Lines {
+    read: tokio::io::Lines<BufReader<Reader>>,
+    parts: Incoming,
+}
+
+impl Lines {
+    async fn next_line(&mut self) -> io::Result<Option<String>> {
+        while let Some(line) = self.read.next_line().await? {
+            if let Some(line) = self.parts.take(line) {
+                return Ok(Some(line));
+            }
+        }
+        Ok(None)
+    }
+}
+
 pub struct Link {
-    lines: Lines<BufReader<Reader>>,
+    lines: Lines,
     /// Includes its hello.
     received: u64,
     writer: Writer,
@@ -591,7 +617,7 @@ impl Link {
     }
 
     pub fn supports_thread(&self, name: &str) -> bool {
-        self.threads.capabilities.iter().any(|s| s == name)
+        self.threads.offers(name)
     }
 
     async fn for_request(route: &Route, request: &MachinesRequest) -> io::Result<Self> {
@@ -623,7 +649,7 @@ impl Link {
             _ => return Err(ConnectFailure::refused(io::Error::other("the daemon answered with what was not asked"))),
         }
         let exchange = async {
-            link.writer.write_all(&encode(&Hello::current())).await?;
+            link.writer.write_all(&encode(&Hello::over_network())).await?;
             next_line(&mut link.lines).await
         };
         let line = tokio::time::timeout(HELLO_WITHIN, exchange)
@@ -697,7 +723,7 @@ impl Link {
     }
 
     async fn connect_within(route: &Route, hello_within: Duration) -> Result<Self, ConnectFailure> {
-        let link = Self::meet(route, hello_within, &encode(&Hello::current())).await?;
+        let link = Self::meet(route, hello_within, &encode(&route.hello())).await?;
         if !link.threads.is_compatible() {
             return Err(unmatched(route.paired_with(), None, link.threads.protocol, PROTOCOL_VERSION));
         }
@@ -733,7 +759,7 @@ impl Link {
             .map_err(|_| no_daemon("its first line is not UTF-8, where a hello was due".to_owned()))?;
         let hello: Hello =
             decode(&line).map_err(|error| no_daemon(format!("its first line is {error}, where a hello was due")))?;
-        let lines = reader.lines();
+        let lines = Lines { read: reader.lines(), parts: Incoming::default() };
         let (held, sending, numbering) = (Vec::new(), HashMap::new(), StreamNumbers::default());
         Ok(Self { lines, received: 1, writer, on: None, threads: hello, machines: None, held, sending, numbering })
     }
@@ -741,7 +767,7 @@ impl Link {
     /// Only for a link never carried: the thread as it stands, and the stream that goes on with it, which the app reads
     /// once the link is carried, or [`Self::follow`] reads. Every other line before the thread is held for the app.
     pub async fn open(&mut self, thread: ThreadId) -> io::Result<Opened> {
-        let asked = asking(request::Open { thread });
+        let asked = asking(request::Open { thread, held: None });
         self.writer.write_all(&encode(&asked)).await?;
         loop {
             match self.read().await? {
@@ -815,10 +841,9 @@ impl Link {
                 DaemonLine::Stream { stream: of, line } if of == *stream => match line.read::<ThreadUpdate, ()>() {
                     Ok(Streamed::Item(item)) => {
                         *number = line.number().unwrap_or(*number);
-                        match item {
-                            ThreadUpdate::Event { event } => thread.apply(&event),
-                            ThreadUpdate::Snapshot { thread: now } => *thread = *now,
-                        }
+                        thread
+                            .take(item)
+                            .map_err(|failure| io::Error::new(io::ErrorKind::InvalidData, failure.message))?;
                         return Ok(Followed::Changed);
                     }
                     Ok(Streamed::End(Ended::Deleted)) => return Ok(Followed::Gone),
@@ -1069,7 +1094,7 @@ impl Told {
     }
 }
 
-async fn next_line(lines: &mut Lines<BufReader<Reader>>) -> io::Result<String> {
+async fn next_line(lines: &mut Lines) -> io::Result<String> {
     lines
         .next_line()
         .await?
@@ -1089,12 +1114,7 @@ fn unreadable(number: u64, error: DecodeError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("the daemon's line {number} is {error}"))
 }
 
-async fn receive(
-    lines: &mut Lines<BufReader<Reader>>,
-    mut received: u64,
-    mut numbering: StreamNumbers,
-    told: &Told,
-) -> Option<String> {
+async fn receive(lines: &mut Lines, mut received: u64, mut numbering: StreamNumbers, told: &Told) -> Option<String> {
     loop {
         let said = match lines.next_line().await {
             Ok(Some(line)) => {

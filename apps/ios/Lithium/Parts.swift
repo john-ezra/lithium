@@ -26,8 +26,7 @@ struct Tag: View {
     var body: some View {
         let color = look.color(said.ink)
         Text(said.text)
-            .font(.sans(Size.tag, relativeTo: .caption))
-            .fontWeight(.emphasis)
+            .font(.sans(Size.tag, relativeTo: .caption, face: .emphasis))
             .foregroundStyle(color)
             .lineLimit(1)
             .fixedSize()

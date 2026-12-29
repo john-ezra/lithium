@@ -14,9 +14,9 @@ use crate::thread::{TaskStart, Thread};
 use lithium_protocol::runs::ListedThread;
 use lithium_protocol::{
     ARCHIVE_SUBAGENTS, Call, ClientLine, ClientMessage, Commits, DaemonLine, Delivered, Ended, Failure, FailureKind,
-    Hello, ItemId, Joined, MemberId, ModelList, OrganizeAction, Project, ProjectFolder, ProjectId, ProjectRepository,
-    Reads, Reply, RequestId, Selection, SendId, Source, StreamNumbers, Streamed, Subscription, Task, TaskStatus,
-    Thread as Snapshot, ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate, decode, request,
+    Hello, Incoming, ItemId, Joined, MemberId, ModelList, OrganizeAction, Project, ProjectFolder, ProjectId,
+    ProjectRepository, Reads, Reply, RequestId, Selection, SendId, Source, StreamNumbers, Streamed, Subscription, Task,
+    TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate, decode, request,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::io;
@@ -51,8 +51,11 @@ impl FarThread {
             return None;
         }
         match line.read::<ThreadUpdate, ()>() {
-            Ok(Streamed::Item(ThreadUpdate::Event { event })) => self.thread.apply(&event),
-            Ok(Streamed::Item(ThreadUpdate::Snapshot { thread })) => self.thread = *thread,
+            Ok(Streamed::Item(update)) => {
+                if let Err(failure) = self.thread.take(update) {
+                    return Some(Ended::Failed(failure));
+                }
+            }
             Ok(Streamed::End(end)) => return Some(end),
             Err(failure) => return Some(Ended::Failed(failure)),
         }
@@ -65,6 +68,7 @@ pub(crate) struct RemoteDaemon {
     hello: Hello,
     member: MemberId,
     lines: Lines<ReadHalf<DuplexStream>>,
+    parts: Incoming,
     writer: Writer<WriteHalf<DuplexStream>>,
     asked: u64,
     numbers: StreamNumbers,
@@ -117,8 +121,16 @@ async fn connect(machines: &Arc<Machines>, machine: &str) -> Result<RemoteDaemon
     let Some(hello) = decode::<Hello>(&hello).ok().filter(Hello::is_compatible) else {
         return Err(ReachFailure { reason: format!("the daemon of {machine} speaks another protocol"), lasting: true });
     };
-    writer.send(&Hello::current()).await.map_err(|_| dropped())?;
-    Ok(RemoteDaemon { member, lines, writer, hello, asked: 0, numbers: StreamNumbers::default() })
+    writer.send(&Hello::over_network()).await.map_err(|_| dropped())?;
+    Ok(RemoteDaemon {
+        member,
+        lines,
+        writer,
+        parts: Incoming::default(),
+        hello,
+        asked: 0,
+        numbers: StreamNumbers::default(),
+    })
 }
 
 /// A Worker identifies its new checkout, but only the initiating daemon knows which project and files were selected.
@@ -182,7 +194,12 @@ impl RemoteDaemon {
     }
 
     async fn next(&mut self) -> io::Result<Option<DaemonLine>> {
-        let Some(line) = self.lines.next_line().await? else { return Ok(None) };
+        let line = loop {
+            let Some(line) = self.lines.next_line().await? else { return Ok(None) };
+            if let Some(line) = self.parts.take(line) {
+                break line;
+            }
+        };
         let unreadable = |error| io::Error::new(io::ErrorKind::InvalidData, format!("the far daemon sent {error}"));
         let line: DaemonLine = decode(&line).map_err(unreadable)?;
         self.numbers.check(&line).map_err(|skipped| io::Error::new(io::ErrorKind::InvalidData, skipped))?;
@@ -203,7 +220,7 @@ impl RemoteDaemon {
         .await
     }
 
-    /// Its reply, once the thread followed holds what the request changed in it: a reply comes ahead of the changes it
+    /// Its reply, once the thread followed holds what the request changed in it: a reply can come ahead of the changes it
     /// tells of. A thread deleted meanwhile holds no more.
     async fn commit<C: Call<Kind = Commits>>(
         &mut self,
@@ -279,7 +296,7 @@ impl RemoteDaemon {
     }
 
     pub(crate) async fn open(&mut self, thread: ThreadId) -> io::Result<Option<FarThread>> {
-        Ok(self.subscribe(request::Open { thread }).await?.ok())
+        Ok(self.subscribe(request::Open { thread, held: None }).await?.ok())
     }
 
     /// As it stands, read from its stream, which is left at once.

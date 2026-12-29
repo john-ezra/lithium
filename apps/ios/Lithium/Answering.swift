@@ -201,8 +201,7 @@ private struct Title: View {
 
     var body: some View {
         Text(verbatim: text)
-            .font(.sans(Size.text, relativeTo: .body))
-            .fontWeight(.emphasis)
+            .font(.sans(Size.text, relativeTo: .body, face: .title))
             .foregroundStyle(Color(look.palette.foreground))
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityAddTraits(.isHeader)
@@ -260,9 +259,9 @@ private struct Tabs: View {
                         if tab.answered {
                             Icon(name: "Check", color: ink, side: Size.small)
                         }
-                        Text(tab.name).fontWeight(current ? .emphasis : nil).foregroundStyle(ink)
+                        Text(tab.name).foregroundStyle(ink)
                     }
-                    .font(.sans(Size.small, relativeTo: .footnote))
+                    .font(.sans(Size.small, relativeTo: .footnote, face: current ? .emphasis : .regular))
                     .frame(minHeight: Size.row)
                     .contentShape(.rect)
                 }
