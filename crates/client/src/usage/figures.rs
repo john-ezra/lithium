@@ -100,9 +100,9 @@ pub struct Sum {
 }
 
 impl Sum {
-    const NONE: Self = Self { tokens: Tokens::NONE, cost: None, unpriced: false };
+    pub(super) const NONE: Self = Self { tokens: Tokens::NONE, cost: None, unpriced: false };
 
-    fn add(&mut self, used: &PeriodUsage) {
+    pub(super) fn add(&mut self, used: &PeriodUsage) {
         self.tokens += used.tokens;
         match used.cost {
             Some(cost) => *self.cost.get_or_insert_default() += cost,

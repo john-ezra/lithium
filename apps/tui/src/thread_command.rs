@@ -1,6 +1,6 @@
 //! Scripts rely on exact output, so only plain text going to a terminal is cleaned for display.
 
-use crate::fit::printable;
+use crate::fit::plain_text;
 use lithium_client::data::runs::{Run, RunStatus, is_message};
 use lithium_client::data::{ItemId, ItemKind, SendId, Thread, ThreadId};
 use lithium_client::link::{Followed, Link, Opened};
@@ -103,10 +103,6 @@ pub async fn run(command: ThreadCommand, path: &Path, on: Option<&str>) -> Outco
             show((path, on), thread, messages, json).await.unwrap_or_else(Outcome::failed)
         }
     }
-}
-
-fn plain_text(text: String) -> String {
-    if std::io::stdout().is_terminal() { printable(&text) } else { text }
 }
 
 fn read_message(given: String) -> Result<String, String> {

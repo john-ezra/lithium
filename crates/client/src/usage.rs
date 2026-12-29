@@ -4,10 +4,12 @@
 
 mod chart;
 mod figures;
+mod hourly;
 mod spent;
 
 pub use chart::{Axis, Chart};
 pub use figures::{Calendar, Figures, Past, Sum};
+pub use hourly::{Cached, HourUsage, Hourly};
 pub use spent::{BrokenDown, NOTHING_COUNTED, Part, ProviderRow, Row, Spent, Total, Types};
 
 use crate::amounts::clock;
