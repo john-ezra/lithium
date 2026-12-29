@@ -4,21 +4,24 @@
 
 mod choice;
 mod followup;
+mod outline;
 pub(crate) mod remote;
 
 pub(crate) use choice::{FAST_MODE_OFF, ModelRequest, held_speed, option_ids};
 pub(crate) use followup::{Author, send};
 pub(crate) use lithium_protocol::activity::task_title as title;
+pub(crate) use outline::{OutlineFeed, TaskFeed};
 
 use crate::agent::ListFuture;
 use crate::child;
+use crate::connection::Source;
 use crate::daemon::Daemon;
 use crate::machines::Machines;
 use crate::store::Store;
 use crate::thread::{Changes, TaskStart, Thread};
 use lithium_protocol::{
-    At, Attachment, Item, ItemId, ItemKind, ItemState, ModelList, NewWorktree, RuntimeMode, Selection, SendId, Task,
-    TaskStatus, Thread as Snapshot, ThreadId, ThreadState,
+    At, Attachment, Ended, Item, ItemId, ItemKind, ModelList, NewWorktree, RuntimeMode, Selection, SendId, Streamed,
+    Task, TaskOutcome, TaskStatus, Thread as Snapshot, ThreadId, ThreadOutline, ThreadState,
 };
 use std::future::Future;
 use std::sync::Arc;
@@ -199,7 +202,7 @@ pub(crate) fn resume(
         crate::subagents::cut_short(parent);
         for task in &parent.tasks().unended() {
             if task.machine.is_some() {
-                tokio::spawn(remote::follow(machines.clone(), store.clone(), parent.clone(), task.id, None));
+                tokio::spawn(remote::follow(machines.clone(), store.clone(), parent.clone(), task.id));
                 continue;
             }
             match threads.iter().find(|thread| thread.id() == task.child) {
@@ -222,10 +225,10 @@ pub(crate) fn resume(
 struct Progress(Option<String>);
 
 impl Progress {
-    fn show(&mut self, parent: &Thread, task: u32, child: &Snapshot) {
-        let line = match child.state() {
+    fn show(&mut self, parent: &Thread, task: u32, child: &ThreadOutline) {
+        let line = match child.state {
             ThreadState::Asking => "Waiting for input".to_owned(),
-            ThreadState::Waiting => child.wait_reason().unwrap_or_else(|| "Waiting for another thread".to_owned()),
+            ThreadState::Waiting => child.waiting_on.clone().unwrap_or_else(|| "Waiting for another thread".to_owned()),
             _ if self.0.is_none() || self.0.as_deref() == Some("Working") => return,
             _ => "Working".to_owned(),
         };
@@ -250,8 +253,9 @@ struct Questions {
 }
 
 impl Questions {
-    fn tell(&mut self, parent: &Thread, task: u32, child: &Snapshot) {
-        let asked = asked(child);
+    fn tell(&mut self, parent: &Thread, task: u32, child: &ThreadOutline) {
+        let asked = child.asks.iter().filter(|item| item.kind == ItemKind::Question).map(|item| item.id);
+        let asked: Vec<ItemId> = asked.collect();
         for (_, wake) in self.open.extract_if(.., |(question, _)| !asked.contains(question)) {
             parent.tasks().asks_no_more(wake);
         }
@@ -263,39 +267,26 @@ impl Questions {
     }
 }
 
-/// The questions the child waits on, oldest first. A question is open only while its turn runs, so only that turn's
-/// items are looked at.
-fn asked(child: &Snapshot) -> Vec<ItemId> {
-    let Some(turn) = child.running_turn else { return Vec::new() };
-    let open = |item: &&Item| item.kind == ItemKind::Question && item.state == ItemState::Open;
-    let asked = child.items.iter().rev().take_while(|item| item.id != turn).filter(open).map(|item| item.id);
-    let mut asked: Vec<ItemId> = asked.collect();
-    asked.reverse();
-    asked
-}
-
 async fn follow(store: Store, parent: Arc<Thread>, child: Arc<Thread>, task: u32, models: ListFuture) {
     let held = parent.tasks().get(task);
     let message = held.as_ref().and_then(|task| task.child_message);
     let requested = held.and_then(|task| task.selection?.model);
     let (mut progress, mut questions) = (Progress::default(), Questions::default());
-    let settled = 'followed: loop {
-        let Some((mut snapshot, mut events)) = child.subscribe() else { break None };
+    let settled = async {
+        let mut feed = TaskFeed::of(child, message, None).ok()?;
         loop {
-            if snapshot.settled() {
-                break 'followed Some(snapshot);
-            }
-            progress.show(&parent, task, &snapshot);
-            questions.tell(&parent, task, &snapshot);
-            match events.recv().await {
-                Ok(event) => snapshot.apply(&event),
-                Err(RecvError::Lagged(_)) => continue 'followed,
-                Err(RecvError::Closed) => break 'followed None,
+            match feed.next().await {
+                Streamed::Item((_, outline)) => {
+                    progress.show(&parent, task, &outline);
+                    questions.tell(&parent, task, &outline);
+                }
+                Streamed::End(Ended::Completed(outcome)) => return Some(outcome),
+                Streamed::End(_) => return None,
             }
         }
     };
-    let (status, text) = match settled {
-        Some(snapshot) => result(&snapshot, message, requested.as_deref(), async { Some(models.await) }).await,
+    let (status, text) = match settled.await {
+        Some(outcome) => result(outcome, requested.as_deref(), async { Some(models.await) }).await,
         None => deleted(),
     };
     let result = kept(&store, parent.id(), text).await;
@@ -316,17 +307,13 @@ fn part(thread: &Snapshot, message: Option<SendId>) -> Option<&[Item]> {
     Some(&thread.items[begins..])
 }
 
-/// Read from the task's [`part`] of `thread` alone. A provider that lists `requested` under a name of its own runs what
-/// that name stands for, which counts as the model asked for; `listing` is awaited only where the two differ. A
-/// program's stderr is told only to the child's user, so a failure holding it is told as the program having stopped.
-async fn result(
-    thread: &Snapshot,
-    message: Option<SendId>,
-    requested: Option<&str>,
-    listing: impl Future<Output = Option<ModelList>>,
-) -> (TaskStatus, String) {
+/// Read from the task's [`part`] of `thread` alone, which has settled. A program's stderr is told only to the child's
+/// user, so a failure holding it is told as the program having stopped.
+fn outcome(thread: &Snapshot, message: Option<SendId>) -> TaskOutcome {
     let interrupted = || "Child task ended with status interrupted.".to_owned();
-    let Some(items) = part(thread, message) else { return (TaskStatus::Interrupted, interrupted()) };
+    let Some(items) = part(thread, message) else {
+        return TaskOutcome { status: TaskStatus::Interrupted, text: interrupted(), ran: None };
+    };
     let replied = |items: &[Item]| {
         let reply = |item: &&Item| item.kind == ItemKind::AssistantText && !item.text.trim().is_empty();
         items.iter().rev().find(reply).map(|item| item.text.clone())
@@ -355,7 +342,17 @@ async fn result(
             replied(items).unwrap_or_else(|| "Child task completed without an assistant result.".to_owned()),
         ),
     };
-    let (Some(requested), Some(ran)) = (requested, thread.settings.model.as_deref()) else { return (status, text) };
+    TaskOutcome { status, text, ran: thread.settings.model.as_deref().map(str::to_owned) }
+}
+
+/// What the parent's agent is told of the task. A provider that lists `requested` under a name of its own runs what
+/// that name stands for, which counts as the model asked for; `listing` is awaited only where the two differ.
+async fn result(
+    TaskOutcome { status, text, ran }: TaskOutcome,
+    requested: Option<&str>,
+    listing: impl Future<Output = Option<ModelList>>,
+) -> (TaskStatus, String) {
+    let (Some(requested), Some(ran)) = (requested, ran.as_deref()) else { return (status, text) };
     let asked_for = requested == ran
         || matches!(listing.await, Some(ModelList::Listed { resolved, .. })
             if resolved.get(requested).is_some_and(|stands_for| stands_for.iter().any(|id| id == ran)));

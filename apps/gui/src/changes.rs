@@ -19,7 +19,7 @@ use gpui::{
     MouseButton, ParentElement, Render, SharedString, Styled, Window, div, prelude::FluentBuilder,
 };
 use gpui_component::input::{Copy, Textarea, TextareaState};
-use lithium_client::changes::{self, ChangesRequest, ChangesState, Mutation, Mutations, Room};
+use lithium_client::changes::{ChangesRequest, ChangesState, Mutations, Room};
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
 use lithium_client::comments;
 use lithium_client::diff::{DiffState, Scrolled};
@@ -65,8 +65,7 @@ fn down(cx: &App) -> Option<String> {
 }
 
 fn mutations(at: ThreadAt, cx: &App) -> Option<Mutations> {
-    let snapshot = Daemons::global(cx).snapshot();
-    Mutation::under(at, |at| snapshot.thread(at).map(|of| of.thread()), snapshot.delegated(at))
+    Daemons::global(cx).snapshot().mutations(at)
 }
 
 impl Changes {
@@ -87,7 +86,7 @@ impl Changes {
     /// `quietly` for the changes of the thread shown since it started, read again as they show.
     fn read(&mut self, thread: ThreadAt, quietly: bool, window: &mut Window, cx: &mut Context<Self>) {
         let snapshot = Daemons::global(cx).snapshot();
-        let turns = snapshot.thread(thread).map(|of| changes::ended_turns(&of.thread())).unwrap_or_default();
+        let turns = snapshot.thread(thread).map(|of| of.thread().ended_turns().collect()).unwrap_or_default();
         if !quietly {
             self.close_writing(window, cx);
             if self.state.thread() != Some(thread) {

@@ -4,18 +4,22 @@
 
 use super::{Client, Snapshot, Ticket};
 use crate::agents::{Lineage, Locates, listed_title};
+use crate::changes::{self, Mutations};
 use crate::chooser::Part;
 use crate::conversation::activity::{self, Activity, Seen};
 use crate::conversation::rows::{Around, Edit, Rows};
 use crate::conversation::words::one_line;
 use crate::conversation::{Visibility, steps};
-use crate::daemons::{self, NextMessage, OnItsWay, Since, ThreadSnapshot};
+use crate::daemons::{self, NextMessage, OnItsWay, Since, ThreadSnapshot, Under};
 use crate::machine::{Machine, ProjectAt, ThreadAt};
 use crate::page_bar;
 use crate::review::{self, DelegatedPrivate, DelegatedRequest};
 use crate::revision::Revision;
 use crate::standing::ThreadStanding;
-use lithium_protocol::{Answer, ItemId, OrganizeAction, Reply, SecretValue, Selection, SendId, Task, Thread, ThreadId};
+use lithium_protocol::{
+    Answer, Item, ItemId, OrganizeAction, PrivateRequest, Reply, SecretValue, Selection, SendId, Task, Thread,
+    ThreadId, ThreadOutline,
+};
 use std::sync::Arc;
 
 /// The commands, each as [`daemons::Daemons`]' own says.
@@ -119,7 +123,7 @@ impl Client {
 }
 
 impl Snapshot {
-    /// Of a thread the library holds a copy of: one shown, one under it, or one something sent or typed holds open.
+    /// Of a thread the library holds a copy of: one shown, or one something sent or typed holds open.
     pub fn thread(&self, at: ThreadAt) -> Option<Arc<OfThread>> {
         self.threads.get(&at).cloned()
     }
@@ -135,9 +139,39 @@ impl Snapshot {
         self.threads.keys().copied().collect()
     }
 
-    /// The threads of the unended tasks under the thread, on its machine, as far down as a copy is held of each.
+    fn outlined(&self, at: ThreadAt) -> Option<&Outlined> {
+        self.outlines.get(&at)
+    }
+
+    fn under(&self, at: ThreadAt) -> Vec<Under> {
+        let Some(of) = self.thread(at) else { return Vec::new() };
+        daemons::under(&of.thread(), |child| Some(self.outlined(ThreadAt::new(at.machine, child))?.outline.clone()))
+    }
+
+    /// The threads of the unended tasks under the thread, on its machine, as far down as an outline is held of each.
     pub fn delegated(&self, at: ThreadAt) -> Vec<ThreadId> {
-        daemons::delegated(at, |at| Some(self.thread(at)?.thread()))
+        self.under(at).into_iter().map(|(child, _)| child).collect()
+    }
+
+    /// As [`changes::mutations`], of a thread a copy is held of.
+    pub fn mutations(&self, at: ThreadAt) -> Option<Mutations> {
+        Some(changes::mutations(&self.thread(at)?.thread(), self.under(at)))
+    }
+
+    /// The request or question as it still stands open, of a thread whose copy or outline is held.
+    pub fn asked(&self, at: ThreadAt, item: ItemId) -> Option<Item> {
+        let copy = self.thread(at).map(|of| of.thread());
+        review::asked(copy.as_deref(), self.outlined(at).map(|held| &*held.outline), item)
+    }
+
+    /// What the thread asks privately, while its daemon can be reached and says so on the current connection.
+    pub fn private_request(&self, at: ThreadAt) -> Option<Box<PrivateRequest>> {
+        if !self.up(at.machine) {
+            return None;
+        }
+        let copy = self.thread(at).filter(|of| of.follows()).map(|of| of.thread());
+        let outline = self.outlined(at).filter(|held| held.follows).map(|held| &*held.outline);
+        review::asked_privately(copy.as_deref(), outline)
     }
 
     /// The agents of a thread a copy is held of, as the agents' view and the details column list them. `now` is in
@@ -150,8 +184,8 @@ impl Snapshot {
 
     /// What asks in the threads under the thread, of those the current connection follows, as [`review::delegated`] says.
     pub fn asks_under(&self, at: ThreadAt) -> (Vec<DelegatedRequest>, Option<DelegatedPrivate>) {
-        let under = self.delegated(at).into_iter().filter_map(|child| self.thread(ThreadAt::new(at.machine, child)));
-        review::delegated(under.filter(|child| child.follows()).map(|child| child.thread()))
+        let followed = |child| self.outlined(ThreadAt::new(at.machine, child)).is_some_and(|held| held.follows);
+        review::delegated(self.under(at).into_iter().filter(|(child, _)| followed(*child)))
     }
 
     /// What the head of the thread's page says of it.
@@ -223,6 +257,14 @@ impl Locates for Children<'_> {
     fn remote_name(&self, task: &Task) -> Option<String> {
         self.snapshot.child_machine_name(self.on, task.clone())
     }
+}
+
+/// The outline of a thread at work under one shown.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Outlined {
+    pub(super) outline: Arc<ThreadOutline>,
+    /// Whether the current connection follows it.
+    pub(super) follows: bool,
 }
 
 /// A thread's copy as it stood, and what the library holds of it besides.

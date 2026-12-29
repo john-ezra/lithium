@@ -42,6 +42,7 @@ mod login;
 pub mod machines;
 pub mod matching;
 mod model_id;
+mod outline;
 mod packed;
 mod places;
 pub mod preferences;
@@ -81,6 +82,7 @@ pub use local::{
 };
 pub use log::log_panics_by_place_only;
 pub use login::{LoginScreen, LoginStatus};
+pub use outline::{Mutation, TaskOutcome, ThreadOutline};
 use places::{HOME, private_home};
 pub use places::{
     canonical, check_program, home, make_private, os_string, private_file, private_folder, program_in, program_named,
@@ -129,7 +131,7 @@ pub fn package_info(name: &str) -> String {
 }
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 124;
+pub const PROTOCOL_VERSION: u32 = 125;
 
 pub const PROVIDER_PROFILES: &str = "provider_profiles";
 pub const PROVIDER_PREFERENCES: &str = "provider_preferences";
@@ -360,6 +362,8 @@ requests! {
         Start => (ThreadUpdate, ()),
         StartTask => (ThreadUpdate, ()),
         Open => (ThreadUpdate, ()),
+        Outline => (ThreadOutline, ()),
+        FollowTask => (ThreadOutline, TaskOutcome),
         Handoff => (ThreadUpdate, ()),
         Fork => (ThreadUpdate, ()),
         SideChat => (ThreadUpdate, ()),

@@ -71,7 +71,8 @@ pub enum Notice {
     /// A different copy of this interface was installed from outside this window.
     InterfaceUpdated,
     /// The thread's copy, or what its next message would run on, moved, or the library let go of it. What changed of
-    /// the thread is [`OfThread::since`] the revision last drawn.
+    /// the thread is [`OfThread::since`] the revision last drawn. Told as well of a thread at work under one shown,
+    /// which no copy need be held of, where what [`Snapshot`] says of what it asks or does there moved.
     Thread(ThreadAt),
     /// A part of what the library holds moved.
     Changed(Part),

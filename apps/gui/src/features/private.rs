@@ -33,12 +33,10 @@ pub struct Private {
 }
 
 impl Private {
-    /// The request under the dialog, while its machine is up, the daemon follows its thread, and it still asks.
+    /// The request under the dialog, while its daemon can be reached and it still asks.
     fn current(&self, cx: &App) -> Option<Box<PrivateRequest>> {
         let (at, id) = self.target?;
-        let snapshot = Daemons::global(cx).snapshot();
-        let of = snapshot.thread(at).filter(|of| snapshot.up(at.machine) && of.follows())?;
-        of.thread().private_request.clone().filter(|request| request.id == id)
+        Daemons::global(cx).snapshot().private_request(at).filter(|request| request.id == id)
     }
 
     /// The reply sent, `None` declining, and the dialog put away.

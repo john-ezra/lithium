@@ -43,6 +43,7 @@ use std::sync::Arc;
 use streams::Following;
 pub(crate) use streams::Reading;
 
+mod outlines;
 mod shown;
 mod streams;
 mod threads;
@@ -50,7 +51,8 @@ mod untaken;
 mod workspace;
 
 pub use lithium_protocol::MachinesListed;
-pub(crate) use shown::delegated;
+use outlines::Outlined;
+pub(crate) use outlines::{Under, under};
 pub use shown::{Page, Shown};
 pub(crate) use untaken::Untaken;
 
@@ -104,6 +106,8 @@ struct Daemon {
     branches: HashMap<String, BranchList>,
     /// Each thread the app needs followed, by what is held of it and the current connection's stream of it.
     threads: HashMap<ThreadId, Followed>,
+    /// Of each thread at work under one shown, whose conversation the app need not have.
+    outlines: HashMap<ThreadId, Outlined>,
     /// The current connection's stream of the workspace.
     workspace: Cell<Option<RequestId>>,
     /// The current connection's stream of the scheduled tasks, where they are followed.
@@ -152,7 +156,7 @@ pub(crate) struct Choice {
     pub(crate) selection: Selection,
 }
 
-/// A thread the app needs followed: one it shows, one under it, or one something sent or typed for holds open.
+/// A thread the app needs followed whole: one it shows, or one something sent or typed for holds open.
 #[derive(Default)]
 struct Followed {
     /// `None` until its stream first sends it. Kept while the link is down, so that the next connection is asked for it
@@ -1166,6 +1170,7 @@ impl Daemons {
             followed.stream = None;
             followed.copy.is_some()
         });
+        daemon.outlines.retain(|_, held| held.dropped());
         daemon.workspace.set(None);
         daemon.schedules = None;
         let side_chats: Vec<_> = daemon.side_chats.drain().map(|(_, side_chat)| side_chat).collect();
