@@ -75,6 +75,7 @@ mod todos;
 mod tray;
 mod update;
 mod usage;
+mod usage_command;
 mod viewer;
 mod waker;
 mod welcome;
@@ -121,6 +122,7 @@ Commands:
   pair            Manage linked machines
   preferences     Manage group defaults, presets and local overrides
   thread          Send a message or read a thread
+  usage           Print tokens and estimated cost by model
   doctor          Check this installation and suggest repairs
   service         Manage the daemon's login service
   serve           Run the daemon in this terminal
@@ -169,6 +171,9 @@ fn main() -> ExitCode {
         }
         ["thread", rest @ ..] => invoke("lithium thread", thread_command::HELP, rest, thread_command::command, thread),
         ["update", rest @ ..] => invoke("lithium update", update::HELP, rest, update::command, update),
+        ["usage", rest @ ..] => invoke("lithium usage", usage_command::HELP, rest, usage_command::command, |command| {
+            machine_command(usage_command::run(command, &local_socket_path(), unix_now()))
+        }),
         ["doctor" | "serve" | "service" | "uninstall", ..] => daemon_command(&args),
         _ => invoke("lithium", HELP, &args, Request::from_args, open),
     }

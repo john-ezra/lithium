@@ -300,6 +300,7 @@ lithium [--on <machine>] --thread <id>
 lithium --resume <file>
 lithium thread send [--on <machine>] <id> <message> [--wait] [--json]
 lithium thread show [--on <machine>] <id> [--messages <n>] [--json]
+lithium usage [--since <seconds>] [--json]
 lithium pair ...
 lithium preferences ...
 lithium doctor
@@ -451,6 +452,26 @@ Press `Leader a u`, type `/usage`, or click **Usage** to view live provider limi
 
 - **Scope.** Lithium counts only work it runs, never external CLI transcripts. Totals include Claude and Codex subagents; Antigravity does not report subagent usage. Reasoning tokens count once inside output, and text Lithium generates for itself such as titles and commit messages stays out.
 - **Cost.** Lithium displays Claude Code's reported cost for Claude and prices Codex and Antigravity locally from the bundled `prices.json` list without network lookups. Estimates do not reflect subscription billing. Models missing a price show `no price` and mark totals with `+`.
+
+`lithium usage` prints the same counts in a shell: each model's tokens and estimated cost over the past 30 days, or since the Unix time given in seconds with `--since`. It asks only this machine's daemon, so another machine's figures are those this machine last had from it. On any failure, such as a daemon that is not running or is of another version, it exits non-zero with the reason on stderr and nothing on stdout. It never starts a daemon or waits for input.
+
+`lithium usage --json` prints one JSON object on one line for other programs to read. Fields may be added. Those below keep their names and meaning.
+
+```json
+{"since":1798516800,"used":[{"hour":1798516800,"provider":"antigravity","model":"gemini-4-neon","tokens":{"input":10038,"cache_read":0,"cache_write":0,"output":24,"thinking":22},"cost":{"input":30114000,"cache_read":0,"cache_write":0,"output":360000,"unsplit":0,"saved":0}}],"cached":[{"machine":"desk","confirmed":1798519952}],"missing":[]}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `since` | When the first hour covered began, as a Unix time in seconds. `--since` is rounded up to the start of an hour of UTC, and every hour from there until now is covered. |
+| `used` | A row for each hour, provider and model that used anything, added up across the machines counted. |
+| `used[].hour` | When the hour of UTC began, as a Unix time in seconds. |
+| `used[].provider` | `antigravity`, `claude` or `codex`. |
+| `used[].model` | The model as Lithium counts it, such as `gemini-4-neon`. |
+| `used[].tokens` | `input`, `cache_read`, `cache_write` and `output`, with no token in two of them. `thinking` is already in `output`, and is left out where the provider did not report it. |
+| `used[].cost` | The estimate in billionths of a US dollar: `input`, `cache_read`, `cache_write` and `output`, and `unsplit` for a cost the provider reported that no price divides among them. `saved` is no part of the cost: it is how much more the tokens read from the cache would have cost sent afresh. Left out where the model has no price, which is never printed as zero. |
+| `cached` | Each other machine of the group whose figures are included: `machine`, its name on this machine, and `confirmed`, when this machine last had its figures, as a Unix time in seconds. |
+| `missing` | The name of each other machine of the group whose figures are left out because this machine holds none: one that has yet to report, or every other machine where this one is a Worker. |
 
 ## Keys
 
