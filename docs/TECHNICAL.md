@@ -810,7 +810,7 @@ lithium-gui-<version>-macos-arm64/
 
 That app alone connects to a daemon already on the Mac. To replace OpenTUI's library, swap `Frameworks/libopentui.dylib` and sign the app again with `codesign --force --sign - --entitlements bin/package.entitlements Lithium.app`.
 
-`bin/mac-app` builds the whole of Lithium for a Mac as one `Lithium.app`, from the three packages unpacked, and signs it as `bin/package` signs. It writes the Mac's desktop download to `target/dist` twice, each with its `.sha256`: `lithium-desktop-macos-arm64.tar.gz` holds the app alone, and `lithium-desktop-macos-arm64.dmg` is a plain disk image named Lithium that holds the app beside a link to `/Applications`.
+`bin/mac-app` builds the whole of Lithium for a Mac as one `Lithium.app`, from the three packages unpacked, and signs it as `bin/package` signs. It writes the Mac's desktop download to `target/dist` twice, each with its `.sha256`: `lithium-desktop-macos-arm64.tar.gz` holds the app alone, and `lithium-desktop-macos-arm64.dmg` is a disk image named Lithium that holds the app beside a link to `/Applications`, and opens as a window with the app on the left, the Applications folder on the right and an arrow from one to the other.
 
 ```sh
 bin/mac-app <lithium-gui package> <lithiumd package> <lithium package> [<components file>]
@@ -852,6 +852,12 @@ The app's Mac icon is `apps/gui/macos/Lithium.icns`, built from the master drawi
 
 ```sh
 bin/mac-icon
+```
+
+The disk image's window is `apps/gui/macos/DiskImage.DS_Store`, the file in which Finder keeps a folder's layout, and `DiskImage.tiff`, the picture behind the icons. `bin/archive` copies them into the image as `.DS_Store` and `.background/background.tiff`, which Finder hides. Both are built from the drawing `DiskImage.svg` beside them, whose size is the window's, and from the icon size and the two icons' places at the top of `bin/mac-disk-image`. The picture is a middle grey, over which the icons' names read whether Finder writes them dark or light. After changing either, rebuild on a Mac and commit all three:
+
+```sh
+bin/mac-disk-image
 ```
 
 `lithium-gui launcher install` writes `applications/lithium-gui.desktop` and the app icons under `icons/hicolor/` in `$XDG_DATA_HOME` (default `~/.local/share`). The entry points to the path the command was run through. `lithium-gui launcher uninstall` removes the entry and its icons when it still points to this binary.

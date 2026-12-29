@@ -1,0 +1,166 @@
+#!/usr/bin/swift
+// Builds the window of the Mac's disk image from the drawing apps/gui/macos/DiskImage.svg: DiskImage.tiff, the
+// picture behind the icons at one and two pixels to the point, and DiskImage.DS_Store, the file in which Finder
+// keeps a folder's window, its view and where each icon sits. bin/archive puts both in the image. macOS draws the
+// SVG itself, so this needs nothing but Xcode's command-line tools.
+// bin/mac-disk-image
+import AppKit
+
+// In points from the window's top left corner, as the drawing is. An icon is placed by its centre.
+let icons = [("Lithium.app", 150, 164), ("Applications", 390, 164)]
+let iconSize = 112
+let textSize = 13
+// What bin/archive calls the volume and the picture. Finder finds the picture by both names.
+let volume = "Lithium"
+let picture = [".background", "background.tiff"]
+// Finder counts the title bar in a window's height: 28 points on macOS 15 and 32 on macOS 27. With the smaller
+// the window never outgrows the picture.
+let titleBar = 28
+
+let folder = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+    .appendingPathComponent("../apps/gui/macos").standardizedFileURL
+guard let drawing = NSImage(contentsOf: folder.appendingPathComponent("DiskImage.svg")) else {
+    fatalError("mac-disk-image: could not read DiskImage.svg")
+}
+let width = Int(drawing.size.width), height = Int(drawing.size.height)
+
+let scales = [1, 2].map { scale in
+    let bitmap = NSBitmapImageRep(
+        bitmapDataPlanes: nil, pixelsWide: width * scale, pixelsHigh: height * scale, bitsPerSample: 8,
+        samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0,
+        bitsPerPixel: 0)!
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+    drawing.draw(in: NSRect(x: 0, y: 0, width: width * scale, height: height * scale))
+    NSGraphicsContext.current = nil
+    // Finder picks the picture for the display by how many pixels each has to the point.
+    bitmap.size = drawing.size
+    return bitmap
+}
+let lzw = NSBitmapImageRep.TIFFCompression.lzw.rawValue
+try NSBitmapImageRep.representationOfImageReps(in: scales, using: .tiff, properties: [.compressionMethod: lzw])!
+    .write(to: folder.appendingPathComponent("DiskImage.tiff"))
+
+extension Data {
+    mutating func short(_ value: Int) { append(contentsOf: [UInt8(value >> 8 & 0xff), UInt8(value & 0xff)]) }
+    mutating func long(_ value: Int) { short(value >> 16 & 0xffff); short(value & 0xffff) }
+    mutating func roman(_ text: String) { append(text.data(using: .macOSRoman)!) }
+    mutating func counted(_ text: String, in size: Int) {
+        append(UInt8(text.utf8.count))
+        roman(text)
+        append(Data(count: size - 1 - text.utf8.count))
+    }
+}
+
+// An alias, the record by which Finder finds the picture. It could also name the volume's creation date and the
+// file's number on it, which are not known until an image is made. Finder on macOS 27 was seen to find the picture
+// without them, wherever the image is mounted, by the volume's name and the path in Finder's old form alone. The
+// other names and paths are what Finder writes beside those, kept for older systems.
+var alias = Data()
+var fields = Data()
+func field(_ number: Int, _ value: Data) {
+    fields.short(number)
+    fields.short(value.count)
+    fields.append(value)
+    fields.append(Data(count: value.count % 2))
+}
+func counted16(_ text: String) -> Data {
+    var value = Data()
+    value.short(text.utf16.count)
+    value.append(text.data(using: .utf16BigEndian)!)
+    return value
+}
+field(0, picture[0].data(using: .macOSRoman)!)
+field(2, ([volume] + picture).joined(separator: ":").data(using: .macOSRoman)!)
+field(14, counted16(picture[1]))
+field(15, counted16(volume))
+field(18, Data(("/" + picture.joined(separator: "/")).utf8))
+field(19, Data("/Volumes/\(volume)".utf8))
+field(0xffff, Data())
+alias.long(0)
+alias.short(150 + fields.count)
+alias.short(2)
+alias.short(0)
+alias.counted(volume, in: 28)
+alias.long(0)
+alias.roman("H+")
+alias.short(5)
+alias.long(0)
+alias.counted(picture[1], in: 64)
+alias.append(Data(count: 16))
+alias.short(0xffff)
+alias.short(0xffff)
+alias.append(Data(count: 16))
+alias.append(fields)
+
+func propertyList(_ value: NSDictionary) -> Data {
+    try! PropertyListSerialization.data(fromPropertyList: value, format: .binary, options: 0)
+}
+let window = propertyList([
+    "WindowBounds": "{{200, 120}, {\(width), \(height + titleBar)}}",
+    "ShowToolbar": false, "ShowSidebar": false, "ContainerShowSidebar": false, "ShowPathbar": false,
+    "ShowStatusBar": false, "ShowTabView": false, "PreviewPaneVisibility": false, "SidebarWidth": 0,
+])
+let view = propertyList([
+    "viewOptionsVersion": 1, "arrangeBy": "none", "iconSize": Double(iconSize), "textSize": Double(textSize),
+    "labelOnBottom": true, "showIconPreview": false, "showItemInfo": false, "gridSpacing": 100.0,
+    "gridOffsetX": 0.0, "gridOffsetY": 0.0, "scrollPositionX": 0.0, "scrollPositionY": 0.0,
+    "backgroundType": 2, "backgroundImageAlias": alias,
+    "backgroundColorRed": 1.0, "backgroundColorGreen": 1.0, "backgroundColorBlue": 1.0,
+])
+
+// The file is a store of blocks, each a power of two in size and addressed by its offset with that power in the low
+// bits, holding one tree of records sorted by file name and then by kind. These few fit a single leaf.
+var records = [(".", "bwsp", window), (".", "icvp", view)]
+for (name, x, y) in icons {
+    var place = Data()
+    place.long(x)
+    place.long(y)
+    place.long(0xffff_ffff)
+    place.long(0xffff_0000)
+    records.append((name, "Iloc", place))
+}
+var leaf = Data()
+leaf.long(0)
+leaf.long(records.count)
+for (name, kind, value) in records.sorted(by: { ($0.0.lowercased(), $0.1) < ($1.0.lowercased(), $1.1) }) {
+    leaf.long(name.utf16.count)
+    leaf.append(name.data(using: .utf16BigEndian)!)
+    leaf.roman(kind + "blob")
+    leaf.long(value.count)
+    leaf.append(value)
+}
+let (rootAt, rootPower) = (32, 5), (directoryAt, directoryPower) = (2048, 11), (leafAt, leafPower) = (4096, 12)
+precondition(leaf.count <= 1 << leafPower, "mac-disk-image: the records no longer fit one leaf")
+
+var root = Data()
+for value in [2, 0, records.count, 1, 1 << leafPower] { root.long(value) }
+
+var directory = Data()
+directory.long(3)
+directory.long(0)
+for address in [directoryAt | directoryPower, rootAt | rootPower, leafAt | leafPower] { directory.long(address) }
+directory.append(Data(count: 4 * 253))
+directory.long(1)
+directory.counted("DSDB", in: 5)
+directory.long(1)
+// The free blocks of each size: with the header at 0 and the three blocks above, one at its own size's offset.
+for power in 0..<32 {
+    if (6...30).contains(power) && power != directoryPower && power != leafPower {
+        directory.long(1)
+        directory.long(1 << power)
+    } else {
+        directory.long(0)
+    }
+}
+
+var header = Data()
+header.roman("Bud1")
+for value in [directoryAt, 1 << directoryPower, directoryAt] { header.long(value) }
+var store = Data(count: 2 << leafPower)
+for (offset, block) in [(0, header), (rootAt, root), (directoryAt, directory), (leafAt, leaf)] {
+    store.replaceSubrange(offset..<offset + block.count, with: block)
+}
+var file = Data()
+file.long(1)
+file.append(store)
+try file.write(to: folder.appendingPathComponent("DiskImage.DS_Store"))
