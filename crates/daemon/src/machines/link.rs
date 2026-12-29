@@ -313,7 +313,8 @@ async fn first_to_connect(
         }
         let wait = if next.is_some() { BESIDE_AFTER } else { LINKED_WITHIN };
         let Ok(ended) = tokio::time::timeout(wait, connecting.join_next()).await else { continue };
-        let (address, until, connected) = ended?.expect("a connection attempt neither panics nor is cancelled");
+        // An attempt is cancelled only as the daemon ends, when no connection is of use.
+        let (address, until, connected) = ended?.ok()?;
         untried.retain(|untried| *untried != address);
         match connected {
             Ok(stream) => {

@@ -34,8 +34,8 @@ pub(crate) const SCHEDULES: &str = "schedules.json";
 pub(crate) const LAST_THREAD: &str = "last-thread";
 const LOCK: &str = "lock";
 
-/// The memory a loader frees is largely kept for it by the allocator, so each one past these costs more memory than the
-/// time it saves is worth.
+/// Each loader works in memory of its own, not all of which [`return_freed_memory`] can give back, so each one past
+/// these costs more memory than the time it saves is worth.
 const MAX_LOADERS: usize = 8;
 
 /// Raise it for any change this daemon's readers would misread, including to how the protocol writes a `ThreadEvent`. A
@@ -463,6 +463,7 @@ impl Store {
         if let Err(error) = self.sweep() {
             eprintln!("lithiumd: cannot remove the stored content no thread refers to: {error}");
         }
+        return_freed_memory();
         Ok(())
     }
 
@@ -943,6 +944,18 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
     let handed = handed.filter(|handed| thread.waiting.iter().any(|message| message.id == *handed));
     Ok(ReplayedThread { thread, next_item, kept, origin, handed, activity, usage, whole })
 }
+
+/// Gives back to the system what the loaders freed. glibc keeps what a thread frees in that thread's own arena, and the
+/// loaders have ended, so most of it would otherwise stay with the daemon, unused, for as long as it runs.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn return_freed_memory() {
+    // SAFETY: malloc_trim only gives free memory back to the system, and may be called at any time.
+    unsafe { libc::malloc_trim(0) };
+}
+
+/// No other C library Lithium is built with has the call.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn return_freed_memory() {}
 
 fn thread_ids(threads: &Path) -> io::Result<Vec<ThreadId>> {
     let mut ids = Vec::new();
