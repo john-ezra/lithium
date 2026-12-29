@@ -32,6 +32,8 @@ final class Phone {
     /// Counts what the user did last of pairing and forgetting, so that a pairing still under way when they did
     /// something else is dropped when it ends: the latest act wins.
     private var acted = 0
+    /// The time iOS was asked for, while the app needs it.
+    private var finishing = UIBackgroundTaskIdentifier.invalid
     /// The page is being asked for again, so that a burst of changes asks once.
     private var asking = false
 
@@ -115,6 +117,7 @@ final class Phone {
     /// The app is in front again: what it shows is brought up to date at once.
     func woke() {
         front = true
+        askForTime()
         session?.woke()
         changed()
     }
@@ -123,6 +126,25 @@ final class Phone {
     func left() {
         front = false
         session?.left()
+        askForTime()
+    }
+
+    /// In the background, iOS is asked for time to finish while something sent has yet to be taken, which is in the
+    /// app's memory alone until then. It gives about half a minute, and then holds the app still until it is opened
+    /// again, when what is left is sent.
+    private func askForTime() {
+        let wanted = !front && session?.sending() == true
+        if wanted, finishing == .invalid {
+            finishing = UIApplication.shared.beginBackgroundTask { [weak self] in self?.stopAskingForTime() }
+        } else if !wanted {
+            stopAskingForTime()
+        }
+    }
+
+    private func stopAskingForTime() {
+        guard finishing != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(finishing)
+        finishing = .invalid
     }
 
     /// Opens the conversation of a thread the list or a card names.
@@ -173,6 +195,7 @@ final class Phone {
         open = []
         session = nil
         page = nil
+        askForTime()
     }
 
     private func changed() {
@@ -180,6 +203,7 @@ final class Phone {
         asking = true
         Task {
             asking = false
+            askForTime()
             page = session?.page()
             // Nothing the machine said shows once the pairing is over.
             if page != nil, !paired() {

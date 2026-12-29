@@ -7,7 +7,7 @@
 use super::Shell;
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Asked, Heard, Opening, Place, SaidIn, Word};
-use crate::features::ChooserPage;
+use crate::features::chooser_page;
 use crate::keys::{Column, DialogKind, Owner};
 use crate::look;
 use crate::shown::{PaneOf, Showing};
@@ -320,7 +320,7 @@ impl Shell {
                         Page::New(_) => new.choices.asked_agent(),
                     };
                     let listed = snapshot.list().listed.contains(&machine);
-                    let fresh = NewThread::from_page(&ChooserPage::of(None, cx), agent, machine, folder, listed);
+                    let fresh = NewThread::from_page(&chooser_page(None, cx), agent, machine, folder, listed);
                     leave_new(cx);
                     client.open_new_thread(fresh);
                 }

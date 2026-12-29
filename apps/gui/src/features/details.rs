@@ -129,7 +129,7 @@ impl Details {
         let showing = Showing::global(cx);
         let page = showing.page();
         let current = of.is_some_and(|of| of.follows());
-        let runs_on = super::message_box::runs_on(page, cx);
+        let runs_on = snapshot.runs_on(page);
         let skills = skills.filter(|_| preferences::in_force(cx).loaded_skills.unwrap_or(true));
         let workspace = showing.views(cx).then(|| Workspace { panes: showing.panes(), changes: showing.changes(cx) });
         Facts {

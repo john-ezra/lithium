@@ -75,11 +75,11 @@ fi
 catalog=$out/Icons.xcassets
 mkdir -p "$catalog"
 echo '{ "info" : { "author" : "xcode", "version" : 1 } }' > "$catalog/Contents.json"
-for icon in Arc:own/arc Asking:circle-alert Back:chevron-left Blocked:triangle-alert Check:check Command:terminal \
-    Copy:copy Deleting:trash Doing:own/doing Edit:pencil Failed:circle-x Folded:chevron-right Folder:folder \
-    More:ellipsis Ring:own/ring Tasks:list-todo Terminal:square-terminal Thought:lightbulb Ticked:square-check \
-    ToEnd:arrow-down Tool:wrench Unfolded:chevron-down Unknown:circle-question-mark Unread:own/unread \
-    Unticked:square Waiting:ellipsis; do
+for icon in Arc:own/arc Asking:circle-alert Back:chevron-left Blocked:triangle-alert Check:check Close:x \
+    Command:terminal Copy:copy Deleting:trash Doing:own/doing Edit:pencil Failed:circle-x Folded:chevron-right \
+    Folder:folder More:ellipsis Resume:play Ring:own/ring Send:arrow-up Stop:own/stop Tasks:list-todo \
+    Terminal:square-terminal Thought:lightbulb Ticked:square-check ToEnd:arrow-down Tool:wrench Unfolded:chevron-down \
+    Unknown:circle-question-mark Unread:own/unread Unticked:square Waiting:ellipsis; do
     name=${icon%%:*} file=${icon#*:}
     case $file in
         own/*) from=../gui/src/parts/$file.svg ;;

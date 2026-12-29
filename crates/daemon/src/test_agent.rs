@@ -13,6 +13,10 @@ streamed in pieces, so Lithium runs and can be tested without a provider.\n\n\
 /// an agent's steps can be seen and tested without a provider. Nothing is run or changed.
 const PRETEND: &str = "Pretend to work";
 
+/// A message that opens with this has the agent pretend to run a command that does not end, until the user steers the
+/// turn, whose message it then answers, or interrupts it. So a turn lasts for as long as it takes to be seen and acted on.
+const KEEP_WORKING: &str = "Pretend to keep working";
+
 /// What it answers once it has pretended to work.
 const WORKED: &str = "I pretended to work: **nothing was run or changed**.\n\n\
 ## What each step stood for\n\n\
@@ -89,6 +93,23 @@ impl TestAgent {
         true
     }
 
+    /// A command that runs until a message steers the turn, which the agent then has. False where the user interrupted it.
+    async fn keep_working(turn: &mut Turn) -> bool {
+        let call = turn.start_item(ItemKind::ToolCall, "cargo test --workspace");
+        turn.give_input(&call, ItemInput::Command("cargo test --workspace".to_owned())).await;
+        loop {
+            match turn.from_user().await {
+                FromUser::Interrupt => return false,
+                FromUser::Steer(message) if turn.steer(message).is_some() => {
+                    turn.steered(message);
+                    turn.complete(call);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// As long as a step takes. False where the user interrupted it.
     async fn works(&self, turn: &mut Turn) -> bool {
         let step = tokio::time::sleep(self.piece_delay * 15);
@@ -112,8 +133,12 @@ impl Agent for TestAgent {
     fn run_turn<'a>(&'a mut self, start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             turn.handing_over()?;
-            let pretends = matches!(start, TurnStart::Message(message) if message.starts_with(PRETEND));
+            let opens_with = |words| matches!(start, TurnStart::Message(message) if message.starts_with(words));
+            let pretends = opens_with(PRETEND);
             if pretends && !self.pretend(turn).await {
+                return Ok(());
+            }
+            if opens_with(KEEP_WORKING) && !Self::keep_working(turn).await {
                 return Ok(());
             }
             let mut reply = turn.start_item(ItemKind::AssistantText, "");

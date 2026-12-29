@@ -9,7 +9,7 @@ use crate::conversation::activity::{self, Activity, Seen};
 use crate::conversation::rows::{Around, Edit, Rows};
 use crate::conversation::words::one_line;
 use crate::conversation::{Visibility, steps};
-use crate::daemons::{self, NextMessage, Since, ThreadSnapshot};
+use crate::daemons::{self, NextMessage, OnItsWay, Since, ThreadSnapshot};
 use crate::machine::{Machine, ProjectAt, ThreadAt};
 use crate::page_bar;
 use crate::review::{self, DelegatedPrivate, DelegatedRequest};
@@ -124,6 +124,12 @@ impl Snapshot {
         self.threads.get(&at).cloned()
     }
 
+    /// Whether something sent to a thread has yet to show its daemon took it. It is held in memory alone until then, so
+    /// an app its system is about to hold still asks for time to finish.
+    pub fn sending(&self) -> bool {
+        self.threads.values().any(|of| of.unsettled())
+    }
+
     /// Every thread a copy is held of.
     pub fn threads(&self) -> Vec<ThreadAt> {
         self.threads.keys().copied().collect()
@@ -180,7 +186,8 @@ impl Snapshot {
     pub fn follow_rows(&self, at: ThreadAt, rows: &mut Rows, now: u64) -> Option<Vec<Edit>> {
         let of = self.thread(at)?;
         let children = Children { snapshot: self, on: at.machine };
-        let around = Around { locates: &children, reachable: of.follows(), now };
+        let on_their_way = &of.standing.on_their_way;
+        let around = Around { locates: &children, reachable: of.follows(), on_their_way, now };
         Some(rows.follow(&of.thread(), &around))
     }
 }
@@ -232,7 +239,7 @@ pub struct OfThread {
 pub(super) struct Standing {
     next: NextMessage,
     follows: bool,
-    unsettled: bool,
+    on_their_way: Vec<OnItsWay>,
     rewinding: bool,
     submitting_compaction: bool,
 }
@@ -242,7 +249,7 @@ impl Standing {
         Self {
             next: daemons.runs_next(at),
             follows: daemons.follows(at),
-            unsettled: daemons.unsettled(at),
+            on_their_way: daemons.on_their_way(at),
             rewinding: daemons.rewinding(at),
             submitting_compaction: daemons.submitting_compaction(at),
         }
@@ -306,7 +313,7 @@ impl OfThread {
 
     /// Whether something sent to it has yet to show the daemon took it.
     pub fn unsettled(&self) -> bool {
-        self.standing.unsettled
+        !self.standing.on_their_way.is_empty()
     }
 
     /// Whether it is being rewound, asked from here.

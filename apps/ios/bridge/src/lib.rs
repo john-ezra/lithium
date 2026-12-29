@@ -7,7 +7,7 @@ use lithium_client::conversation::input::Given;
 use lithium_client::conversation::lines::{Leads, StepLine};
 use lithium_client::conversation::markdown::{Block, Cell, Cells, Marker, Side, Span, Written};
 use lithium_client::conversation::rows::{Card, Edit, ListedTask, Row, RowId, Shows, Stands, Tells};
-use lithium_client::data::{ItemId, ThreadId, TodoState};
+use lithium_client::data::{ItemId, SendId, ThreadId, TodoState};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::palette::{Hues, Mode, Palette, Rgb, Tone};
 use lithium_client::panel::{Rgba, Tones};
@@ -15,6 +15,7 @@ use lithium_client::phone::{self, said};
 use lithium_client::standing::{FADE, FAINT, Mark, TURN};
 
 mod conversation;
+mod message_box;
 mod session;
 
 uniffi::setup_scaffolding!();
@@ -73,6 +74,7 @@ pub fn words() -> Words {
         copy: said::COPY.to_owned(),
         copied: said::COPIED.to_owned(),
         failed: said::FAILED.to_owned(),
+        close: said::CLOSE.to_owned(),
     }
 }
 
@@ -96,6 +98,7 @@ pub struct Words {
     pub copy: String,
     pub copied: String,
     pub failed: String,
+    pub close: String,
 }
 
 /// A color the library tells something in, in light and in dark, so that what is drawn follows the system's appearance
@@ -242,6 +245,11 @@ uniffi::custom_type!(Machine, u32, {
     try_lift: |number| Ok(Machine::numbered(number)),
 });
 uniffi::custom_type!(ThreadId, u64, { remote, lower: |id| id.0, try_lift: |id| Ok(ThreadId(id)) });
+uniffi::custom_type!(SendId, String, {
+    remote,
+    lower: |id| id.to_string(),
+    try_lift: |id| id.parse().map_err(uniffi::deps::anyhow::Error::msg),
+});
 uniffi::custom_type!(ItemId, u64, { remote, lower: |id| id.0, try_lift: |id| Ok(ItemId(id)) });
 
 #[uniffi::remote(Record)]
@@ -287,6 +295,7 @@ pub enum RowId {
     Fold { item: ItemId },
     Group { task: u32 },
     Card { task: u32 },
+    Sent { sent: SendId },
 }
 
 #[uniffi::remote(Enum)]

@@ -57,6 +57,13 @@ pub mod said {
     pub const FAILED: &str = "failed";
     /// Under what an agent asks, which the app cannot answer.
     pub const ANSWER_ELSEWHERE: &str = "Answer it at a machine.";
+    /// Closes why a message was not sent, as a screen reader names it.
+    pub const CLOSE: &str = "Close";
+
+    /// Of one of Lithium's own slash commands, as `/model`, sent from a phone, which carries out none of them yet.
+    pub fn command_elsewhere(typed: &str) -> String {
+        format!("This phone cannot carry out {typed} yet. Use it at a machine.")
+    }
 
     pub fn version(version: &str) -> String {
         format!("Version {version}")

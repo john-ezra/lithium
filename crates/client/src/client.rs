@@ -24,6 +24,7 @@ mod linear;
 mod machines;
 mod new_thread;
 mod owner;
+mod page;
 mod project;
 mod pull_request;
 mod schedule;
@@ -49,6 +50,7 @@ use std::thread::JoinHandle;
 
 pub use machines::MachineState;
 pub use new_thread::NewThreadState;
+pub use page::PageFacts;
 pub use snapshot::Snapshot;
 pub use thread::{OfThread, PageHead};
 
@@ -206,6 +208,8 @@ pub struct Client {
     posts: Sender<Post>,
     published: Arc<Published>,
     tickets: AtomicU64,
+    /// Counts the edits told of a box's field.
+    typed: AtomicU64,
     owner: Option<JoinHandle<()>>,
 }
 
@@ -260,7 +264,7 @@ impl Client {
         let ended =
             || StartFailed { reason: "the client's thread ended as it started".to_owned(), outage: Outage::Retrying };
         starting.recv().map_err(|_| ended())??;
-        Ok(Self { posts, published, tickets: AtomicU64::new(0), owner: Some(owner) })
+        Ok(Self { posts, published, tickets: AtomicU64::new(0), typed: AtomicU64::new(0), owner: Some(owner) })
     }
 
     /// What the library holds, as it stood when last published.

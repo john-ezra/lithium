@@ -17,7 +17,8 @@ use super::words::{self, one_line};
 use super::{input, todos};
 use crate::agents::{Locates, task_name};
 use crate::comments;
-use crate::data::{Attachment, Item, ItemId, ItemKind, ItemState, Task, Thread, TodoState};
+use crate::daemons::OnItsWay;
+use crate::data::{Attachment, Item, ItemId, ItemKind, ItemState, SendId, Task, Thread, TodoState};
 use crate::machine::ThreadAt;
 use crate::palette::Tone;
 use crate::review::{self, RowSaid, question};
@@ -66,6 +67,10 @@ pub enum RowId {
     },
     Card {
         task: u32,
+    },
+    /// A message on its way, which comes back as an item once its daemon has it.
+    Sent {
+        sent: SendId,
     },
 }
 
@@ -189,6 +194,8 @@ pub struct Around<'a> {
     /// Whether the thread's daemon can be reached, by which a message about to start its turn is told from one that
     /// waits.
     pub reachable: bool,
+    /// What was sent to the thread that its daemon has yet to show it took.
+    pub on_their_way: &'a [OnItsWay],
     /// Milliseconds since the Unix epoch.
     pub now: u64,
 }
@@ -216,7 +223,11 @@ impl Rows {
             RowId::Run { item } => self.folding.toggle_run(item),
             RowId::Fold { item } => self.folding.toggle_fold(item),
             RowId::Group { task } => self.folding.toggle_group(task),
-            RowId::Block { .. } | RowId::Whole { .. } | RowId::Carried { .. } | RowId::Card { .. } => {}
+            RowId::Block { .. }
+            | RowId::Whole { .. }
+            | RowId::Carried { .. }
+            | RowId::Card { .. }
+            | RowId::Sent { .. } => {}
         }
     }
 
@@ -301,6 +312,7 @@ impl<'a> Making<'a> {
             }
         }
         self.waiting();
+        self.on_their_way();
         self.rows
     }
 
@@ -492,6 +504,21 @@ impl<'a> Making<'a> {
             self.push(RowId::Item { item: waits.message.id }, Stands::Apart, shows);
         }
     }
+
+    /// After those that wait, which their daemon already has.
+    fn on_their_way(&mut self) {
+        let around = self.around;
+        for sent in around.on_their_way.iter().filter(|sent| !sent.compacts) {
+            let shows = Shows::Message {
+                sent_by: None,
+                text: sent.text.clone(),
+                carried: sent.carried.clone(),
+                waits: true,
+                word: waiting::on_its_way(around.reachable).to_owned(),
+            };
+            self.push(RowId::Sent { sent: sent.send_id }, Stands::Apart, shows);
+        }
+    }
 }
 
 /// What is carried, a line each: what it holds where that is held here, and a picture as what it is, as an app that
@@ -543,7 +570,7 @@ mod tests {
     }
 
     fn around(now: u64) -> Around<'static> {
-        Around { locates: &Nowhere, reachable: true, now }
+        Around { locates: &Nowhere, reachable: true, on_their_way: &[], now }
     }
 
     /// As an app takes the edits, one after another.

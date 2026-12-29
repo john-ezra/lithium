@@ -3,6 +3,7 @@
 //! ready to draw, each time it is told something changed.
 
 use crate::conversation::{Conversation, Held};
+use crate::message_box::untaken;
 use crate::{Ink, ink};
 use lithium_client::client::{Client, Notice, Observer, Snapshot, StartFailed};
 use lithium_client::daemons::{self, Shown};
@@ -18,6 +19,7 @@ use lithium_client::phone::{PairedDaemon, said, sentence};
 use lithium_client::reopen::Typed;
 use lithium_client::standing::{Mark, ThreadStanding};
 use lithium_client::thread_list::ThreadList;
+use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
@@ -58,6 +60,10 @@ struct State {
     front: bool,
     /// The conversations open, each opened from the one before it, of which the last is the one that shows.
     open: Vec<Arc<Held>>,
+    /// Why the last message to a thread was not sent or not taken, while its user has yet to read it.
+    untaken: HashMap<ThreadAt, String>,
+    /// Whether something sent was yet to be taken as the app was last told.
+    sending: bool,
 }
 
 #[uniffi::export]
@@ -75,6 +81,8 @@ impl Session {
             woke: false,
             front: false,
             open: Vec::new(),
+            untaken: HashMap::new(),
+            sending: false,
         };
         let shared = Arc::new(Shared { name, state: Mutex::new(state), tried: Condvar::new(), listener });
         match paired {
@@ -118,6 +126,12 @@ impl Session {
     pub fn show_settled(&self, open: bool) {
         self.shared.state().settled = open;
         self.shared.listener.changed();
+    }
+
+    /// Whether something sent has yet to be taken by its machine. It is in the app's memory alone until then, so the app
+    /// asks the system for time to finish as it leaves the front. The listener is told as this changes.
+    pub fn sending(&self) -> bool {
+        self.shared.client().is_some_and(|client| client.snapshot().sending())
     }
 
     pub fn page(&self) -> Page {
@@ -198,6 +212,22 @@ impl Shared {
 
     pub(crate) fn client(&self) -> Option<Arc<Client>> {
         self.state().client.clone()
+    }
+
+    pub(crate) fn untaken(&self, at: ThreadAt) -> Option<String> {
+        self.state().untaken.get(&at).cloned()
+    }
+
+    /// Says over the thread's message box why what was sent did not go, or no longer.
+    pub(crate) fn tell_untaken(&self, at: ThreadAt, why: Option<String>) {
+        let mut state = self.state();
+        match why {
+            Some(why) => _ = state.untaken.insert(at, why),
+            None => _ = state.untaken.remove(&at),
+        }
+        let open: Vec<Arc<Held>> = state.open.iter().filter(|open| open.at == at).cloned().collect();
+        drop(state);
+        open.iter().for_each(|held| held.changed());
     }
 
     /// `held` shows from now on, over what showed before it.
@@ -294,11 +324,17 @@ impl Observer for Told {
             let state = shared.state();
             (state.client.clone(), state.open.clone())
         };
-        if let Some(client) = client
-            && !open.is_empty()
-        {
+        let Some(client) = client else { return };
+        for (at, why) in untaken(&notice, &client) {
+            shared.tell_untaken(at, Some(why));
+        }
+        if !open.is_empty() {
             open.iter().for_each(|held| held.heard(&notice, &client));
             shared.visit();
+        }
+        let sending = client.snapshot().sending();
+        if std::mem::replace(&mut shared.state().sending, sending) != sending {
+            shared.listener.changed();
         }
     }
 }

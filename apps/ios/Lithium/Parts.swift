@@ -54,6 +54,19 @@ struct InBlock: ViewModifier {
     }
 }
 
+/// Something said over the message box, which scrolls where it is taller than the room it has, as at the largest text
+/// sizes with the keyboard up, so that the box stays in sight.
+struct InRoom<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            content
+            ScrollView { content }
+        }
+    }
+}
+
 /// One of the app's icons, in `color`, as large as the words beside it.
 struct Icon: View {
     @ScaledMetric private var side: CGFloat

@@ -27,12 +27,19 @@ final class Showing: Identifiable {
     /// Whether what is added at its end is followed, as it is while its reader is there.
     private(set) var follows = true
     private(set) var atEnd = true
+    /// What the message box's field holds, which is there before the library has it.
+    private(set) var text = ""
+    /// The message box as the library last said it stands; none where the thread is no longer there to write to.
+    private(set) var box: MessageBox?
 
     @ObservationIgnored private var conversation: Conversation?
     /// Where each row in sight stands, by the top of what shows of the conversation.
     @ObservationIgnored private var places: [RowId: CGRect] = [:]
     /// How high what shows of the conversation is.
     @ObservationIgnored var height: CGFloat = 0
+    @ObservationIgnored private var scrolling = false
+    /// Its reader scrolled away from the end, and rests there.
+    @ObservationIgnored private var left = false
     /// The conversation changed since it was last asked for.
     @ObservationIgnored private var stale = false
     @ObservationIgnored private var asking = false
@@ -49,9 +56,45 @@ final class Showing: Identifiable {
         conversation?.toggle(row: row)
     }
 
+    /// Its reader types in the message box.
+    func type(_ words: String) {
+        guard words != text else { return }
+        text = words
+        conversation?.typed(text: words)
+        followBox()
+    }
+
+    /// Sends what the box holds, and shows it on its way at the end of the conversation.
+    func send(queued: Bool) {
+        guard conversation?.send(text: text, queued: queued) == true else { return }
+        text = ""
+        followBox()
+        followEnd()
+    }
+
+    func stop() {
+        conversation?.stop()
+    }
+
+    func closeUntaken() {
+        conversation?.closeUntaken()
+    }
+
+    /// The field takes what the library put in the box, and the buttons stand as what it holds has them.
+    private func followBox() {
+        let now = conversation?.messageBox(holds: text)
+        if let words = now?.text {
+            text = words
+        }
+        if now != box {
+            box = now
+        }
+    }
+
     /// To the end, and following it from then on.
     func followEnd() {
         follows = true
+        left = false
         position.scrollTo(edge: .bottom)
     }
 
@@ -61,8 +104,21 @@ final class Showing: Identifiable {
         if end { follows = true }
     }
 
-    /// The scrolling came to rest.
+    /// What stands over its foot covers more of it, or less. SwiftUI can lose the end as the message box grows, where it
+    /// was followed.
+    func footed() {
+        if follows, !left, !scrolling { followEnd() }
+    }
+
+    /// The conversation scrolls, by its reader's finger or on its way to the end.
+    func scrolls() {
+        scrolling = true
+    }
+
+    /// The scrolling came to rest: at the end, which is followed from then on, or away from it, where its reader stays.
     func rested() {
+        scrolling = false
+        left = !atEnd
         if atEnd { followEnd() }
     }
 
@@ -75,6 +131,7 @@ final class Showing: Identifiable {
     }
 
     private func changed() {
+        followBox()
         stale = true
         guard !asking, let conversation else { return }
         asking = true

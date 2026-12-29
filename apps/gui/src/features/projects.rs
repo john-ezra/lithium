@@ -3,7 +3,7 @@
 
 mod browse;
 
-use super::chooser::Page;
+use super::chooser::page;
 use crate::choices::{self, Line};
 use crate::daemons::Daemons;
 use crate::dialog;
@@ -65,7 +65,7 @@ impl Projects {
     fn take(&mut self, key: Key, cx: &mut Context<Self>) {
         let Mode::Pick(picking) = &mut self.mode else { return };
         let typed = self.input.read(cx).value();
-        match picking.key(key, &typed, &offered_now(cx), &Page::of(None, cx)) {
+        match picking.key(key, &typed, &offered_now(cx), &page(None, cx)) {
             None => {}
             Some(Chosen::Back) => cx.emit(Ask::Close),
             Some(Chosen::Resume { at, .. }) => {
@@ -88,7 +88,7 @@ impl View for Projects {
     const OWNERS: &[Owner] = &[Owner::Dialog(DialogKind::Projects)];
 
     fn available(&self, _command: Command, cx: &App) -> bool {
-        project_picker::available(&Page::of(None, cx))
+        project_picker::available(&page(None, cx))
     }
 
     fn run(&mut self, _command: Command, _window: &mut Window, cx: &mut Context<Self>) {

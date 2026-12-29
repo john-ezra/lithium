@@ -32,6 +32,15 @@ impl std::fmt::Debug for SendId {
     }
 }
 
+/// Of the digits it is written as.
+impl std::str::FromStr for SendId {
+    type Err = &'static str;
+
+    fn from_str(digits: &str) -> Result<Self, Self::Err> {
+        hex::parse(digits).map(Self).ok_or("not 32 lowercase hexadecimal digits")
+    }
+}
+
 impl Serialize for SendId {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_str(self)
@@ -40,8 +49,7 @@ impl Serialize for SendId {
 
 impl<'de> Deserialize<'de> for SendId {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        hex::parse(&text).map(Self).ok_or_else(|| serde::de::Error::custom("not 32 lowercase hexadecimal digits"))
+        String::deserialize(deserializer)?.parse().map_err(serde::de::Error::custom)
     }
 }
 

@@ -8,15 +8,24 @@ use crate::comments::Comment;
 use crate::daemons::{Daemons, Shown};
 use crate::machine::ThreadAt;
 use crate::reopen::Typed;
-use crate::unsent::{Draft, DraftOf, EditEnd, EditTakenUp};
+use crate::unsent::{self, Draft, DraftOf, EditEnd, EditTakenUp, Reached};
 use lithium_protocol::{ItemId, ThreadId, Upload};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 /// The commands, each as [`Daemons`]' own says.
 impl Client {
     pub fn type_into(&self, of: DraftOf, text: String) {
         self.change(move |daemons| daemons.type_into(of, text));
+    }
+
+    /// Of a box whose field may be ahead of what the library tells it, as [`crate::message_box::typing::Typing`] says.
+    /// The edit's number.
+    pub(crate) fn type_ahead(&self, of: DraftOf, text: String, shows: u64) -> u64 {
+        let number = self.typed.fetch_add(1, Ordering::Relaxed) + 1;
+        self.change(move |daemons| daemons.type_ahead(of, unsent::Typed { text, number, shows }));
+        number
     }
 
     pub fn put_back(&self, of: DraftOf, text: String) {
@@ -110,6 +119,10 @@ impl Snapshot {
         self.drafts.drafts.get(&of).map(|draft| Draft::clone(draft)).unwrap_or_default()
     }
 
+    pub(crate) fn reached(&self) -> Reached {
+        self.drafts.reached
+    }
+
     /// The words of a command the daemon refused, or that could not reach it, kept apart from what the box holds.
     pub fn refused_action(&self, of: DraftOf) -> Option<String> {
         self.drafts.refused.get(&of).cloned()
@@ -127,6 +140,7 @@ pub(super) struct Drafts {
     drafts: HashMap<DraftOf, Arc<Draft>>,
     refused: HashMap<DraftOf, String>,
     has_input: bool,
+    reached: Reached,
 }
 
 /// Small, and compared by value: the drafts are shared, and refusals are few.
@@ -138,6 +152,6 @@ impl Read for Drafts {
         let of = unsent.threads().map(DraftOf::Thread).chain([DraftOf::New]);
         let drafts: HashMap<DraftOf, Arc<Draft>> = of.map(|of| (of, unsent.draft(of))).collect();
         let refused = daemons.refused_actions().clone();
-        moved(Self { drafts, refused, has_input: daemons.has_input() }, before)
+        moved(Self { drafts, refused, has_input: daemons.has_input(), reached: unsent.reached() }, before)
     }
 }
