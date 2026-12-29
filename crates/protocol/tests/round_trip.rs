@@ -393,7 +393,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::SendNow(request::SendNow { thread, item, turn: item }));
     round_trip(&ClientMessage::EditWaiting(request::EditWaiting { thread, item, text: text.clone() }));
     round_trip(&ClientMessage::RemoveWaiting(request::RemoveWaiting { thread, item }));
-    round_trip(&ClientMessage::Open(request::Open { thread }));
+    round_trip(&ClientMessage::Open(request::Open { thread, held: None }));
     round_trip(&ClientMessage::Fork(request::Fork { thread, reply: ItemId(2), send_id: SendId::new().unwrap() }));
     round_trip(&ClientMessage::SideChat(request::SideChat {
         agent: None,
@@ -936,7 +936,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         whole(Thread { selection: None, ..snapshot.clone() }),
         whole(snapshot),
     ];
-    stream_round_trip(&request::Open { thread }, snapshots, Ended::Deleted);
+    stream_round_trip(&request::Open { thread, held: None }, snapshots, Ended::Deleted);
     let events = [
         ThreadEvent::MessageWaiting {
             agent: Some("another".to_owned()),
@@ -1094,7 +1094,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::PullRequestFound { found: None },
     ];
     let events = events.into_iter().map(|event| ThreadUpdate::Event { event }).collect();
-    stream_round_trip(&request::Open { thread }, events, Ended::Left);
+    stream_round_trip(&request::Open { thread, held: None }, events, Ended::Left);
 }
 
 #[test]

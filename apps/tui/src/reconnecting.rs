@@ -904,7 +904,7 @@ fn showing_a_terminal(places: &Places, socket: PathBuf) -> Interface {
 fn runs_a_terminal(daemon: &Daemon, places: &Places, thread: ThreadId) -> bool {
     daemon.runtime.block_on(async {
         let mut client = Client::join(places).await;
-        let opened = client.opened(request::Open { thread }).await;
+        let opened = client.opened(request::Open { thread, held: None }).await;
         !opened.unwrap_or_else(|refused| panic!("the daemon did not open the thread: {refused:?}")).terminals.is_empty()
     })
 }
