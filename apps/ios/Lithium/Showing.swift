@@ -27,6 +27,10 @@ final class Showing: Identifiable {
     /// Whether what is added at its end is followed, as it is while its reader is there.
     private(set) var follows = true
     private(set) var atEnd = true
+    /// What the message box's field holds, which is there before the library has it.
+    private(set) var text = ""
+    /// The message box as the library last said it stands; none where the thread is no longer there to write to.
+    private(set) var box: MessageBox?
 
     @ObservationIgnored private var conversation: Conversation?
     /// Where each row in sight stands, by the top of what shows of the conversation.
@@ -47,6 +51,41 @@ final class Showing: Identifiable {
     /// Its reader taps a row that opens to more, or shuts it.
     func toggle(_ row: RowId) {
         conversation?.toggle(row: row)
+    }
+
+    /// Its reader types in the message box.
+    func type(_ words: String) {
+        guard words != text else { return }
+        text = words
+        conversation?.typed(text: words)
+        followBox()
+    }
+
+    /// Sends what the box holds, and shows it on its way at the end of the conversation.
+    func send(queued: Bool) {
+        guard conversation?.send(text: text, queued: queued) == true else { return }
+        text = ""
+        followBox()
+        followEnd()
+    }
+
+    func stop() {
+        conversation?.stop()
+    }
+
+    func closeUntaken() {
+        conversation?.closeUntaken()
+    }
+
+    /// The field takes what the library put in the box, and the buttons stand as what it holds has them.
+    private func followBox() {
+        let now = conversation?.messageBox(holds: text)
+        if let words = now?.text {
+            text = words
+        }
+        if now != box {
+            box = now
+        }
     }
 
     /// To the end, and following it from then on.
@@ -75,6 +114,7 @@ final class Showing: Identifiable {
     }
 
     private func changed() {
+        followBox()
         stale = true
         guard !asking, let conversation else { return }
         asking = true

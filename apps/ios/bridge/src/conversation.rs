@@ -15,6 +15,7 @@ use lithium_client::down;
 use lithium_client::history::Visited;
 use lithium_client::link::Outage;
 use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::message_box::typing::Typing;
 use lithium_client::page_bar::{self, NEW_THREAD};
 use lithium_client::phone::{said, sentence};
 use lithium_client::response::Response;
@@ -26,8 +27,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(uniffi::Object)]
 pub struct Conversation {
-    shared: Arc<Shared>,
-    held: Arc<Held>,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) held: Arc<Held>,
 }
 
 /// What is held of a conversation while it is open.
@@ -35,6 +36,8 @@ pub(crate) struct Held {
     pub(crate) at: ThreadAt,
     listener: Arc<dyn Listener>,
     state: Mutex<State>,
+    /// Of the message box's field. Apart from the rest, so that typing never waits for the rows being made.
+    typing: Mutex<Typing>,
 }
 
 struct State {
@@ -65,6 +68,7 @@ impl Conversation {
             return Update::of(state.rows.clear(), Around::default(), None);
         }
         let mut around = Around::of(&snapshot, at, &self.shared.name);
+        around.writes = state.closed.is_none();
         if let Some(why) = &state.closed {
             around.said = Some(why.clone());
             return Update::of(state.rows.clear(), around, None);
@@ -98,7 +102,7 @@ impl Conversation {
         state.rows.toggle(row);
         state.toggled = Some(row);
         drop(state);
-        self.held.listener.changed();
+        self.held.changed();
     }
 }
 
@@ -111,7 +115,7 @@ impl Conversation {
             closed: None,
             visited: Visited::default(),
         };
-        let held = Arc::new(Held { at, listener, state: Mutex::new(state) });
+        let held = Arc::new(Held { at, listener, state: Mutex::new(state), typing: Mutex::default() });
         if let Some(client) = shared.client() {
             held.ask(&client);
         }
@@ -130,6 +134,10 @@ impl Drop for Conversation {
 impl Held {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn typing(&self) -> MutexGuard<'_, Typing> {
+        self.typing.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Asks its machine for the thread. The answer waits for the ticket to be held, as it comes under the same lock.
@@ -174,12 +182,19 @@ impl Held {
             }
             // Of a thread under it as well, whose asking shows here.
             Notice::Thread(_) | Notice::Reopened(_) | Notice::Dropped { .. } | Notice::Reconnected(_) => true,
-            Notice::Changed(part) => matches!(part, Part::Machines | Part::Group | Part::List | Part::Models),
+            Notice::NotKept { at, .. } => *at == self.at,
+            Notice::Changed(part) => {
+                matches!(part, Part::Machines | Part::Group | Part::List | Part::Offers | Part::Models | Part::Drafts)
+            }
             _ => false,
         };
         if moved {
-            self.listener.changed();
+            self.changed();
         }
+    }
+
+    pub(crate) fn changed(&self) {
+        self.listener.changed();
     }
 
     /// The user sees the conversation: a turn of it that ended since is marked seen.
@@ -226,6 +241,8 @@ pub struct Around {
     pub said: Option<String>,
     /// Its thread is on its way.
     pub opening: bool,
+    /// The thread is there to write to, now or once it can be reached, so its message box shows.
+    pub writes: bool,
     pub activity: Option<Doing>,
     pub asks: Option<Asks>,
 }

@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// A thread's conversation: who and where it is at its head, what has been said, which follows the thread live, and at
-/// its foot what the agent is doing, and what it asks where it asks something.
+/// its foot what the agent is doing, what it asks where it asks something, and the message box.
 ///
 /// Every row is there from the start, and only those in sight are laid out. So nothing is ever added above what its
 /// reader sees as they scroll up, which SwiftUI would move them for.
@@ -89,6 +89,8 @@ struct Talk: View {
             }
             .scrollTargetLayout()
         }
+        // The keyboard follows a finger that drags the conversation down over it.
+        .scrollDismissesKeyboard(.interactively)
         .defaultScrollAnchor(.bottom, for: .initialOffset)
         .defaultScrollAnchor(.top, for: .alignment)
         .defaultScrollAnchor(showing.follows ? .bottom : .top, for: .sizeChanges)
@@ -128,7 +130,10 @@ struct Talk: View {
             if let asks = showing.around?.asks {
                 Asking(asks: asks).padding(.top, Size.unit * 2)
             }
-            Activity(doing: showing.around?.activity)
+            Activity(doing: showing.around?.activity, stops: showing.box?.stop, stop: showing.stop)
+            if showing.around?.writes == true {
+                Writing(showing: showing)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, Size.reading)
@@ -163,10 +168,14 @@ private struct Asking: View {
     }
 }
 
-/// What the agent is doing: its mark, in words where the mark does not say it, and how long the turn has run.
+/// What the agent is doing: its mark, in words where the mark does not say it, and how long the turn has run. What stops
+/// it stands at the end of the line, where it is in reach whatever the message box holds.
 private struct Activity: View {
     @Environment(\.look) private var look
     let doing: Doing?
+    /// What the button that stops it says, where it can be stopped.
+    let stops: String?
+    let stop: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -174,22 +183,28 @@ private struct Activity: View {
                 Text(preview).lineLimit(2).padding(.top, Size.unit * 2)
             }
             HStack(spacing: Size.unit * 2) {
-                if let doing {
-                    ThreadMark(mark: doing.mark, ink: doing.ink)
-                    if !doing.said.isEmpty {
-                        Text(doing.said).lineLimit(1)
+                HStack(spacing: Size.unit * 2) {
+                    if let doing {
+                        ThreadMark(mark: doing.mark, ink: doing.ink)
+                        if !doing.said.isEmpty {
+                            Text(doing.said).lineLimit(1)
+                        }
+                        if !doing.said.isEmpty, !doing.time.isEmpty {
+                            Text(verbatim: "·").foregroundStyle(Color(look.tones.note))
+                        }
+                        if !doing.time.isEmpty {
+                            Text(doing.time).monospacedDigit().lineLimit(1).fixedSize().foregroundStyle(
+                                Color(look.tones.note))
+                        }
                     }
-                    if !doing.said.isEmpty, !doing.time.isEmpty {
-                        Text(verbatim: "·").foregroundStyle(Color(look.tones.note))
-                    }
-                    if !doing.time.isEmpty {
-                        Text(doing.time).monospacedDigit().lineLimit(1).fixedSize().foregroundStyle(
-                            Color(look.tones.note))
-                    }
+                }
+                .accessibilityElement(children: .combine)
+                Spacer(minLength: 0)
+                if let stops {
+                    Press(word: stops, icon: "Stop", tint: Color(look.palette.error), look: .outlined, does: stop)
                 }
             }
             .frame(minHeight: Size.row)
-            .accessibilityElement(children: .combine)
         }
         .font(.sans(Size.step, relativeTo: .subheadline))
         .foregroundStyle(Color(look.palette.muted))
