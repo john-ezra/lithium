@@ -126,8 +126,9 @@ impl<T: Clone + PartialEq> Window<T> {
         self.drawn.borrow().get(row.at).filter(|_| row.among == self.among).cloned()
     }
 
+    /// One keyboard stop can span several clickable lines.
     pub fn count(&self) -> usize {
-        self.drawn.borrow().now.len()
+        self.drawn.borrow().now.chunk_by(|a, b| a.0 == b.0).count()
     }
 
     pub fn scroll(&self, by: isize) {

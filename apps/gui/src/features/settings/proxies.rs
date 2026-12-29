@@ -60,7 +60,7 @@ fn routing(at: usize, name: String, mode: ProxyRouting) -> Line {
         .collect();
     let in_force = proxies::MODES.iter().position(|value| *value == mode);
     let source = (mode != ProxyRouting::Optional).then(|| proxies::TO_DISABLE.to_owned());
-    Line::Select { name, options, in_force, source }
+    Line::Select { name, options, in_force, source, placeholder: "Mixed" }
 }
 
 impl Proxies {

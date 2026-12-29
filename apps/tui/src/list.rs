@@ -57,7 +57,6 @@ pub enum ListChoice {
     Draft(DraftId),
     Open(ThreadAt),
     Resume(GroupKey),
-    LeftArchive,
     /// The command runs as every feature's does, through the shell: the list's own, or another's its key ran.
     Run(Command),
 }
@@ -127,9 +126,9 @@ pub struct List {
     spinning: Vec<(Text, lithium_client::standing::ThreadStanding)>,
 }
 
-struct StatusLine {
-    text: String,
-    refusing: bool,
+pub struct StatusLine {
+    pub text: String,
+    pub refusing: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -335,7 +334,7 @@ impl List {
         self.keyboard = false;
         self.unsay();
         self.first_project = false;
-        self.left_list();
+        self.window.follow();
         self.removal.hide();
         self.asking = None;
         self.covered = false;
@@ -357,6 +356,14 @@ impl List {
         if matches!(self.asking, Some(ListPrompt::Actions(_))) {
             self.asking = None;
         }
+    }
+
+    pub fn confirming_over_dialog(&self) -> bool {
+        !self.keyboard && self.removal.confirming()
+    }
+
+    pub fn cancel_pending_delete(&mut self) {
+        self.removal.cancel_pending();
     }
 
     pub fn asks_the_user(&self) -> bool {
@@ -445,8 +452,8 @@ impl List {
     }
 
     /// A passive list draws no status line. Return a command's result to the page that can show it.
-    pub fn page_notice(&mut self) -> Option<String> {
-        if self.keyboard { None } else { self.said.take().map(|line| line.text) }
+    pub fn page_notice(&mut self) -> Option<StatusLine> {
+        if self.keyboard { None } else { self.said.take() }
     }
 
     /// `elsewhere` is the command of another feature's that the key runs, if one does, which the list gives it to run.
@@ -478,13 +485,10 @@ impl List {
             self.step(by);
             return None;
         }
-        if self.shows_archive() && key.matches("escape") {
-            return Some(ListChoice::LeftArchive);
-        }
         if key.matches("escape") {
             return Some(ListChoice::Run(Command::Threads));
         }
-        if key.matches("enter") && !self.shows_archive() {
+        if key.matches("enter") {
             return self.enter(app);
         }
         let (bindings, model) = (self.bindings.clone(), cx.model());
@@ -556,7 +560,6 @@ impl List {
             spot,
             thread: thread.map(|(_, thread)| thread),
             alone: thread.is_some_and(|(at, _)| self.alone(at)),
-            archive: self.shows_archive(),
             page_folder: !self.page.folder.is_empty(),
             shelf: false,
         }
@@ -679,7 +682,7 @@ impl List {
     pub(crate) fn organize_one(&mut self, thread: ThreadAt, change: OrganizeAction, cx: &mut dyn Context) {
         if !self.organize(thread, change.clone(), cx) {
             let (_, done) = organizing(&change);
-            self.tell_of(thread, format!("Not {done}, as the daemon could not be reached."), cx);
+            self.tell_of(thread, &change, format!("Not {done}, as the daemon could not be reached."), cx);
         }
     }
 
@@ -694,6 +697,17 @@ impl List {
             if !self.organize(thread, OrganizeAction::Archive, cx) {
                 self.answered_on_shelf(app, thread, &OrganizeAction::Archive, Some(UNREACHED));
             }
+        }
+    }
+
+    pub fn archived(&mut self, app: &App, id: ThreadAt, command: Command, cx: &mut dyn Context) {
+        if !lithium_client::settings::archive_allows(&self.copy.read(), id, command) {
+            return;
+        }
+        match command {
+            Command::Archive => self.organize_one(id, OrganizeAction::Unarchive, cx),
+            Command::Delete => self.ask_delete(app, Target::Thread(id), cx),
+            _ => {}
         }
     }
 
@@ -751,8 +765,8 @@ impl List {
     }
 
     /// Said where the user is, since a thread is settled from its page or its side chat's pane as well as from the list.
-    fn tell_of(&mut self, thread: ThreadAt, said: String, cx: &mut dyn Context) {
-        if cx.model().has_keys() {
+    fn tell_of(&mut self, thread: ThreadAt, change: &OrganizeAction, said: String, cx: &mut dyn Context) {
+        if *change == OrganizeAction::Unarchive || cx.model().has_keys() {
             self.tell(said);
         } else {
             cx.queue(Ask::Tell(thread, said));
@@ -841,7 +855,7 @@ impl Feature for List {
             }
             (Awaiting::Organize { thread, change, .. }, Answer::Response(Response::Refused(reason))) => {
                 if let Some(said) = self.not_organized(app, thread, &change, &reason) {
-                    self.tell_of(thread, said, cx);
+                    self.tell_of(thread, &change, said, cx);
                 }
             }
             (Awaiting::Organize { thread, change: OrganizeAction::Archive, .. }, Answer::Dropped) => {
@@ -850,6 +864,9 @@ impl Feature for List {
                 {
                     self.shelved();
                 }
+            }
+            (Awaiting::Organize { change: OrganizeAction::Unarchive, .. }, Answer::Dropped) => {
+                self.tell(format!("Could not unarchive it: {}", shown_reason(app, DROPPED)));
             }
             (Awaiting::Removal(request), answer) => self.removal_answer(app, request, answer, cx),
             (Awaiting::Prompt(request), answer) => self.answer_prompt(app, ticket, machine, request, answer, cx),
