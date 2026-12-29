@@ -1,6 +1,7 @@
 //! A client's connection to the daemon. Each request a threads client sends carries an id that its reply carries back,
 //! so replies come as each is ready; `dispatch` says, for each kind of request, how it is carried out and replied to.
-//! A request that opens a stream is replied to like any other, and its stream's lines follow under the same id.
+//! A request that opens a stream is replied to like any other, and its stream's lines follow under the same id. What is
+//! being written never holds up what is read, and `turns` says how it is shared among the requests answered.
 
 mod caller;
 mod dispatch;
@@ -8,6 +9,7 @@ mod follows;
 mod login;
 mod streams;
 mod threads;
+mod turns;
 
 use crate::daemon::Daemon;
 use crate::delegation::remote;
@@ -29,9 +31,7 @@ use threads::{Starting, ThreadFeed};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
-
-/// Beyond this a slow client falls behind in what each of its streams follows, and is later sent it whole.
-const MESSAGES_IN_FLIGHT: usize = 16;
+use turns::{Lane, Turns};
 
 pub async fn serve(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, caller: Caller) -> io::Result<()> {
     match exchange(stream, daemon, caller).await {
@@ -49,18 +49,29 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, cal
     let Some(line) = lines.next_line().await? else {
         return Ok(());
     };
-    let hello = match decode::<ConnectionHello>(&line).map_err(|error| unreadable(1, error))? {
-        ConnectionHello::Threads(hello) if hello.is_compatible() => hello,
-        ConnectionHello::Threads(_) => return Ok(()),
+    match decode::<ConnectionHello>(&line).map_err(|error| unreadable(1, error))? {
+        ConnectionHello::Threads(hello) if hello.is_compatible() => {
+            let turns = Turns::new(writer.half, &hello);
+            threads(lines, hello, turns, daemon, caller).await
+        }
+        ConnectionHello::Threads(_) => Ok(()),
         // A link is made only for a client of this machine's own.
-        ConnectionHello::Machines(_) if caller.is_linked() => return Ok(()),
-        ConnectionHello::Machines(hello) => return machines(lines, writer, hello, daemon, caller).await,
+        ConnectionHello::Machines(_) if caller.is_linked() => Ok(()),
+        ConnectionHello::Machines(hello) => machines(lines, writer, hello, daemon, caller).await,
         // An agent's own.
-        ConnectionHello::Tools(_) if caller == Caller::Phone => return Ok(()),
-        ConnectionHello::Tools(hello) => return crate::tools::serve(hello, lines, writer, daemon).await,
-    };
+        ConnectionHello::Tools(_) if caller == Caller::Phone => Ok(()),
+        ConnectionHello::Tools(hello) => crate::tools::serve(hello, lines, writer, daemon).await,
+    }
+}
 
-    let mut connection = Connection::new(daemon, caller, hello, writer);
+async fn threads(
+    mut lines: Lines<impl AsyncRead + Unpin>,
+    hello: Hello,
+    turns: Turns<impl AsyncWrite + Unpin>,
+    daemon: &Arc<Daemon>,
+    caller: Caller,
+) -> io::Result<()> {
+    let mut connection = Connection::new(daemon, caller, hello, turns);
     loop {
         tokio::select! {
             line = lines.next_line() => {
@@ -70,8 +81,8 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, cal
                 let ClientLine { id, message } = decode(&line).map_err(|error| unreadable(lines.number, error))?;
                 connection.take(id, message).await?;
             }
-            Some((starting, opened)) = connection.started.recv() => connection.opened(starting, opened).await?,
-            Some(message) = connection.queue.recv() => connection.pass_on(message).await?,
+            Some((starting, opened)) = connection.started.recv() => connection.opened(starting, opened),
+            written = connection.turns.go_on() => written?,
             Some(_) = connection.reading.join_next(), if !connection.reading.is_empty() => {}
             Some(ended) = connection.streaming.join_next(), if !connection.streaming.is_empty() => {
                 if let Ok(stream) = ended {
@@ -89,10 +100,7 @@ struct Connection<'d, W> {
     caller: Caller,
     /// The client's.
     hello: Hello,
-    writer: Writer<W>,
-    /// What the connection's tasks have to write, in the order they have it.
-    outbox: mpsc::Sender<DaemonLine>,
-    queue: mpsc::Receiver<DaemonLine>,
+    turns: Turns<W>,
     /// Each start carried out on its own comes back here to open its thread's stream.
     starts: mpsc::UnboundedSender<Started>,
     started: mpsc::UnboundedReceiver<Started>,
@@ -119,11 +127,16 @@ type Started = (Starting, Result<Arc<Thread>, Failure>);
 /// A reply still to come.
 type Coming = Pin<Box<dyn Future<Output = Replied> + Send>>;
 
+/// Says a stream's lines in its request's lane, until the stream ends.
+type Telling = Box<dyn FnOnce(Lane) -> Pin<Box<dyn Future<Output = RequestId> + Send>> + Send>;
+
 /// How a request is replied to. Each holds the request's one reply, or what makes it, so that a request cannot go
 /// unanswered.
 enum Replying {
-    /// Before the next line is read.
+    /// At once.
     Now(Replied),
+    /// At once, and then with the lines of the stream it opens.
+    Stream(Replied, Telling),
     /// Once read, unless the connection ends first.
     Read(Coming),
     /// Once done, whether or not the client stays, since one cut off part way would leave things as no one asked.
@@ -143,16 +156,13 @@ impl Replying {
 }
 
 impl<'d, W> Connection<'d, W> {
-    fn new(daemon: &'d Arc<Daemon>, caller: Caller, hello: Hello, writer: Writer<W>) -> Self {
-        let (outbox, queue) = mpsc::channel(MESSAGES_IN_FLIGHT);
+    fn new(daemon: &'d Arc<Daemon>, caller: Caller, hello: Hello, turns: Turns<W>) -> Self {
         let (starts, started) = mpsc::unbounded_channel();
         Self {
             daemon,
             caller,
             hello,
-            writer,
-            outbox,
-            queue,
+            turns,
             starts,
             started,
             streams: HashMap::new(),
@@ -167,7 +177,7 @@ impl<'d, W> Connection<'d, W> {
 
     /// A start or a fork, carried out on its own whether or not the client stays, as an action is, and replied to once
     /// it comes back.
-    fn start(&mut self, starting: Starting) {
+    fn start(&self, starting: Starting) {
         let (daemon, starts) = (self.daemon.clone(), self.starts.clone());
         tokio::spawn(async move {
             let start = starting.start.clone();
@@ -180,31 +190,36 @@ impl<'d, W> Connection<'d, W> {
             let _ = starts.send((starting, opened));
         });
     }
-}
 
-impl<W: AsyncWrite + Unpin> Connection<'_, W> {
-    /// The one place a request's reply is sent from, or handed to what sends it once it is ready.
     async fn take(&mut self, request: RequestId, message: ClientMessage) -> io::Result<()> {
-        if let Err(refused) = self.caller.may_send(&message) {
-            return self.writer.send(&DaemonLine::Reply(Replied::refused(request, refused))).await;
-        }
-        match self.dispatch(request, message).await? {
-            Replying::Now(replied) => self.writer.send(&DaemonLine::Reply(replied)).await?,
+        let replying = match self.caller.may_send(&message) {
+            Ok(()) => self.dispatch(request, message).await?,
+            Err(refused) => Replying::Now(Replied::refused(request, refused)),
+        };
+        self.reply(replying);
+        Ok(())
+    }
+
+    /// The one place a request's reply is said from, or handed to what says it once it is ready.
+    fn reply(&mut self, replying: Replying) {
+        let replies = self.turns.replies();
+        match replying {
+            Replying::Now(replied) => replies.reply(replied),
+            Replying::Stream(replied, telling) => {
+                let lane = self.turns.stream();
+                lane.reply(replied);
+                self.streaming.spawn(telling(lane));
+            }
             Replying::Read(reading) => {
-                let outbox = self.outbox.clone();
-                self.reading.spawn(async move {
-                    let _ = outbox.send(DaemonLine::Reply(reading.await)).await;
-                });
+                let replies = replies.clone();
+                self.reading.spawn(async move { replies.reply(reading.await) });
             }
             Replying::Run(running) => {
-                let outbox = self.outbox.clone();
-                tokio::spawn(async move {
-                    let _ = outbox.send(DaemonLine::Reply(running.await)).await;
-                });
+                let replies = replies.clone();
+                tokio::spawn(async move { replies.reply(running.await) });
             }
             Replying::Start(starting) => self.start(starting),
         }
-        Ok(())
     }
 
     fn thread_feed(&self, thread: Arc<Thread>, held: Option<Held>) -> Result<ThreadFeed, Failure> {
@@ -212,21 +227,14 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
     }
 
     /// A thread deleted between its start and its stream's opening is started afresh, as a start sent again is.
-    async fn opened(&mut self, starting: Starting, opened: Result<Arc<Thread>, Failure>) -> io::Result<()> {
+    fn opened(&mut self, starting: Starting, opened: Result<Arc<Thread>, Failure>) {
         let source = match opened.map(|thread| self.thread_feed(thread, None)) {
-            Ok(Err(_)) => {
-                self.start(starting);
-                return Ok(());
-            }
+            Ok(Err(_)) => return self.start(starting),
             source => source.flatten(),
         };
         let Starting { reply, streamer, .. } = starting;
-        let replied = self.open_numbered(reply, streamer, source);
-        self.writer.send(&DaemonLine::Reply(replied)).await
-    }
-
-    async fn pass_on(&mut self, line: DaemonLine) -> io::Result<()> {
-        self.writer.send(&line).await
+        let replying = self.open_numbered(reply, streamer, source);
+        self.reply(replying);
     }
 }
 
@@ -308,6 +316,9 @@ async fn machines(
     Ok(())
 }
 
+/// Beyond this a slow phone's next request waits to be read.
+const REFUSALS_WAITING: usize = 16;
+
 /// As [`carry`], for a phone. The other machine takes what comes over the link as this machine's own, so what a phone
 /// may not ask of it is refused here, and never reaches it.
 async fn carry_phone(
@@ -316,7 +327,7 @@ async fn carry_phone(
     mut writer: Writer<impl AsyncWrite + Unpin>,
 ) -> io::Result<()> {
     let (from, mut to) = tokio::io::split(channel.stream);
-    let (refuse, mut refused) = mpsc::channel(MESSAGES_IN_FLIGHT);
+    let (refuse, mut refused) = mpsc::channel(REFUSALS_WAITING);
     let sending = async {
         let Some(hello) = lines.next_line().await? else { return to.shutdown().await };
         // A request of another protocol could not be told apart.

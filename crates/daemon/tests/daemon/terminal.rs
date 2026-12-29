@@ -1,8 +1,8 @@
 use crate::client::{Client, HUNG, Run, SocketPath};
 use lithium_protocol::{
-    Bytes, Change, ClientLine, ClientMessage, DaemonLine, Deleted, End, Ended, Hello, RequestId, SendId, StreamLine,
-    Streamed, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, ThreadEvent, ThreadId, ThreadUpdate, decode,
-    encode, request,
+    Bytes, Change, ClientLine, ClientMessage, DaemonLine, Deleted, End, Ended, Hello, Incoming, RequestId, SendId,
+    StreamLine, Streamed, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, ThreadEvent, ThreadId, ThreadUpdate,
+    decode, encode, request,
 };
 use lithiumd::{Agents, TestAgent};
 #[cfg(windows)]
@@ -604,6 +604,7 @@ impl Drop for Spawned {
 
 struct Connection {
     lines: io::BufReader<Stream>,
+    parts: Incoming,
     writer: Stream,
     asked: u64,
 }
@@ -612,7 +613,8 @@ impl Connection {
     fn new(stream: Stream) -> Self {
         #[cfg(unix)]
         stream.set_read_timeout(Some(HUNG)).unwrap();
-        let mut connection = Self { writer: stream.try_clone().unwrap(), lines: io::BufReader::new(stream), asked: 0 };
+        let (writer, parts) = (stream.try_clone().unwrap(), Incoming::default());
+        let mut connection = Self { writer, lines: io::BufReader::new(stream), parts, asked: 0 };
         let mut hello = String::new();
         connection.lines.read_line(&mut hello).unwrap();
         connection.writer.write_all(&encode(&Hello::current())).unwrap();
@@ -631,10 +633,11 @@ impl Connection {
     }
 
     fn line(&mut self) -> Option<DaemonLine> {
-        let mut line = String::new();
-        match self.lines.read_line(&mut line).unwrap() {
-            0 => None,
-            _ => Some(decode::<DaemonLine>(&line).unwrap()),
+        loop {
+            let line = (&mut self.lines).lines().next()?.unwrap();
+            if let Some(line) = self.parts.take(line) {
+                return Some(decode::<DaemonLine>(&line).unwrap());
+            }
         }
     }
 

@@ -1,5 +1,6 @@
-//! A connection carries one JSON message per line in each direction ([`encode`], [`decode`]). The daemon reads a line
-//! only once its newline has come, so a line cut short asks nothing. Each side's first line is a [`Hello`], and a side
+//! A connection carries one JSON message per line in each direction ([`encode`], [`decode`]), except that a daemon sends
+//! a long one in parts to a client that offers [`PARTS`] ([`Outgoing`], [`Incoming`]). The daemon reads a line only once
+//! its newline has come, so a line cut short asks nothing. Each side's first line is a [`Hello`], and a side
 //! that cannot speak the other's version closes the connection. A client that opens with a [`tools::ToolsHello`]
 //! instead speaks the [`tools`] protocol for good, and one that pairs this machine with another speaks the [`machines`]
 //! protocol, as its first line says.
@@ -65,7 +66,7 @@ pub use attachment::{Attachment, ContentHash, Upload};
 pub use browse::{Folder, FolderListing};
 pub use choice::{Favorites, ModelOption, OptionValue, Options, RememberedChoice, Writer};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
-pub use frame::{DecodeError, decode, encode};
+pub use frame::{DecodeError, Incoming, Outgoing, PART, decode, encode};
 pub use git::{Branch, BranchList, ChangedFile, GitAct, GitAction, GitDone, GitStatus};
 pub use held::{Held, LeftOut};
 pub use input::Input;
@@ -145,6 +146,9 @@ pub const ARCHIVE_SUBAGENTS: &str = "archive_subagents";
 pub const PROXIES: &str = "proxies";
 pub const PROXY_ROUTING: &str = "proxy_routing";
 
+/// Reads a daemon's long lines in the parts [`Outgoing`] cuts them into, which let shorter ones go between.
+pub const PARTS: &str = "parts";
+
 /// Offered by a reader, not a daemon: the whole of what a stream follows may come compressed, as may any item of the
 /// group's stream.
 pub const PACKED_WHOLES: &str = "packed_wholes";
@@ -171,6 +175,7 @@ impl Hello {
                 ARCHIVE_SUBAGENTS.into(),
                 PROXIES.into(),
                 PROXY_ROUTING.into(),
+                PARTS.into(),
             ],
         }
     }
@@ -205,7 +210,8 @@ pub struct ClientLine {
 }
 
 /// Each line a daemon sends a threads client after its hello. A reply may come after those to later requests, and a
-/// stream's lines interleave with every other's.
+/// stream's lines interleave with every other's, but those that answer one request, its reply and then its stream, come
+/// in order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DaemonLine {

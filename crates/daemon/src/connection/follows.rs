@@ -34,7 +34,7 @@ impl<W> Connection<'_, W> {
             Some(TerminalOpening::Failed(reason)) => Err(Failure::failed(reason)),
             None => Err(Failure::not_found(no_such_thread(at.0))),
         };
-        Replying::Now(self.open_stream(asked.replier(request), asked.streamer(request), source))
+        self.open_stream(asked.replier(request), asked.streamer(request), source)
     }
 
     pub(super) fn followed_terminal(&self, at: (ThreadId, TerminalNumber)) -> Result<&TerminalFollower, Failure> {
