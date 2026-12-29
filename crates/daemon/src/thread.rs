@@ -2371,6 +2371,60 @@ mod tests {
         reply(&mut third).await;
     }
 
+    /// Writes faster than text is told, pauses, then uses a tool and writes on.
+    struct Streaming(Arc<tokio::sync::Notify>);
+
+    impl Agent for Streaming {
+        fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+            Box::pin(async move {
+                let write = |turn: &mut Turn, pieces: [&str; 4]| {
+                    let reply = turn.start_item(ItemKind::AssistantText, pieces[0]);
+                    pieces[1..].iter().for_each(|piece| turn.append(&reply, piece));
+                    reply
+                };
+                let before = write(turn, ["I ", "will ", "look", "."]);
+                self.0.notified().await;
+                turn.append(&before, " Now");
+                turn.append(&before, ".");
+                turn.say(ItemKind::ToolCall, "ls");
+                let after = write(turn, ["It ", "is ", "all ", "here."]);
+                turn.complete(before);
+                turn.complete(after);
+                Ok(())
+            })
+        }
+    }
+
+    /// Text held back that is never told, or told after what came next, leaves a reply that reads as if it were right.
+    #[tokio::test]
+    async fn a_follower_is_told_the_whole_of_a_reply_as_it_pauses_and_before_whatever_comes_after_it() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let stored = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
+        let go_on = Arc::new(tokio::sync::Notify::new());
+        let agent = Box::new(Streaming(go_on.clone()));
+        let thread = Thread::start(stored, store.clone(), agent, unlisted(), Account::new(false));
+        let (mut held, mut events) = thread.subscribe().unwrap();
+        thread.send(SentMessage::typed("Look".to_owned())).unwrap();
+        let mut until = async |found: &dyn Fn(&Snapshot) -> bool| {
+            while !found(&held) {
+                let event = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
+                held.apply(&event.expect("the follower was left without the rest").unwrap());
+            }
+            held.items.iter().map(|item| item.text.clone()).collect::<Vec<_>>()
+        };
+
+        let paused = until(&|held| held.items.last().is_some_and(|item| item.text.ends_with('.'))).await;
+        assert_eq!(paused, ["Look", "I will look."]);
+
+        go_on.notify_one();
+        let called = until(&|held| held.items.iter().any(|item| item.kind == ItemKind::ToolCall)).await;
+        assert_eq!(called, ["Look", "I will look. Now.", "ls"]);
+
+        let ended = until(&|held| held.turns.len() == held.turn_ends.len() && !held.turns.is_empty()).await;
+        assert_eq!(ended, ["Look", "I will look. Now.", "ls", "It is all here."]);
+    }
+
     /// Set aside while its file lacks a change, or shown before it is read back, a conversation comes up short of
     /// what was said, and nothing tells the user.
     #[tokio::test]
