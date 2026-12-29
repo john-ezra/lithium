@@ -5,7 +5,7 @@
 mod served;
 
 use lithium_client::client::{Client, Notice, Observer, Outcome, Snapshot, Ticket};
-use lithium_client::comments::{Comment, Point, Rows, Side};
+use lithium_client::comments::{Comment, MessageContext, Point, Rows, Side};
 use lithium_client::daemons::{NotSent, Page, Shown};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::new_thread::{Handoff, NewThread};
@@ -16,12 +16,11 @@ use lithium_client::response::thread::ThreadResponse;
 use lithium_client::revision::Revision;
 use lithium_client::unsent::DraftOf;
 use lithium_protocol::{Bytes, ItemKind, Selection, Thread, ThreadId, Upload};
-use lithiumd::{Agents, TestAgent};
+use lithiumd::{Agent, Agents, TestAgent, Turn, TurnFuture, TurnStart};
 use served::{Daemon, Places, WAIT};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::Duration;
 
 /// Passes each notice to the test's thread, having checked it against the snapshot as it is told. A fault is kept to
 /// fail the test there, as a panic here would end the library's thread instead.
@@ -287,9 +286,18 @@ fn a_thread_released_unshown_keeps_what_was_typed_and_sent_on_it() {
 
 #[test]
 fn all_that_was_typed_when_an_update_replaced_the_app_is_in_the_first_snapshot_of_the_one_in_its_place() {
+    // Keep the first turn running so the second message stays editable across the update.
+    struct Working;
+
+    impl Agent for Working {
+        fn run_turn<'a>(&'a mut self, _: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+            turn.taken_up();
+            Box::pin(std::future::pending())
+        }
+    }
+
     let places = Places::new("client-resumed");
-    // Slow enough that a second message waits behind the first one's turn.
-    let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::new(Duration::from_millis(300))));
+    let agents = Agents::new().register_choosing("test", |_, _| Box::new(Working), TestAgent::lister());
     let daemon = Daemon::with_agents(&places, agents);
     let mut app = App::start(&places);
     for work in ["alpha", "beta"] {
@@ -301,7 +309,13 @@ fn all_that_was_typed_when_an_update_replaced_the_app_is_in_the_first_snapshot_o
     app.client.start_new(Machine::HERE, false);
     let Notice::Started(at) = app.until(|notice, _| matches!(notice, Notice::Started(_))) else { unreachable!() };
     app.client.send(at, "waiting".to_owned(), None);
-    app.until(|_, snapshot| snapshot.thread(at).is_some_and(|of| !of.thread().waiting.is_empty()));
+    let waiting = |snapshot: &Snapshot| {
+        let thread = snapshot.thread(at)?.thread();
+        let message = thread.next_waiting()?;
+        (message.text == "waiting").then_some(message.id)
+    };
+    app.until(|_, snapshot| waiting(snapshot).is_some());
+    let waiting = waiting(&app.client.snapshot()).unwrap();
 
     // An unsent message with a file and a comment, an edit of the message that waits, and a model chosen.
     let thread = DraftOf::Thread(at);
@@ -312,7 +326,7 @@ fn all_that_was_typed_when_an_update_replaced_the_app_is_in_the_first_snapshot_o
         bytes: Bytes(b"hi".to_vec()),
         pasted: false,
     };
-    app.client.attach_files(thread, vec![file]);
+    app.client.attach_files(thread, vec![file.clone()]);
     let line = Point { side: Side::New, number: 3 };
     let comment = Comment {
         path: "README.md".to_owned(),
@@ -324,11 +338,11 @@ fn all_that_was_typed_when_an_update_replaced_the_app_is_in_the_first_snapshot_o
         text: "Why?".to_owned(),
         diff: "@@ -2,0 +3,1 @@\n+line".to_owned(),
     };
-    app.client.add_comment(thread, comment);
+    app.client.add_comment(thread, comment.clone());
     app.client.edit_next(at);
     app.client.type_into(thread, "waiting, edited".to_owned());
     let second = Selection { model: Some("second".to_owned()), ..Selection::default() };
-    app.client.choose(at, "test".to_owned(), second);
+    app.client.choose(at, "test".to_owned(), second.clone());
     // A new thread put aside with its words, and the page's own in a project not used last, as a handoff to a new
     // worktree from a chosen branch.
     app.client.open_new_thread(NewThread::named(Some("test".to_owned()), places.work("alpha")));
@@ -345,14 +359,10 @@ fn all_that_was_typed_when_an_update_replaced_the_app_is_in_the_first_snapshot_o
     app.client.open_new_thread(new.clone());
     app.client.type_into(DraftOf::New, "on the page".to_owned());
 
-    let leaves = |state: &str, typed: Typed| {
-        let state = places.folder.path().join(state);
-        std::fs::create_dir_all(&state).unwrap();
-        Left { version: "0.0.1".to_owned(), typed, ..Left::default() }.write(&state).unwrap()
-    };
-    let left = leaves("before", app.client.typed());
+    let left = Left { version: "0.0.1".to_owned(), typed: app.client.typed(), ..Left::default() };
+    let file_left = left.write(places.folder.path()).unwrap();
     drop(app);
-    let app = App::resuming(&places, Left::read(left.clone()).unwrap().typed);
+    let mut app = App::resuming(&places, Left::read(file_left).unwrap().typed);
 
     // Before the app can do anything, as placing its new thread in the project used last.
     let first = app.client.snapshot();
@@ -361,12 +371,18 @@ fn all_that_was_typed_when_an_update_replaced_the_app_is_in_the_first_snapshot_o
     let aside: Vec<_> = first.new_thread().aside.parked.iter().map(|(_, parked)| parked.input.text.clone()).collect();
     assert_eq!(aside, ["put aside"]);
     let draft = first.draft(thread);
-    assert_eq!((&draft.text[..], draft.files.len(), draft.contexts.len()), ("unsent", 1, 1));
-    assert_eq!(draft.edit.map(|edit| edit.typed).as_deref(), Some("waiting, edited"));
-    // The model chosen too, which the first snapshot holds only once its thread is open.
-    assert!(std::fs::read_to_string(&left).unwrap().contains(r#""model":"second""#));
-    let again = leaves("after", app.client.typed());
-    assert_eq!(std::fs::read_to_string(again).unwrap(), std::fs::read_to_string(left).unwrap());
+    assert_eq!(draft.text, "unsent");
+    assert_eq!(draft.files, [file]);
+    assert_eq!(draft.contexts, [MessageContext::Comment(comment)]);
+    let edit = draft.edit.unwrap();
+    assert_eq!(edit.message, waiting);
+    assert_eq!(edit.original, "waiting");
+    assert_eq!(edit.typed, "waiting, edited");
+
+    // The chosen model is visible once the thread is open.
+    let opened = app.client.open(at);
+    app.answer(opened);
+    assert_eq!(app.client.snapshot().thread(at).unwrap().selection(), Some(second));
     assert_eq!(app.faults(), Vec::<String>::new());
     drop(app);
     daemon.stop();

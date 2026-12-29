@@ -32,6 +32,7 @@ mod tests {
                 attachments: Vec::new(),
                 held: false,
                 unattended: false,
+                scheduled_task: None,
             }),
             event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
             started(3, ItemKind::AssistantText, "Continue here"),

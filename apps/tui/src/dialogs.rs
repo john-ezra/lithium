@@ -136,7 +136,7 @@ pub trait DialogSurroundings: Context {
     fn agents(&self) -> Option<(String, Lineage)>;
     /// The writer the daemon uses, and those it offers.
     fn writer(&self, machine: Machine) -> Option<WriterOffer>;
-    fn held(&self, app: &App) -> SettingsValues;
+    fn held(&self, app: &App, on: Machine) -> SettingsValues;
     fn bindings(&self) -> Ref<'_, Keys>;
     /// Of the machine of that name.
     fn disconnected(&self, name: &str) -> Option<Disconnected>;
@@ -154,6 +154,7 @@ pub enum DialogOutcome {
     Close,
     /// Back to Settings, which opened the dialog, which then says this.
     Settings(Option<&'static str>),
+    SwitchMachine,
     /// Back to the projects list, which opened Settings.
     List,
     /// A new thread in the folder, with this in its box.
@@ -280,7 +281,9 @@ impl Dialogs {
     /// The editors that return to Settings share its frame. The same views reached directly stand alone.
     pub fn settings_section(&self, kind: DialogKind, under_search: Option<DialogKind>) -> Option<Section> {
         match kind {
-            DialogKind::Machines if self.machines.opened_from_settings() => Some(Section::Environments),
+            DialogKind::Machines if self.machines.opened_from_settings() => {
+                Some(if self.settings.connection().is_some() { Section::Connection } else { Section::Environments })
+            }
             DialogKind::Issues if self.issues.shows_key() => Some(Section::SourceControl),
             DialogKind::Keys if under_search == Some(DialogKind::Settings) => Some(Section::Keybindings),
             DialogKind::Schedules => Some(Section::ScheduledTasks),

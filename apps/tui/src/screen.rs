@@ -26,7 +26,7 @@ use crate::details::{self, Details};
 use crate::dialog;
 use crate::dialogs::Dialogs;
 use crate::feature::{self, Ask, Context, Feature, Lent, Listed, Model, SaidIn, Standing};
-use crate::fit::{cut_end, folder_as_shown, one_line, shown_reason};
+use crate::fit::{cut_end, folder_as_shown, one_line, shown_reason, wrapped};
 use crate::focus::{Cover, KeyedPane, Layer, Stack, pane_keys};
 use crate::frame::{self, Columns, Room};
 use crate::interface::Interface;
@@ -37,7 +37,7 @@ use crate::marks::{self, Marked, Marks};
 use crate::message_box::SendMode;
 use crate::notify::Notifications;
 use crate::opener;
-use crate::page::{Around, Asking, Keyed, Note, Page, PageFacts, Part};
+use crate::page::{Around, Asking, Note, Page, PageFacts, Part};
 use crate::picture;
 use crate::pull_request;
 use crate::reopen::{Found, Left};
@@ -60,7 +60,7 @@ use lithium_client::home::LastProject;
 use lithium_client::inbox::Inbox;
 use lithium_client::keys::{
     self, Answers, Column, Command, CommandPlace, DialogKind, KeyResolution, Keys, Owner, PageLayer, PaneDirection,
-    PaneKeys, Placed, Reaches, Routed,
+    PaneKeys, Reaches, Routed,
 };
 use lithium_client::link::{DROPPED, Disconnected, Opened, Outage, Transport};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
@@ -96,8 +96,6 @@ pub enum StartPage {
 /// keyboard to the next widget while the keys stay where they were, is never wanted: Tab is what has the keys takes it.
 pub fn app_options() -> AppOptions {
     let mut options = AppOptions::default().with_title("Lithium");
-    // Asked for before the interface starts, so that its first frame is drawn in them.
-    options.palette_size = theme::COLORS;
     options.tab_focus = false;
     // Quit goes through the key table and the unsent work check, including after a shell exits.
     options.exit_on_ctrl_c = false;
@@ -141,8 +139,8 @@ pub fn build(
         move || now()
     });
     list.list_every_project(interface.lists_every_project());
-    let named = || KeysLine::new(&keys, &clicks);
-    let mut companions = Companions::new(app, height, &keys, &clicks, home.clone());
+    let named = || KeysLine::new(&clicks);
+    let mut companions = Companions::new(app, height, &clicks, home.clone());
     let popup = dialog::Layer::new(app, &clicks, dialog::VIEW);
     let models = daemons.models().clone();
     let dialogs = Dialogs::new(app, &popup, named, &clicks, now.clone(), home.clone(), &daemons);
@@ -173,7 +171,7 @@ pub fn build(
             PageContents::New(UnstartedThread::default())
         }
     };
-    let mut page = Page::new(app, shown, room, lane, &clicks, named);
+    let mut page = Page::new(app, shown, room, lane, &clicks);
     page.keep_readable(interface.keeps_readable());
     let details = Details::new(app, &beside, &clicks);
     let rules = Text::new(app, "").wrap(WrapMode::None).absolute().position(Edge::Left, 0).position(Edge::Top, 0);
@@ -254,14 +252,14 @@ pub fn build(
     screen.borrow_mut().reveal(app);
     if let Some(left) = left {
         screen.borrow_mut().take_up(app, left);
-    } else if screen.borrow().interface.checks_updates_on_startup() {
+    } else if screen.borrow().interface.startup_check().is_some() {
         let screen = Rc::downgrade(&screen);
         app.set_timeout(STARTUP_CHECK_AFTER, move |cx| {
             let Some(screen) = screen.upgrade() else { return };
             let mut screen = screen.borrow_mut();
-            if screen.interface.refresh_startup_checks() {
+            if let Some(scope) = screen.interface.refresh_startup_check() {
                 screen.lend(cx.app(), DialogKind::Settings, |dialogs, around| {
-                    dialogs.settings.updates.check_on_startup(&mut crate::settings::Releasing(around));
+                    dialogs.settings.updates.check_on_startup(scope, &mut crate::settings::Releasing(around));
                 });
             }
         });
@@ -419,8 +417,7 @@ pub fn build(
         let screen = screen.clone();
         move |cx, _, _| screen.borrow_mut().redraw(cx.app())
     });
-    app.on_color_scheme(|cx| cx.app().refresh_palette());
-    app.on_palette({
+    app.on_theme_mode({
         let screen = screen.clone();
         move |cx, _| screen.borrow_mut().retheme(cx.app())
     });
@@ -496,13 +493,6 @@ pub fn build(
         }
     });
     message.focus();
-}
-
-/// Which of a feature's kind answers: where the keys are, or what the page itself shows.
-#[derive(Clone, Copy)]
-enum Seat {
-    Keys,
-    Page,
 }
 
 struct Screen {
@@ -715,7 +705,7 @@ impl Screen {
             return true;
         }
         self.touch(app);
-        self.panes.clear_refusal();
+        self.panes.clear_remark();
         if self.confirming.asks() {
             self.confirming_key(app, key);
             return true;
@@ -728,7 +718,7 @@ impl Screen {
             && self.controls.drag.is_none()
         {
             if key.kind == KeyEventKind::Press {
-                self.begin_leader(app, leader);
+                self.begin_leader(app, leader, false);
             }
             return true;
         }
@@ -773,8 +763,7 @@ impl Screen {
                     && self.works(app, Command::Quit)
                     && let Some(quit) = bindings.borrow().key_of(Command::Quit, |_| true)
                 {
-                    self.note(format!("{quit} quits Lithium."));
-                    self.marks.page(app);
+                    self.remark(app, format!("{quit} quits Lithium."));
                 }
                 false
             }
@@ -802,9 +791,6 @@ impl Screen {
         {
             self.navigation.keep_list();
         }
-        if keys == Layer::Column(Column::Details) && matches!(event.kind, MouseEventKind::Down(_)) {
-            self.reveal(app);
-        }
         if app.is_selecting() && event.kind == MouseEventKind::Drag(MouseButton::Left) {
             self.pressed = None;
             return None;
@@ -812,6 +798,12 @@ impl Screen {
         let right =
             matches!(event.kind, MouseEventKind::Down(MouseButton::Right) | MouseEventKind::Up(MouseButton::Right));
         let on = self.clicks.under(event).filter(|click| right || !matches!(click, Click::Text(_)));
+        if keys == Layer::Column(Column::Details)
+            && matches!(event.kind, MouseEventKind::Down(_))
+            && !matches!(on, Some(Click::Command(Command::Leader)))
+        {
+            self.reveal(app);
+        }
         // A link in a row, such as a review thread's, is followed rather than the row marked; a key clicked still wins.
         let on = match on {
             Some(Click::Key(_) | Click::Command(_)) => on,
@@ -819,7 +811,7 @@ impl Screen {
         };
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                self.panes.clear_refusal();
+                self.panes.clear_remark();
                 self.pressed = Some((MouseButton::Left, on, (event.x, event.y)));
                 if let Some(pane) = self.pane_at(event) {
                     self.keys_to(app, pane);
@@ -905,7 +897,6 @@ impl Screen {
                 PointerAction::Press(key) => return Some(key),
                 PointerAction::Marked => {}
             },
-            // It may have given a text box the keyboard, which a view's keys line then says.
             None => {}
         }
         self.marks.all(app);
@@ -973,7 +964,6 @@ impl Screen {
         if !self.stack().covered()
             && let Some(pane) = self.pane_at(event)
             && self.laid.area(pane).is_some_and(|area| area.y == event.y)
-            && (self.has_views() || self.panes.has_companions())
         {
             self.keys_to(app, pane);
             return self.pane_menu(app);
@@ -1009,7 +999,9 @@ impl Screen {
                         }
                         self.back_to_settings(app);
                     }
-                    self.drive(app, DialogKind::Settings, |dialogs, _| dialogs.settings.navigate(target));
+                    self.drive(app, DialogKind::Settings, |dialogs, around| {
+                        dialogs.settings.navigate(target, &around.model())
+                    });
                     return Some(Some(PointerAction::Marked));
                 }
                 Some(self.dialogs.borrow_mut().get_mut(kind).point(app, row))
@@ -1071,7 +1063,7 @@ impl Screen {
             }
             owner => {
                 let available = |feature: &dyn Feature, model: &Model| feature.available(app, command, model);
-                self.reading(owner, command, Seat::Keys, available) == Some(true)
+                self.reading(owner, command, available) == Some(true)
             }
         }
     }
@@ -1107,7 +1099,7 @@ impl Screen {
             return self.act_from_page(app, command);
         }
         // Found before the list goes, where [`Screen::works`] found it available.
-        let instance = self.instance(owner, command, Seat::Keys);
+        let instance = self.instance(owner, command);
         let had_keys = self.stack().companion();
         if self.stack().leaves_the_list(command) {
             self.reveal(app);
@@ -1130,7 +1122,7 @@ impl Screen {
     /// The layout's, which is the shell's own.
     fn shell_works(&self, app: &App, command: Command) -> bool {
         match command {
-            Command::Quit => true,
+            Command::Quit | Command::Leader => true,
             Command::Palette | Command::Commands => {
                 self.stack().dialog() != Some(DialogKind::Search)
                     || self.dialogs.borrow().get(DialogKind::Search).opened_by() != Some(command)
@@ -1157,6 +1149,13 @@ impl Screen {
     fn shell_run(&mut self, app: &App, command: Command, had_keys: Option<Companion>) {
         match command {
             Command::Quit => self.request_quit(app),
+            Command::Leader => {
+                let leader = self.keys.borrow().leader();
+                match leader {
+                    Some(leader) => self.begin_leader(app, leader, true),
+                    None => self.show_search(app, Command::Keys),
+                }
+            }
             Command::Palette | Command::Commands | Command::Keys => self.show_search(app, command),
             Command::PreviousAgents => {
                 self.previous_agents = if self.previous_open() { None } else { self.shown_id() };
@@ -1254,16 +1253,6 @@ impl Screen {
         self.list_changed(app);
     }
 
-    /// The word the chat's page names the command's key by, as what the page shows of the command's owner says.
-    fn names(&self, app: &App, chat: Chat, command: Command) -> Option<&'static str> {
-        if let Chat::Side(id) = chat {
-            return self.companions.children().get(&id)?.hint(app, command, &self.model());
-        }
-        let owner = keys::entry_of(command).owner;
-        let hint = |feature: &dyn Feature, model: &Model| feature.hint(app, command, model);
-        self.reading(owner, command, Seat::Page, hint).flatten()
-    }
-
     fn model(&self) -> Model<'_> {
         Model::new(&self.daemons, self.on, self.shown_id(), true, self.alone(), &*self.now).standing(self.standing())
     }
@@ -1284,18 +1273,17 @@ impl Screen {
         }
     }
 
-    /// The feature that answers for `owner`'s `command`, as the keys or the page have them.
-    fn instance(&self, owner: Owner, command: Command, seat: Seat) -> Option<Instance> {
-        // What the page itself shows answers for its own commands, but a pane's commands are the pane's either way.
-        let answers = match seat {
-            Seat::Page if owner != Owner::Pane => Answers::Owner,
-            _ if self.stack().in_terminal()
-                && matches!(command, Command::Settle | Command::ToggleRead | Command::Stop) =>
-            {
-                Answers::Owner
-            }
-            _ => Answers::of(owner, command, self.keyed())?,
-        };
+    fn answers(&self, owner: Owner, command: Command) -> Option<Answers<Companion>> {
+        let past_a_terminal = matches!(command, Command::Settle | Command::ToggleRead | Command::Stop);
+        if past_a_terminal && self.stack().in_terminal() {
+            Some(Answers::Owner)
+        } else {
+            Answers::of(owner, command, self.keyed())
+        }
+    }
+
+    fn instance(&self, owner: Owner, command: Command) -> Option<Instance> {
+        let answers = self.answers(owner, command)?;
         match (owner, answers) {
             (_, Answers::Pane(pane)) => self.companions.opened(pane).map(Instance::Pane),
             (Owner::Shell | Owner::Pane, Answers::Owner) => None,
@@ -1359,14 +1347,8 @@ impl Screen {
     }
 
     /// `None` where the owner is not there to answer: no conversation shown, or a pane without the keys.
-    fn reading<R>(
-        &self,
-        owner: Owner,
-        command: Command,
-        seat: Seat,
-        read: impl FnOnce(&dyn Feature, &Model) -> R,
-    ) -> Option<R> {
-        let instance = self.instance(owner, command, seat)?;
+    fn reading<R>(&self, owner: Owner, command: Command, read: impl FnOnce(&dyn Feature, &Model) -> R) -> Option<R> {
+        let instance = self.instance(owner, command)?;
         let (on, shown) = self.placing(&instance, Some(command))?;
         let model = Model::new(&self.daemons, on, shown, self.has_keys(&instance), self.alone(), &*self.now)
             .standing(self.standing());
@@ -1464,6 +1446,7 @@ impl Screen {
                     self.keys_to(app, Pane::Thread);
                 }
                 Ask::Note(note) => self.note_on(app, chat, note),
+                Ask::Remark(said) => self.remark(app, said),
                 Ask::Typed => {
                     self.mark_editing(app, chat);
                     self.follow_box(app, chat);
@@ -1524,9 +1507,9 @@ impl Screen {
                 }
                 Ask::Directive { thread, command, text, from_box } => {
                     if thread != self.thread_of(chat) {
-                        self.note_on(app, chat, "The thread changed. Choose the action again.".to_owned());
+                        self.remark(app, "The thread changed. Choose the action again.".to_owned());
                     } else if let Some(reason) = crate::slash::reason(command, &self.model_of(chat)) {
-                        self.note_on(app, chat, reason.to_owned());
+                        self.remark(app, reason.to_owned());
                     } else if let Some(id) = thread {
                         match self.daemons.send_command(id, text) {
                             Ok(sent) => {
@@ -1677,18 +1660,7 @@ impl Screen {
     /// What the chat's page draws from that only the screen knows. What is about the app or the main thread, such as an
     /// update or the threads that ask, is the main one's to say.
     fn page_facts(&self, app: &App, chat: Chat) -> PageFacts {
-        let works = |command| self.works(app, command);
-        let bindings = self.keys.borrow();
-        let on_button = keys::COMMANDS.iter().filter(|entry| entry.placed == Placed::Button);
-        let halts = on_button.map(|entry| entry.command).find(|command| self.names(app, chat, *command).is_some());
         let (page, shown) = (self.page_of(chat), self.thread_of(chat));
-        let named = page.named_commands().chain(halts);
-        let keys = named
-            .filter_map(|command| Some((command, bindings.key_of(command, works)?)))
-            .chain(self.action_key(app, Command::Review).map(|key| (Command::Review, key)))
-            .collect();
-        // Under a dialog, the key reaches no page.
-        let reached = |command| bindings.key_of(command, works).filter(|_| self.stack().dialog().is_none());
         // A side chat whose pane is not on screen asks nowhere to be seen, so its thread says that it waits.
         let listed = self.list.read();
         let family = self.list.family();
@@ -1714,23 +1686,15 @@ impl Screen {
                 (String::new(), project, page_bar::new_thread(new.starting()))
             }
         };
-        let keyed = match self.stack().keys() {
-            _ if self.stack().pane() == Some(chat.pane()) => Keyed::Here,
-            Layer::Column(Column::Details) if chat == Chat::Main => Keyed::Elsewhere(details::HINTS.to_vec()),
-            _ => Keyed::Elsewhere(Vec::new()),
-        };
         let main = chat == Chat::Main;
         let asking = main.then(|| Asking {
             threads: self.list.asking_besides(shown, &family),
             side_chats: side_chats.iter().filter(|chat| asking(chat)).count(),
-            threads_key: reached(Command::Threads),
-            side_chats_key: reached(Command::Agents),
         });
+        let first = main && shown.is_none() && listed.threads.is_empty() && listed.listed.contains(&self.on);
         PageFacts {
-            keys,
-            leader: bindings.leader(),
-            halts,
-            keyed,
+            introduction: self.keys.borrow().leader().filter(|_| first),
+            keyed: self.stack().pane() == Some(chat.pane()),
             lit: self.panes.keys() == chat.pane(),
             covered: main && self.thread_covered(),
             title,
@@ -1760,10 +1724,7 @@ impl Screen {
         let facts = lithium_client::details::Facts {
             thread: thread.as_deref(),
             current: self.model().reachable(),
-            runs_on: runs_on.map(|runs_on| lithium_client::details::RunsOn {
-                model: runs_on.model_and_options(),
-                mode: runs_on.mode,
-            }),
+            runs_on,
             offer: self.offered(self.on),
             starts_on: self.shown_agent(),
             now: (self.now)(),
@@ -1772,13 +1733,11 @@ impl Screen {
                 .has_views()
                 .then(|| lithium_client::details::Workspace { panes: &self.panes, changes: self.has_changes() }),
         };
-        let keys = self.keys.borrow();
         let said = details::DetailsContent {
             facts,
             agents: self.agents_of().map(|(_, agents)| agents).unwrap_or_default(),
             turn: self.turn,
             previous_open: self.previous_open(),
-            keys: &keys,
         };
         self.details.draw(app, &said)
     }
@@ -1904,9 +1863,13 @@ impl Screen {
         let dialogs = self.dialogs.borrow();
         let section = dialog.and_then(|kind| dialogs.settings_section(kind, self.cover.under_search()));
         let placement = match dialog {
-            Some(DialogKind::Settings) => dialogs.settings.navigation.placement(app, None),
-            _ if section.is_some() => dialogs.settings.navigation.placement(app, section),
-            Some(DialogKind::Keys) => dialog::Placement::Center,
+            Some(DialogKind::Settings) => dialogs.settings.navigation.placement(app, None, true),
+            _ if section.is_some() => dialogs.settings.navigation.placement(
+                app,
+                section.map(|page| page.root(dialogs.settings.remote())),
+                section != Some(crate::settings::Section::SourceControl),
+            ),
+            Some(DialogKind::Search | DialogKind::Keys) => dialog::Placement::Center,
             Some(DialogKind::Large) => dialog::Placement::FullScreen,
             _ => dialog::Placement::Top,
         };
@@ -1951,13 +1914,9 @@ impl Screen {
         };
         let (were, shows) = (columns(self.columns), self.interface.toggle(column));
         self.frame(app);
-        let said = (columns(self.columns) == were).then(|| column_said(column, shows));
-        self.page.notes.retain(|note| note.said != column_said(column, !shows));
-        match (self.stack().keys(), said) {
-            (Layer::Column(Column::Threads), Some(said)) => self.list.say(said),
-            (Layer::Column(Column::Threads), None) => self.list.unsay(),
-            (_, Some(said)) => self.note(said),
-            (_, None) => {}
+        self.list.unsay();
+        if columns(self.columns) == were {
+            self.remark(app, Note::done(column_said(column, shows)));
         }
         self.marks.all(app);
     }
@@ -1981,7 +1940,6 @@ impl Screen {
             return;
         }
         self.list.ready(app, &here);
-        let named = if self.stack().place() == CommandPlace::List { self.list_names(app) } else { Vec::new() };
         let model = Model::new(
             &self.daemons,
             self.on,
@@ -1991,21 +1949,7 @@ impl Screen {
             &*self.now,
         )
         .standing(self.standing());
-        self.list.draw(app, &named, &model);
-    }
-
-    /// What the list's keys line names, as each command's owner names it while the list has the keys.
-    fn list_names(&self, app: &App) -> Vec<(Command, &'static str)> {
-        let in_list = keys::COMMANDS.iter().filter(|entry| entry.placed == Placed::List);
-        let named = in_list.filter_map(|entry| {
-            if entry.command == Command::Commands {
-                return Some((entry.command, entry.hint));
-            }
-            let hint = |feature: &dyn Feature, model: &Model| feature.hint(app, entry.command, model);
-            let word = self.reading(self.stack().owner(entry.command), entry.command, Seat::Keys, hint).flatten();
-            word.map(|word| (entry.command, word))
-        });
-        named.collect()
+        self.list.draw(app, &model);
     }
 
     /// Only the conversation whose pane has the keys shows, and none under a dialog, so that the answer keys act only on
@@ -2218,9 +2162,7 @@ impl Screen {
     /// Only for a file on this machine, which the editor here can reach.
     fn edit(&mut self, app: &App, file: FileId, line: u32) {
         if file.machine(self.on) != Machine::HERE {
-            self.note(lithium_client::opener::ELSEWHERE.to_owned());
-            self.marks.page(app);
-            return;
+            return self.remark(app, lithium_client::opener::ELSEWHERE.to_owned());
         }
         opener::edit(app, links::local(&file.path()), line);
     }

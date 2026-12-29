@@ -1,7 +1,7 @@
-use super::{Awaiting, GUTTER, List, ListChoice, Spot, TITLE_LEAST, Target};
+use super::{Awaiting, GUTTER, List, ListChoice, Spot, Target};
 use crate::browse::{self, Browser, Step};
 use crate::click::{PointerAction, RowClick};
-use crate::feature::{Answer, Ask, Context, Model};
+use crate::feature::{Answer, Ask, Context};
 use crate::fit::{columns, cut_end, one_line, shown_reason};
 use crate::keys;
 use lithium_client::asking::{self, ADD_FROM};
@@ -282,8 +282,10 @@ impl List {
     }
 
     pub fn typed_anew(&mut self) {
-        if let Some(ListPrompt::Folder(browser)) = &mut self.asking {
-            browser.typed_anew();
+        if let Some(ListPrompt::Folder(browser)) = &mut self.asking
+            && let Some(path) = browser.typed_anew(&self.question.input.value())
+        {
+            self.question.input.set_value(path);
         }
     }
 
@@ -295,23 +297,16 @@ impl List {
 
     /// `marked` counts from the first row drawn. The list's view is at the screen's top left, where the menu is held
     /// from.
-    pub(super) fn draw_menu(&self, app: &App, model: &Model, marked: Option<usize>) {
+    pub(super) fn draw_menu(&self, app: &App, marked: Option<usize>) {
         let Some((ListPrompt::Actions(actions), marked)) = self.asking.as_ref().zip(marked) else { return };
         let on = actions.on;
         let theme = app.theme();
-        let bindings = self.bindings.borrow();
-        let works = |command: Command| self.works(app, command, model);
-        let entries: Vec<(Command, &'static str, String)> = self
-            .actions(app)
-            .into_iter()
-            .map(|command| (command, self.title(app, command), bindings.key_of(command, works).unwrap_or_default()))
-            .collect();
-        let titles = entries.iter().map(|(_, title, _)| columns(app, title)).max().unwrap_or(0);
-        let keys = entries.iter().map(|(_, _, key)| columns(app, key)).max().unwrap_or(0);
+        let entries = self.actions(app);
+        let titles = entries.iter().map(|&command| columns(app, self.title(app, command))).max().unwrap_or_default();
         // The menu is as wide as its rows, over the page beside a narrow column, as the pane's menu is.
         let (width, height) = (usize::from(app.size().0), usize::from(self.room.height()));
         let left = usize::from(GUTTER);
-        let wide = (MENU_SIDES + titles + 2 + keys).min(width.saturating_sub(left + 1));
+        let wide = (MENU_SIDES + titles).min(width.saturating_sub(left + 1));
         // Under the bar, and the margins around it in the column.
         let row = 1 + 2 * usize::from(self.column) + marked;
         let (below, above, tall) = (height.saturating_sub(row + 1), row, entries.len() + 2);
@@ -320,23 +315,21 @@ impl List {
             () => (row - tall.min(above), tall.min(above)),
         };
         let shown = self.offered.show(entries.len(), tall.saturating_sub(2), {
-            let at = entries.iter().position(|entry| entry.0 == on).unwrap_or(0);
+            let at = entries.iter().position(|entry| *entry == on).unwrap_or(0);
             Some((on, at..at + 1))
         });
         let fill = if self.column { theme.input_bg } else { theme.surface };
         self.menu.panel.clear();
         self.menu.panel.bg(fill);
         let inside = wide.saturating_sub(MENU_SIDES);
-        for (command, title, key) in &entries[shown] {
+        for command in &entries[shown] {
             let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
             if *command == on {
                 view.bg(theme.highlight_bg);
             }
             let mark = Text::new(app, if *command == on { "› " } else { "  " }).shrink(0.0).wrap(WrapMode::None);
-            let key = cut_end(app, key, inside.saturating_sub(TITLE_LEAST + 2));
-            let title = cut_end(app, title, inside.saturating_sub(columns(app, &key) + 2));
+            let title = cut_end(app, self.title(app, *command), inside);
             view.add(&mark).add(&Text::new(app, title).grow(1.0).wrap(WrapMode::None));
-            view.add(&Text::new(app, format!("  {key}")).fg(theme.muted).shrink(0.0).wrap(WrapMode::None));
             self.offered.row(&view, *command);
             self.menu.panel.add(&view);
         }

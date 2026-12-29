@@ -1,5 +1,5 @@
-//! The confirmation the shell asks for a view, over everything: the question, what going on costs and loses, and a
-//! button for each named choice, the safe one chosen as it opens. Which is chosen, and what a key or a click chooses,
+//! The confirmation the shell asks for a view, floating over everything: the question, what going on costs and loses,
+//! and a button for each named choice, the safe one chosen as it opens. Which is chosen, and what a key or a click chooses,
 //! is the client library's [`lithium_client::confirm`], as the terminal interface chooses: the arrows move the choice,
 //! Enter makes it, Escape backs out, and a key held down makes none.
 
@@ -7,15 +7,16 @@ use super::Shell;
 use crate::dialog;
 use crate::feature::{Confirmation, Heard, Question};
 use crate::keys;
-use crate::look::{self, HAIRLINE, LINE, Look, MARGIN, UNIT};
+use crate::look::{self, LINE, Look, MARGIN, UNIT};
+use crate::parts;
 use crate::shown::PaneOf;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Context, Div, EntityId, InteractiveElement, IntoElement, Keystroke, ParentElement, ScrollHandle,
     StatefulInteractiveElement, Styled, Window, div, point, px,
 };
-use lithium_client::confirm::{Choosing, KEYS};
-use lithium_client::keys::{Hint, KeyCode, Modifiers};
+use lithium_client::confirm::Choosing;
+use lithium_client::keys::{KeyCode, Modifiers};
 use lithium_client::settings::UpdateReview;
 
 /// Who asked the confirmation shown, and so hears what the user chose.
@@ -27,6 +28,8 @@ pub(super) enum Asker {
     EndTerminal(PaneOf, PaneOf),
     /// The shell, before the app ends with unsent work.
     Quit,
+    /// The shell, before the app moves into itself an installation whose daemon has work running.
+    TakeOver,
 }
 
 /// A confirmation asked by `by`, and the choice the user is on.
@@ -50,15 +53,6 @@ impl Confirming {
     pub(super) fn quits(&self) -> bool {
         matches!(self.by, Asker::Quit)
     }
-}
-
-/// Its keys, for the keys line.
-pub(super) fn hints(asking: &Confirming) -> Vec<Hint> {
-    let mut hints = KEYS.to_vec();
-    if asking.scroll.max_offset().y > px(0.) {
-        hints.push(Hint::own("pgup/pgdn", "scroll"));
-    }
-    hints
 }
 
 impl Shell {
@@ -109,9 +103,10 @@ impl Shell {
 
     /// The user chose: what asked hears which, unless it was the first, which backs out, and what has the keys has
     /// them again.
-    fn decided(&mut self, choice: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn decided(&mut self, choice: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Confirming { by, .. }) = self.confirming.take() else { return };
         match by {
+            Asker::TakeOver => self.take_over(choice != 0, window, cx),
             _ if choice == 0 => {}
             Asker::Quit => cx.quit(),
             Asker::View(by) => {
@@ -124,8 +119,8 @@ impl Shell {
         self.give_keys(window, cx);
     }
 
-    /// The question, what going on costs, and a button for each choice.
-    pub(super) fn confirmation(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+    /// The question, consequences and choices. [`Shell::layer`] provides the floating panel.
+    pub(super) fn confirmation(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let Confirming { confirmation, choosing, scroll, .. } = self.confirming.as_ref()?;
         let colors = Look::global(cx).colors;
         let clicked = |shell: &mut Self, at: usize, window: &mut Window, cx: &mut Context<Self>| {
@@ -135,16 +130,8 @@ impl Shell {
                 None => cx.notify(),
             }
         };
-        let buttons = dialog::buttons(confirmation.choices.clone(), Some(choosing.at()), clicked, cx);
+        let buttons = parts::buttons(confirmation.choices.clone(), Some(choosing.at()), clicked, cx);
         let review = confirmation.updates.as_deref().map(|review| {
-            // The keys line needs the scroll range of this layout, which GPUI measures after this view returns.
-            let paging = scroll.max_offset().y > px(0.);
-            let after = scroll.clone();
-            cx.defer_in(window, move |_, _, cx| {
-                if paging != (after.max_offset().y > px(0.)) {
-                    cx.notify();
-                }
-            });
             div().id("update-review").overflow_y_scroll().track_scroll(scroll).min_h_0().child(updates(review, cx))
         });
         let buttons = buttons.when(review.is_some(), |buttons| buttons.justify_end());
@@ -167,9 +154,6 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap(UNIT * 2.)
-                .bg(colors.surface)
-                .border(HAIRLINE)
-                .border_color(colors.border)
                 .child(question.flex_none())
                 .children(review)
                 .children(says)

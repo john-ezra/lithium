@@ -107,9 +107,8 @@ struct Daemon {
     workspace: Cell<Option<RequestId>>,
     /// The current connection's stream of the scheduled tasks, where they are followed.
     schedules: Option<RequestId>,
-    /// By the stream of each side chat that has yet to send its thread, its parent and the message it is sent first,
-    /// which goes back to the parent's box if it is not made.
-    side_chats: HashMap<RequestId, (ThreadId, Option<SubmittedMessage>)>,
+    /// Until a side chat opens, its first message has no thread to hold it under in `submitted`.
+    side_chats: HashMap<RequestId, SideChat>,
     /// In the order sent, each settled once the thread holds its `send_id`. Until then this is the only record of them.
     submitted: HashMap<ThreadId, Vec<SubmittedMessage>>,
     /// Carried by each message sent from the thread's page until the daemon takes one that carried it.
@@ -457,6 +456,17 @@ pub struct DroppedConnection {
     pub start_given_back: bool,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct SideChat {
+    parent: ThreadId,
+    /// Names the chat itself. Its first message has a separate id.
+    send_id: SendId,
+    first: SubmittedMessage,
+    /// After an update there is no app waiting on the original ticket to report a refusal.
+    #[serde(skip)]
+    resuming: bool,
+}
+
 /// Sent again under the same `send_id` to each new connection until the daemon shows it took it; the daemon drops a
 /// repeat.
 #[derive(Clone, Serialize, Deserialize)]
@@ -573,16 +583,6 @@ impl DaemonOffer {
         }
         let connection = account.through.as_ref().and_then(|id| self.proxies.iter().find(|proxy| proxy.id == *id));
         Favorites::named(&account.provider, connection.map_or(&account.name, |connection| &connection.name))
-    }
-
-    /// The accounts of the agent's provider, the agent's own among them.
-    pub(crate) fn provider_accounts(&self, agent: &str) -> Vec<Account> {
-        let provider = self.accounts.iter().find(|account| account.id == agent).map(|account| &account.provider);
-        self.accounts
-            .iter()
-            .filter(|account| account.active() && Some(&account.provider) == provider)
-            .cloned()
-            .collect()
     }
 
     /// `own` is included so that the built-in test agent is offered only where it was asked for.
@@ -1004,7 +1004,10 @@ impl Daemons {
         if self.stop_reading_stream(ticket) {
             return;
         }
-        let Some(machine) = ticket.link() else { return };
+        let Some(machine) = ticket.link() else {
+            self.transport.get_mut().cancel_pairing(ticket.request);
+            return;
+        };
         let asked = self.asked.get_mut().get_mut(&machine).and_then(|asked| asked.get_mut(&RequestId(ticket.request)));
         if let Some(asked) = asked {
             asked.told = false;
@@ -1016,8 +1019,8 @@ impl Daemons {
         self.send(machine, message).then_some(()).ok_or(NotSent::Down)
     }
 
-    /// Of a command about the group, asked of this machine's daemon on a connection of its own, the ticket its one
-    /// answer comes back under. It is always sent: a connection that cannot be made, or that ends before the daemon
+    /// Of a command about the group, asked of this machine's daemon on a connection of its own, the ticket its
+    /// answers come back under. It is always sent: a connection that cannot be made, or that ends before the daemon
     /// answers, is told as that answer.
     pub(crate) fn ask_group(&self, asked: MachinesRequest) -> Ticket {
         let ticket = Ticket::apart(next_request());
@@ -1170,8 +1173,8 @@ impl Daemons {
             }
         }
         unanswered.sort();
-        for (parent, first) in side_chats {
-            self.give_back(ThreadAt::new(machine, parent), first.into_iter().collect());
+        for chat in side_chats {
+            self.give_side_chat_back(machine, chat, crate::link::DROPPED);
         }
         let given_back = unsent.into_iter().map(|(thread, unsent)| {
             self.give_back(ThreadAt::new(machine, thread), unsent);
@@ -1183,6 +1186,15 @@ impl Daemons {
             self.give_start_back();
         }
         DroppedConnection { unanswered, given_back, start_given_back }
+    }
+
+    fn give_side_chat_back(&mut self, machine: Machine, chat: SideChat, reason: &str) {
+        let parent = ThreadAt::new(machine, chat.parent);
+        let send_id = chat.first.send_id;
+        self.give_back(parent, vec![chat.first]);
+        if chat.resuming {
+            self.tell_not_kept(parent, send_id, reason.to_owned());
+        }
     }
 
     /// Back in the thread's box, above what it holds.
@@ -1307,11 +1319,15 @@ impl Daemons {
         let kept = move |daemons: &mut Daemons, _, kept: Result<(), Failure>| {
             let Err(not_kept) = kept else { return };
             if daemons.give_back_unkept(id, send_id) {
-                daemons.daemon(id.machine).not_kept.insert((id.id, send_id), not_kept.message);
-                daemons.told.push_back(Notice::NotKept { at: id, send_id });
+                daemons.tell_not_kept(id, send_id, not_kept.message);
             }
         };
         self.call_quietly(id.machine, message, kept).is_ok()
+    }
+
+    fn tell_not_kept(&mut self, at: ThreadAt, send_id: SendId, reason: String) {
+        self.daemon(at.machine).not_kept.insert((at.id, send_id), reason);
+        self.told.push_back(Notice::NotKept { at, send_id });
     }
 
     /// What the thread's box holds, offered to `steer` if its settings fit that turn, and otherwise queued.
@@ -1611,8 +1627,7 @@ impl Daemons {
 
     /// Open a side chat without sending anything from the parent.
     pub fn open_side_chat(&mut self, parent: ThreadAt) -> Result<Option<Ticket>, NotSent> {
-        let request = request::SideChat { thread: parent.id, send_id: SendId::new()?, agent: None, selection: None };
-        Ok(self.ask_side_chat(parent, request, None))
+        Ok(self.ask_side_chat(parent, SendId::new()?, None, false))
     }
 
     /// A side chat beside `parent`, its first message `text` with what the parent's box carries, unless the box holds
@@ -1625,8 +1640,6 @@ impl Daemons {
         let Draft { files, contexts, .. } = Arc::unwrap_or_clone(self.unsent.draft(of));
         let words = !editing && (!text.trim().is_empty() || !files.is_empty() || !contexts.is_empty());
         let (agent, selection) = if words { self.next_choice(parent) } else { (None, None) };
-        let side_chat =
-            request::SideChat { thread: parent.id, send_id, agent: agent.clone(), selection: selection.clone() };
         let first = words.then(|| SubmittedMessage {
             send_id: first_id,
             text: text.to_owned(),
@@ -1638,7 +1651,7 @@ impl Daemons {
             command: false,
             handed: false,
         });
-        let Some(ticket) = self.ask_side_chat(parent, side_chat, first) else {
+        let Some(ticket) = self.ask_side_chat(parent, send_id, first, false) else {
             return Ok(None);
         };
         if !editing {
@@ -1721,8 +1734,7 @@ impl Daemons {
     pub fn has_input(&self) -> bool {
         self.unsent.has_input()
             || self.each.values().any(|daemon| {
-                daemon.submitted.values().any(|messages| !messages.is_empty())
-                    || daemon.side_chats.values().any(|(_, first)| first.is_some())
+                daemon.submitted.values().any(|messages| !messages.is_empty()) || !daemon.side_chats.is_empty()
             })
     }
 
@@ -1993,6 +2005,12 @@ impl Daemons {
     pub fn forget(&mut self, machine: Machine) {
         self.unsent.forget_machine(machine);
         self.each.remove(&machine);
+        self.retire(machine);
+    }
+
+    /// Stop offering this member without discarding open threads or their drafts. A member that returns
+    /// must get a fresh link, even when the name is the same.
+    pub(crate) fn retire(&mut self, machine: Machine) {
         self.forget_workspace(machine);
         self.machines.forget(machine);
     }

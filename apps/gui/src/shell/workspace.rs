@@ -1,22 +1,25 @@
 //! The thread's workspace in the middle of the window, laid out as the terminal interface lays out its own: the thread's
 //! pane, which is the page with its activity line and message box, and every other pane beside or below it where the
-//! thread's arrangement places it, a hairline between two. The arrangement and its rules are the client library's, in
-//! [`lithium_client::panes`]. The shell keeps the page's in [`Showing`], measures the room the panes have in pixels,
-//! keeps each thread's arrangement where every app keeps it, holds the view of each pane, made in [`crate::panes`],
-//! and carries out the commands that open and close panes and move the keys among them.
+//! thread's arrangement places it. Each pane is a panel set into the window, with a gap between two that the pointer
+//! drags. The arrangement and its rules are the client library's, in [`lithium_client::panes`]. The shell keeps the
+//! page's in [`Showing`], measures the room the panes have in pixels, keeps each thread's arrangement where every app
+//! keeps it, holds the view of each pane, made in [`crate::panes`], and carries out the commands that open and close
+//! panes and move the keys among them.
 
 use super::Shell;
 use super::controls::Controls;
 use super::dividers::Grip;
 use crate::daemons::Daemons;
-use crate::feature::Registered;
-use crate::keys::{Column, Command, PaneDirection};
-use crate::look::{HAIRLINE, Look, SMALL, TEXT, UNIT};
+use crate::feature::{BarPart, Heard, PaneBar, Place, Registered, Remark, SaidIn, Word};
+use crate::frame::{self, EDGE};
+use crate::keys::{Column, Command, CommandPlace, PaneDirection};
+use crate::look::{self, EMPHASIS, HAIRLINE, HEAD, LINE, Look, MARGIN, TEXT, UNIT};
 use crate::panes;
+use crate::parts::{self, Edge};
 use crate::shown::{PaneOf, Showing};
 use gpui::{
-    AnyElement, App, Context, EntityId, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    Pixels, SharedString, Styled, Subscription, TextRun, Window, div, font, prelude::*, px,
+    AnyElement, App, Context, Div, EntityId, Font, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
+    Styled, Subscription, TextRun, Window, div, font, prelude::*, px,
 };
 use lithium_client::daemons::Page;
 use lithium_client::data::TerminalNumber;
@@ -30,19 +33,24 @@ use lithium_client::panes::{
 use std::collections::HashMap;
 use std::path::Path;
 
+/// The gap between two panes, which is what the pointer drags to move the edge between them.
+const GAP: u16 = 6;
+
 /// The terminal interface's least of 45 columns by 11 rows for a pane, at the width of a character and the height of
 /// a line at the reading size, and a step of one of each. A pixel looks as tall as it is wide.
-const MEASURES: Measures = Measures { thread: (360, 220), companion: (360, 220), rule: 1, aspect: 1, step: (8, 20) };
+const MEASURES: Measures = Measures { thread: (360, 220), companion: (360, 220), rule: GAP, aspect: 1, step: (8, 20) };
 
-/// The height of a pane's bar.
-const BAR: Pixels = px(28.);
+/// The least room a pane's head gives what is said of the pane beside its title.
+const DETAIL_LEAST: Pixels = px(64.);
 
-/// How far down a page its bar reaches.
-const PAGE_BAR: Pixels = px(40.);
+/// The least a pane's title is cut to before a part at the head's right is left out for it.
+const TITLE_LEAST: Pixels = px(120.);
 
-/// What shows of the thread's pane above a pane shown alone, as the terminal keeps the thread's bar in view: the
-/// page's bar, which says what the thread is.
-const OVER: u16 = 48;
+/// What shows of the thread's pane above a pane shown alone, as the terminal keeps the thread's bar in view: its
+/// head, which says what the thread is, and the gap under it.
+fn over() -> u16 {
+    whole(HEAD) + GAP
+}
 
 /// The views of the page's panes, and each thread's arrangement as kept.
 pub(super) struct Workspace {
@@ -50,8 +58,8 @@ pub(super) struct Workspace {
     page: Page,
     views: HashMap<PaneOf, Held>,
     layouts: Layouts,
-    /// Why the panes were left as they were, said over the pane with the keys until the next key or click.
-    refused: Option<&'static str>,
+    /// Said of the key or click just made, over the pane with the keys, until the next one.
+    remark: Option<Remark>,
     /// The pane menu, or resizing by key, over the pane with the keys.
     pub(super) controls: Controls,
     /// The line between two panes the pointer holds.
@@ -68,7 +76,7 @@ impl Workspace {
     pub(super) fn new(state: Option<&Path>) -> Self {
         let layouts = state.map_or_else(Layouts::kept_nowhere, Layouts::in_state);
         let (views, controls) = (HashMap::new(), Controls::Off);
-        Self { page: Page::New(Machine::HERE), views, layouts, refused: None, controls, grip: None }
+        Self { page: Page::New(Machine::HERE), views, layouts, remark: None, controls, grip: None }
     }
 
     pub(super) fn view(&self, pane: PaneOf) -> Option<&Registered> {
@@ -84,9 +92,9 @@ impl Workspace {
         self.views.values().map(|held| &held.view)
     }
 
-    /// A key or a click takes away what was said of a change refused.
+    /// A key or a click takes away what was said of the one before.
     pub(super) fn touched(&mut self) -> bool {
-        self.refused.take().is_some()
+        self.remark.take().is_some()
     }
 }
 
@@ -106,6 +114,11 @@ fn whole(pixels: Pixels) -> u16 {
     f32::from(pixels).floor().clamp(0., f32::from(u16::MAX)) as u16
 }
 
+/// How far down the panes' room runs in the window.
+fn room_down(window: &Window) -> u16 {
+    whole(window.viewport_size().height - frame::top(window) - px(EDGE * 2.))
+}
+
 impl Shell {
     /// What the panes keep side by side, for the columns to give way to, where more than one is to show so.
     pub(super) fn panes_wanted(window: &Window, cx: &App) -> Option<u32> {
@@ -115,12 +128,11 @@ impl Shell {
     /// As [`Shell::panes_wanted`], were the panes arranged so.
     fn wanted_by(panes: &Panes, window: &Window) -> Option<u32> {
         let (across, down) = layout::least(panes.tree(), &MEASURES);
-        let height = whole(window.viewport_size().height);
-        let together = panes.has_companions() && !panes.zoomed() && down <= height;
+        let together = panes.has_companions() && !panes.zoomed() && down <= room_down(window);
         together.then_some(u32::from(across))
     }
 
-    /// The room the panes have: the middle of the window, between the columns, from its top to its bottom.
+    /// The room the panes have: the middle of the window, between the columns, a margin in from its top and its foot.
     pub(super) fn space(&self, window: &Window, cx: &App) -> Space {
         self.space_for(Showing::global(cx).panes(), window)
     }
@@ -129,13 +141,12 @@ impl Shell {
     pub(super) fn space_for(&self, panes: &Panes, window: &Window) -> Space {
         let viewport = window.viewport_size();
         let shared = self.frame.share(viewport.width, Self::wanted_by(panes, window));
-        let dividers = [shared.threads, shared.details].into_iter().filter(|wide| *wide > px(0.)).count();
-        let width = viewport.width - shared.threads - shared.details - HAIRLINE * dividers as f32;
-        Space { width: whole(width), height: whole(viewport.height), measures: MEASURES }
+        let (_, width) = shared.middle(viewport.width);
+        Space { width: whole(width), height: room_down(window), measures: MEASURES }
     }
 
     fn laid(&self, window: &Window, cx: &App) -> PaneLayout {
-        layout::lay_out(Showing::global(cx).panes(), self.space(window, cx), OVER)
+        layout::lay_out(Showing::global(cx).panes(), self.space(window, cx), over())
     }
 
     /// The page's panes as `change` rearranges them in the room they have; then each pane has its view, the keys go
@@ -156,7 +167,7 @@ impl Shell {
 
     /// What follows any change to the page's panes, the page turning to another thread's among them.
     pub(super) fn arranged(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.workspace.refused = None;
+        self.workspace.remark = None;
         self.fill(window, cx);
         self.keep_panes(cx);
         self.give_keys(window, cx);
@@ -345,26 +356,27 @@ impl Shell {
     /// panes have no room across for it, the details column gives way, as it does in the terminal.
     fn split(&mut self, toward: PaneDirection, window: &mut Window, cx: &mut Context<Self>) {
         let shared = self.frame.share(window.viewport_size().width, Self::panes_wanted(window, cx));
-        let spare = match shared.details > px(0.) {
-            true => whole(shared.details + HAIRLINE),
-            false => 0,
-        };
+        let spare = whole(shared.spare());
         self.column = None;
         let split = self.arrange(|panes, space| panes.split(toward, space, spare), window, cx);
         if let Err(axis) = split {
-            self.refuse(
-                match axis {
-                    Axis::Across => "Split needs a wider window.",
-                    Axis::Down => "Split needs a taller window.",
-                },
-                cx,
-            );
+            let refused = match axis {
+                Axis::Across => "Split needs a wider window.",
+                Axis::Down => "Split needs a taller window.",
+            };
+            self.remark(refused, window, cx);
         }
     }
 
-    /// Said over the pane with the keys, until the next key or click.
-    pub(super) fn refuse(&mut self, said: &'static str, cx: &mut Context<Self>) {
-        self.workspace.refused = Some(said);
+    /// Says of the key or click just made why it did nothing, or what it did where nothing else shows it, where the user
+    /// is and until the next one: in the projects list while it has the keys, and else over the pane that has them. What
+    /// the user has to deal with later is a note on the page instead, as [`Showing::note`] leaves it.
+    pub(super) fn remark(&mut self, remark: impl Into<Remark>, window: &mut Window, cx: &mut Context<Self>) {
+        let remark = remark.into();
+        if self.stack(cx).place() == CommandPlace::List {
+            return self.tell_all(Heard::Word(&Word::Say(SaidIn::List(remark.tone), remark.said)), window, cx);
+        }
+        self.workspace.remark = Some(remark);
         cx.notify();
     }
 
@@ -420,92 +432,91 @@ impl Shell {
         }
     }
 
-    /// The panes where the arrangement places them, over the hairlines between them.
+    /// The panes where the arrangement places them, each a panel, with what drags the gaps between them and what is up
+    /// over them.
     pub(super) fn workspace(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let laid = self.laid(window, cx);
-        let keyed = self.stack(cx).companion();
-        let colors = Look::global(cx).colors;
-        let thread_over = laid.alone && matches!(Showing::global(cx).panes().keys(), Pane::Companion(_));
-        // The page's keys line sits at the foot of the thread's pane, as the terminal draws it in the page; where only
-        // that pane's bar shows, at the foot of the one pane under it.
-        let footed = if thread_over { Showing::global(cx).panes().keys() } else { Pane::Thread };
+        let keys = Showing::global(cx).panes().keys();
+        let stack = self.stack(cx);
+        let thread_over = laid.alone && matches!(keys, Pane::Companion(_));
+        // Where one pane shows, there is nothing to tell the one with the keys from.
+        let several = !laid.alone && laid.panes.len() > 1;
         let placed: Vec<AnyElement> = laid
             .panes
             .iter()
-            .map(|(pane, area)| {
-                let at = div()
-                    .absolute()
-                    .left(px(f32::from(area.x)))
-                    .top(px(f32::from(area.y)))
-                    .w(px(f32::from(area.width)))
-                    .h(px(f32::from(area.height)))
-                    .overflow_hidden()
-                    .bg(colors.background)
-                    .flex()
-                    .flex_col();
-                let foot = self.pane_keys(*pane, *pane == footed, area, window, cx);
-                let at = match pane {
+            .enumerate()
+            .map(|(at, (pane, area))| {
+                let pane = *pane;
+                let said = match pane {
+                    Pane::Thread => None,
+                    Pane::Companion(companion) => self.workspace.view(companion).and_then(|held| held.bar(cx)),
+                };
+                let keyed = match pane {
+                    Pane::Thread => stack.thread_has_keys(),
+                    Pane::Companion(companion) => stack.companion() == Some(companion),
+                };
+                let edge = match said.as_ref().is_some_and(|said| said.asking) {
+                    true => Edge::Asking,
+                    false if several && keyed => Edge::Keyed,
+                    false => Edge::Rest,
+                };
+                let width = px(f32::from(area.width));
+                // Each pane needs a separate ID or a click on a header action would reach the first pane.
+                let holds = div().id(("pane", at)).relative().size_full().flex().flex_col();
+                let holds = match pane {
+                    Pane::Thread if matches!(Showing::global(cx).page(), Page::New(_)) => {
+                        // Balance the space below the header around the box. The space below it
+                        // shrinks first so the greeting still fits in a short pane.
+                        let prompt = crate::home::prompt_height();
+                        let page = self.features.page().flex_basis(HEAD + prompt).min_h(HEAD);
+                        let message = self.features.at(Place::MessageBox).map(|field| field.view.clone());
+                        let below =
+                            div().flex_1().flex_basis(prompt).flex_shrink(look::GIVES_WAY).min_h(look::SMALL_LINE);
+                        holds.child(page).children(message).child(below)
+                    }
                     Pane::Thread => {
-                        let at = at.child(self.features.page());
-                        if thread_over { at } else { at.children(self.features.page_foot(cx)) }
+                        let holds = holds.child(self.features.page());
+                        if thread_over { holds } else { holds.children(self.features.page_foot(cx)) }
                     }
                     Pane::Companion(companion) => {
-                        let width = px(f32::from(area.width));
-                        let bar = (!self.shows_page(*pane, cx))
-                            .then(|| self.bar(*companion, keyed == Some(*companion), width, window, cx));
-                        let view = self.workspace.view(*companion).map(|held| held.view.clone());
-                        at.children(bar).child(div().flex_1().min_h_0().children(view))
+                        let head = (!self.shows_page(pane, cx))
+                            .then(|| self.head(companion, said.unwrap_or_default(), width, window, cx));
+                        let view = self.workspace.view(companion).map(|held| held.view.clone());
+                        holds.children(head).child(div().flex_1().min_h_0().children(view))
                     }
                 };
-                let (pane, top) = (*pane, px(f32::from(area.y)));
-                // A page's bar takes a right click as any other pane's does, and as the terminal's does.
-                let at = at.when(self.shows_page(pane, cx), |at| {
-                    at.on_mouse_down(
+                // A page draws its own head, which takes a right click as any other pane's does, and as the
+                // terminal's does.
+                let menu = self.shows_page(pane, cx).then(|| {
+                    div().absolute().top_0().left_0().right_0().h(HEAD).on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |shell, event: &MouseDownEvent, window, cx| {
-                            let showing = Showing::global(cx);
-                            let offers = showing.views(cx) || showing.panes().has_companions();
-                            if event.position.y < top + PAGE_BAR && offers {
-                                shell.keys_to(pane, window, cx);
-                                shell.pane_menu(window, cx);
-                            }
+                        cx.listener(move |shell, _, window, cx| {
+                            shell.keys_to(pane, window, cx);
+                            shell.pane_menu(window, cx);
                         }),
                     )
                 });
-                at.children(foot)
+                let remark =
+                    self.workspace.remark.as_ref().filter(|_| pane == keys).map(|remark| said_over(remark, cx));
+                // Only the head of the thread's pane shows over a pane shown alone, the gap under it.
+                let high = if thread_over && pane == Pane::Thread { HEAD } else { px(f32::from(area.height)) };
+                parts::pane(holds.children(menu).children(remark), edge, cx)
+                    .absolute()
+                    .left(px(f32::from(area.x)))
+                    .top(px(f32::from(area.y)))
+                    .w(width)
+                    .h(high)
                     .capture_any_mouse_down(cx.listener(move |shell, _, window, cx| shell.clicked_in(pane, window, cx)))
                     .into_any_element()
             })
             .collect();
-        let keys = Showing::global(cx).panes().keys();
-        let refused = self.workspace.refused.zip(laid.area(keys)).map(|(said, area)| {
-            div()
-                .absolute()
-                .left(px(f32::from(area.x)))
-                .top(px(f32::from(area.y)))
-                .w(px(f32::from(area.width)))
-                .h(BAR)
-                .flex()
-                .items_center()
-                .px(UNIT * 2.)
-                .bg(colors.surface)
-                .text_color(colors.error)
-                .child(div().truncate().child(said))
-        });
         div()
             .relative()
             .flex_1()
             .min_h_0()
             .w_full()
-            .when(!laid.alone, |room| room.bg(colors.border))
-            .capture_any_mouse_down(cx.listener(|shell, _, _, cx| {
-                if shell.workspace.touched() {
-                    cx.notify();
-                }
-            }))
             .children(placed)
             .children(self.dividers(&laid, cx))
-            .children(refused)
             .children(self.controls(&laid, cx))
     }
 
@@ -517,95 +528,107 @@ impl Shell {
         }
     }
 
-    /// The pane's name along its top, filled while the pane has the keys, as the terminal marks the pane with them,
-    /// and what its view says there beyond its name. A click on it gives the pane the keys, and on a key does what the
-    /// key does; a right click opens its pane menu.
-    fn bar(&self, pane: PaneOf, lit: bool, width: Pixels, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// A click on a value of the choice in the pane's head: the pane takes the keys and its view turns to the value.
+    fn choose_in(&mut self, pane: PaneOf, value: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.keys_to(Pane::Companion(pane), window, cx);
+        if let Some(view) = self.workspace.view(pane) {
+            view.chose(value, window, cx);
+        }
+    }
+
+    /// A pane's header gives it focus on mouse down so that its buttons run in that pane. A right click opens the
+    /// pane menu. In a narrow pane, the title gives way to the actions, choice and status down to [`TITLE_LEAST`].
+    fn head(&self, pane: PaneOf, said: PaneBar, width: Pixels, window: &Window, cx: &mut Context<Self>) -> Div {
         let look = Look::global(cx);
-        let (colors, sans, mono) = (look.colors, look.sans.clone(), look.mono.clone());
-        let said = self.workspace.view(pane).and_then(|held| held.bar(cx)).unwrap_or_default();
-        let (fill, ink) = match (said.asking, lit) {
-            (true, _) => (colors.warning, colors.background),
-            (false, true) => (colors.highlight, colors.foreground),
-            (false, false) => (colors.surface, colors.muted),
+        let (colors, sans) = (look.colors, look.sans.clone());
+        let (ink, quiet) = match said.asking {
+            true => (colors.warning, colors.warning),
+            false => (colors.foreground, colors.muted),
         };
         let title = said.title.clone().unwrap_or_else(|| Pane::Companion(pane).name());
-        let measure = |text: &str, face: &SharedString, size: Pixels| {
-            let run = TextRun { len: text.len(), font: font(face.clone()), color: ink, ..TextRun::default() };
-            window.text_system().shape_line(text.to_owned().into(), size, &[run], None).width
+        let titled = {
+            let face = Font { weight: EMPHASIS, ..font(sans) };
+            let run = TextRun { len: title.len(), font: face, ..TextRun::default() };
+            window.text_system().shape_line(title.clone().into(), TEXT, &[run], None).width
         };
-        // As the parts are drawn below: a key in the keys' face, and a gap between any two things on the line.
-        let full: Pixels = said
-            .parts
-            .iter()
-            .enumerate()
-            .map(|(at, part)| {
-                let key = part.key.as_ref().map_or(px(0.), |(key, _)| measure(key, &mono, SMALL) + UNIT);
-                let between = if at > 0 { measure("·", &sans, SMALL) + UNIT * 2. } else { px(0.) };
-                between + key + measure(&part.words, &sans, SMALL)
-            })
-            .sum();
-        let short = full + measure(&title, &sans, TEXT) + UNIT * 8. > width;
-        let parts = said.parts.iter().enumerate().map(|(at, part)| {
+        let (gap, between) = (UNIT * 2.5, UNIT * 3.);
+        // What the head has beside its own room and the icon.
+        let within = width - MARGIN - UNIT * 3. - look::ICON - gap * 2.;
+        // The choice and the standing, which always show, each with the room before it. The standing has at most what
+        // the title at its least and the choice leave, and its words are cut to that, as a thread waiting on a long
+        // command's are.
+        let choice = said.choice.as_ref().map(|choice| parts::choice_wide(&choice.values, window, cx) + between);
+        let choice = choice.unwrap_or_default();
+        let standing_most = (within - titled.min(TITLE_LEAST) - choice - between).max(px(0.));
+        let standing = said.standing.as_ref();
+        let standing = standing.map(|stands| parts::pill_wide(&stands.words, stands.mark.is_some(), window, cx));
+        let stays = choice + standing.map_or(px(0.), |wide| wide.min(standing_most) + between);
+        // What that leaves for the parts at the head's right: `room` beside the whole title, and `most` once the
+        // title has given way as far as it does.
+        let room = within - titled - stays;
+        let most = room + titled - titled.min(TITLE_LEAST);
+        let wide = |part: &BarPart, words: &str| match part.command {
+            Some(_) => parts::button_wide(words, window, cx),
+            None => parts::aside_wide(words, window, cx),
+        };
+        let spread = |widths: &[Pixels]| {
+            widths.iter().fold(px(0.), |sum, wide| sum + *wide) + between * widths.len().saturating_sub(1) as f32
+        };
+        // Each in full where all of them fit beside the whole title, and else each in its short form; then as many,
+        // from the first, as fit whole beside the title at its least, so no label is cut through.
+        let full: Vec<Pixels> = said.parts.iter().map(|part| wide(part, &part.words)).collect();
+        let short = spread(&full) > room;
+        let widths = if short { said.parts.iter().map(|part| wide(part, &part.short)).collect() } else { full };
+        let kept = (0..=widths.len()).rev().find(|kept| spread(&widths[..*kept]) <= most).unwrap_or(0);
+        // The detail has what they leave beside the whole title, and goes where that is too little to say anything
+        // in.
+        let left = room - spread(&widths[..kept]) - gap;
+        let stated = said.parts.iter().take(kept).enumerate().map(|(at, part)| {
             let words = if short { part.short.clone() } else { part.words.clone() };
-            let shown = div().id(("bar", at)).flex().gap(UNIT).when(at > 0, |shown| shown.child("·"));
-            match &part.key {
-                Some((key, command)) => {
-                    let command = *command;
-                    shown
-                        .child(div().font_family(mono.clone()).text_color(ink).child(key.clone()))
-                        .child(words)
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |shell, _, window, cx| {
-                            if shell.works(command, window, cx) {
-                                shell.run(command, window, cx);
-                            }
-                        }))
+            let id = ("head", at);
+            match part.command {
+                Some(command) => {
+                    parts::button(false, cx).id(id).child(words).on_click(cx.listener(move |shell, _, window, cx| {
+                        if shell.works(command, window, cx) {
+                            shell.run(command, window, cx);
+                        }
+                    }))
                 }
-                None => shown.child(words),
+                None => parts::aside(words, cx).id(id).flex_none(),
             }
         });
-        // The title and its detail read as one, "terminal · …/folder", the detail cut at its start where room runs out.
-        // Without one the title gives way itself, as the terminal cuts it: a path at its start, which keeps the file's
-        // name, and any other title at its end.
+        // The title and its detail read as one, the detail cut at its start where room runs out. Without one the title
+        // gives way itself, as the terminal cuts it: a path at its start, which keeps the file's name, and any other
+        // title at its end.
+        let detail = said.detail.filter(|_| left >= DETAIL_LEAST);
+        let detail = detail.map(|detail| parts::aside(detail, cx).min_w_0().text_ellipsis_start());
         let by_path = Pane::Companion(pane).named_by_path();
         let title = div()
             .min_w_0()
-            .map(|title| if by_path { title.text_ellipsis_start() } else { title.text_ellipsis() })
-            .when(said.detail.is_some(), |title| title.flex_none())
-            .child(title);
-        let named =
-            div().min_w_0().overflow_hidden().flex().gap(UNIT).child(title).when_some(said.detail, |named, detail| {
-                named.child(div().flex_none().child("·")).child(div().min_w_0().text_ellipsis_start().child(detail))
-            });
-        // Keys are lit among quiet words, as the keys line lights them, but on the warning's fill, where only one color
-        // reads.
-        let quiet = if said.asking { ink } else { colors.muted };
-        div()
-            .h(BAR)
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(UNIT * 2.)
-            .px(UNIT * 2.)
-            .bg(fill)
+            .font_weight(EMPHASIS)
             .text_color(ink)
-            .child(named)
-            .child(div().flex_1())
-            // Where even the short words are too many, they are cut at their end and the name gives way, as in the
-            // terminal.
-            .child(
-                div()
-                    .flex_none()
-                    .max_w_full()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .flex()
-                    .gap(UNIT)
-                    .text_size(SMALL)
-                    .text_color(quiet)
-                    .children(parts),
-            )
+            .map(|title| if by_path { title.text_ellipsis_start() } else { title.text_ellipsis() })
+            .when(detail.is_some(), |title| title.flex_none())
+            .child(title);
+        let named = div().flex_1().min_w_0().overflow_hidden().flex().items_center().gap(gap);
+        let choice = said.choice.map(|choice| {
+            let shell = cx.weak_entity();
+            let clicked = move |value, window: &mut Window, cx: &mut App| {
+                _ = shell.update(cx, |shell, cx| shell.choose_in(pane, value, window, cx));
+            };
+            parts::choice(&choice.values, choice.in_force, clicked, cx)
+        });
+        let standing = said.standing.map(|stands| {
+            parts::pill(cx)
+                .max_w(standing_most)
+                .children(stands.mark.map(|mark| parts::small_mark(mark, cx)))
+                .child(div().min_w_0().truncate().text_color(look::tone(stands.tone, cx)).child(stands.words))
+        });
+        let stated = div().flex_none().flex().items_center().gap(between).children(stated);
+        parts::head(cx)
+            .child(parts::icon(panes::icon(pane), quiet))
+            .child(named.child(title).children(detail))
+            .child(stated.children(choice).children(standing))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |shell, _, window, cx| shell.keys_to(Pane::Companion(pane), window, cx)),
@@ -618,6 +641,28 @@ impl Shell {
                 }),
             )
     }
+}
+
+/// What was said of the key or click just made, over the head of the pane with the keys, whose place its words take:
+/// as high as the head, and higher where they run over a line.
+fn said_over(remark: &Remark, cx: &App) -> Div {
+    let tones = Look::global(cx).tones;
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .min_h(HEAD)
+        .max_h_full()
+        .overflow_hidden()
+        .pl(MARGIN)
+        .pr(UNIT * 3.)
+        .py((HEAD - LINE) / 2.)
+        .bg(tones.pane)
+        .border_b(HAIRLINE)
+        .border_color(tones.line)
+        .text_color(look::tone(remark.tone, cx))
+        .child(remark.said.clone())
 }
 
 /// The terminal a new one opens as, of the page's thread: one neither running nor shown.

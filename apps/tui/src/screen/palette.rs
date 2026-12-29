@@ -91,7 +91,7 @@ impl Screen {
         if matches!(self.stack().dialog(), Some(DialogKind::Search | DialogKind::Keys)) {
             self.put_away(app);
         }
-        // The keys view lists the keys of what it goes over as they are drawn.
+        // The keys view needs the current selection and any shortcuts the current prompt accepts.
         self.flush(app);
         // Asked before the view covers it, since what works depends on what has the keyboard.
         let (which, palette) = if command == Command::Keys {
@@ -129,7 +129,7 @@ impl Screen {
     pub(super) fn keys_here(&self) -> KeysOrigin {
         let (heading, hints) = match self.stack().keys() {
             Layer::Dialog(kind) => self.dialogs.borrow().get(kind).keys(),
-            Layer::Column(Column::Threads) => (Here::List.heading(), self.list.named.all()),
+            Layer::Column(Column::Threads) => (Here::List.heading(), self.list.listed_keys()),
             Layer::Column(Column::Details) => (Here::Details.heading(), details::HINTS.to_vec()),
             Layer::Pane(Companion::Child(id))
                 if let Some(child) = self.child(id)
@@ -137,13 +137,15 @@ impl Screen {
             {
                 (Here::Review.heading(), child.borrow().answer_hints())
             }
-            Layer::Pane(companion) if let Some(pane) = self.companions.get(companion) => pane.keys(),
+            Layer::Pane(companion) if let Some(pane) = self.companions.get(companion) => {
+                (Here::Pane(pane.kind()).heading(), pane.keys())
+            }
             Layer::Page(PageLayer::Review) if let Some(page) = self.page_conversation() => {
                 (Here::Review.heading(), page.borrow().answer_hints())
             }
             _ => (Here::Page.heading(), self.page.named.all()),
         };
-        KeysOrigin { heading, own: hints.into_iter().filter(|hint| hint.command.is_none()).collect() }
+        KeysOrigin { heading, own: hints }
     }
 
     /// The palette or the keys view goes, and what it went over shows again as it was.
@@ -188,7 +190,7 @@ impl Screen {
     pub(super) fn refresh_search(&mut self, app: &App) {
         if self.stack().dialog() == Some(DialogKind::Search) {
             let reason = crate::slash::reason(Command::Compact, &self.model_of(self.chat_acted_on()));
-            if self.dialogs.borrow_mut().search.compact_availability(reason) {
+            if self.dialogs.borrow_mut().search.compact_availability(reason.map(str::to_owned)) {
                 self.marks.over(app);
             }
         }
@@ -200,9 +202,9 @@ impl Screen {
             before.still_applies(command, &current)
                 && before.destinations.get(&command).copied() == self.destination(command)
         }) {
-            self.note("The search target changed. Choose the action again.".to_owned());
+            self.remark(app, "The search target changed. Choose the action again.".to_owned());
         } else if let Some(why) = self.action_reason(app, command) {
-            self.note(why.to_owned());
+            self.remark(app, why);
         } else {
             self.run(app, command);
         }
@@ -261,7 +263,7 @@ impl Screen {
         }
     }
 
-    pub(super) fn action_reason(&self, app: &App, command: Command) -> Option<&'static str> {
+    pub(super) fn action_reason(&self, app: &App, command: Command) -> Option<String> {
         let owner = self.stack().owner(command);
         let side_chat_lacks = self
             .stack()
@@ -269,23 +271,21 @@ impl Screen {
             .and_then(|pane| self.companions.get(pane))
             .is_some_and(|pane| Reaches::of(pane_keys(pane)).lacks(command));
         let works = self.works(app, command);
-        let own = match crate::slash::name(command) {
-            Some(_) if !works => {
-                let model = self.model();
-                let target = self.instance(owner, command, Seat::Keys).and_then(|instance| instance.beside());
-                let model = target.map_or(model, |id| model.for_thread(id));
-                crate::slash::reason(command, &model)
-            }
-            _ => None,
+        let own = match () {
+            () if works => None,
+            () if self.page_list_action(command) => self.list.why_not_at(command, self.action_row(app, command)),
+            () => self.reading(owner, command, |feature, model| feature.why_not(app, command, model)).flatten(),
         };
         let standing = Standing {
             place: self.stack().place(),
             covered: self.stack().dialog().is_some() || self.list.asks_the_user(),
             side_chat_lacks,
+            kept: owner != Owner::Pane && self.answers(owner, command).is_none(),
             composer: self.context().composer,
             reviews: keys::can_review(&self.seen(app)),
             works,
             own,
+            starting: self.starting(),
             thread: self.shown_id().is_some(),
             reachable: self.reachable(),
         };
@@ -315,7 +315,7 @@ impl Screen {
                 Command::Jump(row) => Spot::jump(&jumps, row),
                 _ => self.destination(command),
             };
-            let target = match self.instance(owner, command, Seat::Keys) {
+            let target = match self.instance(owner, command) {
                 _ if let Some(spot) = destination => {
                     search.destinations.insert(command, spot);
                     self.list.title_of(spot)
@@ -335,10 +335,10 @@ impl Screen {
             Offered {
                 command,
                 target,
-                unavailable,
                 title: self.command_title(app, command),
                 slash: crate::slash::name(command),
                 key: unavailable.is_none().then(|| self.action_key(app, command)).flatten(),
+                unavailable,
             }
         });
         offered.collect()
@@ -352,7 +352,7 @@ impl Screen {
         if self.page_list_action(command) {
             return self.list.title_at(command, self.action_row(app, command));
         }
-        let title = self.reading(owner, command, Seat::Keys, |feature, model| feature.title(app, command, model));
+        let title = self.reading(owner, command, |feature, model| feature.title(app, command, model));
         title.unwrap_or(keys::entry_of(command).title)
     }
 }

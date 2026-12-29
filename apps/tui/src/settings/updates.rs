@@ -141,9 +141,13 @@ impl Settings {
             lines.retain(|(line, _)| !line.is_empty());
         }
         let shown = self.window.show(lines.len(), room, None);
-        let scope = if room < lines.len() { "PgUp/PgDn" } else { "" };
-        self.scope.set_text(scope);
-        self.title.set_text(cut_end(app, &review.title, fit.inside.saturating_sub(scope.len() + 1)));
+        let scope = if room < lines.len() {
+            format!("{}–{} of {}", shown.start + 1, shown.end, lines.len())
+        } else {
+            String::new()
+        };
+        self.scope.set(&scope, false);
+        self.title.set_text(cut_end(app, &review.title, fit.inside.saturating_sub(scope.chars().count() + 1)));
         self.notice.visible(false);
         self.rows.clear();
         for (line, color) in lines.drain(shown) {
@@ -157,7 +161,7 @@ mod tests {
     use crate::Interface;
     use crate::reopen::{Found, Left, Replace, Wanted};
     use crate::testing::{
-        TestDirectory, in_settings, machine_requests, mark, next_interface, screen_of_height, settled,
+        TestDirectory, choose_value, in_settings, machine_requests, mark, next_interface, screen_of_height, settled,
     };
     use lithium_client::link::MachinesReply;
     use lithium_protocol::machines::{
@@ -207,7 +211,7 @@ mod tests {
     }
 
     fn in_updates(app: &TestApp) {
-        in_settings(app, &["Updates"]);
+        in_settings(app, &["Group", "Group updates"]);
         let members = vec![other()];
         reply(
             app,
@@ -222,6 +226,11 @@ mod tests {
         );
         release(app, None, ReleaseAction::Status, running("1.0.0"));
         release(app, Some("Other"), ReleaseAction::Status, running("1.0.0"));
+    }
+
+    fn check_all(app: &TestApp) {
+        mark(app, "Check all machines");
+        app.press("enter");
     }
 
     #[test]
@@ -277,12 +286,30 @@ mod tests {
     }
 
     #[test]
+    fn enter_at_another_channel_of_a_machine_switches_that_machine_alone() {
+        let (app, _) = screen_of_height(36);
+        in_settings(&app, &["This machine", "Updates"]);
+        release(&app, None, ReleaseAction::Status, running("1.0.0"));
+        choose_value(&app, "Release channel", "Dev");
+        let switched: Vec<_> = machine_requests()
+            .into_iter()
+            .filter_map(|(_, request)| match request {
+                MachinesRequest::Release { machine, action: ReleaseAction::Choose(channel) } => {
+                    Some((machine, channel))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(switched, [(None, Channel::Dev)]);
+    }
+
+    #[test]
     fn update_all_never_restarts_a_machine_that_answered_after_confirmation_opened() {
         let (app, _) = screen_of_height(36);
         in_updates(&app);
-        app.press("enter");
+        check_all(&app);
         release(&app, None, ReleaseAction::Check, offered(1));
-        mark(&app, "Update all");
+        mark(&app, "Update all ready machines");
         app.press("enter");
         release(&app, Some("Other"), ReleaseAction::Check, offered(2));
         app.press("right");
@@ -303,14 +330,13 @@ mod tests {
     fn updates_opened_again_shows_what_a_machine_updated_from_elsewhere_now_runs() {
         let (app, _) = screen_of_height(36);
         in_updates(&app);
-        app.press("enter");
+        check_all(&app);
         release(&app, None, ReleaseAction::Check, running("1.0.0"));
         release(&app, Some("Other"), ReleaseAction::Check, running("1.0.0"));
         assert!(!settled(&app).contains("1.1.0"));
-        app.press("esc");
-        app.press("esc");
+        (0..3).for_each(|_| app.press("esc"));
 
-        in_settings(&app, &["Updates"]);
+        in_settings(&app, &["Group", "Group updates"]);
         release(&app, Some("Other"), ReleaseAction::Status, running("1.1.0"));
 
         let shown = settled(&app);
@@ -329,9 +355,9 @@ mod tests {
             move |_, replace: &Replace| *left.borrow_mut() = Some(Left::read(replace.left.clone()).unwrap())
         });
         in_updates(&app);
-        app.press("enter");
+        check_all(&app);
         release(&app, None, ReleaseAction::Check, offered(1));
-        mark(&app, "Update all");
+        mark(&app, "Update all ready machines");
         app.press("enter");
         app.press("right");
         app.press("enter");

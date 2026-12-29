@@ -1,13 +1,15 @@
 use super::*;
 
 #[test]
-fn startup_checks_require_opt_in_even_on_existing_installations() {
+fn the_check_as_the_interface_opens_reaches_only_the_machines_the_user_chose() {
     use lithium_client::link::MachinesReply;
+    use lithium_client::settings::Scope;
     use lithium_protocol::machines::{Channel, MachinesAnswer, MachinesRequest, ReleaseAction, ReleaseStatus};
 
     let state = TestDirectory::new("startup-checks");
-    std::fs::write(state.0.join("interface.json"), r#"{"update_channel":"dev"}"#).unwrap();
-    let checks = || {
+    let keep = |kept: &str| std::fs::write(state.0.join("interface.json"), kept).unwrap();
+    // Whether this machine was checked, and whether the group was asked for its machines.
+    let reached = || {
         next_interface(Interface::in_state(&state.0));
         let (app, _) = screen();
         app.advance(STARTUP_CHECK_AFTER);
@@ -18,14 +20,20 @@ fn startup_checks_require_opt_in_even_on_existing_installations() {
             app.proxy().send(MachinesReply { request, answer: Ok(MachinesAnswer::Release { status }) }).unwrap();
             settled(&app);
         }
-        machine_requests().iter().any(|(_, q)| *q == asked(ReleaseAction::Check))
+        let asked_of = |wanted: MachinesRequest| machine_requests().iter().any(|(_, q)| *q == wanted);
+        (asked_of(asked(ReleaseAction::Check)), asked_of(MachinesRequest::List))
     };
 
-    let before = checks();
-    assert!(Interface::in_state(&state.0).toggle_startup_checks());
-    let enabled = checks();
-    assert!(Interface::in_state(&state.0).toggle_startup_checks());
-    assert_eq!([before, enabled, checks()], [false, true, false]);
+    keep(r#"{"update_channel":"dev"}"#);
+    let unset = reached();
+    assert!(Interface::in_state(&state.0).set_startup_check(Some(Scope::Machine)));
+    let machine = reached();
+    assert!(Interface::in_state(&state.0).set_startup_check(None));
+    let off = reached();
+    // As an interface from before the choice had three values keeps it.
+    keep(r#"{"check_updates_on_startup":true}"#);
+    let earlier = reached();
+    assert_eq!([unset, machine, off, earlier], [(false, false), (true, false), (false, false), (true, true)]);
 }
 
 /// Once the page has asked where the folder stands, as it does every so often.
@@ -82,6 +90,7 @@ fn a_new_thread_starts_with_its_first_message_which_the_daemon_is_sent_once_the_
         attachments: Vec::new(),
         held: false,
         unattended: false,
+        scheduled_task: None,
     };
     app.proxy().send(event_of(ThreadId(7), hello)).unwrap();
     let started_thread = settled(&app);
@@ -91,7 +100,7 @@ fn a_new_thread_starts_with_its_first_message_which_the_daemon_is_sent_once_the_
     assert_eq!(sent_starting, [start(Some("test"), PROJECT)]);
     assert_eq!(rows(&started_asked)[0], "new thread · test starting", "{started_asked}");
     assert!(!boxed(&started_asked).contains("Hello"), "the first message stayed in the box:\n{started_asked}");
-    assert_eq!(rows(&held)[0], "new thread · test starting", "the page was left as it started:\n{held}");
+    assert!(boxed(&held).contains("And then"), "the page was left as it started:\n{held}");
     assert_eq!(rows(&started_thread)[0], "Hello · test working", "{started_thread}");
     let send = |text: &str| message(ThreadId(7), text);
     assert_eq!(unnamed(&sent.borrow())[1..], [send("Hello"), send("And then")]);

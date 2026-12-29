@@ -311,6 +311,7 @@ fn item(id: u64, kind: ItemKind, text: &str, state: ItemState) -> Item {
         questions: None,
         todos: Vec::new(),
         send_id: None,
+        scheduled_task: None,
         started: None,
         ended: None,
     }
@@ -394,6 +395,7 @@ async fn a_message_gets_a_turn_whose_reply_streams_as_appended_pieces() {
                 attachments: Vec::new(),
                 held: false,
                 unattended: false,
+                scheduled_task: None,
             },
             &ThreadEvent::TurnStarted { message: ItemId(0), at: None },
             &ThreadEvent::ItemStarted { item: ItemId(1), kind: ItemKind::AssistantText, text: String::new(), at: None },

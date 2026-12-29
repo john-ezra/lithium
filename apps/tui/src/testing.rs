@@ -1,7 +1,7 @@
 use crate::interface::Interface;
 use crate::notify::{Notifications, Notifier};
 use crate::screen::{StartPage, app_options, build};
-use crate::theme::Look;
+use crate::theme::{Display, Look};
 use crate::waker::AppWaker;
 use lithium_client::home::LastProject;
 use lithium_client::inbox::Inbox;
@@ -197,6 +197,7 @@ pub(crate) fn earlier() -> Thread {
                 questions: None,
                 todos: Vec::new(),
                 send_id: None,
+                scheduled_task: None,
                 started: None,
                 ended: None,
             },
@@ -212,6 +213,7 @@ pub(crate) fn earlier() -> Thread {
                 questions: None,
                 todos: Vec::new(),
                 send_id: None,
+                scheduled_task: None,
                 started: None,
                 ended: None,
             },
@@ -379,7 +381,7 @@ fn built(
         machines,
         notifications,
         lithium_client::settings::StoredToolCalls::kept_nowhere(),
-        Look::kept_nowhere(),
+        Look::new(Display::Terminal, None, None),
         RULES.with_borrow(|rules| rules.as_deref().map_or_else(Keys::defaults, Keys::with_rules)),
         NEXT_INTERFACE.take().unwrap_or_else(Interface::kept_nowhere),
         || NOW.get(),
@@ -765,7 +767,7 @@ pub(crate) fn in_settings(app: &TestApp, path: &[&str]) {
 pub(crate) fn mark(app: &TestApp, name: &str) {
     let marked = |frame: &str| {
         let marked = frame.lines().filter_map(|line| line.split_once('›').map(|(_, rest)| rest));
-        marked.map(|rest| rest.trim_start_matches([' ', '●'])).any(|rest| rest.starts_with(name))
+        marked.map(|rest| rest.trim_start_matches([' ', '●', '✓'])).any(|rest| rest.starts_with(name))
     };
     for key in std::iter::repeat_n("up", 16).chain(std::iter::repeat_n("down", 32)) {
         if marked(&settled(app)) {
@@ -774,6 +776,14 @@ pub(crate) fn mark(app: &TestApp, name: &str) {
         app.press(key);
     }
     panic!("no choice is named {name:?}:\n{}", settled(app));
+}
+
+pub(crate) fn choose_value(app: &TestApp, setting: &str, value: &str) {
+    mark(app, setting);
+    app.press("enter");
+    mark(app, value);
+    app.press("enter");
+    settled(app);
 }
 
 pub(crate) fn dropped() -> Disconnected {
@@ -798,6 +808,7 @@ pub(crate) fn waiting(id: u64, text: &str) -> ThreadSaid {
         attachments: Vec::new(),
         held: false,
         unattended: false,
+        scheduled_task: None,
     })
 }
 
@@ -828,6 +839,13 @@ pub(crate) fn boxed(frame: &str) -> String {
     let Some(top) = box_top(frame) else { return String::new() };
     let rows = frame.lines().skip(top + 1).map_while(behind_line).filter(|held| !held.is_empty());
     rows.collect::<Vec<_>>().join("\n")
+}
+
+/// A frame `width` columns wide without its details column, whose foot stands beside the box, where `boxed` would
+/// read it as the box's.
+pub(crate) fn beside_details(frame: &str, width: u16) -> String {
+    let kept = usize::from(width - crate::frame::DETAILS);
+    frame.lines().map(|row| row.chars().take(kept).collect::<String>()).collect::<Vec<_>>().join("\n")
 }
 
 pub(crate) fn panel(frame: &str) -> Vec<String> {

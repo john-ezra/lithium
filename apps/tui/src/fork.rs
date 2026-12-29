@@ -9,7 +9,7 @@ use crate::frame::Room;
 use crate::keys_line::KeysLine;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
-use lithium_client::data::{ItemId, Thread, ThreadId};
+use lithium_client::data::{Action, ItemId, Thread, ThreadId};
 use lithium_client::fork::{self, SAID, TITLE};
 use lithium_client::keys::{Command, DialogKind, Hint};
 use lithium_client::link::DROPPED;
@@ -19,7 +19,6 @@ use lithium_client::response::thread::ThreadResponse;
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
-use opentui::style::Span;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ForkChoice {
@@ -115,8 +114,8 @@ impl Fork {
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         let said = wrapped(app, SAID, inside);
-        self.keys.set_text(self.keys_line(app));
-        let keys = crate::keys_line::lines(app, &Self::keys_named(), usize::from(width), usize::MAX).len();
+        self.keys.set_text(self.named.row(app, fork::KEYS.into(), usize::from(width)));
+        let keys = self.named.rows();
         let room = usize::from(height).saturating_sub(2 + keys + said.len());
         let shown = self.window.show_with(self.replies.len(), room, self.cursor);
         self.said.set_text(said.join("\n")).height(u16::try_from(said.len()).unwrap_or(u16::MAX));
@@ -132,14 +131,6 @@ impl Fork {
             view.add(&Text::new(app, cut_end(app, &line, inside)).wrap(WrapMode::None));
             self.rows.add(&view);
         }
-    }
-
-    fn keys_named() -> Vec<Hint> {
-        fork::KEYS.into()
-    }
-
-    fn keys_line(&self, app: &App) -> Vec<Span<'static>> {
-        self.named.asked(app, &Self::keys_named(), usize::from(self.room.width()))
     }
 }
 
@@ -200,6 +191,10 @@ impl Feature for Fork {
     fn available(&self, _: &App, _: Command, model: &Model) -> bool {
         let thread = model.shown().and_then(|shown| model.thread(shown));
         thread.is_some_and(|thread| fork::available(&thread, model.reachable()))
+    }
+
+    fn why_not(&self, _: &App, _: Command, model: &Model) -> Option<&'static str> {
+        model.thread(model.shown().filter(|_| model.reachable())?)?.refuses(Action::Fork)
     }
 
     fn run(&mut self, _: &App, _: Command, cx: &mut dyn Context) {

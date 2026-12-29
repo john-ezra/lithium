@@ -6,6 +6,13 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::process::Command;
 
+/// A copy of the interface that can be started at once. `cp` makes it, since no program starts while anything has its
+/// file open for writing: a file this process wrote would stay open in any child that another test's thread forked
+/// meanwhile, until that child started its own program, and starting the copy before then fails with "Text file busy".
+fn copy_interface(to: &Path) {
+    assert!(Command::new("cp").arg(env!("CARGO_BIN_EXE_lithium")).arg(to).status().unwrap().success());
+}
+
 #[test]
 fn returning_to_stable_keeps_dev_until_stable_includes_its_changes() {
     let folder = TestFolder::new("release", 16);
@@ -17,7 +24,7 @@ fn returning_to_stable_keeps_dev_until_stable_includes_its_changes() {
     fs::create_dir(versions.join("0.25.0")).unwrap();
     symlink(dev, versions.join("current")).unwrap();
     let program = build.join("bin/lithium");
-    fs::copy(env!("CARGO_BIN_EXE_lithium"), &program).unwrap();
+    copy_interface(&program);
     fs::write(build.join("install.sh"), r#"ln -sfn "$LITHIUM_VERSION" "$LITHIUM_HOME/versions/current""#).unwrap();
     let curl = home.join("curl");
     fs::write(
@@ -56,7 +63,7 @@ fn the_login_service_is_installed_by_a_path_that_an_update_keeps() {
     let folder = TestFolder::new("lithium-service", 0);
     let set = folder.path().join("versions/set-1/bin");
     fs::create_dir_all(&set).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_lithium"), set.join("lithium")).unwrap();
+    copy_interface(&set.join("lithium"));
     lithium_testing::program(&set, "lithiumd", "#!/bin/sh\necho \"$0 $*\"\n");
     symlink("set-1", folder.path().join("versions/current")).unwrap();
     let commands = folder.path().join("bin");

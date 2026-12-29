@@ -54,11 +54,10 @@
 //!
 //! A dialog is a feature at [`Place::Dialog`] whose [`View::OWNERS`] name each kind of dialog it is shown as. Anything
 //! puts one up with [`Ask::PutUp`] and an [`Opening`] that says what it is to show, and the dialog sets itself up from
-//! that opening in [`View::opened`], and nowhere else. It goes with [`Ask::Close`], and however it goes, by asking, by
-//! another dialog put up or by the key that put it up, it lets go in [`View::put_away`] of what it held only while it
-//! showed, as a secret typed. The layer under it takes every click, so nothing behind a dialog can be reached while it
-//! is up. A confirmation, [`Ask::Confirm`], is drawn by the shell itself, with its named choices, and the view that
-//! asked hears [`Heard::Confirmed`] with the choice made if the user goes on.
+//! that opening in [`View::opened`], and nowhere else. The dialog can ask to close with [`Ask::Close`], or the shell
+//! can dismiss it, including on a click outside. Either way, [`View::put_away`] releases what it held only while open,
+//! such as a typed secret. When the shell shows a confirmation ([`Ask::Confirm`]), a click outside cancels just the
+//! confirmation. The view that asked hears [`Heard::Confirmed`] only if the user goes on.
 //!
 //! # Keys
 //!
@@ -66,7 +65,7 @@
 //! what has the keys, top first (the dialog, a column, then the page's layers), each in turn after the table's
 //! commands it lets through, until a command runs, a view takes it, or it goes on to what GPUI has focused, which types
 //! it. A view says which of the commands it owns can run now ([`View::available`]), runs them ([`View::run`]), takes
-//! a key it is offered ([`View::key`]), names its keys for the keys line ([`View::hints`]), says what is true of it
+//! a key it is offered ([`View::key`]), lists its local shortcuts ([`View::hints`]), says what is true of it
 //! for a rule's `when` ([`View::context`]), and says what it has up that changes where a key goes
 //! ([`View::key_state`]): the conversation its find, choosing or review, the message box its menu, the projects column
 //! a question it asks, the details column a row marked, a dialog the command that put it up, a pane what kind of pane
@@ -78,9 +77,8 @@
 //!
 //! The app has the terminal interface's keys and no others: the leader, then a thing's letter, then an action's, with
 //! the shell showing the list the keys so far have opened, and the few keys pressed on their own that move, scroll or
-//! choose. A view's own keys move, edit or choose inside it, and its hints name each command by its place under the
-//! leader. What a window adds is its text fields': copy, cut, paste, select all and undo, which no command takes, with
-//! a picture pasted into the message box attached.
+//! choose. A view lists its own keys in Keyboard shortcuts. Text fields also handle copy, cut, paste, select all and
+//! undo. Pasting a picture into the message box attaches it.
 use crate::keys::{Command, DialogKind, Hint, KeyContext, Owner, PageLayer, ThreadPane, entry_of};
 use crate::shown::PaneOf;
 use gpui::{
@@ -94,9 +92,11 @@ use lithium_client::data::{ItemId, OrganizeAction, SendId, Upload};
 use lithium_client::keys::PaneKeys;
 use lithium_client::listing::DraftId;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
+use lithium_client::palette::Tone;
 use lithium_client::panes::FileId;
 use lithium_client::search::{KeysOrigin, Offered};
 use lithium_client::settings::Section;
+use lithium_client::standing::ThreadStanding;
 use lithium_client::unsent::DraftOf;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -121,21 +121,10 @@ pub struct KeyState {
 }
 
 /// What a pane's bar says beyond the pane's name, as the terminal interface's panes say it in their bars, given by
-/// [`View::bar`]. The shell draws it along the pane's top, in one line: on the left the title and, after a `·`, the
-/// detail, cut at its start where room runs short so that its end, as a file's name, still shows; on the right the
-/// parts in turn, a `·` between two, each in full where all of them fit beside the title and else each in its short
-/// form. The shell picks the colors, which follow whether the pane has the keys, as the terminal interface's do: the
-/// title in the bar's ink, the parts' words quieter and their keys lit.
-///
-/// ```ignore
-/// fn bar(&self, cx: &App) -> Option<PaneBar> {
-///     // The key the user's bindings give the command now, where the pane can run it.
-///     let close = keys::bindings(cx).key_of(Command::ClosePane, |command| command == Command::ClosePane);
-///     let part = |key| BarPart { key: Some((key, Command::ClosePane)), words: "close".into(), short: "close".into() };
-///     let parts = close.map(part).into_iter().collect();
-///     Some(PaneBar { title: None, detail: Some(self.path_as_shown.clone()), parts, asking: false })
-/// }
-/// ```
+/// [`View::bar`]. The shell draws it along the pane's top, in one line: on the left the title and, quiet beside it,
+/// the detail, cut at its start where room runs short so that its end, as a file's name, still shows; on the right the
+/// parts in turn, each in full where all of them fit beside the title and else each in its short form, then the
+/// choice, and last how what the pane shows stands.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PaneBar {
     /// In place of the pane's name, where the view names itself, as "terminal 2". `None` keeps the pane's name.
@@ -143,19 +132,51 @@ pub struct PaneBar {
     /// What the pane shows, as a folder or a file's path, already shortened as the app shows paths.
     pub detail: Option<String>,
     pub parts: Vec<BarPart>,
-    /// Something waits on the user, as the thread's question, which fills the bar in the warning's color.
+    /// A choice between two ways the pane shows what it does, both named and the one in force lit.
+    pub choice: Option<BarChoice>,
+    /// How what the pane shows stands, where that is a thread: in a pill at the bar's right, as the page's bar says
+    /// how its thread stands.
+    pub standing: Option<BarStanding>,
+    /// Something waits on the user, as the thread's question, which draws the pane's edge and its name in the
+    /// warning's color.
     pub asking: bool,
 }
 
-/// One part on the right of a pane's bar: words alone, as a status, or a key and what it does. A click on a part with a
-/// key runs its command as the key would, where the command can run. Give the key as the user's bindings name it now,
-/// so that it follows a rule in `keybindings.json`, and leave the part out where no key runs the command.
+/// A choice at the right of a pane's bar between two ways of showing what the pane does, as a file's Source and its
+/// Preview. A click on the one not in force gives the pane the keys and tells the view which, in [`View::chose`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarChoice {
+    pub values: [String; 2],
+    /// Which of the two is in force, counted from the first.
+    pub in_force: usize,
+}
+
+/// How the thread a pane shows stands, at the right of the pane's bar: the words in the tone, and before them the
+/// mark of the standing, where the words tell of one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarStanding {
+    pub words: String,
+    pub tone: Tone,
+    pub mark: Option<ThreadStanding>,
+}
+
+/// A status or a clickable command at the right of a pane's bar.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BarPart {
-    pub key: Option<(String, Command)>,
+    pub command: Option<Command>,
     pub words: String,
     /// Said where the parts in full do not fit; the same as `words` where there is nothing shorter to say.
     pub short: String,
+}
+
+impl BarPart {
+    pub fn action(command: Command, name: &str) -> Self {
+        Self { command: Some(command), words: name.into(), short: name.into() }
+    }
+
+    pub fn status(words: String) -> Option<Self> {
+        (!words.is_empty()).then(|| Self { command: None, words: words.clone(), short: words })
+    }
 }
 
 /// Where the shell shows a feature. Each place but [`Place::Dialog`] holds one feature.
@@ -201,10 +222,7 @@ pub enum Heard<'a> {
 #[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
 pub enum Word {
     /// The thread goes on the page's message box as a reference to read.
-    Refer {
-        thread: ThreadAt,
-        title: String,
-    },
+    Refer { thread: ThreadAt, title: String },
     /// What the page's message box holds changed, as though typed: the conversation marks the message edited, and the
     /// panes show what goes with it.
     Typed,
@@ -217,9 +235,8 @@ pub enum Word {
     Goal(Page, String),
     /// Said in the place's own notice line.
     Say(SaidIn, String),
-    /// On first use, browse the machine's folders or select one of its projects.
-    FirstFolder(Machine),
-    FirstProject(Option<ProjectAt>),
+    /// Select the project in the list without opening a conversation.
+    SelectProject(Option<ProjectAt>),
     /// The projects list shows the archived threads, with the keys, as Settings' Archive opens it.
     Archive,
     /// The projects list, which has the keys, asks whether the page's new thread goes, and gives the keys back to the
@@ -240,12 +257,32 @@ pub enum Word {
     Edited(PathBuf),
 }
 
+/// Said of the key or click just made, where the user is, until the next one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Remark {
+    pub said: String,
+    pub tone: Tone,
+}
+
+impl Remark {
+    /// Of something done as asked, rather than refused.
+    pub fn done(said: impl Into<String>) -> Self {
+        Self { said: said.into(), tone: Tone::Muted }
+    }
+}
+
+impl<S: Into<String>> From<S> for Remark {
+    fn from(said: S) -> Self {
+        Self { said: said.into(), tone: Tone::Error }
+    }
+}
+
 /// A place with a notice line of its own, which a view elsewhere says something in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaidIn {
     /// The projects list's status line, whether or not the list shows: as in the terminal interface, it shows while
     /// the list has the keys, until the list's next key.
-    List,
+    List(Tone),
     /// Settings' notice line where Settings shows, and else a note on the page.
     Settings,
 }
@@ -334,9 +371,17 @@ pub enum Opening {
     Chooser(Command, Option<ThreadAt>),
     /// Settings, open at the section's page.
     Settings(Section),
+    /// The update command checks releases. Opening the page only reads installed versions.
+    CheckUpdates,
+    /// Return from a settings dialog that also lets the user choose the machine.
+    SettingsBack(Machine),
+    /// Startup and connectivity for one machine.
+    Connection(Machine),
+    /// The provider that writes titles and summaries for one machine.
+    Writer(Machine),
     /// Sign in to the account the conversation uses.
     SignIn(Machine, String),
-    /// Issues, at the personal API key that connects Linear, as Settings > Linear opens it.
+    /// Issues, at the personal API key that connects Linear, as Settings > Group > Linear opens it.
     LinearKey,
     /// First launch offers where to work. Other openings go straight to the agent picker.
     Welcome { on: Machine, first: bool },
@@ -353,6 +398,10 @@ pub enum Opening {
     Defaults(ProjectAt),
     /// Settings, open at the projects page on the project's row for its new threads.
     Project(ProjectAt),
+    /// Add a new project, choosing a machine when several are available.
+    ProjectMachine(Machine),
+    /// First setup suggests the launch folder and continues to permissions.
+    ProjectFolder { on: Machine, first: bool },
     /// Settings, adding the project to another machine.
     AddProject(ProjectAt),
     /// Pictures shown large, one at a time.
@@ -377,9 +426,16 @@ impl Opening {
             Self::Palette(Command::Keys, ..) => DialogKind::Keys,
             Self::Palette(..) => DialogKind::Search,
             Self::Chooser(..) | Self::Defaults(_) => DialogKind::Chooser,
-            Self::Settings(_) | Self::SignIn(..) | Self::Project(_) | Self::AddProject(_) => DialogKind::Settings,
+            Self::Settings(_)
+            | Self::CheckUpdates
+            | Self::SettingsBack(_)
+            | Self::SignIn(..)
+            | Self::Project(_)
+            | Self::AddProject(_) => DialogKind::Settings,
             Self::Welcome { .. } | Self::ResumeSetup => DialogKind::Welcome,
-            Self::Pairing(_) => DialogKind::Machines,
+            Self::ProjectMachine(_) | Self::ProjectFolder { .. } => DialogKind::Projects,
+            Self::Pairing(_) | Self::Connection(_) => DialogKind::Machines,
+            Self::Writer(_) => DialogKind::Writer,
             Self::Private(..) => DialogKind::Private,
             Self::Agents(_) => DialogKind::Agents,
             Self::LinearKey => DialogKind::Issues,
@@ -394,11 +450,14 @@ impl Opening {
 pub enum Ask {
     /// The view asking goes: its dialog is put away, or its pane closes; of a column, the keys go back to the page.
     Close,
+    /// A destination chosen in search replaces both search and the dialog it covered.
+    LeaveSearch,
     /// The dialog shows over everything, with the keys, set up from the opening.
     PutUp(Opening),
     /// Asked in a dialog over everything. [`Heard::Confirmed`] comes back with the choice made where the user goes on.
     Confirm(Confirmation),
-    /// The command runs where it works, as its key would: from the palette, once the palette has gone.
+    /// The command runs where it works, as its key would, and from a terminal too where it works anywhere: from the
+    /// palette, once the palette has gone.
     Run(Command),
     /// The page shows the thread, opening it where the library holds no copy of it.
     Open(ThreadAt),
@@ -452,6 +511,8 @@ pub enum Ask {
     },
     /// Said on the page, under its bar.
     Note(String),
+    /// Said of the key or click just made, where the user is, until the next one.
+    Remark(Remark),
     /// What is said on the page, or on a side chat's, goes.
     ClearNotes(Page),
     /// Said of the thread: on the page where it shows, on its own where it is a side chat, and else kept until it shows.
@@ -513,10 +574,7 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
         KeyState::default()
     }
 
-    /// The keys it names, the most useful first, as the last give way where room runs short. The shell names them where
-    /// the view is, while it has the keys: inside the projects column, under a dialog's panel, or on the line at the
-    /// foot of the pane that shows a thread's page. Any other pane names its own at its foot whether or not it has the
-    /// keys, as the terminal interface's do.
+    /// Local keys to list first in Keyboard shortcuts, including actions with a place in the leader's lists.
     fn hints(&self, _cx: &App) -> Vec<Hint> {
         Vec::new()
     }
@@ -556,8 +614,8 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
     }
 
     /// Why the command cannot run, as its own rule says it, where it has one: a slash command's, as the message box
-    /// that would send it says. Search shows it where the command does not work. `None`, the default, leaves search
-    /// to say why.
+    /// that would send it says, or the thread's it acts on. Search and the leader's list say it where the command does
+    /// not work. `None`, the default, leaves search to say why.
     fn why_not(&self, _command: Command, _cx: &App) -> Option<&'static str> {
         None
     }
@@ -569,11 +627,14 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
         None
     }
 
-    /// Of a view in a pane, whether it shows a page as the thread's own pane does, as a side chat's does: the page's bar
-    /// stands in place of the pane's, and its keys are named on the page's line while it has them.
+    /// A pane showing a page, such as a side chat, draws the page's bar in place of the pane's.
     fn shows_page(&self, _cx: &App) -> bool {
         false
     }
+
+    /// Of a view in a pane whose bar gives a [`BarChoice`]: the value at `value`, counted from the first, was clicked
+    /// while another was in force, and the view turns to it.
+    fn chose(&mut self, _value: usize, _window: &mut Window, _cx: &mut Context<Self>) {}
 
     /// Of the page: the paths of the files its replies shown name, in the order they read, which "Show in this pane"
     /// offers as the terminal interface's does. Only the page is asked, as the pane menu opens.
@@ -588,10 +649,9 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
     /// turned to another thread, which drops the view too. A side chat never used is deleted here.
     fn closed(&mut self, _cx: &mut Context<Self>) {}
 
-    /// A dialog is put away, whether it asked or the shell put another up or took the key that put it up: it lets go
-    /// here of what it held only while it showed, as something typed. A view in a pane is put away as it goes, as its
-    /// pane closes or the page turns from it, before the library is told what the window shows: it keeps here what the
-    /// user began that outlives it, as GPUI tells of its going only later.
+    /// A dialog releases what it held only while open, however it closed. A pane saves work that should survive
+    /// closing the pane or leaving the page here, before the library hears what the window shows. GPUI reports
+    /// the view's removal too late for that.
     fn put_away(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
 }
 
@@ -625,6 +685,7 @@ trait Held {
     fn run(&self, command: Command, window: &mut Window, cx: &mut App);
     fn acts_on(&self, command: Command, cx: &App) -> Option<String>;
     fn key(&self, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool;
+    fn chose(&self, value: usize, window: &mut Window, cx: &mut App);
     fn key_at(&self, layer: PageLayer, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool;
     fn key_state(&self, cx: &App) -> KeyState;
     fn hints(&self, cx: &App) -> Vec<Hint>;
@@ -662,6 +723,10 @@ impl<V: View> Held for Entity<V> {
 
     fn key(&self, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool {
         self.update(cx, |view, cx| view.key(keystroke, window, cx))
+    }
+
+    fn chose(&self, value: usize, window: &mut Window, cx: &mut App) {
+        self.update(cx, |view, cx| view.chose(value, window, cx));
     }
 
     fn key_at(&self, layer: PageLayer, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool {
@@ -762,6 +827,10 @@ impl Registered {
 
     pub fn key(&self, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool {
         self.held.key(keystroke, window, cx)
+    }
+
+    pub fn chose(&self, value: usize, window: &mut Window, cx: &mut App) {
+        self.held.chose(value, window, cx);
     }
 
     pub fn key_at(&self, layer: PageLayer, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool {

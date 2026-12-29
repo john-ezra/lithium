@@ -40,7 +40,13 @@ impl Asked {
     }
 
     /// Asks for the change the row chose, or makes it here; what to say where it could not be asked.
-    pub(super) fn ask(&mut self, choice: Choice, group_defaults: bool, cx: &mut Context<Settings>) -> Option<String> {
+    pub(super) fn ask(
+        &mut self,
+        choice: Choice,
+        machine: Machine,
+        group_defaults: bool,
+        cx: &mut Context<Settings>,
+    ) -> Option<String> {
         let snapshot = Daemons::global(cx).snapshot();
         let listed = snapshot.machines_listed().filter(|group| group.preferences.is_some());
         let Some(client) = Daemons::global(cx).client() else { return Some(UNREACHED.to_owned()) };
@@ -55,12 +61,15 @@ impl Asked {
         }
         let ticket = match choice {
             Choice::ToolCalls(_) | Choice::LoadedSkills(_) | Choice::Readable(_) | Choice::EveryProject(_) => {
+                if group_defaults {
+                    return Some("Group defaults are unavailable.".into());
+                }
                 keep(choice, cx);
                 cx.emit(Ask::Say(Word::Preferences));
                 return None;
             }
-            Choice::Mode(mode) => client.set_default_mode(Machine::HERE, mode),
-            Choice::AgentsStartFast(allowed) => client.let_agents_start_fast(Machine::HERE, allowed),
+            Choice::Mode(mode) => client.set_default_mode(machine, mode),
+            Choice::AgentsStartFast(allowed) => client.let_agents_start_fast(machine, allowed),
             Choice::ShowAccounts(machine, reveal) => {
                 let Some(offer) = snapshot.offer(machine) else { return Some("Cannot reach this machine.".into()) };
                 let ask = |asked| Some(reveal_asked(client, machine, asked));

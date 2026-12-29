@@ -1,19 +1,21 @@
-//! A view gives its keys once, as [`Hint`]s, the most useful first; its keys line and the keys view both read them, so
-//! the two cannot disagree. Where room runs out, hints give way from the least useful end.
+//! A view supplies the full list of local shortcuts for the guide. Only actions needing their own mouse target
+//! also appear in the view, named by what they do.
+
+mod wrap;
 
 use crate::click::{Click, Clicks};
 use crate::fit::{columns, cut_end};
 use crate::keys;
-use lithium_client::keys::{Hint, Keys, line};
-use opentui::prelude::{App, Color, Theme, Widget};
-use opentui::style::{Span, Stylize};
+use lithium_client::keys::Hint;
+use lithium_client::search::capitalized;
+use opentui::prelude::{App, Widget};
+use opentui::style::Span;
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
 #[derive(Clone)]
 pub struct KeysLine {
-    bindings: Rc<RefCell<Keys>>,
     named: Rc<RefCell<Vec<Hint>>>,
     shown: NamedKeys,
 }
@@ -48,19 +50,6 @@ impl Line {
     pub fn clickable(clicks: Vec<(Range<usize>, Click)>) -> Self {
         Self { clicks }
     }
-
-    pub fn naming(app: &App, from: usize, hints: &[&Hint], wide: usize) -> Self {
-        let named: Vec<(String, Option<Click>)> = hints
-            .iter()
-            .map(|hint| {
-                (
-                    hint.to_string(),
-                    hint.command.map(Click::Command).or_else(|| hint.pressed().map(|key| Click::Key(keys::event(key)))),
-                )
-            })
-            .collect();
-        Self::of(app, from, named.iter().map(|(text, key)| (text.as_str(), key.clone())), wide)
-    }
 }
 
 impl NamedKeys {
@@ -87,133 +76,69 @@ impl NamedKeys {
     }
 }
 
-/// A terminal cannot tell Shift and Enter from Enter, so its new line is Ctrl+J.
-fn terminal_hints(hints: Vec<Hint>, bindings: &Keys) -> Vec<Hint> {
-    let mut hints = line::named(hints, bindings);
-    for hint in &mut hints {
-        if *hint == Hint::NEWLINE {
-            hint.key = "ctrl+j".into();
-        }
-    }
-    hints
+pub struct Controls {
+    pub rows: Vec<(Vec<Span<'static>>, Line)>,
+    pub fit: bool,
+}
+
+pub fn controls(app: &App, hints: &[Hint], room: usize, margin: usize) -> Controls {
+    let room = room.saturating_sub(2 * margin);
+    let controls: Vec<_> = hints.iter().filter(|hint| hint.is_control()).cloned().collect();
+    let width = |hint: &Hint| columns(app, &capitalized(hint.does));
+    let fit = controls.iter().all(|hint| width(hint) <= room);
+    let rows = wrap::wrapped(&controls, room, |row| {
+        row.iter().map(|hint| width(hint)).sum::<usize>() + 3 * row.len().saturating_sub(1)
+    });
+    let rows = rows
+        .into_iter()
+        .map(|row| {
+            let labels: Vec<_> = row.iter().map(|hint| capitalized(hint.does)).collect();
+            let shown = cut_end(app, &labels.join(" · "), room);
+            let parts = labels
+                .iter()
+                .zip(row)
+                .map(|(label, hint)| (label.as_str(), hint.pressed().map(|key| Click::Key(keys::event(key)))));
+            let line = Line::of(app, margin, parts, margin + columns(app, &shown));
+            (vec![Span::from(format!("{:margin$}{shown}", ""))], line)
+        })
+        .collect();
+    Controls { rows, fit }
 }
 
 impl KeysLine {
-    pub fn new(bindings: &Rc<RefCell<Keys>>, clicks: &Clicks) -> Self {
-        Self { bindings: bindings.clone(), named: Rc::default(), shown: NamedKeys::new(clicks) }
+    pub fn new(clicks: &Clicks) -> Self {
+        Self { named: Rc::default(), shown: NamedKeys::new(clicks) }
     }
 
-    pub fn row(&self, app: &App, hints: Vec<Hint>, room: usize) -> Vec<Span<'static>> {
-        let hints = terminal_hints(hints, &self.bindings.borrow());
-        let named = line::row(&hints, &self.bindings.borrow());
-        let lines = self.wrapped(app, &named, room);
+    pub fn row(&self, app: &App, mut hints: Vec<Hint>, room: usize) -> Vec<Span<'static>> {
+        // A terminal cannot tell Shift and Enter from Enter, so its new line is Ctrl+J.
+        for hint in &mut hints {
+            if *hint == Hint::NEWLINE {
+                hint.key = "ctrl+j".into();
+            }
+        }
+        self.buttons(controls(app, &hints, room, 1).rows, hints)
+    }
+
+    pub fn buttons(&self, buttons: Vec<(Vec<Span<'static>>, Line)>, hints: Vec<Hint>) -> Vec<Span<'static>> {
+        let (rows, lines) = buttons.into_iter().unzip();
+        self.shown.show(lines);
         *self.named.borrow_mut() = hints;
-        lines
-    }
-
-    pub fn asked(&self, app: &App, hints: &[Hint], room: usize) -> Vec<Span<'static>> {
-        let hints = terminal_hints(hints.to_vec(), &self.bindings.borrow());
-        let lines = self.wrapped(app, &hints, room);
-        *self.named.borrow_mut() = hints;
-        lines
-    }
-
-    /// A view's own rows above the keys that work them, each clicked as its [`Line`] says.
-    pub fn under(
-        &self,
-        app: &App,
-        above: Vec<(Vec<Span<'static>>, Line)>,
-        hints: &[Hint],
-        room: usize,
-    ) -> Vec<Span<'static>> {
-        let keys = self.asked(app, hints, room);
-        let (rows, lines): (Vec<_>, Vec<_>) = above.into_iter().unzip();
-        self.shown.lines.borrow_mut().splice(0..0, lines);
-        stacked(rows.into_iter().chain([keys]).collect())
+        stacked(rows)
     }
 
     pub fn rows(&self) -> usize {
         self.shown.lines.borrow().len()
     }
 
-    /// Leaves [`Self::all`] as it was: for the few keys of what shows in the view's place.
-    pub fn beside(&self, app: &App, hints: &[Hint], room: usize) -> Vec<Span<'static>> {
-        self.shown_row(app, fitting(app, hints, room))
-    }
-
-    /// For a view that names its keys in rows of its own, or in none.
-    pub fn take(&self, hints: Vec<Hint>) {
-        self.shown.show(Vec::new());
-        *self.named.borrow_mut() = hints;
-    }
-
-    /// Includes keys its row had no room for.
     pub fn all(&self) -> Vec<Hint> {
         self.named.borrow().clone()
     }
 
-    /// `widget` must show what this gave and nothing else, one line to a row.
+    /// The widget must show what this gave and nothing else, one line to a row.
     pub fn clicked_in(&self, widget: &impl Widget) {
         self.shown.clicked_in(widget);
     }
-
-    fn wrapped(&self, app: &App, hints: &[Hint], room: usize) -> Vec<Span<'static>> {
-        let broken = line::wrapped(hints, room, |named| columns(app, &joined(named)));
-        let lines: Vec<String> = broken.iter().map(|named| cut(app, named, room)).collect();
-        self.show(app, &lines.iter().zip(broken.iter().cloned()).collect::<Vec<_>>());
-        let theme = app.theme();
-        let shown = lines.iter().zip(&broken).map(|(line, named)| {
-            let (text, keys) = naming(named, " ");
-            lit(line, &text, &keys, &theme)
-        });
-        stacked(shown.collect())
-    }
-
-    fn shown_row(&self, app: &App, named: Vec<&Hint>) -> Vec<Span<'static>> {
-        let (row, keys) = naming(&named, " ");
-        self.show(app, &[(&row, named)]);
-        lit(&row, &row, &keys, &app.theme())
-    }
-
-    fn show(&self, app: &App, lines: &[(&String, Vec<&Hint>)]) {
-        let line = |(text, named): &(&String, Vec<&Hint>)| Line::naming(app, 1, named, columns(app, text));
-        self.shown.show(lines.iter().map(line).collect());
-    }
-}
-
-/// Key ranges are in bytes. A line that names nothing is empty, margins and all.
-pub fn naming(named: &[&Hint], margin: &str) -> (String, Vec<Range<usize>>) {
-    if named.is_empty() {
-        return (String::new(), Vec::new());
-    }
-    let (mut line, mut keys) = (margin.to_owned(), Vec::with_capacity(named.len()));
-    for (at, hint) in named.iter().enumerate() {
-        if at > 0 {
-            line.push_str(" · ");
-        }
-        let text = hint.to_string();
-        keys.push(line.len()..line.len() + hint.key.len());
-        line.push_str(&text);
-    }
-    line.push_str(margin);
-    (line, keys)
-}
-
-/// `line` is `text` or its start cut with an ellipsis; `keys` are byte ranges in `text`.
-pub fn lit(line: &str, text: &str, keys: &[Range<usize>], theme: &Theme) -> Vec<Span<'static>> {
-    lit_in(line, text, keys, theme.foreground)
-}
-
-pub fn lit_in(line: &str, text: &str, keys: &[Range<usize>], color: Color) -> Vec<Span<'static>> {
-    let kept = if text.starts_with(line) { line.len() } else { line.len().saturating_sub('…'.len_utf8()) };
-    let (mut spans, mut from) = (Vec::new(), 0);
-    for key in keys.iter().map(|key| key.start.min(kept)..key.end.min(kept)).filter(|key| !key.is_empty()) {
-        spans.push(Span::from(line[from..key.start].to_owned()));
-        spans.push(line[key.clone()].to_owned().fg(color));
-        from = key.end;
-    }
-    spans.push(Span::from(line[from..].to_owned()));
-    spans
 }
 
 pub fn stacked(lines: Vec<Vec<Span<'static>>>) -> Vec<Span<'static>> {
@@ -225,26 +150,4 @@ pub fn stacked(lines: Vec<Vec<Span<'static>>>) -> Vec<Span<'static>> {
         spans.extend(line);
     }
     spans
-}
-
-pub fn plain(line: &[Span]) -> String {
-    line.iter().map(|span| span.content.as_ref()).collect()
-}
-
-fn joined(named: &[&Hint]) -> String {
-    naming(named, " ").0
-}
-
-fn cut(app: &App, named: &[&Hint], room: usize) -> String {
-    let named: Vec<String> = named.iter().map(|hint| hint.to_string()).collect();
-    format!(" {}", cut_end(app, &named.join(" · "), room.saturating_sub(2)))
-}
-
-fn fitting<'a>(app: &App, hints: &'a [Hint], room: usize) -> Vec<&'a Hint> {
-    line::fitting(hints, room, |named| columns(app, &joined(named)))
-}
-
-pub fn lines(app: &App, hints: &[Hint], room: usize, rows: usize) -> Vec<String> {
-    let broken = line::broken(hints, room, rows, |named| columns(app, &joined(named)));
-    broken.iter().map(|named| cut(app, named, room)).collect()
 }

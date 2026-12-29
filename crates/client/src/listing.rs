@@ -5,7 +5,7 @@
 
 use crate::family::{ActivityKind, Family};
 use crate::group::{self, Group, GroupKey};
-use crate::keys::{Command, entry_of};
+use crate::keys::{Command, Hint, entry_of};
 use crate::limits::duration;
 use crate::machine::{Machine, ProjectAt, ThreadAt};
 use crate::thread_list::ThreadList;
@@ -18,14 +18,15 @@ pub const NO_ARCHIVED: [&str; 2] = ["No archived threads", "Archived threads wil
 pub const NO_THREADS: &str = "No threads yet";
 
 /// The buttons at the foot of the list, in order, each with the command a click runs.
-pub const BUTTONS: [(&str, Command); 2] = [("Settings", Command::Settings), ("Usage", Command::Usage)];
+pub const BUTTONS: [(&str, Command); 3] =
+    [("Settings", Command::Settings), ("Usage", Command::Usage), ("Shortcuts", Command::Leader)];
 
 /// An empty list can mean the hub has not been able to send its catalogue yet.
 pub fn empty_projects(group: Option<&lithium_protocol::MachinesListed>) -> &'static [&'static str] {
     if group.is_some_and(|group| {
         !group.is_hub && group.members.iter().any(|member| member.name == group.hub && !member.connected)
     }) {
-        &["Waiting for the hub", "Check the hub connection in Settings > Machines."]
+        &["Waiting for the hub", "Check the hub under Settings > Group > Members & roles."]
     } else {
         &["No projects yet"]
     }
@@ -117,6 +118,25 @@ pub enum Listing {
 }
 
 impl Listing {
+    /// The Keys view lists navigation for the marked row. Commands have their own entries there.
+    pub fn navigation_keys(self, cursor: Option<Spot>) -> Vec<Hint> {
+        let mut keys = Vec::new();
+        if let (Self::Projects { open, .. }, Some(row)) = (self, cursor) {
+            let action = match row {
+                Spot::Project(_) => "open project",
+                Spot::Settled if open => "hide settled",
+                Spot::Settled => "show settled",
+                Spot::Thread(_) | Spot::Draft(_) => "open",
+            };
+            keys.push(Hint::own("enter", action));
+        }
+        keys.push(Hint::own("esc", "back"));
+        if cursor.is_some() {
+            keys.push(Hint::own("↑↓", "choose"));
+        }
+        keys
+    }
+
     /// Every thread it lists or counts, whether or not it has a row of its own.
     pub fn members<'a>(
         self,
@@ -471,6 +491,21 @@ pub fn offers(command: Command, chosen: &Chosen) -> bool {
     }
 }
 
+/// Why one of the list's own commands does not act on the row chosen, where the row's thread is what stands in its way.
+pub fn why_not(command: Command, chosen: &Chosen) -> Option<&'static str> {
+    let thread = chosen.thread?;
+    let action = match command {
+        Command::Pin => Action::Pin,
+        Command::Settle => settling(&thread.place),
+        Command::Archive => archiving(&thread.place),
+        Command::ToggleRead => Action::MarkUnread,
+        Command::TurnIntoProject if !chosen.alone => return Some("it is already in a project"),
+        Command::TurnIntoProject => Action::ChangeProject,
+        _ => return None,
+    };
+    thread.refuses(action)
+}
+
 /// Whether the row chosen has a menu of a thread's actions: a thread's, or a new thread's put aside.
 pub fn has_actions(chosen: &Chosen) -> bool {
     chosen.thread.is_some() || (!chosen.archive && matches!(chosen.spot, Some(Spot::Draft(_))))
@@ -486,26 +521,6 @@ pub fn title(command: Command, chosen: &Chosen) -> &'static str {
         Command::ToggleRead => "Mark thread unread",
         Command::Delete if matches!(chosen.spot, Some(Spot::Draft(_))) => "Delete draft",
         command => entry_of(command).title,
-    }
-}
-
-/// The word the keys line names one of the list's commands by, where it `works` on the row chosen. `projects` says
-/// whether any project is listed: of the two ways to start, only the one its rows lead to is named.
-pub fn hint(command: Command, chosen: &Chosen, projects: bool, works: bool) -> Option<&'static str> {
-    let place = chosen.thread.map(|thread| thread.place).unwrap_or_default();
-    let project = matches!(chosen.spot, Some(Spot::Project(_)));
-    match command {
-        // Named among the threads and on the shelf it archives, not on a project's row.
-        Command::ArchiveSettled if project => None,
-        Command::NewThread if !projects => None,
-        Command::NewWithoutProject if projects => None,
-        _ if !works => None,
-        Command::Pin if place.pinned.is_some() => Some("unpin"),
-        Command::Settle if place.settled.is_some() => Some("un-settle"),
-        Command::Archive if place.archived.is_some() => Some("unarchive"),
-        Command::ToggleRead => Some("mark unread"),
-        Command::Retitle if chosen.thread.is_some_and(|thread| thread.titling) => Some("regenerating…"),
-        command => Some(entry_of(command).hint),
     }
 }
 

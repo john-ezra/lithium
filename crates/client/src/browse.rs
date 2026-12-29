@@ -2,6 +2,9 @@
 //! on, as its daemon reads them, ranked by the part typed, completed with Tab, and chosen with the arrows. The app
 //! never reads a disk for it. What it asks for, lists, says and adds is written here once, and every app draws it.
 //!
+//! The field opens with a folder already typed, so a whole path typed or pasted after it starts the path over, as
+//! `~//tmp` becomes `/tmp`: read as written it would name, and Enter would make, a folder under the one it opened with.
+//!
 //! A listing is taken, shown, and acted on only as the answer to the folder asked for last, of the machine asked, and
 //! only while that is the folder typed, so that Enter never adds a folder another's listing made it seem to name.
 
@@ -13,7 +16,7 @@ use lithium_protocol::{Folder, FolderListing};
 use unicode_normalization::UnicodeNormalization;
 
 const LOADING: &str = "Loading folders...";
-const CREATES: &str = "Press Enter to create this folder and add it as a project.";
+const CREATES: &str = "Adding this project will create the folder.";
 const HEADING: &str = "Directories";
 
 /// Tiers of a name's rank by the part typed: whole, at its start, at a word's start, and inside it, with `APART` for
@@ -125,8 +128,10 @@ impl<T: Copy + PartialEq> Browser<T> {
         self.highlighted = Some(row);
     }
 
-    pub fn typed_anew(&mut self) {
+    /// As what is typed changes: no row is chosen any longer, and the field takes the path given, where one is.
+    pub fn typed_anew<'a>(&mut self, value: &'a str) -> Option<&'a str> {
         self.highlighted = None;
+        restarted(value)
     }
 
     pub fn key(&mut self, key: Key, value: &str) -> Step {
@@ -186,10 +191,12 @@ impl<T: Copy + PartialEq> Browser<T> {
         let adds = if self.creates(value) { "create & add" } else { "add" };
         let browses = typed(value).is_some() && self.can_list(value);
         let keys = match (browses, self.highlighted.is_some()) {
-            (false, _) => vec![Hint::own("enter", adds)],
-            (true, false) => vec![Hint::own("enter", adds), Hint::own("tab", "complete"), Hint::own("↑↓", "choose")],
+            (false, _) => vec![Hint::control("enter", adds)],
+            (true, false) => {
+                vec![Hint::control("enter", adds), Hint::control("tab", "complete"), Hint::own("↑↓", "choose")]
+            }
             (true, true) => {
-                vec![Hint::own("enter", "select"), Hint::local("alt+enter", "p n", adds), Hint::own("↑↓", "choose")]
+                vec![Hint::control("enter", "select"), Hint::local("alt+enter", "p n", adds), Hint::own("↑↓", "choose")]
             }
         };
         keys.into_iter().chain([Hint::own("esc", "cancel")]).collect()
@@ -252,6 +259,13 @@ fn typed(value: &str) -> Option<Typed<'_>> {
     let browses = windows(value) || ["/", "~/", "./", "../"].into_iter().any(|start| value.starts_with(start));
     let cut = value.rfind(slashes(value)).filter(|_| browses)? + 1;
     Some(Typed { folder: &value[..cut], part: &value[cut..] })
+}
+
+/// The path that starts over in `value`, at the last `/` or `~/` to follow a slash, where one does.
+fn restarted(value: &str) -> Option<&str> {
+    typed(value)?;
+    let at = ["//", "/~/"].into_iter().filter_map(|start| value.rfind(start)).max()?;
+    Some(&value[at + 1..])
 }
 
 fn relative(value: &str) -> bool {
@@ -345,4 +359,23 @@ fn completion(visible: &[&Folder], part: &str) -> Option<(String, bool)> {
     let longer = lower_shared.chars().count() > lower.chars().count();
     (longer && beginning.iter().all(|folder| folder.name.to_lowercase().starts_with(&lower_shared)))
         .then_some((shared, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_typed_after_another_starts_over() {
+        let mut browser = Browser::<u8>::new(Machine::HERE, None);
+        let typed = [
+            ("~//tmp/x", Some("/tmp/x")),
+            ("~/~/Projects", Some("~/Projects")),
+            ("/home/someone/project//tmp//x", Some("/x")),
+            ("~/Projects/x", None),
+        ];
+        for (typed, taken) in typed {
+            assert_eq!(browser.typed_anew(typed), taken, "{typed}");
+        }
+    }
 }

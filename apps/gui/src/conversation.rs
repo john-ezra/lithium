@@ -9,6 +9,7 @@
 
 mod cards;
 mod choosing;
+mod code;
 mod commands;
 mod finding;
 mod folding;
@@ -16,12 +17,12 @@ mod gallery;
 mod linking;
 mod rows;
 
-pub(crate) use rows::held;
+pub(crate) use rows::{held, note};
 
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Heard, KeyState, View};
 use crate::keys::{Command, Hint, PageLayer, ThreadPane, entry_of};
-use crate::look::{LINE, MARGIN, UNIT, one_line};
+use crate::look::{LINE, MARGIN, READING, READING_LINE, UNIT, one_line};
 use crate::pictures::Pictures;
 use crate::preferences;
 use crate::shown::Showing;
@@ -41,6 +42,7 @@ use lithium_client::daemons::Since;
 use lithium_client::data::{ItemId, ItemKind, ItemState, Thread};
 use lithium_client::listing::settling;
 use lithium_client::machine::ThreadAt;
+use lithium_client::message_box;
 use lithium_client::revision::Revision;
 use lithium_client::unsent::DraftOf;
 use rows::{Drawing, Rows};
@@ -333,6 +335,15 @@ impl View for Conversation {
         }
     }
 
+    fn why_not(&self, command: Command, cx: &App) -> Option<&'static str> {
+        let thread = self.thread.as_ref()?;
+        match command {
+            Command::Settle => thread.refuses(settling(&thread.place)),
+            Command::Stop => message_box::holds_stop(thread, self.reachable(cx), self.editing(cx)),
+            _ => None,
+        }
+    }
+
     fn title(&self, command: Command, _cx: &App) -> &'static str {
         self.thread.as_ref().and_then(|thread| title(command, thread)).unwrap_or(entry_of(command).title)
     }
@@ -344,7 +355,7 @@ impl View for Conversation {
             Command::Links => {
                 let (was, began) = (self.chooses_links(), self.choose_links(cx));
                 if !was && !began {
-                    cx.emit(Ask::Note("No reply here names a file or a web address.".to_owned()));
+                    cx.emit(Ask::Remark("No reply here names a file or a web address.".into()));
                 }
             }
             Command::PreviousTurn | Command::NextTurn => self.go_to_turn(command, cx),
@@ -423,7 +434,7 @@ impl Render for Conversation {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = now_ms();
         self.pictures.frame(window, cx);
-        // Within the lane, past a message's bar and its padding.
+        // Within the lane, past a message's block and its padding.
         let width = self.list.viewport_bounds().size.width - MARGIN * 4.;
         let room = (preferences::lane_within(width, cx) - UNIT * 8.).max(LINE);
         let lane = preferences::lane(cx);
@@ -452,7 +463,8 @@ impl Render for Conversation {
         let find = self.find_line(cx).map(|line| {
             div().w_full().flex().justify_center().px(MARGIN * 2.).child(div().w_full().max_w(lane).child(line))
         });
-        div().size_full().flex().flex_col().children(find).child(
+        // What is read is set a step larger than the window's own text, its lines further apart.
+        div().size_full().flex().flex_col().text_size(READING).line_height(READING_LINE).children(find).child(
             div().flex_1().min_h_0().child(
                 list(self.list.clone(), move |at, window, cx| row(at, window, cx).into_any_element()).size_full(),
             ),

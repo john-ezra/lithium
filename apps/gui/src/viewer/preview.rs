@@ -1,9 +1,10 @@
-//! Preview: a Markdown file rendered as a reply is, its metadata apart above it as code, at full width or within the
-//! same centered column as the conversation, on the same background.
+//! Preview: a Markdown file rendered as a reply is, at the size one is read at, its metadata apart above it as code
+//! in a well, at full width or within the same centered column as the conversation.
 
 use super::Viewer;
 use super::source::{colored, parsed};
-use crate::look::{LANE, LINE, Look, MARGIN, UNIT};
+use crate::look::{CODE, LANE, LINE, Look, MARGIN, READING, READING_LINE, UNIT};
+use crate::parts;
 use gpui::{
     App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
     StatefulInteractiveElement, Styled, div, point, px,
@@ -62,14 +63,15 @@ impl Preview {
 
     pub fn render(&self, readable: bool, cx: &App) -> impl IntoElement + use<> {
         let look = Look::global(cx);
-        let colors = look.colors;
+        // Rounded, it clips nothing, and its lines keep inside its padding.
         let metadata = self.metadata.as_ref().map(|(yaml, parsed)| {
-            div()
-                .bg(colors.surface)
+            parts::well(cx)
                 .px(UNIT * 3.)
                 .py(UNIT * 2.)
                 .font_family(look.mono.clone())
+                .text_size(CODE)
                 .line_height(LINE)
+                .text_color(look.tones.rest)
                 .child(colored(yaml, parsed, cx))
         });
         let column =
@@ -80,6 +82,8 @@ impl Preview {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
+            .text_size(READING)
+            .line_height(READING_LINE)
             .child(div().w_full().flex().justify_center().px(MARGIN * 2.).child(column))
     }
 }

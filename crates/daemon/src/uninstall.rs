@@ -132,7 +132,7 @@ fn uninstall(options: &Options) -> Result<(), String> {
             program.display()
         )
     })?;
-    installer.removes()?;
+    installer.removes(options.interface)?;
     match options.interface {
         Some(interface) => remove_interface(&installer, interface, options),
         None => remove_all(&installer, options),
@@ -164,7 +164,7 @@ fn remove_all(installer: &Installer, options: &Options) -> Result<(), String> {
             others.join(", ")
         ));
         warnings.push(
-            "To keep their group, transfer the hub first in Settings > Machines, or with lithium pair --move-hub \
+            "To keep their group, transfer the hub first in Settings > Group > Members & roles, or with lithium pair --move-hub \
              <name>."
                 .to_owned(),
         );
@@ -181,6 +181,9 @@ fn remove_all(installer: &Installer, options: &Options) -> Result<(), String> {
         listed.list();
         for (what, folder) in installer.folders()? {
             println!("  {what} in {}", folder.display());
+        }
+        if let Some(stays) = installer.stays() {
+            println!("{stays}");
         }
         if let Some(Membership::Member(departure)) = &group {
             println!("  this machine, {}, from its group", departure.name);
@@ -242,13 +245,18 @@ fn remove_all(installer: &Installer, options: &Options) -> Result<(), String> {
         leave(departure);
     }
     println!("Lithium uninstalled successfully.");
+    let offered = cfg!(unix) && !options.keep_service && (!options.yes || options.purge);
     #[cfg(unix)]
-    if !options.keep_service && (!options.yes || options.purge) {
+    if offered {
         let log = listed.service.and(now.service).and_then(|service| service.log_file());
-        return cleanup::offer(&home, log, options);
+        cleanup::offer(&home, log, options)?;
     }
-    if !options.keep_service {
+    if !offered && !options.keep_service {
         println!("Local data kept in {}.", home.path().display());
+    }
+    // Said last, as it is what is left to do.
+    if let Some(stays) = installer.stays() {
+        println!("{stays}");
     }
     Ok(())
 }
@@ -261,7 +269,7 @@ fn leave(departure: Departure) {
     let left = runtime.map_err(|error| error.to_string()).and_then(|runtime| runtime.block_on(departure.leave()));
     if let Err(why) = left {
         println!(
-            "The group still lists this machine: {}. Remove {name} on another machine, in Settings > Machines or \
+            "The group still lists this machine: {}. Remove {name} on another machine, in Settings > Group > Members & roles or \
              with lithium pair --forget {name:?}.",
             why.trim_end_matches('.')
         );
@@ -365,6 +373,9 @@ impl Installed {
         }
         if let Some(entry) = &self.entry {
             println!("  the launcher entry {}", entry.file().display());
+            for icon in entry.installed_icons() {
+                println!("  the app icon {}", icon.display());
+            }
         }
     }
 
@@ -423,7 +434,7 @@ fn agreed(options: &Options, question: &str) -> Result<bool, String> {
 
 enum Listening {
     Nothing,
-    Here(Running),
+    Here(Box<Running>),
     /// Another installation's daemon, by its program.
     Elsewhere(String),
 }
@@ -449,7 +460,8 @@ impl Listening {
         };
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
         let runtime = runtime.map_err(|error| format!("cannot ask the daemon: {error}"))?;
-        let asked = runtime.block_on(async { tokio::time::timeout(ANSWERED_WITHIN, asked(&socket)).await });
+        let asked =
+            runtime.block_on(async { tokio::time::timeout(ANSWERED_WITHIN, LocalDaemon::stop_offer(&socket)).await });
         let (connection, offer) = match asked {
             Ok(Ok(Some(asked))) => asked,
             Ok(Ok(None)) => return Ok(Self::Nothing),
@@ -459,7 +471,7 @@ impl Listening {
         if !installer.holds(Path::new(&offer.program)) {
             return Ok(Self::Elsewhere(offer.program));
         }
-        Ok(Self::Here(Running { runtime, connection, offer }))
+        Ok(Self::Here(Box::new(Running { runtime, connection, offer })))
     }
 
     fn warnings(&self) -> Vec<String> {
@@ -516,17 +528,5 @@ impl Running {
                 STOPPED_WITHIN.as_secs()
             )),
         }
-    }
-}
-
-async fn asked(socket: &Path) -> Result<Option<(LocalDaemon, StopOffer)>, String> {
-    let Some((mut daemon, _, machines)) = LocalDaemon::connect(socket).await? else { return Ok(None) };
-    if !machines.can_stop() {
-        return Err("it is from before this command".to_owned());
-    }
-    match daemon.ask(MachinesRequest::Stop { offer: None }).await? {
-        MachinesAnswer::Stop { offer } => Ok(Some((daemon, offer))),
-        MachinesAnswer::Refused { reason } => Err(reason),
-        _ => Err("it answered with what was not asked".to_owned()),
     }
 }

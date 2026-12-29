@@ -1,13 +1,14 @@
-//! The thread's own page: its bar, which names the thread and how it stands, what is said on the page under it, and
-//! its conversation. With no thread there is a new one, which has said nothing yet. A side chat shows on a page of its
-//! own in its pane, made by [`Page::of`].
+//! The thread's own page: its bar, which is the head of its pane and names the thread and how it stands, what is said
+//! on the page under it, and its conversation. With no thread there is a new one, which has said nothing yet. A side
+//! chat shows on a page of its own in its pane, made by [`Page::of`].
 
-use crate::conversation::Conversation;
+use crate::conversation::{self, Conversation};
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Feature, Heard, KeyState, Place, View, Word};
-use crate::home::Home;
+use crate::home::{self, Home};
 use crate::keys::{Command, Hint, KeyContext, Owner, PageLayer, entry_of};
-use crate::look::{self, MARGIN, UNIT};
+use crate::look::{self, UNIT};
+use crate::parts::Icon;
 use crate::preferences;
 use crate::shown::Showing;
 use gpui::{
@@ -17,6 +18,7 @@ use gpui::{
 use lithium_client::client::{Notice, Part};
 use lithium_client::daemons::Page as Shown;
 use lithium_client::machine::ThreadAt;
+use lithium_client::palette::Tone;
 
 mod about;
 mod bar;
@@ -31,8 +33,9 @@ pub struct Page {
     conversation: Option<(Entity<Conversation>, Subscription)>,
     /// How many machines the check for updates as the app opened found an update for, which it tells of under its bar.
     updates_found: usize,
-    /// How wide its bar is, as last laid out, for what the bar fits in.
+    /// How wide its bar is, as last laid out, for what the bar fits in it.
     wide: Pixels,
+    room_for_prompt: bool,
 }
 
 impl Page {
@@ -48,7 +51,8 @@ impl Page {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
-        let mut page = Self { focus, side_chat, home, conversation: None, updates_found: 0, wide: px(0.) };
+        let mut page =
+            Self { focus, side_chat, home, conversation: None, updates_found: 0, wide: px(0.), room_for_prompt: true };
         page.follow(window, cx);
         page
     }
@@ -157,7 +161,7 @@ impl View for Page {
                     Part::Machines | Part::List | Part::Offers | Part::NewThread | Part::Group
                 ))
         );
-        // Its head keeps to the lane the conversation keeps to.
+        // What is said on the page keeps to the lane the conversation keeps to.
         if moved || preferences::moved(heard) {
             cx.notify();
         }
@@ -186,8 +190,11 @@ impl Render for Page {
         let measure = canvas(
             move |bounds, window, cx| {
                 _ = measured.update(cx, |page, cx| {
-                    if page.wide != bounds.size.width {
+                    // A tray of attachments or a notice can leave too little room for the greeting.
+                    let fits = page.conversation.is_some() || bounds.size.height >= home::prompt_height();
+                    if page.wide != bounds.size.width || page.room_for_prompt != fits {
                         page.wide = bounds.size.width;
+                        page.room_for_prompt = fits;
                         // GPUI does not hear a notice to draw again while it draws, so it is sent once it is done.
                         cx.defer_in(window, |_, _, cx| cx.notify());
                     }
@@ -197,16 +204,22 @@ impl Render for Page {
         )
         .absolute()
         .size_full();
-        let bar = div().relative().w_full().child(measure).child(bar::bar(shown, self.wide, window, cx));
-        let about = about::about(self.side_chat, self.updates_found, cx)
-            .into_iter()
-            .map(|(said, tone)| look::note(said, cx).text_color(look::tone(tone, cx)));
+        let side_chat = self.side_chat.is_some();
+        let head = bar::bar(shown, side_chat, self.wide, window, cx);
+        // What tells of something gone wrong is led by an icon in that tone, so that the tone alone never tells it.
+        let about = about::about(self.side_chat, self.updates_found, cx).into_iter().map(|(said, tone)| match tone {
+            Tone::Error => conversation::note(said, Some((Icon::Blocked, look::tone(tone, cx))), cx),
+            tone => conversation::note(said, None, cx).text_color(look::tone(tone, cx)),
+        });
         let said = Showing::global(cx).notes(shown);
-        let notes = about.chain(said.iter().map(|note| look::note(note.clone(), cx)));
-        let head = div().w_full().flex().justify_center().px(MARGIN * 2.).pt(MARGIN).pb(UNIT * 3.);
+        let notes: Vec<_> = about.chain(said.iter().map(|note| conversation::note(note.clone(), None, cx))).collect();
+        // What is said on the page stands under its head, in the lane the conversation keeps to.
+        let notes = (!notes.is_empty())
+            .then(|| look::in_lane(div().flex().flex_col().gap(UNIT).children(notes), cx).flex_none().pt(UNIT * 3.));
         let conversation = match (&self.conversation, &self.home) {
             (Some((conversation, _)), _) => Some(gpui::AnyView::from(conversation.clone())),
-            (None, home) => home.as_ref().map(|(home, _)| gpui::AnyView::from(home.clone())),
+            (None, Some((home, _))) if self.room_for_prompt => Some(gpui::AnyView::from(home.clone())),
+            _ => None,
         };
         let conversation = conversation.map(|conversation| conversation.cached(StyleRefinement::default().size_full()));
         div()
@@ -222,19 +235,8 @@ impl Render for Page {
                     }
                 }),
             )
-            .child(
-                head.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .max_w(preferences::lane(cx))
-                        .flex()
-                        .flex_col()
-                        .gap(UNIT)
-                        .child(bar)
-                        .children(notes),
-                ),
-            )
-            .child(div().flex_1().min_h_0().children(conversation))
+            .child(head)
+            .children(notes)
+            .child(div().relative().flex_1().min_h_0().pt(UNIT * 3.).child(measure).children(conversation))
     }
 }

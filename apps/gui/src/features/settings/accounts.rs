@@ -1,6 +1,6 @@
 //! Launch options stay on the selected machine as conversations and connections change.
 
-use super::machine_page::{DROPPED, Keyed, MachinePage, Prompt, Typing, UNREACHED, titled};
+use super::machine_page::{DROPPED, Keyed, MachinePage, Prompt, Typing, UNREACHED};
 use super::{Act, Line, Mark, Settings};
 use crate::conversation::now_ms;
 use crate::daemons::Daemons;
@@ -9,6 +9,7 @@ use crate::feature::Confirmation;
 use crate::keys::Hint;
 use crate::look::{self, UNIT};
 use crate::measure::Shaped;
+use crate::parts::Lit;
 use gpui::{
     App, Context, Div, FocusHandle, FontWeight, HighlightStyle, Keystroke, ParentElement, Pixels, Styled, StyledText,
     Window, canvas, div, px,
@@ -17,8 +18,8 @@ use lithium_client::client::{Outcome, Ticket};
 use lithium_client::data::{Account, AccountChange};
 use lithium_client::limits::{self, Form};
 use lithium_client::machine::Machine;
+use lithium_client::meters;
 use lithium_client::models::provider_name;
-use lithium_client::pool;
 use lithium_client::response::Response;
 use lithium_client::settings::Choice;
 use lithium_client::settings::launch::{self, Action, LaunchAsk};
@@ -80,7 +81,7 @@ impl Accounts {
         let offer = Daemons::global(cx).snapshot().offer(self.machine);
         let said = accounts(self.machine, cx)
             .get(at)
-            .map(|account| pool::text(&account.id, &account.limits, offer.as_ref(), now_ms() / 1000));
+            .map(|account| meters::text(offer.as_ref(), &account.id, &account.limits, now_ms() / 1000));
         let form = said.as_ref().and_then(|said| said.beside(&name, room, &measure));
         let (held, settings) = (self.room.clone(), cx.entity().downgrade());
         // Measured as the window draws, when a notice to draw again goes unheard, so it is sent once the frame is done.
@@ -139,8 +140,8 @@ impl MachinePage for Accounts {
         Choice::Accounts(self.machine)
     }
 
-    fn title(&self, cx: &App) -> String {
-        titled("Launch options", self.machine, cx)
+    fn title(&self) -> &'static str {
+        "Launch options"
     }
 
     fn lines(&self, cx: &App) -> Vec<Line> {
@@ -161,13 +162,21 @@ impl MachinePage for Accounts {
         lines
     }
 
-    fn row(&self, act: Act, name: &str, said: &str, window: &Window, cx: &Context<Settings>) -> (Div, Vec<Div>) {
+    fn row(
+        &self,
+        act: Act,
+        name: &str,
+        said: &str,
+        on: Lit,
+        window: &Window,
+        cx: &Context<Settings>,
+    ) -> (Div, Vec<Div>) {
         let name = match act {
             Act::Account(Row::Account(of)) => self.account(of, name, window, cx),
             Act::Account(row) => {
-                dialog::valued(false, name.to_owned(), said.to_owned(), cx).pl(UNIT * 5. * f32::from(row.depth()))
+                dialog::valued(on, false, name.to_owned(), said.to_owned(), cx).pl(UNIT * 5. * f32::from(row.depth()))
             }
-            _ => dialog::valued(false, name.to_owned(), said.to_owned(), cx),
+            _ => dialog::valued(on, false, name.to_owned(), said.to_owned(), cx),
         };
         (name, Vec::new())
     }

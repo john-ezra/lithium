@@ -78,8 +78,8 @@ impl Conversation {
         }
     }
 
-    pub fn wants(&mut self, app: &App, hint: Option<Hint>) -> Option<page::RequestRows> {
-        self.review.wants(app, &self.requests(), &self.contents, hint)
+    pub fn wants(&mut self, app: &App) -> Option<page::RequestRows> {
+        self.review.wants(app, &self.requests(), &self.contents)
     }
 
     pub fn answer_hints(&self) -> Vec<Hint> {
@@ -170,7 +170,6 @@ pub(super) struct Review {
     too_small: Option<(u16, u16)>,
     /// An approval's text as it is broken into the panel's rows and pages; empty for a question.
     glance: Glance,
-    review_hint: Option<Hint>,
 }
 
 impl Review {
@@ -183,7 +182,6 @@ impl Review {
             given: page::Rows::default(),
             too_small: None,
             glance: Glance::default(),
-            review_hint: None,
         }
     }
 

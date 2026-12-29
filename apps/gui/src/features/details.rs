@@ -2,7 +2,8 @@
 //! its terminals, what its next message runs on, how full its context is, its provider's limits, what it has cost, the
 //! issues and pull requests linked to it, the skills its agent loaded, the agents it came from and delegated to, and the
 //! agent's tasks. What it says, and in what order, is the client library's, in [`lithium_client::details`]; this draws
-//! it, and scrolls where it is taller than the window.
+//! it from the look's parts, and scrolls it where it is taller than the window, over the foot that names what opens
+//! beside the thread, which stays.
 //!
 //! A click on a row that does something does it, wherever the keys are. While the column has the keys a mark is on one
 //! such row: the arrows move it, Enter does what a click would and gives the keys back to the page, and Escape gives
@@ -10,30 +11,30 @@
 
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View, Word};
-use crate::keys::{self, Command, Hint, entry_of};
-use crate::look::{self, LINE, Look, MARGIN, UNIT, one_line};
+use crate::keys::{Command, Hint, entry_of};
+use crate::limits::{self, Columns};
+use crate::look::{self, DETAIL, EMPHASIS, ICON, LINE, Look, MARGIN, SMALL, SMALL_CODE, UNIT, one_line, tabular};
+use crate::parts::{self, Icon, Lit};
 use crate::preferences;
 use crate::shown::{PaneOf, Showing};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Context, Div, FocusHandle, FontWeight, InteractiveElement, IntoElement, Keystroke, ParentElement,
-    Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, div,
-    px,
+    AnyElement, App, Context, Div, FocusHandle, Hsla, InteractiveElement, IntoElement, Keystroke, ParentElement,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px,
 };
 use lithium_client::agents::{self, Agent, AgentGroup, Lineage};
 use lithium_client::client::{Notice, OfThread, Part};
 use lithium_client::conversation::skills::Loaded;
 use lithium_client::conversation::todos;
-use lithium_client::data::{Thread, Todo};
+use lithium_client::data::{PullRequestStanding, Thread, Todo, TodoState};
 use lithium_client::details::{
-    self, AccountLimits, Choice, Context as ContextSaid, Cost, Facts, Issue, Listed, PaneRow, PullRequest, Running,
-    RunsOn, Section, Skill, Terminal, UnderPool, Workspace,
+    self, Choice, Cost, Fact, Facts, Issue, Listed, PaneRow, PullRequest, Running, Section, Skill, Terminal, Workspace,
 };
-use lithium_client::limits::{Gauge, LimitGauges};
 use lithium_client::machine::ThreadAt;
+use lithium_client::meters::{Meter, Shows};
 use lithium_client::palette::Tone;
 use lithium_client::revision::Revision;
-use lithium_client::standing::{self, SPIN_EVERY};
+use lithium_client::standing;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -41,24 +42,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// library says in minutes at the finest.
 const AGAIN: Duration = Duration::from_secs(30);
 
-/// Of a pooled account's window, whose meter takes the room between its name and its percentage.
-const POOLED_WINDOW: Pixels = px(72.);
-const POOLED_PERCENT: Pixels = px(48.);
-
 pub struct Details {
     focus: FocusHandle,
     scroll: ScrollHandle,
     /// What the row the mark is on does. `None` unless the column has the keys.
     marked: Option<Choice>,
-    /// What each row drawn that does something does, with the row's place among the column's rows, in order.
+    /// What each thing drawn that does something does, with the place among the column's rows of the row it is in, in
+    /// order. Skills share one row, each a chip of its own.
     choices: Vec<(usize, Choice)>,
+    /// How many of the column's rows scroll: those after them stand at its foot.
+    scrolled: usize,
     /// What the page's thread showed its agent loaded, as it stood at that revision.
     skills: Option<(ThreadAt, Revision, Loaded)>,
     /// The thread whose previous agents show, while it is the page's.
     previous: Option<ThreadAt>,
-    /// Of the agents' marks, which turn in step while one that turns shows.
-    turn: usize,
-    spinner: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
     _again: Task<()>,
 }
@@ -79,7 +76,9 @@ impl Details {
         let Some(at) = choices.iter().position(|(_, choice)| Some(choice) == self.marked.as_ref()) else { return };
         let to = if back { at.saturating_sub(1) } else { (at + 1).min(choices.len() - 1) };
         let (row, choice) = &choices[to];
-        self.scroll.scroll_to_item(*row);
+        if *row < self.scrolled {
+            self.scroll.scroll_to_item(*row);
+        }
         self.marked = Some(choice.clone());
     }
 
@@ -119,27 +118,6 @@ impl Details {
         Daemons::global(cx).snapshot().lineage(at, now())
     }
 
-    /// Turns the marks that turn, in step, for as long as one shows.
-    fn spin(&mut self, turning: bool, cx: &mut Context<Self>) {
-        if turning == self.spinner.is_some() {
-            return;
-        }
-        self.spinner = turning.then(|| {
-            cx.spawn(async move |details, cx| {
-                loop {
-                    cx.background_executor().timer(SPIN_EVERY).await;
-                    let turned = details.update(cx, |details, cx| {
-                        details.turn = details.turn.wrapping_add(1);
-                        cx.notify();
-                    });
-                    if turned.is_err() {
-                        break;
-                    }
-                }
-            })
-        });
-    }
-
     /// What the library is told of the page.
     fn said<'a>(
         of: Option<&OfThread>,
@@ -151,8 +129,7 @@ impl Details {
         let showing = Showing::global(cx);
         let page = showing.page();
         let current = of.is_some_and(|of| of.follows());
-        let runs_on = super::message_box::runs_on(page, cx)
-            .map(|runs| RunsOn { model: runs.model_and_options(), mode: runs.mode });
+        let runs_on = super::message_box::runs_on(page, cx);
         let skills = skills.filter(|_| preferences::in_force(cx).loaded_skills.unwrap_or(true));
         let workspace = showing.views(cx).then(|| Workspace { panes: showing.panes(), changes: showing.changes(cx) });
         Facts {
@@ -289,10 +266,9 @@ impl Feature for Details {
             scroll: ScrollHandle::new(),
             marked: None,
             choices: Vec::new(),
+            scrolled: 0,
             skills: None,
             previous: None,
-            turn: 0,
-            spinner: None,
             _subscriptions: subscriptions,
             _again: again,
         }
@@ -300,7 +276,7 @@ impl Feature for Details {
 }
 
 impl Render for Details {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let at = Showing::global(cx).page().thread();
         let of = at.and_then(|at| Daemons::global(cx).snapshot().thread(at));
         let thread: Option<Arc<Thread>> = of.as_ref().map(|of| of.thread());
@@ -308,18 +284,25 @@ impl Render for Details {
         let skills = self.skills.as_ref().map(|(_, _, loaded)| loaded);
         let said = Self::said(of.as_deref(), thread.as_deref(), skills, cx);
         let lineage = Self::lineage(cx);
-        let agents = lineage.as_ref().map(|lineage| (lineage, self.previous_open(cx), self.turn));
-        let mut pen = Pen { rows: Vec::new(), choices: Vec::new(), marked: self.marked.as_ref(), agents, cx };
-        for section in details::sections(&said) {
+        let agents = lineage.as_ref().map(|lineage| (lineage, self.previous_open(cx)));
+        let marked = self.marked.as_ref();
+        let (rows, foot, choices) = (Vec::new(), Vec::new(), Vec::new());
+        let mut pen = Pen { rows, foot, footing: false, gap: Gap::None, choices, marked, agents, window, cx };
+        let details::Column { groups, foot } = details::sections(&said);
+        for group in groups {
+            if pen.count() > 0 {
+                pen.gap = Gap::Group;
+            }
+            for section in group {
+                pen.section(section);
+            }
+        }
+        (pen.footing, pen.gap) = (true, Gap::None);
+        if let Some(section) = foot {
             pen.section(section);
         }
-        let Pen { rows, choices, .. } = pen;
-        let turning = lineage.as_ref().is_some_and(|lineage| {
-            let open = self.previous_open(cx);
-            let previous = lineage.previous.iter().filter(|_| open);
-            lineage.related.iter().chain(&lineage.active).chain(previous).any(|agent| agent.stands().turns())
-        });
-        self.spin(turning, cx);
+        let Pen { rows, foot, choices, .. } = pen;
+        self.scrolled = rows.len();
         self.choices = choices;
         // A mark whose row is gone goes on the first row that does something.
         if let Some(marked) = &self.marked
@@ -327,192 +310,249 @@ impl Render for Details {
         {
             self.marked = self.choices.first().map(|(_, choice)| choice.clone());
         }
-        div().track_focus(&self.focus).size_full().child(
-            div()
-                .id("details")
-                .size_full()
-                .py(MARGIN)
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll)
-                .flex()
-                .flex_col()
-                .children(rows),
-        )
+        let scrolled = div()
+            .id("details")
+            .flex_1()
+            .min_h_0()
+            .py(UNIT * GROUP)
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .flex()
+            .flex_col()
+            .children(rows);
+        // Ruled off from what scrolls over it, however much of that shows.
+        let foot = (!foot.is_empty()).then(|| {
+            let rows = div().py(UNIT * 2.5).flex().flex_col().gap(UNIT / 2.).children(foot);
+            div().flex_none().child(parts::entry(Lit::Off, cx).child(parts::rule(cx))).child(rows)
+        });
+        // A row's ground stands half the column's margin in from its sides, and its words the whole of it.
+        let column = div().track_focus(&self.focus).size_full().px(MARGIN - UNIT * 2.).flex().flex_col();
+        column.child(scrolled).children(foot)
     }
 }
 
-/// Draws the column's rows, one after another, each section set off from the one before by a blank line.
+/// The room on each side of the rule between two groups of sections, and between two sections of one group, each
+/// counted in the look's unit.
+const GROUP: f32 = 3.5;
+const PART: f32 = 3.;
+
+/// How wide the meter beside a figure is, counted so too.
+const METER: f32 = 12.;
+
+/// What stands between the next row drawn and what is over it.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Gap {
+    #[default]
+    None,
+    /// It heads another section of its group.
+    Part,
+    /// It heads a group, which a rule sets off.
+    Group,
+}
+
+/// Draws the column's rows, one after another, each section set off from the one before, and each group of them by a
+/// rule.
 struct Pen<'a, 'b> {
-    /// An entry that does something is one row, however many lines it takes, so that the mark covers it whole.
+    /// An entry that does something is one row, however many lines it takes, so that the mark covers it whole. The
+    /// skills are the exception: they are chips in one row, and the mark covers a chip.
     rows: Vec<AnyElement>,
-    /// What each row that does something does, at its place among `rows`.
+    /// The rows at the column's foot, which take the rows drawn while `footing`.
+    foot: Vec<AnyElement>,
+    footing: bool,
+    /// Taken by the next row drawn, so that a section that draws nothing sets nothing off.
+    gap: Gap,
+    /// What each thing that does something does, at its row's place among `rows`.
     choices: Vec<(usize, Choice)>,
     marked: Option<&'a Choice>,
-    /// The page's thread's agents, whether its previous agents show, and how far their marks have turned.
-    agents: Option<(&'a Lineage, bool, usize)>,
+    /// The page's thread's agents, and whether its previous agents show.
+    agents: Option<(&'a Lineage, bool)>,
+    window: &'a Window,
     cx: &'a Context<'b, Details>,
 }
 
 impl Pen<'_, '_> {
     fn section(&mut self, section: Section) {
-        let heading = section.heading();
-        let head = |right: Option<(String, Tone)>| heading.map(|name| (name, right));
+        let before = self.count();
+        let heading = section.heading().map(SharedString::from);
+        let titles = matches!(section, Section::Title(_));
         match section {
             Section::Title(title) => {
-                let title = clamped(title, details::TITLE_ROWS).font_weight(FontWeight::SEMIBOLD);
-                self.row(true, title, None);
+                let title =
+                    clamped(title, details::TITLE_ROWS).font_weight(EMPHASIS).text_color(self.colors().foreground);
+                self.row(self.still().pt(UNIT).pb(UNIT * 1.5).child(title), None);
             }
             Section::Panes(rows) => {
-                self.head(head(None));
-                let keys = keys::bindings(self.cx);
+                self.head(heading, None);
                 for pane in rows {
-                    let key = keys.key_of(pane.command, |other| other == pane.command);
-                    let (drawn, choice) = self.pane(pane, key);
-                    self.row(false, drawn, choice);
+                    let (drawn, choice) = self.pane(pane);
+                    self.row(drawn, choice);
                 }
             }
             Section::Terminals(terminals) => {
-                self.head(head(None));
+                self.head(heading, None);
                 self.listed(terminals, Self::terminal);
             }
             Section::Agents => self.agents(),
             Section::Issues(issues) => {
-                self.head(head(None));
+                self.head(heading, None);
                 self.listed(issues, Self::issue);
             }
             Section::Commands(commands) => {
-                self.head(head(Some((commands.count(), Tone::Muted))));
+                self.head(heading, Some((commands.count(), Tone::Muted)));
                 self.listed(commands, Self::running);
             }
-            Section::Model(RunsOn { model, mode }) => {
-                self.head(head(None));
-                let muted = self.colors().muted;
-                let model = (!model.is_empty()).then(|| clamped(model, details::MODEL_ROWS).text_color(muted));
-                let mode = (!mode.is_empty()).then(|| self.muted(mode));
-                self.row(false, div().children(model).children(mode), None);
-            }
-            Section::Context(context) => {
-                self.head(head(context.percent()));
-                self.row(false, self.context(context), None);
-            }
-            Section::Limits(LimitGauges::Unknown(why)) => {
-                self.head(head(None));
-                self.row(false, self.muted(why), None);
-            }
-            Section::Limits(LimitGauges::Heard { windows, age }) => {
-                self.head(head(age.map(|age| (age, Tone::Muted))));
-                self.row(false, self.gauges(windows), None);
-            }
-            Section::PoolLimits { pool, under } => {
-                self.head(head(None));
-                self.row(false, self.account(pool), None);
-                match under {
-                    UnderPool::On(account) => self.row(false, self.account(account), None),
-                    UnderPool::Any(accounts) => self.listed(accounts, |pen, account| (pen.pooled(account), None)),
+            Section::Thread(facts) => {
+                for fact in facts {
+                    self.fact(fact);
                 }
             }
-            Section::AccountLimits(accounts) => {
-                self.head(head(None));
-                for account in accounts {
-                    self.row(false, self.account(account), None);
-                }
-            }
-            Section::Cost(Cost { total, notes, models }) => {
-                self.head(head(Some((total, Tone::Muted))));
-                for note in notes {
-                    self.row(false, self.muted(note), None);
-                }
-                self.listed(models, |pen, (model, price)| {
-                    let muted = pen.colors().muted;
-                    (spread(model, Some(price)).text_color(muted), None)
+            // Each window of what the thread runs on over a meter of its own, then the account of a pool that the
+            // thread is on, a row to a window.
+            Section::Limits { meter, on } => {
+                let cx = self.cx;
+                let columns = Columns::new(on.iter().flat_map(Meter::gauges), self.window, cx);
+                let Meter { name, beside, says, shows } = meter;
+                let whole = self.limit(self.label(name, self.beside(beside)), says).child(match shows {
+                    Shows::Gauges(windows) => {
+                        div().children(windows.into_iter().map(|window| limits::head(window, cx)))
+                    }
+                    Shows::Nothing(why) => parts::aside(why, cx),
                 });
+                let on = on.map(|Meter { name, beside, says, shows }| {
+                    let name = div().min_w_0().truncate().text_color(self.colors().foreground).child(name);
+                    let named = self.limit(line().justify_between().child(name).children(self.beside(beside)), says);
+                    match shows {
+                        Shows::Gauges(windows) => {
+                            named.children(windows.into_iter().map(|window| columns.row(window, cx)))
+                        }
+                        Shows::Nothing(why) => named.child(parts::aside(why, cx)),
+                    }
+                });
+                self.row(self.still().child(whole).children(on.map(|on| on.mt(UNIT * PART))), None);
             }
             Section::PullRequests(pull_requests) => {
-                self.head(head(None));
+                self.head(heading, None);
                 self.listed(pull_requests, Self::pull_request);
             }
             Section::Tasks(list) => {
-                self.head(head(Some(todos::count(list))));
+                self.head(heading, Some(todos::count(list)));
                 for todo in list {
-                    self.row(false, self.todo(todo), None);
+                    self.row(self.todo(todo), None);
                 }
             }
             Section::Skills(skills) => {
-                self.head(head(Some((skills.len().to_string(), Tone::Muted))));
-                for skill in skills {
-                    let (drawn, choice) = self.skill(skill);
-                    self.row(false, drawn, choice);
-                }
+                self.head(heading, Some((skills.len().to_string(), Tone::Muted)));
+                self.skills(skills);
             }
+        }
+        // The thread's facts stand right under its title; any other section stands apart from what its group has
+        // over it.
+        if self.count() > before && !titles {
+            self.gap = Gap::Part;
         }
     }
 
-    /// As the terminal's column lists them: the threads delegated or forked from and those delegated to that still
-    /// run, under a heading that counts those running, then the previous agents behind a heading that shows them.
+    /// As the terminal's column lists them: under a heading that counts those running and stands while the thread has
+    /// any agent, the threads delegated or forked from and those delegated to that still run, then the previous agents
+    /// behind a row that shows them.
     fn agents(&mut self) {
-        let Some((lineage, previous_open, turn)) = self.agents else { return };
+        let Some((lineage, previous_open)) = self.agents else { return };
         let listed: Vec<(&Agent, bool)> = lineage.listed().collect();
-        if !listed.is_empty() {
-            let heading = div().font_weight(FontWeight::SEMIBOLD).child(lineage.heading());
-            self.row(true, spread(heading, None::<Div>), None);
-            self.entries(&listed, lineage.most_listed(), AgentGroup::Active, turn);
+        if listed.is_empty() && lineage.previous.is_empty() {
+            return;
         }
+        self.head(Some(lineage.heading().into()), None);
+        self.entries(&listed, lineage.most_listed(), AgentGroup::Active);
         if lineage.previous.is_empty() {
             return;
         }
-        let colors = self.colors();
-        let mark = if previous_open { "▾" } else { "▸" };
-        let name = div().text_color(colors.muted).child(format!("{mark} {}", agents::PREVIOUS));
+        let choice = Choice::Run(Command::PreviousAgents);
+        let lit = self.lit(Some(&choice));
+        let fold = if previous_open { Icon::Unfolded } else { Icon::Folded };
         let said = lineage.previous_said(previous_open).into_iter();
-        let said = said.map(|(said, tone)| div().text_color(look::tone(tone, self.cx)).child(said));
-        let right = div().flex().gap(UNIT * 2.).children(said);
-        self.row(listed.is_empty(), spread(name, Some(right)), Some(Choice::Run(Command::PreviousAgents)));
+        let said = said.map(|(said, tone)| div().text_color(self.quiet(tone, lit)).child(said));
+        let right = div().flex_none().flex().gap(UNIT * 2.).text_size(SMALL).font_features(tabular()).children(said);
+        let name = div().flex_1().min_w_0().truncate().child(agents::PREVIOUS);
+        let drawn = line().child(parts::icon(fold, lit.ink(self.cx))).child(name).child(right);
+        self.row(parts::entry(lit, self.cx).child(drawn), Some(choice));
         if previous_open {
             let previous: Vec<(&Agent, bool)> = lineage.previous.iter().map(|agent| (agent, false)).collect();
-            self.entries(&previous, agents::FIRST_SHOWN, AgentGroup::Previous, turn);
+            self.entries(&previous, agents::FIRST_SHOWN, AgentGroup::Previous);
         }
     }
 
     /// No more than `most` of them, and a row that counts the rest and shows them all in the agents' view.
-    fn entries(&mut self, agents: &[(&Agent, bool)], most: usize, group: AgentGroup, turn: usize) {
+    fn entries(&mut self, agents: &[(&Agent, bool)], most: usize, group: AgentGroup) {
         for &(agent, related) in agents.iter().take(most) {
-            self.row(false, self.agent(agent, related, turn), Choice::agent(agent, related));
+            let choice = Choice::agent(agent, related);
+            self.row(self.agent(agent, related, self.lit(choice.as_ref())), choice);
         }
         if let Some(rest) = details::more(agents.len().saturating_sub(most)) {
-            self.row(false, self.muted(rest), Some(Choice::MoreAgents(group)));
+            let choice = Choice::MoreAgents(group);
+            self.row(self.more(rest, self.lit(Some(&choice))), Some(choice));
         }
     }
 
     /// Its mark, its title and how long it ran or that it failed, and under them how it stands and where it runs.
-    fn agent(&self, agent: &Agent, related: bool, turn: usize) -> Div {
-        let colors = self.colors();
-        let stands = agent.stands();
-        let mark = div().flex_none().w(UNIT * 4.).text_color(look::tone(stands.tone(), self.cx));
-        let ending = agent.ending().map(|(said, tone)| div().text_color(look::tone(tone, self.cx)).child(said));
-        let title = div()
-            .flex()
-            .child(mark.child(stands.mark(turn)))
-            .child(div().min_w_0().truncate().child(one_line(&agent.title)));
-        let beneath = self.muted(one_line(&agent.beneath(related))).pl(UNIT * 4.);
-        div().child(spread(title.text_color(colors.foreground), ending)).child(beneath)
+    fn agent(&self, agent: &Agent, related: bool, lit: Lit) -> Div {
+        let cx = self.cx;
+        let ending = agent.ending().map(|(said, tone)| {
+            div().flex_none().text_size(SMALL).text_color(self.quiet(tone, lit)).font_features(tabular()).child(said)
+        });
+        let title = div().flex_1().min_w_0().truncate().text_color(self.colors().foreground);
+        let named = line().child(parts::mark(agent.stands(), cx)).child(title.child(one_line(&agent.title)));
+        parts::entry(lit, cx).child(named.children(ending)).child(self.under(one_line(&agent.beneath(related)), lit))
     }
 
     fn colors(&self) -> look::Colors {
         Look::global(self.cx).colors
     }
 
-    /// Adds a row; one that `starts` a section is set off from the row before. One that does something is lit while
-    /// the mark is on it.
-    fn row(&mut self, starts: bool, drawn: impl IntoElement, choice: Option<Choice>) {
-        let at = self.rows.len();
-        let lit = choice.is_some() && choice.as_ref() == self.marked;
-        let highlight = self.colors().highlight;
-        let row = div()
-            .id(("detail", at))
-            .px(MARGIN)
-            .when(starts && at > 0, |row| row.mt(LINE))
-            .when(lit, |row| row.bg(highlight))
-            .child(drawn);
+    /// What the library says in its muted tone is a note here, on a row lit so; what it tells in any other is drawn
+    /// in that.
+    fn quiet(&self, tone: Tone, lit: Lit) -> Hsla {
+        match tone {
+            Tone::Muted => lit.note(self.cx),
+            told => look::tone(told, self.cx),
+        }
+    }
+
+    /// How many rows are drawn, which is the place the next takes among them.
+    fn count(&self) -> usize {
+        self.rows.len() + self.foot.len()
+    }
+
+    /// How the row that does that is lit: marked while the keys are on it, and unmoved where it does nothing.
+    fn lit(&self, choice: Option<&Choice>) -> Lit {
+        match choice {
+            None => Lit::Off,
+            Some(choice) if Some(choice) == self.marked => Lit::Marked,
+            Some(_) => Lit::No,
+        }
+    }
+
+    /// A row that does nothing: its place in the column, as every row's, and nothing under the pointer.
+    fn still(&self) -> Div {
+        parts::entry(Lit::Off, self.cx)
+    }
+
+    fn put(&mut self, row: AnyElement) {
+        if self.footing { self.foot.push(row) } else { self.rows.push(row) }
+    }
+
+    /// Adds a row, set off from what is over it as the section it begins is. One that does something does it at a
+    /// click.
+    fn row(&mut self, row: Div, choice: Option<Choice>) {
+        let over = match std::mem::take(&mut self.gap) {
+            Gap::None => px(0.),
+            Gap::Part => UNIT * PART,
+            Gap::Group => {
+                self.put(self.still().py(UNIT * GROUP).child(parts::rule(self.cx)).into_any_element());
+                px(0.)
+            }
+        };
+        let at = self.count();
+        let row = row.mt(over).id(("detail", at));
         let row = match choice {
             Some(choice) => {
                 self.choices.push((at, choice.clone()));
@@ -522,14 +562,22 @@ impl Pen<'_, '_> {
             }
             None => row.into_any_element(),
         };
-        self.rows.push(row);
+        self.put(row);
+    }
+
+    /// A quiet label over what it names, and at its right what is said of that.
+    fn label(&self, name: impl Into<SharedString>, right: Option<Div>) -> Div {
+        let name = div().min_w_0().truncate().font_weight(EMPHASIS).text_color(self.colors().muted).child(name.into());
+        line().justify_between().text_size(SMALL).child(name).children(right)
     }
 
     /// The section's heading, and at its right what is said of it all.
-    fn head(&mut self, head: Option<(&'static str, Option<(String, Tone)>)>) {
-        let Some((name, right)) = head else { return };
-        let right = right.map(|(said, tone)| div().text_color(look::tone(tone, self.cx)).child(said));
-        self.row(true, spread(div().font_weight(FontWeight::SEMIBOLD).child(name), right), None);
+    fn head(&mut self, name: Option<SharedString>, right: Option<(String, Tone)>) {
+        let Some(name) = name else { return };
+        let right = right.map(|(said, tone)| {
+            div().flex_none().text_color(self.quiet(tone, Lit::Off)).font_features(tabular()).child(said)
+        });
+        self.row(self.still().child(self.label(name, right)), None);
     }
 
     /// No more than its most, and a row that counts the rest.
@@ -538,145 +586,224 @@ impl Pen<'_, '_> {
         let rest = listed.rest(shown);
         for each in listed.entries.into_iter().take(shown) {
             let (drawn, choice) = entry(self, each);
-            self.row(false, drawn, choice);
+            self.row(drawn, choice);
         }
         if let Some(rest) = rest {
-            self.row(false, self.muted(rest), None);
+            self.row(self.more(rest, Lit::Off), None);
         }
     }
 
-    fn muted(&self, text: impl Into<SharedString>) -> Div {
-        div().line_height(LINE).truncate().text_color(self.colors().muted).child(text.into())
+    /// What counts the entries left out, in line with the words of those shown.
+    fn more(&self, rest: String, lit: Lit) -> Div {
+        let rest = div().pl(ICON + UNIT * 2.).text_size(SMALL).truncate().child(rest);
+        parts::entry(lit, self.cx).child(line().child(rest))
+    }
+
+    /// A row of the thread's facts, with what is under it.
+    fn fact(&mut self, fact: Fact) {
+        let cx = self.cx;
+        let name = fact.name().to_owned();
+        let said = |said: String| div().min_w_0().truncate().child(said);
+        match fact {
+            Fact::Chosen { value, .. } => self.row(self.named(name, said(value)), None),
+            Fact::Cost(Cost { total, notes, models }) => {
+                self.row(self.named(name, said(total)), None);
+                for note in notes {
+                    self.row(self.still().flex().justify_end().child(parts::aside(note, cx).truncate()), None);
+                }
+                self.listed(models, |pen, (model, price)| {
+                    let model = parts::aside(model, cx).min_w_0().truncate();
+                    let price = parts::aside(price, cx).flex_none().font_features(tabular());
+                    (pen.still().pl(UNIT * 5.).flex().justify_between().gap(UNIT * 3.).child(model).child(price), None)
+                });
+            }
+            // How full it is as a figure beside its meter, and the count of tokens under them; the count alone
+            // where the window's size is not known.
+            Fact::Context(context) => match context.percent() {
+                Some((percent, tone)) => {
+                    let meter = div().w(UNIT * METER).flex_none().child(parts::meter(
+                        context.full.map_or(0, |full| full.0),
+                        tone,
+                        cx,
+                    ));
+                    let full = div()
+                        .flex()
+                        .items_center()
+                        .gap(UNIT * 2.)
+                        .child(meter)
+                        .child(limits::figure(percent, tone, cx));
+                    let tokens = div().flex().justify_end().child(parts::aside(context.says, cx).truncate());
+                    self.row(self.named(name, full).child(tokens), None);
+                }
+                None => self.row(self.named(name, said(context.says)), None),
+            },
+        }
+    }
+
+    /// A fact: its name whole at the left, and at the right what is said of it, its figures lining up under
+    /// another's.
+    fn named(&self, name: impl Into<SharedString>, said: Div) -> Div {
+        let colors = self.colors();
+        let name = div().flex_none().text_color(colors.muted).child(name.into());
+        let said = said.text_color(colors.foreground).font_features(tabular());
+        self.still().child(line().justify_between().gap(UNIT * 3.).child(name).child(said))
+    }
+
+    /// What is said under a line of an entry lit so: small and quiet, in line with the words after the line's icon.
+    fn under(&self, text: impl Into<SharedString>, lit: Lit) -> Div {
+        parts::aside(text, self.cx).pl(ICON + UNIT * 2.).pb(UNIT / 2.).truncate().text_color(lit.note(self.cx))
+    }
+
+    /// Beside a limit's name: muted, and whole.
+    fn beside(&self, beside: Option<String>) -> Option<Div> {
+        beside.map(|beside| parts::aside(beside, self.cx).flex_none())
+    }
+
+    /// A limit's name, then what is said under it, which stands apart from what comes after.
+    fn limit(&self, named: Div, says: Vec<String>) -> Div {
+        let apart = if says.is_empty() { 0. } else { 1. };
+        let says = says.into_iter().map(|says| parts::aside(says, self.cx));
+        div().child(div().pb(UNIT * apart).child(named).children(says))
     }
 
     fn issue(&self, Issue { key, title, choice }: Issue) -> (Div, Option<Choice>) {
+        let cx = self.cx;
+        let colors = self.colors();
+        let lit = self.lit(choice.as_ref());
+        let key = div().min_w_0().truncate().text_color(colors.foreground).font_features(tabular()).child(key);
         let title = (!title.is_empty()).then(|| {
-            let colors = self.colors();
-            clamped(title, details::TITLE_ROWS).text_color(colors.muted)
+            let title = self.under(title, lit).whitespace_normal().line_clamp(details::TITLE_ROWS);
+            title.text_ellipsis()
         });
-        (div().child(div().line_height(LINE).truncate().child(key)).children(title), choice)
+        let named = line().child(parts::icon(Icon::Issue, colors.muted)).child(key);
+        (parts::entry(lit, cx).child(named).children(title), choice)
     }
 
-    /// How it stands, then what its program last reported. Nothing chooses it, as in the terminal interface.
+    /// Its icon, in the warning's where what runs in it waits on the user, then how it stands, and under them what
+    /// its program last reported. Nothing chooses it, as in the terminal interface.
     fn terminal(&self, Terminal { title, tone, detail }: Terminal) -> (Div, Option<Choice>) {
-        let title = div().line_height(LINE).truncate().text_color(look::tone(tone, self.cx)).child(title);
+        let colors = self.colors();
+        let (drawn, ink) = match tone {
+            Tone::Warning => (Icon::Blocked, colors.warning),
+            _ => (Icon::Terminal, colors.muted),
+        };
+        let title = div().min_w_0().truncate().text_color(look::tone(tone, self.cx)).child(title);
         let detail = detail.map(|detail| one_line(&detail)).filter(|detail| !detail.is_empty());
-        (div().child(title).children(detail.map(|detail| self.muted(detail))), None)
+        let detail = detail.map(|detail| self.under(detail, Lit::Off));
+        (self.still().child(line().child(parts::icon(drawn, ink)).child(title)).children(detail), None)
     }
 
     fn running(&self, Running { label, text }: Running) -> (Div, Option<Choice>) {
-        let label = div().flex_none().text_color(self.colors().muted).child(label);
-        (div().flex().line_height(LINE).child(label).child(div().min_w_0().truncate().child(text)), None)
+        let look = Look::global(self.cx);
+        let label = div().flex_none().text_color(look.tones.note).child(label);
+        let text = div().min_w_0().truncate().text_color(look.colors.foreground).child(text);
+        let said = div().min_w_0().flex().child(label).child(text);
+        (self.still().child(line().child(parts::icon(Icon::Command, look.colors.muted)).child(said)), None)
     }
 
-    fn context(&self, ContextSaid { full, says }: ContextSaid) -> Div {
-        let meter = full.map(|(full, tone)| div().py(UNIT).child(look::meter(full, tone, self.cx)));
-        div().children(meter).child(self.muted(says))
-    }
-
-    /// Each window: its name and how much of it is used, a meter of that, and when it resets.
-    fn gauges(&self, windows: Vec<Gauge>) -> Div {
-        let colors = self.colors();
-        let gauge = |Gauge { name, used, reset }: Gauge| {
-            let percent =
-                used.map(|(used, tone)| div().text_color(look::tone(tone, self.cx)).child(format!("{used}%")));
-            let meter = used.map(|(used, tone)| div().py(UNIT).child(look::meter(used, tone, self.cx)));
-            div()
-                .child(spread(div().text_color(colors.muted).child(name), percent))
-                .children(meter)
-                .children(reset.map(|reset| self.muted(reset)))
+    /// An open pane keeps its row lit.
+    fn pane(&self, PaneRow { name, command, open }: PaneRow) -> (Div, Option<Choice>) {
+        let cx = self.cx;
+        let choice = Choice::Run(command);
+        let lit = match self.lit(Some(&choice)) {
+            Lit::No if open => Lit::Chosen,
+            lit => lit,
         };
-        div().children(windows.into_iter().map(gauge))
-    }
-
-    fn account(&self, AccountLimits { name, beside, windows, why }: AccountLimits) -> Div {
-        let why = why.map(|why| div().line_height(LINE).text_color(self.colors().muted).child(why));
-        self.account_name(name, beside).child(self.gauges(windows)).children(why)
-    }
-
-    /// An account under its pool: each window on one line, a meter between its name and how much of it is used.
-    fn pooled(&self, AccountLimits { name, beside, windows, .. }: AccountLimits) -> Div {
-        let muted = self.colors().muted;
-        let window = |Gauge { name, used, reset }: Gauge| {
-            let Some((used, tone)) = used else {
-                return spread(name, reset).text_color(muted);
-            };
-            let percent = div().w(POOLED_PERCENT).flex_none().text_right().text_color(look::tone(tone, self.cx));
-            div()
-                .flex()
-                .items_center()
-                .line_height(LINE)
-                .child(div().w(POOLED_WINDOW).flex_none().truncate().text_color(muted).child(name))
-                .child(div().flex_1().child(look::meter(used, tone, self.cx)))
-                .child(percent.child(format!("{used}%")))
+        let drawn = match command {
+            Command::SplitRight => Icon::Split,
+            Command::Changes => Icon::Changes,
+            Command::Terminal => Icon::Terminal,
+            _ => Icon::Empty,
         };
-        self.account_name(name, beside).children(windows.into_iter().map(window))
+        let name = div().min_w_0().truncate().when(open, |name| name.font_weight(EMPHASIS)).child(name);
+        let named = line().child(parts::icon(drawn, lit.ink(cx))).child(name);
+        (parts::entry(lit, cx).child(named), Some(choice))
     }
 
-    fn account_name(&self, name: String, beside: Option<String>) -> Div {
-        let beside = beside.map(|said| div().text_color(self.colors().muted).child(said));
-        div().child(spread(name, beside))
-    }
-
-    /// Lit where what it opens shows, with its key at the right.
-    fn pane(&self, PaneRow { name, command, open }: PaneRow, key: Option<String>) -> (Div, Option<Choice>) {
-        let colors = self.colors();
-        let name = match open {
-            true => div().text_color(colors.accent).font_weight(FontWeight::SEMIBOLD).child(name),
-            false => div().text_color(colors.foreground).child(name),
-        };
-        let key = key.map(|key| div().text_color(colors.muted).child(key));
-        (spread(name, key), Some(Choice::Run(command)))
-    }
-
-    /// Its mark, then its text on one line.
+    /// Its mark, then its text on one line: the one being done in the color of text, and those done quiet.
     fn todo(&self, todo: &Todo) -> Div {
-        let (mark, mark_tone) = todos::mark(todo.state);
-        let mark = div().flex_none().w(UNIT * 4.).text_color(look::tone(mark_tone, self.cx)).child(mark);
-        let text = div().min_w_0().truncate().text_color(look::tone(todos::tone(todo.state), self.cx));
-        div().flex().line_height(LINE).child(mark).child(text.child(one_line(&todo.text)))
+        let look = Look::global(self.cx);
+        let (colors, tones) = (look.colors, look.tones);
+        let (mark, mark_ink, ink) = match todo.state {
+            TodoState::Done => (Icon::Check, tones.note, colors.muted),
+            TodoState::InProgress => (Icon::Doing, colors.accent, colors.foreground),
+            TodoState::Pending => (Icon::Ring, tones.note, tones.rest),
+        };
+        let text = div().min_w_0().truncate().text_color(ink).child(one_line(&todo.text));
+        self.still().child(line().child(parts::icon(mark, mark_ink)).child(text))
     }
 
-    /// Its number, how it stands and whether it is watched, with the lines it changes at the right, then its title.
+    /// Its icon, drawn and colored by how it stands, its number and its title, then under them how it stands in a
+    /// word and whether it is watched, with the lines it changes at the right.
     fn pull_request(&self, pull_request: PullRequest) -> (Div, Option<Choice>) {
+        let cx = self.cx;
         let colors = self.colors();
         let PullRequest { name, standing, watched, title, lines, choice } = pull_request;
-        let standing = standing.map(|standing| {
-            let (word, tone) = standing::pull_request_word(standing);
-            div().text_color(look::tone(tone, self.cx)).child(format!(" {word}"))
-        });
-        let watched = watched.then(|| div().text_color(colors.muted).child(format!(" · {}", details::WATCHED)));
-        let named = div().flex().child(name).children(standing).children(watched);
+        let lit = self.lit(Some(&choice));
+        let word = standing.map(standing::pull_request_word);
+        let drawn = match standing {
+            None | Some(PullRequestStanding::Open) => Icon::PullRequest,
+            Some(PullRequestStanding::Draft) => Icon::PullRequestDraft,
+            Some(PullRequestStanding::Merged) => Icon::Merged,
+            Some(PullRequestStanding::Closed) => Icon::PullRequestClosed,
+        };
+        let ink = word.map_or(colors.muted, |(_, tone)| look::tone(tone, cx));
+        let name = div().flex_none().font_features(tabular()).child(name);
+        let title = (!title.is_empty()).then(|| div().min_w_0().truncate().child(one_line(&title)));
+        let named = div().min_w_0().flex().gap(UNIT).text_color(colors.foreground).child(name).children(title);
+        let named = line().child(parts::icon(drawn, ink)).child(named);
+        let says: Vec<&str> =
+            word.map(|(word, _)| word).into_iter().chain(watched.then_some(details::WATCHED)).collect();
         let lines = lines.map(|(added, removed)| {
             let (added, removed) = details::lines(added, removed);
             let added = div().text_color(colors.success).child(added);
-            div().flex().gap(UNIT).child(added).child(div().text_color(colors.error).child(removed))
+            let lines = div().flex_none().flex().gap(UNIT).text_size(SMALL).font_features(tabular());
+            lines.child(added).child(div().text_color(colors.error).child(removed))
         });
-        let title = (!title.is_empty()).then(|| self.muted(title));
-        (div().child(spread(named, lines)).children(title), Some(choice))
+        let under = (!says.is_empty() || lines.is_some()).then(|| {
+            let says = self.under(says.join(" · "), lit).flex_1().min_w_0();
+            div().flex().items_center().gap(UNIT * 2.).child(says).children(lines)
+        });
+        (parts::entry(lit, cx).child(named).children(under), Some(choice))
     }
 
-    /// Muted where no file is known for it, which nothing opens.
-    fn skill(&self, Skill { name, choice }: Skill) -> (Div, Option<Choice>) {
-        let colors = self.colors();
-        let color = if choice.is_some() { colors.foreground } else { colors.muted };
-        (div().line_height(LINE).truncate().text_color(color).child(name), choice)
+    /// A chip each, wrapping, all in one row. One with a file opens it at a click, and is lit while the mark is on
+    /// it; one with none is quiet, and nothing opens it.
+    fn skills(&mut self, skills: Vec<Skill>) {
+        let look = Look::global(self.cx);
+        let (colors, tones, mono) = (look.colors, look.tones, look.mono.clone());
+        // The row the chips are drawn in, which no gap stands over: their heading has taken it.
+        let at = self.count();
+        let chips: Vec<AnyElement> = skills
+            .into_iter()
+            .enumerate()
+            .map(|(nth, Skill { name, choice })| {
+                let lit = self.lit(choice.as_ref());
+                let name = div().min_w_0().truncate().child(name);
+                let chip =
+                    parts::pill(self.cx).max_w_full().font_family(mono.clone()).text_size(SMALL_CODE).child(name);
+                let chip = match lit {
+                    Lit::Marked => chip.bg(colors.highlight).text_color(colors.foreground),
+                    Lit::Off => chip.text_color(tones.note),
+                    _ => chip.hover(|chip| chip.bg(tones.hover)),
+                };
+                let Some(choice) = choice else { return chip.into_any_element() };
+                self.choices.push((at, choice.clone()));
+                let chosen =
+                    self.cx.listener(move |details: &mut Details, _, _, cx| details.choose(choice.clone(), cx));
+                chip.id(("skill", nth)).cursor_pointer().on_click(chosen).into_any_element()
+            })
+            .collect();
+        self.row(self.still().py(UNIT).flex().flex_wrap().gap(UNIT * 1.5).children(chips), None);
     }
+}
+
+/// A line of the column, as high as every other, what it holds laid in a line an icon's gap apart.
+fn line() -> Div {
+    div().h(DETAIL).flex().items_center().gap(UNIT * 2.)
 }
 
 /// Wrapped to no more than `rows` lines, the last cut short where it must be.
 fn clamped(text: String, rows: usize) -> Div {
     div().line_height(LINE).line_clamp(rows).text_ellipsis().child(text)
-}
-
-/// What a row names at its left, cut short where it must be, and what is said of it at its right, whole.
-fn spread(left: impl IntoElement, right: Option<impl IntoElement>) -> Div {
-    let left = div().min_w_0().truncate().child(left);
-    div()
-        .flex()
-        .justify_between()
-        .gap(UNIT * 2.)
-        .line_height(LINE)
-        .child(left)
-        .children(right.map(|right| div().flex_none().child(right)))
 }

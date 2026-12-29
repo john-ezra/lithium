@@ -66,6 +66,8 @@ pub(super) struct Listed {
     pub file: String,
     pub provider: Provider,
     pub email: Option<String>,
+    /// The user's own name for it, where they gave it one at the proxy.
+    pub name: Option<String>,
     /// What the proxy knows it by in every other call.
     pub index: String,
     /// The ChatGPT workspace a Codex account is signed in to, which OpenAI's endpoint is told.
@@ -91,16 +93,14 @@ impl Proxy {
         let listing: Listing =
             serde_json::from_str(&self.get("v0/management/auth-files", None)?).map_err(|_| unreadable())?;
         let listed = listing.files.into_iter().filter(|file| file.disabled != Some(true)).filter_map(|file| {
-            let email = file.email.map(|email| email.trim().to_owned()).filter(|email| {
-                !email.is_empty() && email.len() <= LONGEST_EMAIL && !email.chars().any(char::is_control)
-            });
             let workspace = file.id_token.and_then(|token| token.chatgpt_account_id);
             let workspace = workspace.filter(|id| !id.is_empty() && !id.chars().any(char::is_control));
             Some(Listed {
                 provider: Provider::named(&file.provider)?,
                 file: file.id,
                 index: file.auth_index,
-                email,
+                email: line(file.email, LONGEST_EMAIL),
+                name: line(file.note, super::LONGEST_NAME),
                 workspace,
             })
         });
@@ -204,6 +204,13 @@ fn failure(error: ureq::Error) -> ProxyFailure {
     }
 }
 
+/// `said` without the space around it, where that is one line of 1 to `longest` characters.
+fn line(said: Option<String>, longest: usize) -> Option<String> {
+    let said = said?.trim().to_owned();
+    let fits = !said.is_empty() && said.chars().count() <= longest && !said.chars().any(char::is_control);
+    fits.then_some(said)
+}
+
 /// The answer to `auth-files`. An account that lacks its name, its index or its provider fails the listing, since the
 /// answer is then not the list this reads.
 #[derive(Deserialize)]
@@ -220,6 +227,9 @@ struct AuthFile {
     provider: String,
     #[serde(default, deserialize_with = "lenient")]
     email: Option<String>,
+    /// What the user wrote of the account, which names it where it is short enough to.
+    #[serde(default, deserialize_with = "lenient")]
+    note: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     disabled: Option<bool>,
     #[serde(default, deserialize_with = "lenient")]

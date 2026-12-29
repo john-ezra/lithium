@@ -76,6 +76,9 @@ pub(crate) struct Launch<'a> {
     pub folder: &'a str,
     pub worktree: Option<&'a NewWorktree>,
     pub message: Option<(String, SendId)>,
+    /// The title of the scheduled task whose run this is, as [`lithium_protocol::WaitingMessage::scheduled_task`]
+    /// says of the message.
+    pub scheduled_task: Option<String>,
     /// None where the agent takes no such choice.
     pub selection: Option<Selection>,
     pub asked_by: AskedBy,
@@ -479,7 +482,7 @@ impl Daemon {
         let (agent, folder, worktree, first) = (agent.as_deref(), folder.as_str(), worktree.as_ref(), first.as_deref());
         let default = if agent.is_none() { self.agents.first().map(|agent| self.preferred_agent(agent)) } else { None };
         let Some(agent) = agent.or(default.as_deref()) else {
-            return Err("Enable a provider in Settings > Providers on this machine.".to_owned());
+            return Err("Open Providers in the machine’s settings and enable a provider.".to_owned());
         };
         self.agents.require(agent)?;
         // The scratch folder may be gone, as after the user cleared it, and is made again.
@@ -599,7 +602,7 @@ impl Daemon {
     }
 
     pub(crate) async fn launch(&self, launch: Launch<'_>) -> Result<Arc<Thread>, LaunchFailure> {
-        let Launch { start, agent, folder, worktree, message, selection, asked_by } = launch;
+        let Launch { start, agent, folder, worktree, message, scheduled_task, selection, asked_by } = launch;
         let start = request::Start {
             agent: Some(agent.to_owned()),
             selection: selection.clone(),
@@ -618,6 +621,7 @@ impl Daemon {
                 steer: None,
                 attachments: Vec::new(),
                 unattended: true,
+                scheduled_task,
             };
             if let Err(why) = thread.send(sent) {
                 return Err(LaunchFailure::Unkept(thread, why));
@@ -687,6 +691,7 @@ impl Daemon {
             attachments: Vec::new(),
             held: false,
             unattended: true,
+            scheduled_task: None,
         };
         let native = task.is_native();
         let from = DelegatedFrom { thread: parent.id(), task: task.id, title: task.title.clone(), native };
@@ -1385,6 +1390,7 @@ mod tests {
             attachments: Vec::new(),
             held: false,
             unattended: false,
+            scheduled_task: None,
         };
         let lines = [
             String::from_utf8(lithium_protocol::encode(&waiting)).unwrap(),
@@ -1465,6 +1471,7 @@ mod tests {
             selection: None,
             held: false,
             unattended: false,
+            scheduled_task: None,
         };
         let new = NewThread {
             agent: "test".to_owned(),

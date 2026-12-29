@@ -129,8 +129,7 @@ impl Screen {
         }
     }
 
-    /// The key a click presses: a button's, one the keys line names, or escape off the dialog. Nothing under the
-    /// question is clicked.
+    /// Clicks reach only the overlay. A click outside it acts as Escape.
     pub(super) fn overlay_click(&mut self, event: &MouseEvent) -> Option<KeyEvent> {
         let on = self.clicks.under(event);
         match event.kind {

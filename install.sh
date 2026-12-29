@@ -5,7 +5,8 @@
 # --path adds the folder of commands to PATH in the login shell's startup file, which an unattended run otherwise
 # leaves alone.
 # --mise has mise hold the programs, where the installer's own folders otherwise do, and --no-mise those folders.
-# Asked of an installation the other holds, either moves it there.
+# Asked of an installation another owner holds, either moves it there. On a Mac the app is such an owner too: it moves
+# an installation into itself as it opens, and is left as the holder unless one of the two is named.
 # Everything runs inside main so a truncated download cannot begin an installation.
 set -eu
 
@@ -27,10 +28,12 @@ toggle() {
 # Nothing records who installed Lithium. The installer's own folders hold an installation where their link is, and
 # mise holds one where its tools do. With no owner named the holder is the installer's folders before mise. An
 # installation that names an owner takes the programs from the other where it holds them, and anything else is done
-# to the owner named.
+# to the owner named. The Mac app holds one where it is itself, and names itself only from inside, where it takes the
+# programs from whichever of the others holds them. Its own update is of itself, whoever else holds one. From outside,
+# the app is the holder only where neither of the others is, as it sets nothing up beside them.
 find_installation() {
     existing=$current/bin
-    legacy= was= holder= kept=
+    legacy= was= holder= kept= apped=
     # A plan is told what mise holds, whatever this machine does.
     if [ -n "$held" ]; then
         owner=mise holder=mise
@@ -38,24 +41,35 @@ find_installation() {
     fi
     if [ -n "$owner" ] || [ -z "$previous" ]; then mise_held; fi
     scripted=${previous:+script} mised=${held:+mise}
+    if [ "$action" = install ] && [ -z "$inside$scripted$mised" ] && inside=$(app_held); then apped=app; fi
     case "$action-$owner" in
-        install-script) holder=${mised:-$scripted} ;;
+        install-script) holder=${mised:-${scripted:-$apped}} ;;
         *-script) holder=$scripted held= was= ;;
-        install-mise|*-) holder=${scripted:-$mised} ;;
+        install-mise|install-app|*-) holder=${scripted:-${mised:-$apped}} ;;
         *-mise) holder=$mised ;;
+        *-app) holder=app ;;
     esac
-    # A file manager need not inherit the login shell's PATH.
-    if [ -n "$bundle" ] && { [ "$holder" = mise ] || [ -d "$combined" ]; } &&
-        ! command -v mise >/dev/null 2>&1 && [ -x "$HOME/.local/bin/mise" ]; then
-        PATH="$PATH:$HOME/.local/bin"
+    # A file manager need not inherit the login shell's PATH, so mise is looked for where its own installer puts it,
+    # and where Homebrew does on a Mac.
+    if { [ -n "$bundle" ] || [ "$owner" = app ]; } && { [ "$holder" = mise ] || [ -d "$combined" ]; } &&
+        ! command -v mise >/dev/null 2>&1; then
+        for folder in "$HOME/.local/bin" /opt/homebrew/bin; do
+            if [ -x "$folder/mise" ]; then
+                PATH="$PATH:$folder"
+                break
+            fi
+        done
     fi
     case "$holder" in
+        app)
+            existing=$inside/bin
+            kept=$(set_channel "$inside") ;;
         mise)
             existing=$installs/lithiumd/latest/bin
             kept=$(mise_declared) || kept=$was ;;
         script)
             if [ -f "$current/components" ]; then
-                kept=$("$current/bin/lithiumd" --update-channel 2>/dev/null) || kept=$(head -n 1 "$current/components" | cut -d' ' -f1)
+                kept=$(set_channel "$current")
             else
                 legacy=combined
             fi ;;
@@ -76,6 +90,31 @@ find_installation() {
     fi
 }
 
+# The channel followed by an installation whose set is $1: the one Settings keeps, which its daemon reads, and else
+# the one the set came from.
+set_channel() {
+    "$1/bin/lithiumd" --update-channel 2>/dev/null || head -n 1 "$1/components" | cut -d' ' -f1
+}
+
+# The set of the Mac app that holds Lithium, found by what the app set up as it opened: the login service starts its
+# daemon, or the command a person types leads into it. The set is the app's folder that keeps a record of its packages.
+app_held() {
+    for program in "$(service_program)" "$(readlink "$bin_dir/lithium" 2>/dev/null || :)"; do
+        set=$program
+        while [ "${set%/*}" != "$set" ]; do
+            set=${set%/*}
+            case "$set" in
+                *.app/Contents/Resources)
+                    if [ -f "$set/components" ]; then
+                        printf '%s\n' "$set"
+                        return
+                    fi ;;
+            esac
+        done
+    done
+    return 1
+}
+
 # A login service or a mise shim can still select the old package without putting its folder on PATH.
 # Leftover versions alone do not mean the package is in use.
 combined_program() {
@@ -86,14 +125,14 @@ combined_program() {
     case "$program" in "$combined"/*/bin/lithiumd) printf '%s\n' "$program" ;; *) return 1 ;; esac
 }
 
-# Whether the programs are to leave the owner that holds them for the other.
+# Whether the programs are to leave the owner that holds them for another.
 moving() {
     [ -n "$holder" ] && [ "$holder" != "$owner" ]
 }
 
 # An owner in words.
 named() {
-    case "$1" in mise) printf mise ;; *) printf "the installer's folders" ;; esac
+    case "$1" in mise) printf mise ;; app) printf 'the Lithium app' ;; *) printf "the installer's folders" ;; esac
 }
 
 # The script itself can be arriving on stdin. Read keys only from the controlling
@@ -302,7 +341,7 @@ agree_to_migrate() {
 # from before it could leave its login service to another cannot hand itself over.
 removal() {
     "$existing/lithiumd" uninstall --help 2>/dev/null | grep -q -e --keep-service ||
-        fail "the copy of Lithium held by $(named "$holder") is from before it could hand itself over. Update Lithium first, then run this again"
+        fail "the copy of Lithium held by $(named "$holder") is from before it could hand itself over. Update Lithium first. Then $(again)"
     "$existing/lithiumd" uninstall --keep-service --dry-run > "$stage/removal" ||
         fail "the copy of Lithium held by $(named "$holder") did not say what its removal would end, so nothing was changed"
 }
@@ -326,13 +365,28 @@ hand_over() {
     if ! "$existing/lithiumd" uninstall --keep-service --yes > "$stage/removed" 2>&1; then
         grep -v '^To install Lithium again' "$stage/removed" >&2
         fail "the programs are now held by $(named "$owner"), and the copy held by $(named "$holder") is still there, with any daemon it runs. \
-Run this again with $(option) to finish the move"
+To finish the move, $(again)"
     fi
 }
 
-# What tells this installer of an owner.
-option() {
-    case "$owner" in mise) printf '%s' --mise ;; *) printf '%s' --no-mise ;; esac
+# What the copy that holds Lithium said its removal would end: all that follows what it said of the local data, which
+# is nothing where no work is running, and everything it said where it said nothing of that.
+ending() {
+    awk '
+        /^To install Lithium again/ { next }
+        found { print }
+        /^Local data in .* will be kept\.$/ { found=1 }
+        END { exit !found }
+    ' "$stage/removal" || cat "$stage/removal"
+}
+
+# How a person asks for this move once more.
+again() {
+    case "$owner" in
+        app) printf 'open the app again' ;;
+        mise) printf 'run this again with --mise' ;;
+        *) printf 'run this again with --no-mise' ;;
+    esac
 }
 
 # The program the login service starts, as lithiumd service install writes it in the service's file.
@@ -351,7 +405,7 @@ service_program() {
 # The installed daemon takes the login service over with the settings its file has, on or off at login as it is. The
 # daemon says what became of it.
 take_service() {
-    "$("${owner}_command" lithiumd)" service install --keep-settings
+    "$("${owner}_command" lithiumd)" service install --keep-settings "$@"
 }
 
 # mise's caller names each package it holds with its version and the release it came from. Those releases give the
@@ -416,18 +470,11 @@ select_packages() {
     dated=
     if [ "$owner" = mise ]; then dated=$held; fi
     awk -v platform="$platform" -v commands="$commands" -v action="$action" -v had="$had" \
-        -v dated="$dated" -v release="${release#*-}" '
+        -v dated="$dated" -v release="${release#*-}" "$ordering"'
         function refuse(why) {
             print "lithium install: " why > "/dev/stderr"
             failed=1
             exit 1
-        }
-        function newer(a,b,    i,x,y) {
-            split(a,x,/[.-]/)
-            split(b,y,/[.-]/)
-            for (i=1; i<=3; i++) if (x[i]+0 != y[i]+0) return x[i]+0 > y[i]+0
-            if (x[4] != y[4]) return !x[4]
-            return x[5]+0 > y[5]+0
         }
         function later(a,b,    i,x,y) {
             split(a,x,/[.-]/)
@@ -586,7 +633,9 @@ script_install() {
         for name in $commands; do
             link=$bin_dir/$name
             if [ -L "$link" ]; then
-                [ "$(readlink "$link")" = "$current/bin/$name" ] || fail "$link points elsewhere. Set LITHIUM_INSTALL_BIN_DIR"
+                # The Mac app's link is in the same place, and gives way where the programs move from the app.
+                [ "$(readlink "$link")" = "$current/bin/$name" ] || { moving && [ "$(readlink "$link")" = "$existing/$name" ]; } ||
+                    fail "$link points elsewhere. Set LITHIUM_INSTALL_BIN_DIR"
             elif [ -e "$link" ]; then
                 fail "$link already exists. Set LITHIUM_INSTALL_BIN_DIR"
             fi
@@ -600,7 +649,7 @@ script_install() {
     fi
     [ "$action" = install ] || return 0
     for name in $commands; do
-        [ -L "$bin_dir/$name" ] || ln -s "$current/bin/$name" "$bin_dir/$name"
+        [ "$(readlink "$bin_dir/$name" || :)" = "$current/bin/$name" ] || ln -sfn "$current/bin/$name" "$bin_dir/$name"
     done
 }
 
@@ -693,6 +742,130 @@ script_path() {
             printf '    %s\n\nThen open a new terminal.\n' "$adds" ;;
         none) printf '\n%s is not on your PATH yet. Add it in the startup file of your shell, then open a new terminal.\n' "$bin_dir" ;;
     esac
+}
+
+# The Mac app carries every program, so opening it downloads and selects nothing: its set is the folder this script is
+# in. What is left of an installation is the one command a person types, linked where the installer's own links go. A
+# link that leads nowhere is put right, as the app's own is once the app has moved. Anything else of that name is
+# someone else's, and stays.
+app_link() {
+    link=$bin_dir/lithium
+    if [ -L "$link" ]; then
+        [ "$(readlink "$link")" != "$inside/bin/lithium" ] || return 0
+        if [ -e "$link" ]; then
+            printf '%s leads elsewhere, so it stays.\n' "$link" >&2
+            return 0
+        fi
+        rm -f "$link"
+    elif [ -e "$link" ]; then
+        printf '%s is not a link of Lithium, so it stays.\n' "$link" >&2
+        return 0
+    fi
+    { mkdir -p "$bin_dir" && ln -s "$inside/bin/lithium" "$link"; } || printf 'Could not link %s.\n' "$link" >&2
+}
+
+# The app is sealed and replaced whole, so it takes a release only where each of its programs would be that
+# release's: the record of such an app is the release's own, its header and this platform's rows. Anything else keeps
+# the app as it is, as a program asked onto the other channel waits for a release that includes its work.
+app_select() {
+    { head -n 1 "$stage/index"; awk -v platform="$platform" '$5==platform' "$stage/index"; } > "$stage/whole"
+    cmp -s "$stage/selected" "$stage/whole" || cp "$installed" "$stage/selected"
+}
+
+# A release's whole app takes the place of this one. Nothing is changed until the download is known to be that app:
+# the archive whole, the app signed and the same app as this one by this one's own designated requirement, which
+# names its identifier and its team, accepted by Gatekeeper as notarized, and carrying the record that was agreed to.
+# The app that leaves is set aside in the home and not removed, as its programs go on running from it, and macOS
+# faults a running program whose app is gone. It goes once none of them runs. Each move is a rename, which needs the
+# home and the app on one disk, and either all of it happens or the app stays as it was.
+app_install() {
+    [ "$(cat "$stage/selected")" = "${LITHIUM_EXPECTED_COMPONENTS:-}" ] ||
+        fail "the update changed. Check again in Settings or use lithium update"
+    ! cmp -s "$installed" "$stage/selected" || return 0
+    app=${inside%/Contents/Resources}
+    unmoved="cannot move $app: this account may not change the folder it is in. Nothing was changed. Someone who may can replace the app with the new one from https://github.com/$repository/releases"
+    mkdir -p "$home"
+    [ "$(stat -f %d "$home")" = "$(stat -f %d "${app%/*}")" ] ||
+        fail "$app is on another disk than $home, where an update is put together, so it cannot be replaced. Nothing was changed. Download the new app from https://github.com/$repository/releases"
+    # Asked before the download, which would be for nothing.
+    [ -w "${app%/*}" ] || fail "$unmoved"
+    build=$(mktemp -d "$home/.install.XXXXXXXX")
+    archive=lithium-desktop-$platform
+    printf 'Downloading the Lithium app\n' >&2
+    fetch "$base/$release/$archive.tar.gz" "$build/$archive.tar.gz" 1800
+    fetch "$base/$release/$archive.tar.gz.sha256" "$build/$archive.sha256"
+    read -r digest extra < "$build/$archive.sha256" || digest=
+    [ "$(checksum "$build/$archive.tar.gz")" = "$digest" ] || fail "checksum mismatch for $archive. Nothing was changed"
+    tar -xzf "$build/$archive.tar.gz" -C "$build"
+    new=$build/$archive/Lithium.app
+    same=$(codesign -d -r- "$app" 2>/dev/null | sed -n 's/^#\{0,1\} *designated => //p')
+    [ -n "$same" ] || fail "cannot read the signature of $app, so no download can be told to be the same app. Nothing was changed"
+    codesign --verify --deep --strict -R "=$same" "$new" 2>/dev/null ||
+        fail "the download is not signed as the same app as $app. Nothing was changed"
+    spctl --assess --type execute "$new" 2>/dev/null ||
+        fail "macOS does not accept the download as a notarized app. Nothing was changed"
+    cmp -s "$new/Contents/Resources/components" "$stage/selected" ||
+        fail "the download is not the update that was offered. Nothing was changed. Check again in Settings or use lithium update"
+    aside=$home/replaced/${build##*.}
+    mkdir -p "$aside"
+    mv "$app" "$aside/" 2>/dev/null || fail "$unmoved"
+    displaced=$aside/${app##*/}
+    mv "$new" "$app" || fail "cannot put the new app at $app, so the app is as it was"
+    displaced=
+    # Finder and the Dock read an app again where its folder's time has changed.
+    touch "$app"
+}
+
+app_command() {
+    printf '%s\n' "$inside/bin/$1"
+}
+
+# What the app does as it opens, every time: an open that finds it all in place changes nothing.
+#
+# Where another owner holds Lithium, the app moves the installation into itself, as a person moves one between the
+# other owners: the copy that holds it says what its removal would end and then removes itself, and the login service
+# it leaves is taken over below, with its settings. Nobody is asked where that ends no work. Where it would end some,
+# only the app can ask its person: this says what would end and stops with a status of its own, 3, having changed
+# nothing, and the app asks again with --migrate once they agree. The app carries its programs, so it cannot take a
+# newer daemon's place with an older one, which may not read what the newer wrote, and the older combined package
+# cannot hand itself over: the app then goes on working with what is installed, and says what to do.
+#
+# The login service is installed where there is none, as a fresh installation's is. One whose program is gone, as a
+# copy that removed itself leaves it and as the app's own is once the app has moved, is taken over with its settings,
+# unless its daemon has work running: then it stays for a later open. One that starts a program that is there stays as
+# it is, on or off at login as the person has it.
+app_open() {
+    if [ -n "$legacy" ]; then
+        fail "Lithium on this Mac is the older combined package, which cannot hand itself over, so the app works with it as it is. \
+To move it into the app, run the install command from https://github.com/$repository/releases once, then open the app again"
+    fi
+    if moving; then
+        # That copy has mise remove its tools only once its daemon has stopped.
+        if [ "$holder" = mise ] && ! command -v mise >/dev/null 2>&1; then
+            fail "mise holds Lithium on this Mac, and the app cannot find mise to hand it over with, so the app works with it as it is. \
+To move Lithium into the app, open the app once from a terminal that has mise, with: open -a Lithium"
+        fi
+        ours=$("$inside/bin/lithiumd" --package-info | cut -d' ' -f2)
+        theirs=$("$existing/lithiumd" --package-info | cut -d' ' -f2)
+        if awk -v ours="$ours" -v theirs="$theirs" "$ordering"'BEGIN { exit !newer(theirs, ours) }'; then
+            fail "the daemon held by $(named "$holder") is $theirs, newer than this app's $ours, and a move takes no program back, so the app works with it as it is. \
+To move Lithium into the app, replace the app with a newer one from https://github.com/$repository/releases"
+        fi
+        removal
+        ending > "$stage/ending"
+        if [ -s "$stage/ending" ] && [ "$migrate" = no ]; then
+            cat "$stage/ending"
+            exit 3
+        fi
+        hand_over
+    fi
+    app_link
+    started=$(service_program)
+    if [ -n "$started" ]; then
+        [ -e "$started" ] || take_service --keep-work
+    elif [ ! -e "$service" ] && [ ! -L "$service" ]; then
+        "$(app_command lithiumd)" service install
+    fi
 }
 
 # Put the set in use together again without one interface, downloading nothing. No set changes in
@@ -940,14 +1113,28 @@ cleanup() {
     if [ "$locked" = yes ]; then rmdir "$versions/.switching"; fi
     mise_take_back
     rm -rf "$stage"
+    # An app set aside whose place was not taken goes back to it.
+    if [ -n "$displaced" ] && [ ! -e "$app" ]; then mv "$displaced" "$app"; fi
+    if [ -n "$aside" ]; then rmdir "$aside" "${aside%/*}" 2>/dev/null || :; fi
     if [ -n "$build" ]; then rm -rf "$build"; fi
     # A first installation that failed leaves no folder of versions behind.
     rmdir "$versions" 2>/dev/null || :
 }
 
+# Whether a package's version comes after another's, for awk. A Dev build comes before the version it builds toward.
+ordering='
+    function newer(a,b,    i,x,y) {
+        split(a,x,/[.-]/)
+        split(b,y,/[.-]/)
+        for (i=1; i<=3; i++) if (x[i]+0 != y[i]+0) return x[i]+0 > y[i]+0
+        if (x[4] != y[4]) return !x[4]
+        return x[5]+0 > y[5]+0
+    }
+'
+
 main() {
     action=install channel= startup= path= tui= desktop= headless=no migrate=no interactive=no asking=no held= owner=
-    bundle= preview=no
+    bundle= preview=no inside=
     case "${1:-}" in
         desktop-preview|desktop-install)
             # These requests come only from the window in an unpacked desktop download.
@@ -961,6 +1148,21 @@ main() {
                 *) fail "unexpected desktop installer options" ;;
             esac
             shift ;;
+        app)
+            # This request comes only from the Mac app, from the folder that holds its programs: alone as the app
+            # opens, with --migrate once its person has agreed to what that ends, and with what the daemon asks of
+            # every owner for an update.
+            inside=$(pwd -P)
+            case "$0-$inside" in
+                ./install.sh-*.app/Contents/Resources) [ -f ./components ] ;;
+                *) false ;;
+            esac || fail "only the Lithium app asks this, of itself"
+            owner=app
+            shift
+            case "$*" in
+                ''|--migrate|'plan --stable'|'plan --dev'|'upgrade --stable'|'upgrade --dev') ;;
+                *) fail "unexpected options for the Lithium app" ;;
+            esac ;;
     esac
     if [ -z "$bundle" ] && [ "$#" = 0 ] && terminal; then interactive=yes; fi
     for arg do
@@ -1047,8 +1249,14 @@ main() {
             service=$config/systemd/user/$service_name.service ;;
     esac
 
-    undo=no added= fetched= build=
+    undo=no added= fetched= build= aside= displaced=
     find_installation
+    # The app holds every program it carries and replaces itself, so there is nothing here to add to it.
+    if [ -n "$apped" ] && ! moving; then
+        printf 'The Lithium app holds Lithium on this Mac, in %s, and updates itself. Nothing was changed.\n' "${inside%/Contents/Resources}"
+        printf "To move Lithium out of the app, run this again with --no-mise for the installer's folders, or with --mise.\n"
+        return
+    fi
     if [ "$action" != install ] && [ -z "$holder" ]; then fail "no component installation to update"; fi
     if [ "$action" != install ] && [ -n "$legacy" ]; then fail "no component installation to update"; fi
     if [ -n "$bundle" ] && [ -n "$legacy" ]; then
@@ -1063,7 +1271,7 @@ main() {
         if [ -n "$bundle" ]; then
             fail "this machine follows $kept. Download its $kept desktop installer or change channels in Settings first."
         elif moving || [ "$owner" != mise ]; then
-            fail "this machine follows $kept. Use the $kept install command or choose $channel in Settings > Updates first."
+            fail "this machine follows $kept. Use the $kept install command or choose $channel in Settings > This machine > Updates first."
         fi
     fi
     if [ "$owner" = mise ] && [ "$action" != plan ]; then
@@ -1109,6 +1317,10 @@ main() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
+    if [ "$owner-$action" = app-install ]; then
+        app_open
+        return
+    fi
     if [ "$action" = remove ]; then
         "${owner}_remove"
         return
@@ -1128,6 +1340,8 @@ main() {
         if [ -x "$existing/lithium" ]; then tui=keep; fi
         if [ -x "$existing/lithium-gui" ]; then desktop=keep; fi
     fi
+    # A Mac's desktop app is the app itself, which stays where it is when the other programs leave it.
+    if [ -n "$apped" ]; then desktop=; fi
     reach=on
     if [ "$action" = install ] && [ -z "$bundle" ] && [ "$owner" != mise ]; then find_path; fi
     if [ "$interactive" = yes ]; then interactive_install; fi
@@ -1135,24 +1349,23 @@ main() {
     commands=lithiumd
     if [ "$tui" = yes ] || [ "$tui" = keep ]; then commands="$commands lithium"; fi
     if [ "$desktop" = yes ] || [ "$desktop" = keep ]; then
-        require_desktop
+        [ "$owner" = app ] || require_desktop
         commands="$commands lithium-gui"
     fi
     # Each owner's packages, in the rows of a set's components file. The selection is made for the owner that is to
     # hold them, and in a move the other's say what must not be taken back.
     if moving && [ "$owner" = mise ]; then mise_held; fi
-    script_rows=/dev/null mise_rows=/dev/null
+    script_rows=/dev/null mise_rows=/dev/null app_rows=/dev/null
     if [ -f "$current/components" ]; then script_rows=$current/components; fi
     if [ -n "$held" ]; then
         held_packages
         mise_rows=$stage/held
     fi
-    case "$owner" in
-        mise) installed=$mise_rows had=$script_rows ;;
-        *) installed=$script_rows had=$mise_rows ;;
-    esac
-    if ! moving; then had=/dev/null; fi
+    if [ -n "$inside" ]; then app_rows=$inside/components; fi
+    eval "installed=\$${owner}_rows had=/dev/null"
+    if moving; then eval "had=\$${holder}_rows"; fi
     select_packages
+    if [ "$owner" = app ]; then app_select; fi
     if [ "$action" = plan ]; then cat "$stage/selected"; return; fi
     if [ -n "$legacy" ]; then
         agree_to_migrate
@@ -1168,11 +1381,13 @@ main() {
         "$("${owner}_command" lithium-gui)" launcher install >/dev/null || fail "could not add Lithium to the app launcher"
     fi
     # A login service whose program is gone starts nothing: the copy that held it was removed, by a move or by
-    # lithiumd uninstall --keep-service. One that the older combined tool wrote leads to files that stay.
+    # lithiumd uninstall --keep-service. The app's programs stay when it hands over, so the service it leaves still
+    # names one. One that the older combined tool wrote leads to files that stay.
     daemon=$("${owner}_command" lithiumd)
     started=$(service_program)
     case "$legacy-$owner-$started" in mise-mise-"$combined"/*) superseded=yes ;; *) superseded=no ;; esac
-    if [ -n "$started" ] && [ ! -e "$started" ]; then
+    case "$apped-$started" in app-"$inside"/*) left=yes ;; *) left=no ;; esac
+    if [ -n "$started" ] && { [ ! -e "$started" ] || [ "$left" = yes ]; }; then
         take_service || fail "the programs are held by $(named "$owner"), and the login service still starts $started, which is gone. \
 Check the error above, then run this again or $daemon service install --keep-settings"
     elif [ "$superseded" = yes ]; then
@@ -1195,11 +1410,14 @@ Check the error above, then run this again or $daemon service install --keep-set
     fi
     awk 'NR>1 { print "  " $1 " " $2 }' "$stage/selected"
     if changing_channel; then
-        printf 'Settings > Updates and lithium update install each package from a %s release that comes after it.\n' "$channel"
+        printf 'Settings > This machine > Updates and lithium update install each package from a %s release that comes after it.\n' "$channel"
     fi
     if moving; then
         printf 'Lithium is held by %s now, and no longer by %s.\n' "$(named "$owner")" "$(named "$holder")"
         printf 'Where no login service starts the background server, opening an interface does.\n'
+        if [ -n "$apped" ]; then
+            printf 'The app stays where it is, and moves Lithium back into itself when it is next opened. To keep Lithium here, move the app to the Trash.\n'
+        fi
     fi
     if [ -n "$legacy" ]; then
         if [ "$legacy-$owner" = mise-script ]; then

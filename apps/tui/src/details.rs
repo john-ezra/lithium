@@ -9,18 +9,18 @@ use crate::agents::{self, Agent, Lineage};
 use crate::click::{Click, Clicks, RowClick};
 use crate::fit::{columns, cut_end, one_line, wrapped, wrapped_within};
 use crate::frame::Room;
-use crate::limits;
+use crate::limits::{self, Grid};
 use crate::links;
 use crate::list::{StandingWord, ThreadStanding, standing_word};
 use crate::pull_request::line_counts;
 use crate::theme::toned;
 use crate::todos;
 use lithium_client::data::Todo;
-use lithium_client::details::{self, AccountLimits, Choice, Cost, Facts, Issue, Listed, PullRequest, Running, RunsOn};
-use lithium_client::details::{PaneRow, Section as Said, Skill, Terminal, UnderPool};
-use lithium_client::keys::{Command, Hint, Keys};
-use lithium_client::limits::{Gauge, LimitGauges};
+use lithium_client::details::{self, Choice, Cost, Fact, Facts, Issue, Listed, PullRequest, Running};
+use lithium_client::details::{PaneRow, Section as Said, Skill, Terminal};
+use lithium_client::keys::{Command, Hint};
 use lithium_client::machine::ThreadAt;
+use lithium_client::meters::{Meter, Shows};
 use lithium_client::palette::Tone;
 use lithium_client::panes::{FileId, PullRequestId};
 use opentui::native::WrapMode;
@@ -37,8 +37,6 @@ pub struct DetailsContent<'a> {
     pub turn: usize,
     /// Whether the ended agents list under their row.
     pub previous_open: bool,
-    /// The keys bound, said beside what each pane's command opens.
-    pub keys: &'a Keys,
 }
 
 /// What a click on a row does.
@@ -78,6 +76,9 @@ const MARGIN: u16 = 2;
 /// The mark and the gap after it.
 const MARK_COLUMNS: usize = 2;
 
+/// The empty rows between two groups of sections, where one parts the sections of a group.
+const APART: usize = 2;
+
 type Line = Vec<Span<'static>>;
 
 struct Section {
@@ -97,6 +98,8 @@ struct Section {
     in_session: bool,
     /// Drawn straight under the section before it, without the empty row between.
     joined: bool,
+    /// The first of its group, which stands [`APART`] from the group before it.
+    apart: bool,
 }
 
 impl Details {
@@ -164,12 +167,19 @@ impl Details {
         let rows = usize::from(height.saturating_sub(2));
         let agents = said.agents.related.iter().chain(&said.agents.active);
         self.spins.set(agents.map(Agent::stands).any(ThreadStanding::turns));
-        let mut sections = pen.sections(said);
-        let (mut lines, drawn) = pen.fitted(&sections, rows);
+        let (mut sections, foot) = pen.sections(said);
+        // The foot keeps its rows whatever stands over it, as far from it as a group is from the next.
+        let foot = pen.fitted(&foot, rows).0;
+        let room = if foot.is_empty() { rows } else { rows.saturating_sub(foot.len() + APART) };
+        let (mut lines, drawn) = pen.fitted(&sections, room);
         let in_session = sections[drawn..].iter().all(|section| !section.in_session);
         if !in_session {
             sections.retain(|section| !section.in_session);
-            lines = pen.fitted(&sections, rows).0;
+            lines = pen.fitted(&sections, room).0;
+        }
+        if !foot.is_empty() {
+            lines.resize(rows - foot.len(), (Line::new(), None));
+            lines.extend(foot);
         }
         let (lines, presses): (Vec<Line>, Vec<Option<DetailsAction>>) = lines.into_iter().unzip();
         *self.presses.borrow_mut() = presses;
@@ -206,7 +216,8 @@ fn action(choice: Choice) -> Option<DetailsAction> {
 impl Section {
     fn listed(head: Vec<Line>, entries: Vec<Vec<Line>>, most: usize) -> Self {
         let (head_press, presses, more_press) = (None, Vec::new(), None);
-        Self { head, head_press, entries, most, indent: 0, presses, more_press, in_session: false, joined: false }
+        let (in_session, joined, apart) = (false, false, false);
+        Self { head, head_press, entries, most, indent: 0, presses, more_press, in_session, joined, apart }
     }
 
     fn whole(head: Vec<Line>, in_session: bool) -> Self {
@@ -258,7 +269,11 @@ impl Pen<'_> {
     fn fitted(&self, sections: &[Section], rows: usize) -> (Vec<(Line, Option<DetailsAction>)>, usize) {
         let (mut lines, mut drawn): (Vec<(Line, Option<DetailsAction>)>, usize) = (Vec::new(), 0);
         for (at, section) in sections.iter().enumerate() {
-            let gap = usize::from(!lines.is_empty() && !section.joined);
+            let gap = match () {
+                () if lines.is_empty() || section.joined => 0,
+                () if section.apart => APART,
+                () => 1,
+            };
             // The sections drawn straight under it give way only with it.
             let under: usize = sections[at + 1..].iter().take_while(|under| under.joined).map(Section::least).sum();
             let room = rows.checked_sub(lines.len() + gap + under);
@@ -270,8 +285,18 @@ impl Pen<'_> {
         (lines, drawn)
     }
 
-    fn sections(&self, said: &DetailsContent) -> Vec<Section> {
-        details::sections(&said.facts).into_iter().flat_map(|section| self.section(section, said)).collect()
+    /// Those of the column's groups, and those at its foot.
+    fn sections(&self, said: &DetailsContent) -> (Vec<Section>, Vec<Section>) {
+        let details::Column { groups, foot } = details::sections(&said.facts);
+        let mut sections: Vec<Section> = Vec::new();
+        for group in groups {
+            let from = sections.len();
+            sections.extend(group.into_iter().flat_map(|section| self.section(section, said)));
+            if let Some(first) = sections.get_mut(from) {
+                first.apart = true;
+            }
+        }
+        (sections, foot.into_iter().flat_map(|section| self.section(section, said)).collect())
     }
 
     fn section(&self, section: Said, said: &DetailsContent) -> Vec<Section> {
@@ -279,16 +304,15 @@ impl Pen<'_> {
         let one = |section: Section| vec![section];
         match section {
             Said::Title(title) => one(self.title(&title)),
-            Said::Panes(rows) => self.panes(rows, said.keys).into_iter().collect(),
+            Said::Panes(rows) => self.panes(rows).into_iter().collect(),
             Said::Issues(issues) => one(self.issues(heading, issues)),
             Said::Commands(commands) => one(self.commands(heading, commands)),
             Said::Terminals(terminals) => one(self.terminals(heading, terminals)),
-            Said::Model(runs_on) => one(self.runs_on(heading, runs_on)),
-            Said::Context(context) => one(self.context(heading, context)),
-            Said::Limits(limits) => one(self.limits(heading, limits)),
-            Said::PoolLimits { pool, under } => one(self.pool_limits(heading, pool, under)),
-            Said::AccountLimits(accounts) => one(self.accounts_limits(heading, accounts)),
-            Said::Cost(cost) => one(self.cost(heading, cost)),
+            Said::Thread(facts) => {
+                let rows = facts.into_iter().enumerate();
+                rows.map(|(at, fact)| Section { joined: at > 0, ..self.fact(fact) }).collect()
+            }
+            Said::Limits { meter, on } => one(self.limits(meter, on)),
             Said::PullRequests(pull_requests) => one(self.pull_requests(heading, pull_requests)),
             Said::Skills(skills) => one(self.skills(heading, skills)),
             Said::Agents => self.agents(&said.agents, said.previous_open, said.turn),
@@ -315,14 +339,12 @@ impl Pen<'_> {
         Section::whole(rows.into_iter().map(|row| vec![row.fg(self.theme.foreground).bold()]).collect(), false)
     }
 
-    /// One that is open is lit, and each names the key that does what a click on it does.
-    fn panes(&self, panes: Vec<PaneRow>, keys: &Keys) -> Option<Section> {
+    fn panes(&self, panes: Vec<PaneRow>) -> Option<Section> {
         let theme = self.theme;
         let entry = |pane: &PaneRow| {
             let name = pane.name.clone();
             let name = if pane.open { name.fg(theme.accent).bold() } else { name.fg(theme.foreground) };
-            let key = keys.key_of(pane.command, |other| other == pane.command);
-            vec![self.spread(name, key.map(|key| key.fg(theme.muted)))]
+            vec![vec![name]]
         };
         let entries: Vec<Vec<Line>> = panes.iter().map(entry).collect();
         let presses = panes.iter().map(|pane| Some(DetailsAction::Run(pane.command))).collect();
@@ -330,113 +352,74 @@ impl Pen<'_> {
         (!entries.is_empty()).then(|| Section { presses, ..Section::listed(head, entries, usize::MAX) })
     }
 
-    fn runs_on(&self, heading: &'static str, RunsOn { model, mode }: RunsOn) -> Section {
-        let mut rows = wrapped_within(self.app, &model, self.inside, details::MODEL_ROWS);
-        rows.push(mode);
-        rows.retain(|row| !row.is_empty());
-        let rows = rows.iter().map(|row| self.muted(row));
-        Section::whole([self.heading(heading, None)].into_iter().chain(rows).collect(), false)
+    /// A row of the thread's facts, with what is under it.
+    fn fact(&self, fact: Fact) -> Section {
+        let name = fact.name().to_owned();
+        match fact {
+            Fact::Chosen { value, .. } => Section::whole(vec![self.named(&name, &value)], false),
+            Fact::Cost(cost) => self.cost(name, cost),
+            Fact::Context(context) => self.context(name, context),
+        }
     }
 
-    fn context(&self, heading: &'static str, context: details::Context) -> Section {
-        let percent = context.percent().map(|(percent, tone)| percent.fg(toned(self.theme, tone)));
-        let mut head = vec![self.heading(heading, percent)];
+    fn context(&self, name: String, context: details::Context) -> Section {
+        let percent = context.percent().map(|(percent, tone)| format!("  {percent}").fg(toned(self.theme, tone)));
+        let says = one_line(self.app, &context.says).fg(self.theme.foreground);
+        let mut head = vec![self.spread(name.fg(self.theme.muted), [says].into_iter().chain(percent))];
         head.extend(context.full.map(|(full, tone)| self.meter(full, tone)));
-        head.push(self.muted(&context.says));
         Section::whole(head, true)
     }
 
-    fn limits(&self, heading: &'static str, limits: LimitGauges) -> Section {
-        let head = match limits {
-            LimitGauges::Unknown(why) => vec![self.heading(heading, None), self.muted(why)],
-            LimitGauges::Heard { windows, age } => {
-                let mut head = vec![self.heading(heading, age.map(|age| age.fg(self.theme.muted)))];
-                head.extend(self.gauges(windows));
-                head
+    /// What the session row says, each window over a meter of its own, then the account of a pool that the thread is
+    /// `on`, a row to a window. One grid lines them all up.
+    fn limits(&self, meter: Meter, on: Option<Meter>) -> Section {
+        let grid = Grid::new(self.app, self.inside, on.iter().flat_map(Meter::gauges), meter.gauges());
+        let Meter { name, beside, says, shows } = meter;
+        let name = one_line(self.app, &name).fg(self.theme.foreground).bold();
+        let (mut head, apart) = (self.limit_named(name, beside, &says), !says.is_empty());
+        head.extend(apart.then(Line::new));
+        match shows {
+            Shows::Nothing(why) => head.extend(self.wrapped_muted(&why)),
+            Shows::Gauges(windows) => {
+                head.extend(windows.into_iter().flat_map(|window| grid.head(self.app, window)));
             }
-        };
+        }
+        if let Some(Meter { name, beside, says, shows }) = on {
+            head.push(Line::new());
+            head.extend(self.limit_named(one_line(self.app, &name).fg(self.theme.foreground), beside, &says));
+            match shows {
+                Shows::Gauges(windows) => {
+                    head.extend(windows.into_iter().flat_map(|window| grid.row(self.app, window)));
+                }
+                Shows::Nothing(why) => head.extend(self.wrapped_muted(&why)),
+            }
+        }
         Section::whole(head, true)
     }
 
     /// Each model has a row of its own only where there are more than one.
-    fn cost(&self, heading: &'static str, Cost { total, notes, models }: Cost) -> Section {
-        let muted = self.theme.muted;
-        let mut head = vec![self.heading(heading, Some(total.fg(muted)))];
-        head.extend(notes.into_iter().map(|note| self.muted(note)));
+    fn cost(&self, name: String, Cost { total, notes, models }: Cost) -> Section {
+        let (theme, under) = (self.theme, " ".repeat(MARK_COLUMNS));
+        let mut head = vec![self.spread(name.fg(theme.muted), Some(total.fg(theme.foreground)))];
+        head.extend(notes.into_iter().map(|note| self.muted(&format!("{under}{note}"))));
         let most = models.most;
         let entry = |(model, price): (String, String)| {
-            vec![self.spread(one_line(self.app, &model).fg(muted), Some(price.fg(muted)))]
+            let model = format!("{under}{}", one_line(self.app, &model));
+            vec![self.spread(model.fg(theme.muted), Some(price.fg(theme.muted)))]
         };
-        Section::listed(head, models.entries.into_iter().map(entry).collect(), most)
+        let listed = Section::listed(head, models.entries.into_iter().map(entry).collect(), most);
+        Section { indent: MARK_COLUMNS, ..listed }
     }
 
-    fn accounts_limits(&self, heading: &'static str, accounts: Vec<AccountLimits>) -> Section {
-        let entries = accounts.into_iter().map(|account| self.account_limits(account)).collect();
-        Section::listed(vec![self.heading(heading, None)], entries, usize::MAX)
-    }
-
-    /// The pool whole, as the session row says it, and under it the account the thread is on, or as many of the pool's
-    /// as fit.
-    fn pool_limits(&self, heading: &'static str, pool: AccountLimits, under: UnderPool) -> Section {
-        let mut head = vec![self.heading(heading, None)];
-        head.extend(self.account_limits(pool));
-        match under {
-            UnderPool::On(account) => {
-                head.extend(self.account_limits(account));
-                Section::whole(head, true)
-            }
-            UnderPool::Any(accounts) => {
-                let windows = accounts.entries.iter().flat_map(|account| &account.windows);
-                let named = windows.map(|gauge| columns(self.app, &gauge.name)).max().unwrap_or(0);
-                let entries = accounts.entries.into_iter().map(|account| self.pooled_limits(account, named)).collect();
-                Section { in_session: true, ..Section::listed(head, entries, accounts.most) }
-            }
-        }
-    }
-
-    fn account_limits(&self, AccountLimits { name, beside, windows, why }: AccountLimits) -> Vec<Line> {
-        let mut rows = vec![self.account_name(&name, beside)];
-        rows.extend(self.gauges(windows));
-        let why = why.iter().flat_map(|why| wrapped(self.app, why, self.inside));
-        rows.extend(why.map(|row| self.muted(&row)));
+    /// The name, with what is beside it at the right, then what is said under it.
+    fn limit_named(&self, name: Span<'static>, beside: Option<String>, says: &[String]) -> Vec<Line> {
+        let mut rows = vec![self.spread(name, beside.map(|beside| beside.fg(self.theme.muted)))];
+        rows.extend(says.iter().flat_map(|says| self.wrapped_muted(says)));
         rows
     }
 
-    /// An account under its pool: each window on one row, its name in the first `named` columns.
-    fn pooled_limits(&self, AccountLimits { name, beside, windows, .. }: AccountLimits, named: usize) -> Vec<Line> {
-        const PERCENT: usize = " 100%".len();
-        let muted = self.theme.muted;
-        let mut rows = vec![self.account_name(&name, beside)];
-        for Gauge { name, used, reset } in windows {
-            let Some((used, tone)) = used else {
-                rows.push(self.spread(name.fg(muted), reset.map(|reset| reset.fg(muted))));
-                continue;
-            };
-            let lead = format!("{name}{} ", " ".repeat(named - columns(self.app, &name)));
-            let meter = self.inside.saturating_sub(columns(self.app, &lead) + PERCENT);
-            let mut row = vec![lead.fg(muted)];
-            row.extend(limits::meter(meter, used, tone, self.theme));
-            row.push(format!("{:>PERCENT$}", format!("{used}%")).fg(toned(self.theme, tone)));
-            rows.push(row);
-        }
-        rows
-    }
-
-    fn account_name(&self, name: &str, beside: Option<String>) -> Line {
-        let name = one_line(self.app, name).fg(self.theme.foreground);
-        self.spread(name, beside.map(|beside| beside.fg(self.theme.muted)))
-    }
-
-    fn gauges(&self, windows: Vec<Gauge>) -> Vec<Line> {
-        let muted = self.theme.muted;
-        let mut rows = Vec::new();
-        for Gauge { name, used, reset } in windows {
-            let percent = |(used, tone): (u8, Tone)| format!("{used}%").fg(toned(self.theme, tone));
-            rows.push(self.spread(name.fg(muted), used.map(percent)));
-            rows.extend(used.map(|(used, tone)| self.meter(used, tone)));
-            rows.extend(reset.map(|reset| self.muted(&reset)));
-        }
-        rows
+    fn wrapped_muted(&self, text: &str) -> Vec<Line> {
+        wrapped(self.app, text, self.inside).iter().map(|row| self.muted(row)).collect()
     }
 
     fn pull_requests(&self, heading: &'static str, pull_requests: Listed<PullRequest>) -> Section {
@@ -489,7 +472,8 @@ impl Pen<'_> {
         Section { presses, ..Section::listed(head, entries, most) }
     }
 
-    /// The ended agents list under their row only while it is open.
+    /// The heading stands while the thread has any agent, running or ended, so that the section keeps its shape as
+    /// agents start and end. The ended agents list under their row only while it is open.
     fn agents(&self, lineage: &Lineage, previous_open: bool, turn: usize) -> Vec<Section> {
         let theme = self.theme;
         let room = self.inside.saturating_sub(MARK_COLUMNS);
@@ -509,7 +493,7 @@ impl Pen<'_> {
         let mut sections = Vec::new();
         let shown = || lineage.listed();
         let entries: Vec<Vec<Line>> = shown().map(entry).collect();
-        if !entries.is_empty() {
+        if !entries.is_empty() || !lineage.previous.is_empty() {
             let head = vec![self.spread(lineage.heading().fg(theme.foreground).bold(), None)];
             let most = lineage.most_listed();
             let presses = shown().map(press).collect();
@@ -526,11 +510,11 @@ impl Pen<'_> {
             let head = vec![self.spread(name.fg(theme.muted), right)];
             let previous = || lineage.previous.iter().map(|agent| (agent, false));
             let entries = if previous_open { previous().map(entry).collect() } else { Vec::new() };
-            let (head_press, joined) = (Some(DetailsAction::PreviousAgents), !sections.is_empty());
+            let head_press = Some(DetailsAction::PreviousAgents);
             let presses = previous().map(press).collect();
             let more_press = Some(DetailsAction::MoreAgents(agents::AgentGroup::Previous));
             let listed = Section::listed(head, entries, agents::FIRST_SHOWN);
-            sections.push(Section { head_press, indent: MARK_COLUMNS, presses, more_press, joined, ..listed });
+            sections.push(Section { head_press, indent: MARK_COLUMNS, presses, more_press, joined: true, ..listed });
         }
         sections
     }
@@ -589,6 +573,15 @@ impl Pen<'_> {
 
     fn heading(&self, name: &'static str, right: Option<Span<'static>>) -> Line {
         self.spread(name.fg(self.theme.foreground).bold(), right)
+    }
+
+    /// Its name whole, and at the right what is said of it, cut short where it must be.
+    fn named(&self, name: &str, value: &str) -> Line {
+        let name = one_line(self.app, name);
+        let room = self.inside.saturating_sub(columns(self.app, &name) + 1);
+        let value = cut_end(self.app, &one_line(self.app, value), room);
+        let gap = self.inside.saturating_sub(columns(self.app, &name) + columns(self.app, &value));
+        vec![name.fg(self.theme.muted), " ".repeat(gap).into(), value.fg(self.theme.foreground)]
     }
 
     fn muted(&self, text: &str) -> Line {

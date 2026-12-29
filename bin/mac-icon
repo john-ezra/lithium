@@ -1,0 +1,35 @@
+#!/usr/bin/swift
+// Builds apps/gui/macos/Lithium.icns, the desktop app's icon on macOS, from the master drawing beside it. macOS draws
+// the SVG itself, so this needs nothing but Xcode's command-line tools.
+// bin/mac-icon
+import AppKit
+
+let folder = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+    .appendingPathComponent("../apps/gui/macos").standardizedFileURL
+guard let master = NSImage(contentsOf: folder.appendingPathComponent("Lithium.svg")) else {
+    fatalError("mac-icon: could not read Lithium.svg")
+}
+let set = FileManager.default.temporaryDirectory.appendingPathComponent("Lithium-\(getpid()).iconset")
+try FileManager.default.createDirectory(at: set, withIntermediateDirectories: false)
+defer { try? FileManager.default.removeItem(at: set) }
+
+for points in [16, 32, 128, 256, 512] {
+    for scale in [1, 2] {
+        let side = points * scale
+        let bitmap = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side, bitsPerSample: 8, samplesPerPixel: 4,
+            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+        master.draw(in: NSRect(x: 0, y: 0, width: side, height: side))
+        NSGraphicsContext.current = nil
+        let name = "icon_\(points)x\(points)\(scale == 2 ? "@2x" : "").png"
+        try bitmap.representation(using: .png, properties: [:])!.write(to: set.appendingPathComponent(name))
+    }
+}
+
+let iconutil = Process()
+iconutil.executableURL = URL(fileURLWithPath: "/usr/bin/iconutil")
+iconutil.arguments = ["--convert", "icns", "--output", folder.appendingPathComponent("Lithium.icns").path, set.path]
+try iconutil.run()
+iconutil.waitUntilExit()
+exit(iconutil.terminationStatus)

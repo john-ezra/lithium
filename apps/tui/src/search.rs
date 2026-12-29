@@ -19,7 +19,6 @@ use lithium_client::search::{
     self as searching, Choice, ChoiceKey, Chosen, KeyEntry, Palette, UNASSIGNED, beside, described, field, whose,
 };
 use opentui::input::KeyEvent;
-use opentui::layout::Length;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
@@ -88,11 +87,15 @@ impl Search {
         }
     }
 
-    pub fn compact_availability(&mut self, unavailable: Option<&'static str>) -> bool {
+    pub fn compact_availability(&mut self, unavailable: Option<String>) -> bool {
         let offered = self.palette.offered_mut();
         let Some(compact) = offered.iter_mut().find(|row| row.command == Command::Compact) else { return false };
-        compact.unavailable == Some(crate::slash::CHECKING)
-            && std::mem::replace(&mut compact.unavailable, unavailable) != unavailable
+        let moved =
+            compact.unavailable.as_deref() == Some(crate::slash::CHECKING) && compact.unavailable != unavailable;
+        if moved {
+            compact.unavailable = unavailable;
+        }
+        moved
     }
 
     pub fn show(&mut self, palette: Palette) {
@@ -131,11 +134,9 @@ impl Search {
         // Looking up provider commands can launch the adapter. Only do it for a matching search.
         if !self.palette.is_keys()
             && !self.palette.typed_text().trim_start_matches(searching::ACTIONS_ONLY).trim().is_empty()
-            && let Some(at) = self
-                .palette
-                .offered()
-                .iter()
-                .position(|row| row.command == Command::Compact && row.unavailable == Some(crate::slash::CHECKING))
+            && let Some(at) = self.palette.offered().iter().position(|row| {
+                row.command == Command::Compact && row.unavailable.as_deref() == Some(crate::slash::CHECKING)
+            })
             && self.palette.choices(&cx.list().on(cx.on())).contains(&Choice::Command(at))
             && let Some(thread) = cx.model().thread_shown()
             && let Some(agent) = cx.model().agent()
@@ -195,15 +196,11 @@ impl Search {
         let said = self.palette.said().unwrap_or_default().to_owned();
         self.notice.visible(!said.is_empty()).set_text(cut_end(app, &one_line(app, &said), inside));
         let hints = self.palette.hints(list).to_vec();
-        let keys = match self.palette.is_keys() {
-            true => self.named.beside(app, &hints, usize::from(width)),
-            false => self.named.row(app, hints, usize::from(width)),
-        };
-        self.keys.set_text(keys);
+        self.keys.set_text(self.named.row(app, hints, usize::from(width)));
         // The bar, the row typed in, the keys, and the notice while it shows.
         let room = usize::from(height).saturating_sub(2 + self.named.rows() + usize::from(!said.is_empty()));
-        // Keep the centered keys panel and its input in place as the results narrow.
-        self.rows.height(if self.palette.is_keys() { room.into() } else { Length::Auto });
+        // The panel is centered, so a fixed height keeps its input in place as the results narrow.
+        self.rows.height(room);
         self.rows.clear();
         let mut lines: Vec<(View, bool, Option<ChoiceKey>)> = Vec::new();
         for (heading, choices) in sections.iter().filter(|(_, choices)| !choices.is_empty()) {
@@ -250,7 +247,10 @@ impl Search {
                 let crowded = columns(app, &routes) + TITLE_LEAST + 4 > inside;
                 let beside = if crowded { "" } else { &routes };
                 let mut lines = vec![self.named_line(app, offered.title, beside, chosen)];
-                let detail = offered.unavailable.or_else(|| (crowded && !routes.is_empty()).then_some(routes.as_str()));
+                let detail = offered
+                    .unavailable
+                    .as_deref()
+                    .or_else(|| (crowded && !routes.is_empty()).then_some(routes.as_str()));
                 if let Some(detail) = detail {
                     let line = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
                     if chosen {

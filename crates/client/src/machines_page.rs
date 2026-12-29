@@ -1,6 +1,4 @@
-//! The machines page every app draws, Settings > Machines: the members of this machine's group, each once with its
-//! kind and availability; this machine, its kind, how the group reaches it, and the pairing codes it made; a member,
-//! its connections, and its switches; and adding a machine, by one of the user's Tailscale devices or by a code. What
+//! Group membership and pairing, and the connection and startup settings of one machine. What
 //! the page shows is what this machine's daemon last told, never what the page asked. What it asks goes through
 //! [`Asking`], which each app implements over what it sends with, and comes back to [`MachinesPage::heard`]; what it
 //! shows comes out as [`Line`]s, which each app draws.
@@ -40,6 +38,7 @@ pub trait Asking {
     type Ticket: Copy + Eq;
 
     fn ask(&mut self, asked: Asked) -> Self::Ticket;
+    fn stop_hearing(&mut self, ticket: Self::Ticket);
     /// This machine's version and release channel.
     fn release_status(&mut self) -> Self::Ticket;
     /// Startup at login of this machine, or of the member named; read where `enabled` is `None`, else set.
@@ -75,9 +74,7 @@ impl Asked {
     fn done(&self, fit: &dyn Fit) -> Option<String> {
         match self {
             Asked::Forget(name) => Some(pairing::forgot(&fit.one_line(name))),
-            Asked::Approve(request, kind) => {
-                Some(format!("{} Retry pairing on that device.", request.approved_as(*kind)))
-            }
+            Asked::Approve(request, kind) => Some(request.approved_as(*kind)),
             Asked::Revoke(code) => Some(pairing::revoked(*code)),
             _ => None,
         }
@@ -89,10 +86,8 @@ impl Asked {
 pub enum Leave {
     /// Back past the page's first view: to Settings where it was opened from there, and else away.
     Back,
-    /// Settings > Updates.
+    /// Pairing may require an update on this machine.
     Updates,
-    /// Enabling the providers of the member named.
-    Providers(String),
     CopyLink,
 }
 
@@ -338,6 +333,13 @@ impl Width {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Origin {
+    Command,
+    Membership,
+    Connection,
+}
+
 pub struct MachinesPage<T> {
     group: Option<MachinesListed>,
     /// What the daemon keeps in memory alone, its codes and the links that stand, is then not known.
@@ -347,7 +349,7 @@ pub struct MachinesPage<T> {
     /// All from the one message that carries them, so what is shown of this machine never disagrees.
     reachable: Option<Reachability>,
     opened: Option<Destination>,
-    from_settings: bool,
+    origin: Origin,
     paired: Option<crate::welcome::Setup>,
     flow: Flow,
     release: Option<ReleaseStatus>,
@@ -377,9 +379,6 @@ pub struct MachinesPage<T> {
 
 const MOVE_KEYS: &[Hint] = &[Hint::own("esc", "back"), Hint::own("↑↓", "move")];
 
-const PAGE_KEYS: &[Hint] =
-    &[Hint::own("p", "paste link"), Hint::own("a", "named link"), Hint::own("r", "refresh"), Hint::own("u", "updates")];
-
 impl<T: Copy + Eq> Default for MachinesPage<T> {
     fn default() -> Self {
         Self {
@@ -388,7 +387,7 @@ impl<T: Copy + Eq> Default for MachinesPage<T> {
             now: 0,
             reachable: None,
             opened: None,
-            from_settings: false,
+            origin: Origin::Command,
             paired: None,
             flow: Flow::default(),
             release: None,
@@ -413,14 +412,26 @@ impl<T: Copy + Eq> Default for MachinesPage<T> {
 }
 
 impl<T: Copy + Eq> MachinesPage<T> {
-    /// Settings opens the list. A command opens the same page at the requested step.
-    pub fn open(&mut self, command: Option<Command>, asking: &mut impl Asking<Ticket = T>) {
-        self.hidden();
-        self.from_settings = command.is_none();
+    fn start(&mut self, origin: Origin, asking: &mut impl Asking<Ticket = T>) {
+        self.close(asking);
+        self.origin = origin;
         self.paired = None;
         self.said = None;
         self.release = None;
         self.follow(asking);
+    }
+
+    /// Open the connection and startup settings of one machine, independently of group membership.
+    pub fn connection(&mut self, machine: Option<String>, asking: &mut impl Asking<Ticket = T>) {
+        self.start(Origin::Connection, asking);
+        self.opened = Some(machine.map_or(Destination::Here, Destination::Member));
+        self.cursor = self.rows_in_order().into_iter().next();
+        self.request_startup(None, asking);
+    }
+
+    /// Settings opens the group. A command opens it at the requested pairing step.
+    pub fn open(&mut self, command: Option<Command>, asking: &mut impl Asking<Ticket = T>) {
+        self.start(if command.is_some() { Origin::Command } else { Origin::Membership }, asking);
         self.cursor = self.group.as_ref().map(initial_row);
         match command {
             Some(Command::CreatePairingLink) => {
@@ -439,11 +450,27 @@ impl<T: Copy + Eq> MachinesPage<T> {
 
     /// Whether it was opened from Settings, which going back returns to.
     pub fn from_settings(&self) -> bool {
-        self.from_settings
+        self.origin != Origin::Command
     }
 
     /// The page is put away: what it opened, and what it read of startup, go.
-    pub fn hidden(&mut self) {
+    pub fn close(&mut self, asking: &mut impl Asking<Ticket = T>) {
+        self.cancel_pairing(asking);
+        self.hidden();
+    }
+
+    fn cancel_pairing(&mut self, asking: &mut impl Asking<Ticket = T>) -> bool {
+        let Some((ticket, _)) =
+            self.waiting.take_if(|(_, asked)| matches!(asked, Asked::ConfirmPairing(plan) if plan.code.is_none()))
+        else {
+            return false;
+        };
+        asking.stop_hearing(ticket);
+        self.flow.pending = None;
+        true
+    }
+
+    fn hidden(&mut self) {
         self.opened = None;
         self.startup = None;
         self.code = None;
@@ -496,7 +523,11 @@ impl<T: Copy + Eq> MachinesPage<T> {
         if let Some(Destination::Member(name)) = &self.opened
             && listed(name).is_none()
         {
-            self.back();
+            if self.origin == Origin::Connection {
+                self.startup = None;
+            } else {
+                self.back();
+            }
         }
         self.choosing.take_if(|choosing| matches!(choosing, Choosing::Kind(Some(name), _) if listed(name).is_none()));
         self.keeping_cursor(|page| {
@@ -604,7 +635,12 @@ impl<T: Copy + Eq> MachinesPage<T> {
             }
             return;
         }
+        if let Ok(MachinesResponse::PairingPending { id }) = answer {
+            self.flow.pending = Some(id);
+            return;
+        }
         let Some((_, asked)) = self.waiting.take_if(|(waits_on, _)| *waits_on == ticket) else { return };
+        self.flow.pending = None;
         if matches!(asked, Asked::Discover | Asked::InspectPairing { .. } | Asked::ConfirmPairing(_)) {
             return self.pairing_answer(asked, answer, fit);
         }
@@ -695,7 +731,6 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 self.flow = Flow::default();
                 self.opened = Some(Destination::Here);
                 self.cursor = Some(Row::CopyLink);
-                self.request_startup(None, asking);
                 None
             }
             (Asked::Switch { name, on }, Ok(MachinesResponse::Switched { told, not_told })) => {
@@ -810,18 +845,18 @@ impl<T: Copy + Eq> MachinesPage<T> {
         let rows = self.rows_in_order();
         let at = self.cursor.as_ref().and_then(|cursor| rows.iter().position(|row| row == cursor)).unwrap_or(0);
         match () {
+            () if press.matches("escape") && self.cancel_pairing(asking) => {
+                self.said = Some(("Pairing canceled.".into(), false));
+            }
             () if press.matches("escape") => return self.back(),
             () if press.matches("up") => self.cursor = rows.get(at.saturating_sub(1)).cloned(),
             () if press.matches("down") => self.cursor = rows.get((at + 1).min(rows.len().saturating_sub(1))).cloned(),
             () if press.repeat => {}
-            () if press.matches("u")
-                && !self.busy()
-                && (self.opened != Some(Destination::Add) || self.flow.offers_updates()) =>
-            {
-                return Some(Leave::Updates);
-            }
             () if self.opened == Some(Destination::Add) => {
                 if !self.busy() {
+                    if press.matches("u") && self.flow.offers_updates() {
+                        return Some(Leave::Updates);
+                    }
                     self.flow_key(press, asking);
                 }
             }
@@ -832,13 +867,10 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 self.send(Asked::Refresh, asking);
             }
             () if self.busy() => {}
-            () if press.matches("e")
-                && let Some(member) = self.provider_host() =>
-            {
-                return Some(Leave::Providers(member.name.clone()));
+            () if self.origin != Origin::Connection && press.matches("p") => self.paste_shortcut(asking),
+            () if self.origin != Origin::Connection && press.matches("a") => {
+                self.asking = Some((Prompt::InviteName, String::new()))
             }
-            () if press.matches("p") => self.paste_shortcut(asking),
-            () if press.matches("a") => self.asking = Some((Prompt::InviteName, String::new())),
             () if press.matches("enter") => return self.enter(asking),
             () => {}
         }
@@ -849,9 +881,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         match self.cursor.clone() {
             Some(Row::CreateGroup) if !self.lost && self.group.as_ref()?.can_create_group => {
                 if self.reachable.as_ref()?.listening.is_empty() {
-                    self.opened = Some(Destination::Here);
-                    self.cursor = Some(Row::Reachable);
-                    let reason = "A hub must accept connections. Choose how this machine can be reached, then go back to create the group.";
+                    let reason = "A hub must accept connections. Open This machine > Connection & startup and choose how it can be reached.";
                     self.said = Some((reason.into(), false));
                 } else {
                     self.confirm(Prompt::CreateGroup);
@@ -952,11 +982,6 @@ impl<T: Copy + Eq> MachinesPage<T> {
         }
     }
 
-    /// The member whose providers [`Leave::Providers`] asked to enable is not connected to.
-    pub fn not_reached(&mut self) {
-        self.said = Some(("Waiting for a connection to this machine. Try again once connected.".into(), true));
-    }
-
     /// Whether the page holds something typed, which a key that leaves would lose.
     pub fn has_input(&self) -> bool {
         self.asking.as_ref().is_some_and(|(prompt, typed)| !prompt.confirms() && !typed.is_empty())
@@ -973,7 +998,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         let Some(destination) = self.opened.take() else { return Some(Leave::Back) };
         self.hidden();
         self.cursor = Some(Row::Open(destination));
-        (!self.from_settings).then_some(Leave::Back)
+        (self.origin != Origin::Membership).then_some(Leave::Back)
     }
 
     fn choice_key(&mut self, press: &Press, asking: &mut impl Asking<Ticket = T>) {
@@ -1110,7 +1135,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
             ),
             Prompt::Tailnet => (
                 "Accept pairing requests on Tailscale?".to_owned(),
-                "Devices signed in as you can request pairing. You approve each device and its access here.".into(),
+                "Devices signed in as you can request pairing. Any Controller or Both in your group can approve a device and its access.".into(),
                 "Enable requests",
             ),
             Prompt::Approve(request, kind) => {
@@ -1171,15 +1196,15 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 match switch {
                     Switch::On => (
                         format!("Switch off {name}?"),
-                        "Tasks delegated there from this machine are told to stop, and its threads no longer show \
-                         here."
+                        "Copy any drafts on its threads first. Its threads disappear here and tasks delegated to it \
+                         from this machine are told to stop."
                             .to_owned(),
                         "Switch off",
                     ),
                     Switch::Kind => return None,
                     Switch::Remove => {
-                        let removes = "It is removed for every machine in the group, each link to it ends, and it \
-                                       keeps a group of itself alone.";
+                        let removes = "Copy any drafts on its threads first. Every machine in the group loses its link \
+                                       to this machine, which keeps a group of its own.";
                         let says = match shown.is_some_and(|member| is_on(member, Switch::On)) {
                             true => format!("{removes} Switch it off instead to keep it."),
                             false => removes.to_owned(),
@@ -1273,14 +1298,6 @@ impl<T: Copy + Eq> MachinesPage<T> {
         self.group.as_ref()?.members.iter().find(|member| member.name == name)
     }
 
-    fn provider_host(&self) -> Option<&Member> {
-        let member = match &self.cursor {
-            Some(Row::Open(Destination::Member(name))) => self.member(name)?,
-            _ => self.shown_member()?,
-        };
-        (!member.off && member.can_be_dialed() && member.kind != MachineKind::Controller).then_some(member)
-    }
-
     fn shown_member(&self) -> Option<&Member> {
         let Destination::Member(name) = self.opened.as_ref()? else { return None };
         self.member(name)
@@ -1292,7 +1309,20 @@ impl<T: Copy + Eq> MachinesPage<T> {
     }
 
     fn member_rows(&self) -> Vec<Row> {
-        let mut rows = vec![Row::Switch(Switch::On), Row::Switch(Switch::Kind), Row::Startup];
+        let Some(member) = self.shown_member() else { return Vec::new() };
+        if self.origin == Origin::Connection {
+            let mut rows = vec![Row::Switch(Switch::On)];
+            if !member.off {
+                rows.push(Row::Startup);
+            }
+            return rows;
+        }
+        // Members switched off here are absent from the machine picker.
+        let mut rows = Vec::new();
+        if member.off {
+            rows.push(Row::Switch(Switch::On));
+        }
+        rows.push(Row::Switch(Switch::Kind));
         if self.transfer_target().is_some() {
             rows.push(Row::TransferHub);
         }
@@ -1301,6 +1331,14 @@ impl<T: Copy + Eq> MachinesPage<T> {
     }
 
     fn rows_in_order(&self) -> Vec<Row> {
+        if self.origin == Origin::Connection && self.opened == Some(Destination::Here) {
+            let mut rows = vec![Row::Reachable];
+            if self.reachable.as_ref().is_some_and(|here| here.lan.is_some()) {
+                rows.push(Row::Lan);
+            }
+            rows.push(Row::Startup);
+            return rows;
+        }
         let Some(group) = &self.group else { return Vec::new() };
         match &self.opened {
             None => {
@@ -1322,11 +1360,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                     rows.push(Row::CopyLink);
                 }
                 rows.extend(self.unused().map(|code| Row::Code(code.id)));
-                rows.extend([Row::Kind, Row::Reachable]);
-                if self.reachable.as_ref().is_some_and(|here| here.lan.is_some()) {
-                    rows.push(Row::Lan);
-                }
-                rows.push(Row::Startup);
+                rows.push(Row::Kind);
                 rows
             }
             Some(Destination::Member(_)) => self.member_rows(),
@@ -1337,7 +1371,11 @@ impl<T: Copy + Eq> MachinesPage<T> {
     /// The keys the page names now, but while it asks to confirm, when the app names the keys of its choices.
     pub fn hints(&self) -> Vec<Hint> {
         if self.asking.is_some() {
-            return vec![Hint::own("enter", "next"), Hint::own("esc", "cancel"), Hint::own("ctrl+u", "clear")];
+            return vec![
+                Hint::control("enter", "next"),
+                Hint::control("esc", "cancel"),
+                Hint::control("ctrl+u", "clear"),
+            ];
         }
         if self.opened == Some(Destination::Add) {
             return self.flow_hints();
@@ -1350,7 +1388,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
             keys.extend(MOVE_KEYS.iter().cloned());
             return keys;
         }
-        if !self.busy() && self.group.is_some() {
+        if !self.busy() && (self.group.is_some() || self.origin == Origin::Connection) {
             let action = match &self.cursor {
                 Some(Row::CreateGroup) => Some("create group"),
                 Some(Row::TransferHub) => Some("transfer hub"),
@@ -1377,10 +1415,10 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 _ => None,
             };
             keys.extend(action.map(|action| Hint::own("enter", action)));
-            if self.provider_host().is_some() {
-                keys.push(Hint::own("e", "enable providers"));
+            if self.origin != Origin::Connection {
+                keys.extend([Hint::control("p", "paste link"), Hint::control("a", "named link")]);
             }
-            keys.extend(PAGE_KEYS.iter().cloned());
+            keys.push(Hint::control("r", "refresh"));
         }
         keys.extend(MOVE_KEYS.iter().cloned());
         keys
@@ -1412,6 +1450,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
     pub fn notice(&self) -> Option<(String, bool)> {
         match (&self.said, self.busy()) {
             (Some((said, refusing)), _) => Some((said.clone(), *refusing)),
+            (None, true) if self.flow.pending.is_some() => None,
             (None, true) => Some(("Asking the daemon.".to_owned(), false)),
             (None, false) => None,
         }
@@ -1422,14 +1461,18 @@ impl<T: Copy + Eq> MachinesPage<T> {
     pub fn lines(&self, fit: &dyn Fit, down: &dyn Fn(&str) -> Option<Disconnected>) -> Vec<Line> {
         let mut lines = Lines { fit, marked: self.marked(), drawn: Vec::new() };
         match (&self.group, &self.choosing, &self.opened) {
-            (None, _, _) => lines.said("Asking the daemon which machines are in this machine's group.", 0),
             (_, Some(on), _) => self.choice_lines(&mut lines, on),
+            (_, None, Some(Destination::Here)) if self.origin == Origin::Connection => {
+                self.local_connection(&mut lines);
+            }
+            (None, _, _) => lines.said("Asking the daemon which machines are in this machine's group.", 0),
             (Some(group), None, Some(Destination::Here)) => self.local_lines(&mut lines, group),
             (Some(group), None, Some(Destination::Add)) => self.flow_lines(&mut lines, group),
-            (Some(group), None, _) => match self.shown_member() {
+            (Some(_), None, Some(Destination::Member(name))) => match self.shown_member() {
                 Some(member) => self.view_lines(&mut lines, member, down),
-                None => self.list_lines(&mut lines, group),
+                None => lines.said(&format!("{} is no longer in this group.", fit.one_line(name)), 0),
             },
+            (Some(group), None, None) => self.list_lines(&mut lines, group),
         }
         lines.drawn
     }
@@ -1465,7 +1508,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 Row::Open(Destination::Member(member.name.clone())),
                 fit.one_line(&member.name),
                 Some(Cell::new(kind_title(member.kind), Tone::Muted)),
-                Some(self.availability(member.availability())),
+                Some(self.member_status(member)),
             );
         }
         lines.drawn.push(Line::Gap);
@@ -1488,18 +1531,8 @@ impl<T: Copy + Eq> MachinesPage<T> {
 
     fn local_lines(&self, lines: &mut Lines, group: &MachinesListed) {
         let fit = lines.fit;
-        let members = &group.members;
         let name = Cell::new(local_label(fit, group), Tone::Foreground);
         lines.drawn.push(Line::Heading { cells: vec![name], right: self.local_availability(group) });
-        if self.lost {
-            lines.said("Waiting for this machine's daemon.", 0);
-        } else {
-            let links: Vec<_> =
-                members.iter().filter(|member| member.connected).map(|member| fit.one_line(&member.name)).collect();
-            if !links.is_empty() {
-                lines.said(&format!("Connected to {}", links.join(", ")), 0);
-            }
-        }
         lines.drawn.push(Line::Gap);
         if let Some((_, code)) = self.invitation() {
             let address = self.reachable.as_ref().map_or(&[][..], |here| &here.listening[..]);
@@ -1534,7 +1567,6 @@ impl<T: Copy + Eq> MachinesPage<T> {
         if self.unused().next().is_some() {
             lines.drawn.push(Line::Gap);
         }
-        let untold = || vec![Cell::new("not yet told by the daemon", Tone::Muted)];
         let kind = match &self.reachable {
             Some(Reachability { needs_kind: true, .. }) if joining(group) => {
                 vec![
@@ -1546,9 +1578,27 @@ impl<T: Copy + Eq> MachinesPage<T> {
             Some(Reachability { kind, .. }) => {
                 vec![Cell::new(kind_title(*kind), Tone::Foreground), Cell::new(kind_shortly(*kind), Tone::Muted)]
             }
-            None => untold(),
+            None => vec![Cell::new("Waiting for the daemon", Tone::Muted)],
         };
         lines.setting(Row::Kind, "Kind", Width::Label, kind);
+    }
+
+    fn local_connection(&self, lines: &mut Lines) {
+        let group = self.group.as_ref();
+        if self.lost {
+            lines.said("Waiting for this machine's daemon.", 0);
+        } else if let Some(group) = group {
+            let links: Vec<_> = group
+                .members
+                .iter()
+                .filter(|member| member.connected)
+                .map(|member| lines.fit.one_line(&member.name))
+                .collect();
+            if !links.is_empty() {
+                lines.said(&format!("Connected to {}", links.join(", ")), 0);
+                lines.drawn.push(Line::Gap);
+            }
+        }
         match &self.reachable {
             Some(Reachability { by, listening, needs_kind, .. }) => {
                 let value = match by {
@@ -1564,7 +1614,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                     let state = if on { "On" } else { "Off" };
                     lines.setting(Row::Lan, "Local network", Width::Label, vec![Cell::new(state, Tone::Foreground)]);
                 }
-                if listening.is_empty() && (!*needs_kind || !members.is_empty()) {
+                if listening.is_empty() && (!*needs_kind || group.is_some_and(|group| !group.members.is_empty())) {
                     let reason = if by.is_none() {
                         "Other machines cannot manage this one yet. Choose how it can be reached and check Tailscale or the listening address."
                     } else {
@@ -1577,9 +1627,16 @@ impl<T: Copy + Eq> MachinesPage<T> {
                     lines.drawn.push(Line::Detail { name: "Listening at".to_owned(), value });
                 }
             }
-            None => lines.setting(Row::Reachable, "Can be reached by", Width::Label, untold()),
+            None => lines.setting(
+                Row::Reachable,
+                "Can be reached by",
+                Width::Label,
+                vec![Cell::new("Waiting for the daemon", Tone::Muted)],
+            ),
         }
-        if !group.dialed_at.is_empty() && self.reachable.as_ref().is_some_and(|here| here.listening != group.dialed_at)
+        if let Some(group) = group
+            && !group.dialed_at.is_empty()
+            && self.reachable.as_ref().is_some_and(|here| here.listening != group.dialed_at)
         {
             let value = addresses(&group.dialed_at);
             lines.drawn.push(Line::Detail { name: "Dialed by the group at".to_owned(), value });
@@ -1613,7 +1670,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         if matches!(on, Choosing::Kind(None, _))
             && self.reachable.as_ref().is_some_and(|here| here.needs_kind && here.by.is_none())
         {
-            lines.said("Setup enables listening on Tailscale if installed. You approve each request from your other devices here.", 0);
+            lines.said("Setup enables listening on Tailscale if installed. Each device needs your approval.", 0);
         }
         lines.drawn.push(Line::Gap);
         let now = self.chosen_now(on);
@@ -1639,12 +1696,53 @@ impl<T: Copy + Eq> MachinesPage<T> {
     fn view_lines(&self, lines: &mut Lines, member: &Member, down: &dyn Fn(&str) -> Option<Disconnected>) {
         let fit = lines.fit;
         let name = fit.one_line(&member.name);
-        let reached = member.can_be_dialed();
-        let disconnected = down(&member.name).filter(|_| reached && !member.off && !self.lost);
         lines.drawn.push(Line::Heading {
             cells: vec![Cell::new(name.clone(), Tone::Foreground), Cell::new(kind_title(member.kind), Tone::Muted)],
-            right: Some(self.availability(member.availability())),
+            right: Some(self.member_status(member)),
         });
+        if self.origin == Origin::Connection {
+            self.remote_connection(lines, member, down);
+        } else {
+            lines.drawn.push(Line::Gap);
+        }
+        for row in self.member_rows() {
+            let switch = match row {
+                Row::Switch(switch) => switch,
+                Row::TransferHub => {
+                    let to = vec![Cell::new(format!("to {name}"), Tone::Muted)];
+                    lines.setting(Row::TransferHub, "Transfer hub", Width::Switch, to);
+                    continue;
+                }
+                _ => {
+                    self.startup_line(lines, Width::Switch);
+                    continue;
+                }
+            };
+            let (title, value, means) = match switch {
+                Switch::On => {
+                    let (value, means) = match is_on(member, switch) {
+                        true => ("Yes", "Switch off here and keep in the group"),
+                        false => ("No", "Switch on here to manage this machine"),
+                    };
+                    ("Link to this machine", Some(value), means)
+                }
+                Switch::Kind => {
+                    let means = self.kind_blocked().unwrap_or_else(|| kind_shortly(member.kind));
+                    ("Kind", Some(kind_title(member.kind)), means)
+                }
+                Switch::Remove => ("Remove from the group", None, "for every machine in the group"),
+            };
+            let mut cells: Vec<Cell> = value.map(|value| Cell::new(value, Tone::Foreground)).into_iter().collect();
+            cells.push(Cell::new(means, Tone::Muted));
+            lines.setting(Row::Switch(switch), title, Width::Switch, cells);
+        }
+    }
+
+    fn remote_connection(&self, lines: &mut Lines, member: &Member, down: &dyn Fn(&str) -> Option<Disconnected>) {
+        let fit = lines.fit;
+        let name = fit.one_line(&member.name);
+        let reached = member.can_be_dialed();
+        let disconnected = down(&member.name).filter(|_| reached && !member.off && !self.lost);
         if self.lost {
             lines.said("Waiting for this machine's daemon.", 0);
         } else if let Some(links) = pairing::connections(member, |name| fit.one_line(name)) {
@@ -1679,36 +1777,18 @@ impl<T: Copy + Eq> MachinesPage<T> {
             lines.said(&unreached, 0);
         }
         lines.drawn.push(Line::Gap);
-        for row in self.member_rows() {
-            let switch = match row {
-                Row::Switch(switch) => switch,
-                Row::TransferHub => {
-                    let to = vec![Cell::new(format!("to {name}"), Tone::Muted)];
-                    lines.setting(Row::TransferHub, "Transfer hub", Width::Switch, to);
-                    continue;
-                }
-                _ => {
-                    self.startup_line(lines, Width::Switch);
-                    continue;
-                }
-            };
-            let (title, value, means) = match switch {
-                Switch::On => {
-                    let (value, means) = match is_on(member, switch) {
-                        true => ("Yes", "Switch off here and keep in the group"),
-                        false => ("No ", "Off here, still in the group"),
-                    };
-                    ("Switched on", Some(value), means)
-                }
-                Switch::Kind => {
-                    let means = self.kind_blocked().unwrap_or_else(|| kind_shortly(member.kind));
-                    ("Kind", Some(kind_title(member.kind)), means)
-                }
-                Switch::Remove => ("Remove from the group", None, "for every machine in the group"),
-            };
-            let mut cells: Vec<Cell> = value.map(|value| Cell::new(value, Tone::Foreground)).into_iter().collect();
-            cells.push(Cell::new(means, Tone::Muted));
-            lines.setting(Row::Switch(switch), title, Width::Switch, cells);
+    }
+
+    /// Only confirmed values can be drawn as switches. A pending startup change keeps its progress label.
+    pub fn switch(&self, row: &Row) -> Option<bool> {
+        match row {
+            Row::Lan => self.reachable.as_ref()?.lan,
+            Row::Startup => match &self.startup {
+                Some(Startup::Known { enabled, .. }) => Some(*enabled),
+                _ => None,
+            },
+            Row::Switch(Switch::On) => Some(is_on(self.shown_member()?, Switch::On)),
+            _ => None,
         }
     }
 
@@ -1729,13 +1809,25 @@ impl<T: Copy + Eq> MachinesPage<T> {
     }
 
     fn request_startup(&mut self, enabled: Option<bool>, asking: &mut impl Asking<Ticket = T>) {
+        if self.origin != Origin::Connection || self.lost {
+            return;
+        }
         let machine = match &self.opened {
             Some(Destination::Here) => None,
-            Some(Destination::Member(name)) => Some(name.clone()),
+            Some(Destination::Member(name)) if self.member(name).is_some_and(|member| !member.off) => {
+                Some(name.clone())
+            }
             _ => return,
         };
         let ticket = asking.startup(machine, enabled);
         self.startup = Some(Startup::Pending(ticket, enabled.is_some()));
+    }
+
+    fn member_status(&self, member: &Member) -> Cell {
+        if member.off {
+            return Cell::new("Off here", Tone::Muted);
+        }
+        self.availability(member.availability())
     }
 
     fn availability(&self, status: Availability) -> Cell {

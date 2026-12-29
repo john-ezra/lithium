@@ -19,12 +19,18 @@ mod home;
 mod install;
 mod keys;
 mod launcher;
+mod limits;
 mod listing;
 mod look;
 mod measure;
+#[cfg(target_os = "macos")]
+mod menu;
+#[cfg(target_os = "macos")]
+mod misplaced;
 mod notify;
 mod opener;
 mod panes;
+mod parts;
 mod pictures;
 mod preferences;
 mod pull_request;
@@ -38,8 +44,9 @@ mod viewer;
 
 use gpui::App;
 use lithium_client::launch::Request;
+use lithium_client::local::Installer;
 use lithium_client::local::{
-    Home, hold_set, home, log_panics_by_place_only, refuse_unread_settings, remove_unused_versions,
+    Home, hold_set, home, log_panics_by_place_only, maintain_installation, refuse_unread_settings, set_up_installation,
 };
 use lithium_client::reopen::{Left, kept_in};
 use std::path::PathBuf;
@@ -99,6 +106,11 @@ fn main() -> ExitCode {
         println!("lithium-gui {}", lithium_client::VERSION);
         return ExitCode::SUCCESS;
     }
+    #[cfg(target_os = "macos")]
+    if lithium_client::local::misplaced() {
+        misplaced::open();
+        return ExitCode::SUCCESS;
+    }
     let (on, request) = match Request::from_args(&args) {
         Ok(launch) => launch,
         Err(error) => {
@@ -124,13 +136,17 @@ fn main() -> ExitCode {
         }
     };
     let places = Places { home: home(), state: Home::of_this_user().ok().map(|home| home.userdata()) };
-    remove_unused_versions();
-    gpui_platform::application().run(move |cx: &mut App| {
+    let set_up = set_up_installation(false);
+    maintain_installation();
+    gpui_platform::application().with_assets(parts::Icons).run(move |cx: &mut App| {
         gpui_component::init(cx);
+        #[cfg(target_os = "macos")]
+        menu::start(cx);
+        end_with_app(cx);
         reopen::start(&places, resumed, cx);
         look::start(&places, cx);
         preferences::start(places.state.as_deref(), cx);
-        shell::open(places, on, request, cx);
+        shell::open(places, on, request, set_up, cx);
     });
     if let Some(failed) = reopen::replace_now() {
         eprintln!("lithium-gui: {failed}");
@@ -141,6 +157,21 @@ fn main() -> ExitCode {
         eprintln!("lithium-gui: {}", kept_in(reopen::PROGRAM, &file));
     }
     ExitCode::SUCCESS
+}
+
+/// The Mac app is removed by moving it to the Trash, which is to end what runs from it, nobody asked: see
+/// [`Installer::when_removed`].
+fn end_with_app(cx: &mut App) {
+    let (removed, waited) = futures::channel::oneshot::channel();
+    Installer::when_removed(move |_| {
+        let _ = removed.send(());
+    });
+    cx.spawn(async move |cx| {
+        if waited.await.is_ok() {
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
 }
 
 fn launcher(args: &[&str]) -> ExitCode {

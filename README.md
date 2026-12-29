@@ -10,7 +10,7 @@ Agents can delegate work across providers, even on a single machine. Tell Codex,
 
 Switch computers in the middle of a task. Open the same conversation on another connected machine and pick up where you left off. The agent keeps working, with the same files and terminals, right where it started.
 
-The Linux desktop app is experimental. A macOS desktop app and a mobile app are planned.
+The Linux and macOS desktop apps are experimental. A mobile app is planned.
 
 [Install Lithium](#installing) · [Getting started](docs/GETTING-STARTED.md) · [Connect your machines](#connect-your-machines) · [Manual](docs/TECHNICAL.md) · [Report a bug](https://github.com/john-ezra/lithium/issues/new?template=bug_report.yml) · [Request a feature](https://github.com/john-ezra/lithium/issues/new?template=feature_request.yml) · [Privacy policy](PRIVACY.md)
 
@@ -34,7 +34,7 @@ Your installer fails on macOS. You have a copy of the repository on your Linux d
 
 ## On one machine or several
 
-- **Provider accounts.** Add separate Claude and Codex logins and reconnect them on any linked machine from [Settings > Accounts](docs/TECHNICAL.md#choosing-providers).
+- **Provider accounts.** Add separate Claude and Codex logins and reconnect them on any linked machine from [Accounts in the machine’s settings](docs/TECHNICAL.md#choosing-providers).
 - **Proxy routing.** [Connect a proxy](docs/TECHNICAL.md#choosing-providers) on each machine. Choose it per thread, prefer it for new threads or require it for all Claude and Codex model requests.
 - **Skills & Instructions.** Share one [agent library](docs/TECHNICAL.md#agent-configuration) across machines and link it into each enabled provider's native paths.
 - **Work in parallel.** Give each conversation its own Git worktree with an optional setup command.
@@ -58,6 +58,10 @@ Install Lithium first and [add agents later](docs/TECHNICAL.md#what-each-machine
 | GitHub pull requests and checks | `gh` signed in where the thread runs |
 
 Both installers share one background server, `lithiumd`, so you can add the other interface later without interrupting running work or changing settings.
+
+### Mac desktop app (experimental)
+
+Download [Lithium for Mac](https://github.com/john-ezra/lithium/releases/latest/download/lithium-desktop-macos-arm64.dmg) on Apple silicon, open it, and drag **Lithium** onto **Applications**. Open it from there. It needs no setup, and carries the terminal interface and the background server, so skip the terminal install below. See [the desktop download](docs/TECHNICAL.md#the-desktop-download) for Dev builds and existing installs.
 
 ### Linux desktop app (experimental)
 
@@ -101,7 +105,7 @@ Run `lithium uninstall`. It previews what it removes, asks first, and keeps loca
 
 Run `lithium` or open the desktop app. The local daemon starts automatically. Press `Esc` at the project step if you want to start without a project.
 
-In both apps you can reach every command in three steps. Press and release the leader (`Ctrl+Space` on Linux and Windows, `Ctrl+X` on macOS), then press the letter for a thing and the letter for what to do to it. For example, `Leader p d` removes a project and `Leader t r` renames a thread. Pause after the leader to list the things, or after a thing's letter to list its actions. Inside an embedded terminal, the shell keeps `Ctrl+P` and `Ctrl+K`. Use the leader there for search and commands. You can [change the leader and add shortcuts of your own](docs/TECHNICAL.md#custom-keybindings).
+Press and release **`Ctrl+Space`** (`Ctrl+X` on macOS) to explore shortcuts, or click **Shortcuts** at the foot of Projects. This first key is the *leader*. Press a letter for a category, then another for an action. For example, `Leader t r` renames a thread. Pause after either step to see your choices. Inside an embedded terminal, the shell keeps `Ctrl+P` and `Ctrl+K`. Use the leader there for search and commands. You can [change the leader and add shortcuts of your own](docs/TECHNICAL.md#custom-keybindings).
 
 - `Ctrl+P` or `Leader f f` searches commands, projects, threads, and messages.
 - `Ctrl+K` or `Leader f c` opens the command palette.
@@ -110,18 +114,18 @@ In both apps you can reach every command in three steps. Press and release the l
 - `Alt+K` and `Alt+J` switch to the previous and next thread. `Alt+PageUp` and `Alt+PageDown` do the same. Add `Ctrl` to either pair to switch projects. The leader equivalents are `Leader t k` and `Leader t j` for threads, `Leader p k` and `Leader p j` for projects.
 - `Leader a m` chooses the agent and model. `Leader a p` changes permissions.
 - `Leader v t` toggles terminals, from inside one too. `Alt+Arrow` moves between panes.
-- `Leader s s` opens Settings, `Leader s k` shows every key and `Leader s q` quits.
+- `Leader s s` opens Settings, `Leader k` opens **Keyboard shortcuts**, and `Leader s q` quits.
 
 In the message box, type `/` for conversation commands (`/model`, `/side`, `/compact`, `/handoff`, `/usage`), `$` for skills, and `@` for files. Use `Shift+Enter` for a newline, or `Ctrl+J` in the terminal, and `Tab` to review an agent's approval or question. Read the [getting started guide](docs/GETTING-STARTED.md) for a tour of the leader key, panes, and workflows, or see [keys](docs/TECHNICAL.md#keys) for the full table and `keybindings.json`.
 
 ## Connect your machines
 
-Open **Settings > Machines**, or search with `Leader f f`, to form a group with another computer or join an existing group.
+Open **Settings > Group > Members & roles**, or search with `Leader f f`, to form a group with another computer or join an existing group.
 
 Connect only your own machines: full members can run agents with the accounts signed in on other machines, and [Anthropic's terms](https://www.anthropic.com/legal/consumer-terms) forbid letting anyone else use yours.
 
 - **Hub.** Pick a machine that usually stays online. It manages group settings, passes along update requests and introduces machines for direct work. Open connections stay usable if the hub goes offline.
-- **Tailscale.** Recommended. Finds Lithium on devices signed in to your own Tailscale account. Approve the device in **Settings > Machines** before it can join.
+- **Tailscale.** Recommended. Finds Lithium on devices signed in to your own Tailscale account. To join a group, request access once. Approve the device and its role in **Settings > Group > Members & roles** on any Controller or machine set to Both. Pairing finishes automatically.
 - **Local network.** Shares a one-time pairing link valid for five minutes via **Create pairing link** in search.
 - **Machine kinds.** New members default to **Worker**. Set a laptop to **Controller** to send work without local agents, a build box to **Worker** for delegated tasks, or **Both** to host projects and start threads. See [machine kinds](docs/TECHNICAL.md#what-a-machine-is-for).
 
@@ -131,7 +135,7 @@ Connect only your own machines: full members can run agents with the accounts si
 - Fork from a reply, open a side chat, or switch providers mid-thread with conversation handoff.
 - Track usage limits, loaded skills, and [tokens and estimated API cost](docs/TECHNICAL.md#tokens-and-cost) across machines with `/usage`.
 - Split, resize, move, and zoom panes per thread under `Leader w`, and run multiple persistent terminals per thread.
-- Connect Linear once for the group in **Settings > Linear** to link and manage issues.
+- Connect Linear once for the group in **Settings > Group > Linear** to link and manage issues.
 - Add a project to another machine with its private files and setup command, from the machine picker of a new thread.
 - Sync selected Git-ignored project files across checkouts and store missing secrets through a masked dialog in **Settings > Projects**.
 - Schedule recurring agent prompts in **Settings > Scheduled tasks**.

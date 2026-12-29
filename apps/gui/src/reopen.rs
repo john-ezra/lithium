@@ -2,8 +2,9 @@
 //! is updated from Settings, or its daemon runs a newer Lithium, or the user asks for it in Settings, the shell waits
 //! until nothing the user has begun would be cut short, this finds the program the installer now has, the shell leaves
 //! what was typed and not sent with the page it was on in a file of its own and ends the app, and `main` then runs that
-//! program with `--resume` and the file, which takes it all up as it links. Finding that program, what the file holds,
-//! and the words said where this cannot be done, are the client library's ([`lithium_client::reopen`]).
+//! program with `--resume` and the file, which takes it all up as it links. On macOS an app that ends never returns to
+//! `main`, so a waiter started before it ends opens the new app. Finding that program, what the file holds, and the
+//! words said where this cannot be done, are the client library's ([`lithium_client::reopen`]).
 
 use crate::Places;
 use gpui::{App, AppContext, Global, Task};
@@ -39,7 +40,7 @@ enum Stage {
 
 impl Global for Reopening {}
 
-/// The program to run in this one's place once the app has ended, with the file left to it.
+/// The program to run in this one's place once the app has ended, with the file left to it. Never set on macOS.
 static REPLACE: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
 
 pub fn start(places: &Places, resumed: Option<Left>, cx: &mut App) {
@@ -108,7 +109,16 @@ pub fn look(cx: &mut App) -> Task<Result<PathBuf, String>> {
 pub fn replace(program: PathBuf, left: &Left, cx: &mut App) -> Result<(), String> {
     let state = cx.global::<Reopening>().state.clone().ok_or("there is no folder to keep what you typed in")?;
     let file = left.write(&state).map_err(|error| format!("cannot keep what you typed: {error}"))?;
-    *REPLACE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((program, file));
+    #[cfg(target_os = "macos")]
+    if let Err(error) = lithium_client::reopen::take_place_once_ended(&program, &file) {
+        // The app stays open, and still holds all that the file does.
+        let _ = std::fs::remove_file(&file);
+        return Err(format!("cannot start what opens {}: {error}", program.display()));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        *REPLACE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((program, file));
+    }
     cx.quit();
     Ok(())
 }

@@ -234,7 +234,7 @@ pub(super) fn lines<A: From<Action>>(
             say(lines, "After stopping, each managed harness can link any local skill in its own selection.");
         }
     }
-    lines.push(row(Edit::Cancel, "Back", "Skills & Instructions", false));
+    lines.push(row(Edit::Cancel, "Back", "Library settings", false));
 }
 
 pub(super) fn present<A: From<Action>>(fit: &dyn Fit, lines: &mut Vec<Line<A>>, peers: &PeerUpdates) {

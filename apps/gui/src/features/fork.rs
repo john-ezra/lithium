@@ -10,7 +10,7 @@ use crate::look::one_line;
 use crate::shown::Showing;
 use gpui::{App, Context, EventEmitter, FocusHandle, IntoElement, Keystroke, Render, ScrollHandle, Window};
 use lithium_client::client::{Notice, Outcome, Ticket};
-use lithium_client::data::ItemId;
+use lithium_client::data::{Action, ItemId};
 use lithium_client::fork::{self, SAID, TITLE};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::ThreadAt;
@@ -92,6 +92,12 @@ impl View for Fork {
         let daemons = Daemons::global(cx);
         let Some(of) = daemons.snapshot().thread(at) else { return false };
         fork::available(&of.thread(), daemons.link() == Link::Linked && of.follows())
+    }
+
+    fn why_not(&self, _command: Command, cx: &App) -> Option<&'static str> {
+        let daemons = Daemons::global(cx);
+        let of = daemons.snapshot().thread(Showing::global(cx).chat(cx).thread()?)?;
+        (daemons.link() == Link::Linked && of.follows()).then(|| of.thread().refuses(Action::Fork)).flatten()
     }
 
     fn run(&mut self, _command: Command, _window: &mut Window, cx: &mut Context<Self>) {

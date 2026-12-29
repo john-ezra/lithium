@@ -17,7 +17,7 @@ pub const QUERY_MOST: usize = 200;
 pub const ASKS: &str = "Find in thread";
 
 pub fn hints() -> Vec<Hint> {
-    vec![Hint::own("enter", "next"), Hint::own("shift+enter", "previous"), Hint::own("esc", "close")]
+    vec![Hint::control("enter", "next"), Hint::control("shift+enter", "previous"), Hint::control("esc", "close")]
 }
 
 /// What is looked for: the text typed, trimmed and folded as the text it is looked for in is.

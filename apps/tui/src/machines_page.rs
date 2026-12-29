@@ -1,5 +1,5 @@
 //! The machines page, whose rules, words and lines are the client library's ([`lithium_client::machines_page`]): this
-//! draws its lines on the terminal, takes its keys, and asks to confirm with buttons in place of the keys line.
+//! draws its lines on the terminal, takes its keys, and asks to confirm with buttons.
 
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::confirm::Confirm;
@@ -20,6 +20,8 @@ use lithium_client::link::Disconnected;
 use lithium_client::machine::Machine;
 use lithium_client::machines_page::{self, Asked, Asking, Cell, Leave, Line, Mark, Width};
 use lithium_client::palette::Tone;
+use lithium_client::response::Response;
+use lithium_client::response::machines::MachinesResponse;
 use lithium_client::revision::Revision;
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -28,12 +30,14 @@ use opentui::prelude::*;
 pub struct MachinesPage {
     pub view: View,
     title: Text,
+    switcher: crate::settings::MachinePicker,
     rows: View,
     notice: Text,
     prompt: Text,
     keys: Text,
     pub named: KeysLine,
     model: machines_page::MachinesPage<Ticket>,
+    remote: Option<String>,
     window: Window<Mark>,
     choice: Confirm,
     room: Room,
@@ -65,6 +69,10 @@ impl Asking for Asks<'_> {
         };
         self.0.hear(ticket);
         ticket
+    }
+
+    fn stop_hearing(&mut self, ticket: Ticket) {
+        self.0.stop_hearing(ticket);
     }
 
     fn release_status(&mut self) -> Ticket {
@@ -104,12 +112,14 @@ impl MachinesPage {
         let prompt = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
         let keys = Text::new(app, "").wrap(WrapMode::None);
         let body = View::new(app).column().child(&rows).child(&notice).child(&prompt);
-        let view = dialog::content(app, &title, None, &body, &keys);
+        let switcher = crate::settings::MachinePicker::new(app, clicks);
+        let view = dialog::content(app, &title, Some(&switcher.label), &body, &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
         Self {
             view,
             title,
+            switcher,
             rows,
             notice,
             prompt,
@@ -117,13 +127,24 @@ impl MachinesPage {
             named,
             window,
             model: machines_page::MachinesPage::default(),
+            remote: None,
             choice: Confirm::new("Cancel", "Remove"),
             room: room.clone(),
         }
     }
 
     pub fn open(&mut self, app: &App, command: Option<Command>, cx: &mut dyn Context) {
+        self.remote = None;
+        self.title.set_text(Section::Environments.name());
         self.model.open(command, &mut Asks(cx));
+        self.confirm(app);
+        cx.cover(DialogKind::Machines);
+    }
+
+    pub fn connection(&mut self, app: &App, machine: Option<String>, cx: &mut dyn Context) {
+        self.title.set_text(Section::Connection.name());
+        self.remote = machine.clone();
+        self.model.connection(machine, &mut Asks(cx));
         self.confirm(app);
         cx.cover(DialogKind::Machines);
     }
@@ -159,7 +180,7 @@ impl MachinesPage {
     /// `now` is seconds since the Unix epoch.
     pub fn draw(&mut self, app: &App, now: u64, down: impl Fn(&str) -> Option<Disconnected>) {
         let theme = app.theme();
-        dialog::apply_theme(app, &self.title, None, &self.keys);
+        dialog::apply_theme(app, &self.title, Some(&self.switcher.label), &self.keys);
         self.notice.fg(theme.muted);
         self.prompt.fg(theme.foreground);
         self.model.at(now);
@@ -174,6 +195,7 @@ impl MachinesPage {
             (None, None) => Vec::new(),
         };
         self.prompt.visible(!asked.is_empty()).set_text(asked.join("\n"));
+        self.switcher.draw(app, self.remote.as_deref(), asked.is_empty(), inside);
         let said = self.model.notice();
         // A reason from the daemon can be long, so it is broken into lines rather than cut.
         let noticed = said.as_ref().map_or(Vec::new(), |(said, _)| wrapped(app, said, inside));
@@ -188,7 +210,7 @@ impl MachinesPage {
                 usize::from(width),
                 usize::from(height).saturating_sub(1 + asked.len() + noticed.len()),
             ),
-            None => self.named.row(app, self.model.hints(), usize::from(width)),
+            None => self.named.row(app, self.switcher.hints(self.model.hints()), usize::from(width)),
         };
         self.keys.set_text(named);
         let mut lines = Lines { app, theme, inside, drawn: Vec::new(), kept: None, marked: None, rows: Vec::new() };
@@ -291,7 +313,7 @@ impl Lines<'_> {
                     self.on(mark.clone(), *chosen);
                 }
                 Line::Value { mark, chosen, in_force, name } => {
-                    let shown = format!("{} {name}", if *in_force { "●" } else { "○" });
+                    let shown = format!("{} {name}", if *in_force { "✓" } else { " " });
                     self.add(Some(*chosen), &[(shown, None)], None);
                     self.on(mark.clone(), *chosen);
                 }
@@ -400,16 +422,6 @@ impl MachinesPage {
                 around.queue(Ask::OpenDialog(DialogOpen::Settings(Section::Updates)));
                 DialogOutcome::Took
             }
-            Some(Leave::Providers(name)) => {
-                if let Some(on) = around.daemons().machines().named(&name)
-                    && around.up(on)
-                {
-                    around.queue(Ask::Providers(on));
-                } else {
-                    self.model.not_reached();
-                }
-                DialogOutcome::Took
-            }
             None => DialogOutcome::Took,
         }
     }
@@ -440,6 +452,9 @@ impl Feature for MachinesPage {
         };
         let fit = TerminalFit { app, inside: 0 };
         let confirming = self.model.confirming(&fit).is_some();
+        if matches!(answer, Some(Response::Machines(MachinesResponse::PairingPending { .. }))) {
+            cx.hear(ticket);
+        }
         self.model.heard(ticket, answer, &mut Asks(cx), &fit);
         if !confirming {
             self.confirm(app);
@@ -471,8 +486,8 @@ impl Dialog for MachinesPage {
         ("Here, among the machines", self.named.all())
     }
 
-    fn hidden(&mut self, _: &App, _: &mut dyn DialogSurroundings) {
-        self.model.hidden();
+    fn hidden(&mut self, _: &App, around: &mut dyn DialogSurroundings) {
+        self.model.close(&mut Asks(around));
     }
 
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
@@ -481,6 +496,9 @@ impl Dialog for MachinesPage {
     }
 
     fn key(&mut self, app: &App, key: &KeyEvent, _: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
+        if self.switcher.opens(key) {
+            return DialogOutcome::SwitchMachine;
+        }
         let chosen = MachinesPage::key(self, app, key, around);
         self.chose(app, chosen, around)
     }
@@ -532,7 +550,7 @@ mod tests {
 
     #[test]
     fn enabling_a_provider_on_a_paired_machine_leaves_the_current_machine_alone() {
-        use crate::testing::{FromMachine, WholeList, among, mark};
+        use crate::testing::{FromMachine, WholeList, among};
         use lithium_client::machine::Machine;
         use lithium_protocol::{Account, AccountChange, ClientMessage, Limits};
 
@@ -556,11 +574,7 @@ mod tests {
         app.proxy().send(FromMachine { machine: studio, said: offer }).unwrap();
         app.proxy().send(listed(vec![member("studio")])).unwrap();
         settled(&app);
-        in_settings(&app, &["Machines"]);
-        mark(&app, "studio");
-        app.press("e");
-        app.press("space");
-        app.press("enter");
+        in_settings(&app, &["Remote machines", "studio", "Providers", "Codex"]);
         settled(&app);
         let changes: Vec<_> = sent
             .borrow()
@@ -576,7 +590,7 @@ mod tests {
     #[test]
     fn how_this_machine_can_be_reached_shows_only_while_its_daemon_is_there() {
         let (app, _) = starting(100, 24, StartPage::Home { agent: None });
-        in_settings(&app, &["Machines"]);
+        in_settings(&app, &["This machine", "Connection & startup"]);
         app.proxy().send(listed(vec![member("hs420")])).unwrap();
         let said = |by| GroupUpdate::Reachability {
             needs_kind: false,
@@ -586,10 +600,7 @@ mod tests {
             listening: Vec::new(),
         };
         app.proxy().send(said(ReachableBy::Tailscale)).unwrap();
-        settled(&app);
-        app.press("enter");
         let told = settled(&app);
-        app.press("down");
         app.press("enter");
         let choosing = settled(&app);
         app.proxy().send(Disconnected { reason: "the daemon stopped".to_owned(), outage: Outage::Retrying }).unwrap();
@@ -603,9 +614,10 @@ mod tests {
         let row =
             |frame: &str| line(frame, "Can be reached by").split("Can be reached by").nth(1).unwrap().trim().to_owned();
         assert!(row(&told).contains("Tailscale") && row(&told).contains("code"), "{told}");
-        assert!(choosing.contains("○ Machines paired by code"), "{choosing}");
-        assert_eq!((row(&lost), row(&pressed)), ("not yet told by the daemon".to_owned(), row(&lost)), "{pressed}");
-        assert!(!pressed.contains("○ Machines paired by code"), "{pressed}");
+        assert!(choosing.contains("Machines paired by code"), "{choosing}");
+        assert_ne!(row(&lost), row(&told), "{lost}");
+        assert_eq!(row(&pressed), row(&lost), "{pressed}");
+        assert!(!pressed.contains("Machines paired by code"), "{pressed}");
         assert_eq!(row(&again), "Machines paired by code", "{again}");
     }
 }

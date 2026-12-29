@@ -8,15 +8,15 @@ use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View};
 use crate::keys::{self, Command, DialogKind, Hint, Owner};
 use crate::listing::Listed;
-use crate::look::{Look, TEXT, UNIT};
+use crate::look::{Look, SMALL_CODE, STRONG, UNIT};
+use crate::parts::{self, Icon, Lit};
 use crate::shown::Showing;
-use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
-    HighlightStyle, InteractiveElement, IntoElement, Keystroke, ParentElement, Render, ScrollHandle, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, StyledText, Subscription, Window, div,
+    AnyElement, App, AppContext, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle,
+    IntoElement, Keystroke, ParentElement, Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, StyledText, Subscription, Window, div,
 };
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{InputEvent, InputState};
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
 use lithium_client::daemons::Page;
 use lithium_client::data::MarkedSpan;
@@ -96,7 +96,7 @@ impl Palette {
                 Ask::PutUp(Opening::Settings(section))
             }
         };
-        cx.emit(Ask::Close);
+        cx.emit(Ask::LeaveSearch);
         cx.emit(ask);
     }
 
@@ -128,32 +128,39 @@ impl Palette {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = SharedString::from(format!("{key:?}"));
+        let on = dialog::lit(chosen);
         let row = match choice {
             Choice::Command(at) => {
                 let offered = &self.palette.offered()[*at];
-                let slash = offered.slash.map(|name| format!("/{name}"));
-                let routes = [slash.as_deref(), offered.key.as_deref()].into_iter().flatten().collect::<Vec<_>>();
-                let routes = (!routes.is_empty()).then(|| SharedString::from(routes.join(" · ")));
-                let row = dialog::row(id, chosen, offered.title, routes, cx);
-                row.children(offered.unavailable.map(|why| dialog::under(why, cx)))
+                let slash = offered.slash.map(|name| {
+                    let face = Look::global(cx).mono.clone();
+                    div().font_family(face).text_size(SMALL_CODE).text_color(on.note(cx)).child(format!("/{name}"))
+                });
+                let keys = offered.key.as_deref().map(|keys| parts::keys_on(keys, on, cx));
+                let runs = div().flex_none().flex().items_center().gap(UNIT * 1.5).children(slash).children(keys);
+                let row = dialog::row(id, chosen, line(None, offered.title, None, Some(runs), on, cx), None, cx);
+                row.children(offered.unavailable.clone().map(|why| dialog::under(why, on, cx)))
             }
             Choice::Settings(at) => {
                 let name = Section::searched_at(*at).map_or("", Section::name);
-                dialog::row(id, chosen, format!("Settings · {name}"), None, cx)
+                let name = format!("Settings · {name}");
+                dialog::row(id, chosen, line(Some(Icon::Settings), name, None, None, on, cx), None, cx)
             }
             Choice::Project(project) => {
                 let folder = folder_as_shown(&project.folder, self.home.as_deref());
-                let beside = [folder.as_str(), &project.on].into_iter().filter(|part| !part.is_empty());
-                let beside = beside.collect::<Vec<_>>().join(" · ");
-                dialog::row(id, chosen, project.title.clone(), Some(beside.into()), cx)
+                let said = [folder.as_str(), &project.on].into_iter().filter(|part| !part.is_empty());
+                let said = said.collect::<Vec<_>>().join(" · ");
+                let said = dialog::giving_way(dialog::beside(said, on, cx));
+                let named = line(Some(Icon::Folder), project.title.clone(), Some(said), None, on, cx);
+                dialog::row(id, chosen, named, None, cx)
             }
             Choice::Key(section, at) => {
                 let Some(entry) = self.palette.key_entry(*section, *at) else { return div().into_any_element() };
-                return self.key_row(id, entry, chosen, cx);
+                return key_row(id, entry, chosen, cx);
             }
-            Choice::Thread(at, _) => self.thread_row(id, choice, *at, chosen, listed, cx),
+            Choice::Thread(at, _) => thread_row(id, choice, *at, chosen, listed, cx),
             Choice::Message(found) => {
-                self.thread_row(id, choice, ThreadAt::new(listed.machine(), found.thread), chosen, listed, cx)
+                thread_row(id, choice, ThreadAt::new(listed.machine(), found.thread), chosen, listed, cx)
             }
         };
         row.on_click(cx.listener(move |palette, _, _, cx| {
@@ -162,65 +169,83 @@ impl Palette {
         }))
         .into_any_element()
     }
-
-    /// The thread's title, with its project at the right where what matched is not the project, and under it what
-    /// matched, or else where it is and what runs it.
-    fn thread_row(
-        &self,
-        id: SharedString,
-        choice: &Choice,
-        at: ThreadAt,
-        chosen: bool,
-        listed: &Listed,
-        cx: &App,
-    ) -> Stateful<Div> {
-        let colors = Look::global(cx).colors;
-        let summary = listed.summary(at);
-        let project = summary.and_then(|summary| listed.project_title(ProjectAt::new(at.machine, summary.project)));
-        let beside = project.filter(|_| search::beside(choice)).map(SharedString::from);
-        let title: AnyElement = match summary.map_or("", |summary| summary.title.trim()) {
-            "" => div().text_color(colors.muted).child("new thread").into_any_element(),
-            title => SharedString::from(title.to_owned()).into_any_element(),
-        };
-        let said: AnyElement = match choice {
-            Choice::Message(found) => {
-                let who = div().flex_none().text_color(if found.user { colors.accent } else { colors.success });
-                let words = marked(&found.snippet, &found.marks, cx);
-                div().flex().child(who.child(search::whose(found))).child(words).into_any_element()
-            }
-            Choice::Thread(_, Some(found)) => {
-                let words = marked(&found.text, &found.marks, cx);
-                div().flex().child(search::field(found)).child(words).into_any_element()
-            }
-            _ => SharedString::from(search::described(listed, at).join(" · ")).into_any_element(),
-        };
-        dialog::row(id, chosen, title, beside, cx).child(dialog::under(said, cx))
-    }
-
-    /// The key in the monospace face, then what it does, and muted at the right where it works.
-    fn key_row(&self, id: SharedString, entry: &KeyEntry, chosen: bool, cx: &mut Context<Self>) -> AnyElement {
-        let look = Look::global(cx);
-        let (colors, mono) = (look.colors, look.mono.clone());
-        let key = match &entry.key {
-            Some(key) => div().text_color(colors.accent).child(key.clone()),
-            None => div().text_color(colors.muted).child(UNASSIGNED),
-        };
-        let key = key.w(UNIT * 40.).flex_none().truncate().font_family(mono);
-        let place = (!entry.place.is_empty()).then(|| SharedString::from(entry.place.clone()));
-        let name = div().flex().child(key).child(div().min_w_0().truncate().child(entry.does.clone()));
-        dialog::row(id, chosen, name, place, cx).cursor_default().into_any_element()
-    }
 }
 
-/// The words found, what matched in the foreground and weighted, the rest muted.
-fn marked(text: &str, marks: &[MarkedSpan], cx: &App) -> StyledText {
+/// A row's first line: an icon where its kind has one, its name, beside it what is said of it, which the caller makes
+/// give way to the name ([`dialog::giving_way`]) or be given way to ([`dialog::kept`]), and at the row's right the keys
+/// that run it.
+fn line(icon: Option<Icon>, name: impl IntoElement, said: Option<Div>, runs: Option<Div>, on: Lit, cx: &App) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(UNIT * 2.5)
+        .children(icon.map(|icon| parts::icon(icon, on.note(cx))))
+        .child(div().min_w_0().truncate().child(name))
+        .children(said)
+        .child(div().flex_1())
+        .children(runs)
+}
+
+/// The thread's title and beside it where it is and what runs it; where something found in it says more, its project
+/// beside its title where what matched is not the project, and what matched under that. A long title gives way to
+/// what stands beside it, which is what tells two threads of one title apart.
+fn thread_row(
+    id: SharedString,
+    choice: &Choice,
+    at: ThreadAt,
+    chosen: bool,
+    listed: &Listed,
+    cx: &App,
+) -> Stateful<Div> {
     let colors = Look::global(cx).colors;
+    let on = dialog::lit(chosen);
+    let summary = listed.summary(at);
+    let title: AnyElement = match summary.map_or("", |summary| summary.title.trim()) {
+        "" => div().text_color(colors.muted).child("new thread").into_any_element(),
+        title => SharedString::from(title.to_owned()).into_any_element(),
+    };
+    // What was found gives way where the row has no room for all of it.
+    let words = |text: &str, marks: &[MarkedSpan]| div().min_w_0().truncate().child(marked(text, marks, on, cx));
+    let found: Div = match choice {
+        Choice::Message(found) => {
+            let who = div().flex_none().text_color(if found.user { colors.accent } else { colors.success });
+            div().flex().child(who.child(search::whose(found))).child(words(&found.snippet, &found.marks))
+        }
+        Choice::Thread(_, Some(found)) => {
+            div().flex().child(search::field(found)).child(words(&found.text, &found.marks))
+        }
+        _ => {
+            let said = dialog::kept(dialog::beside(search::described(listed, at).join(" · "), on, cx));
+            return dialog::row(id, chosen, line(None, title, Some(said), None, on, cx), None, cx);
+        }
+    };
+    let project = summary.and_then(|summary| listed.project_title(ProjectAt::new(at.machine, summary.project)));
+    let project = project.filter(|_| search::beside(choice));
+    let project = project.map(|project| dialog::kept(dialog::beside(project, on, cx)));
+    dialog::row(id, chosen, line(None, title, project, None, on, cx), None, cx).child(dialog::under(found, on, cx))
+}
+
+/// What the key does and beside it where it works, and at the row's right the key.
+fn key_row(id: SharedString, entry: &KeyEntry, chosen: bool, cx: &App) -> AnyElement {
+    let on = dialog::lit(chosen);
+    let key = match &entry.key {
+        Some(key) => parts::keys_on(key, on, cx),
+        None => dialog::beside(UNASSIGNED, on, cx).flex_none(),
+    };
+    let place = (!entry.place.is_empty()).then(|| dialog::giving_way(dialog::beside(entry.place.clone(), on, cx)));
+    let named = line(None, SharedString::from(entry.does.clone()), place, Some(key), on, cx);
+    dialog::row(id, chosen, named, None, cx).cursor_default().into_any_element()
+}
+
+/// The words found on a row lit so, what matched in the foreground and weighted, the rest quiet.
+fn marked(text: &str, marks: &[MarkedSpan], on: Lit, cx: &App) -> StyledText {
+    let (found, rest) = (Look::global(cx).colors.foreground, on.note(cx));
     let (mut whole, mut highlights) = (String::new(), Vec::new());
     for (piece, marked) in search::marked(text, marks) {
         let range = whole.len()..whole.len() + piece.len();
         whole.push_str(&piece);
-        let color = if marked { colors.foreground } else { colors.muted };
-        let weight = marked.then_some(FontWeight::SEMIBOLD);
+        let color = if marked { found } else { rest };
+        let weight = marked.then_some(STRONG);
         highlights
             .push((range, HighlightStyle { color: Some(color), font_weight: weight, ..HighlightStyle::default() }));
     }
@@ -294,7 +319,7 @@ impl View for Palette {
         self.asked = None;
         let asks = self.palette.asks();
         // The list of commands is search with what lists the commands alone typed already.
-        let typed = if *by == Command::Commands { search::ACTIONS_ONLY } else { "" };
+        let typed = if self.by == Command::Commands { search::ACTIONS_ONLY } else { "" };
         self.palette.typed(typed);
         self.input.update(cx, |input, cx| {
             input.set_value(typed, window, cx);
@@ -329,7 +354,7 @@ impl Feature for Palette {
 }
 
 impl Render for Palette {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The keys view lists anew, so that a key the keybindings file has just rebound is named as it is bound now.
         self.palette.relist(&keys::bindings(cx));
         let colors = Look::global(cx).colors;
@@ -339,7 +364,7 @@ impl Render for Palette {
         let chosen = self.palette.at(&choices, &listed).map(|at| self.palette.choice_key(&choices[at], &listed));
         let mut rows: Vec<AnyElement> = Vec::new();
         for (heading, choices) in sections.iter().filter(|(_, rows)| !rows.is_empty()) {
-            rows.push(dialog::heading(*heading).into_any_element());
+            rows.push(dialog::heading(*heading, cx).into_any_element());
             for choice in choices {
                 let key = self.palette.choice_key(choice, &listed);
                 rows.push(self.row(choice, key, Some(key) == chosen, &listed, cx));
@@ -347,19 +372,16 @@ impl Render for Palette {
         }
         let nothing = rows.is_empty().then(|| self.palette.nothing()).flatten().map(|said| dialog::said(said, cx));
         let said = self.palette.said().map(|said| dialog::said(said.to_owned(), cx).text_color(colors.error));
-        let room = window.viewport_size().height * 0.6;
-        let field = dialog::field(Input::new(&self.input).appearance(false), cx);
-        let list = div()
-            .id("palette-rows")
-            .max_h(room)
-            .when(self.palette.is_keys(), |list| list.h(room))
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .pb(UNIT * 2.)
-            .children(rows)
-            .children(nothing);
-        let status = self.palette.target(&listed).map(SharedString::from);
+        let field = dialog::field(Icon::Search, &self.input, cx);
+        let list = dialog::list("palette-rows", &self.scroll).flex_1().children(rows).children(nothing);
+        // As tall with few rows found as with many, and with something said under them as without, so that the
+        // centered dialog and its field stay where they are as it is typed in.
+        let found = div().h(dialog::TALL).min_h_0().flex().flex_col().child(list).children(said);
+        // What the chosen command acts on, in a pill that gives way where the bar has no room for all of it.
+        let target = self.palette.target(&listed).map(|target| {
+            parts::pill(cx).min_w_0().child(div().min_w_0().truncate().child(SharedString::from(target)))
+        });
         let title = if self.by == Command::Commands { "Commands" } else { self.palette.title() };
-        dialog::frame(title, status, cx).text_size(TEXT).child(field).child(list).children(said)
+        dialog::frame(title, target, cx).child(field).child(found)
     }
 }

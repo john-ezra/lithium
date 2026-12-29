@@ -5,7 +5,8 @@
 
 use crate::conversation::held;
 use crate::daemons::Daemons;
-use crate::look::{LINE, Look, UNIT};
+use crate::look::{CODE, Look, SMALL_LINE, UNIT};
+use crate::parts;
 use gpui::{
     App, Div, InteractiveElement, ParentElement, Pixels, ScrollHandle, StatefulInteractiveElement, Styled, div, point,
     px,
@@ -19,8 +20,13 @@ use lithium_client::response::files::FilesResponse;
 use lithium_client::review::{LOADING, PREVIEW_ONLY, load_failed};
 use std::collections::HashMap;
 
-/// The most the details run down before they scroll, which is also the page Ctrl+PageDown turns.
-pub(super) const ROOM: Pixels = px(240.);
+/// How many lines of the details show before they scroll, which is also the page Ctrl+PageDown turns.
+const LINES: f32 = 13.;
+
+/// The room those lines take.
+fn room() -> Pixels {
+    SMALL_LINE * LINES
+}
 
 /// Reading a stored attachment whole.
 enum Whole {
@@ -34,8 +40,6 @@ enum Whole {
 pub(super) struct Details {
     read: HashMap<ContentHash, Whole>,
     scroll: ScrollHandle,
-    /// They run past their room, as last laid out.
-    longer: bool,
 }
 
 impl Details {
@@ -62,9 +66,9 @@ impl Details {
         })
     }
 
-    /// Whether the keys line names Ctrl+PageDown as loading them whole, and whether they page.
+    /// Whether the next page reads the full attachment and whether the details scroll.
     pub(super) fn paging(&self, item: &Item) -> (bool, bool) {
-        (self.cut_short(item).is_some(), self.longer)
+        (self.cut_short(item).is_some(), self.scroll.max_offset().y > px(0.))
     }
 
     /// A page on or back; on, where they are stored cut short, reads them whole from `machine` instead. Says whether
@@ -82,7 +86,7 @@ impl Details {
             return true;
         }
         let (offset, most) = (self.scroll.offset(), self.scroll.max_offset());
-        let by = if on { ROOM - LINE } else { LINE - ROOM };
+        let by = if on { room() - SMALL_LINE } else { SMALL_LINE - room() };
         self.scroll.set_offset(point(offset.x, (offset.y - by).clamp(-most.y, px(0.))));
         true
     }
@@ -109,14 +113,8 @@ impl Details {
         true
     }
 
-    /// Whether they run past their room, as just laid out. Says whether that changed.
-    pub(super) fn measured(&mut self) -> bool {
-        let longer = self.scroll.max_offset().y > px(0.);
-        std::mem::replace(&mut self.longer, longer) != longer
-    }
-
-    /// Each attachment's text, a stored one's whole once read, else its preview, and under the text a line saying how
-    /// reading it whole stands while it is not.
+    /// Each attachment's text in a well sunk into the request, a stored one's whole once read, else its preview, and
+    /// under the well a line saying how reading it whole stands while it is not.
     pub(super) fn drawn(&self, item: &Item, cx: &App) -> Option<Div> {
         if item.attachments.is_empty() {
             return None;
@@ -130,20 +128,24 @@ impl Details {
             },
             attachment => held(attachment).unwrap_or_else(|instead| instead),
         });
+        // What scrolls is a box of its own inside the well's padding, so that nothing of it shows past a corner.
         let text = div()
             .id("details")
-            .max_h(ROOM)
+            .max_h(room())
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .font_family(mono)
-            .line_height(LINE)
+            .text_size(CODE)
+            .line_height(SMALL_LINE)
+            .text_color(colors.muted)
             .children(parts.map(|part| div().child(part)));
+        let well = parts::well(cx).px(UNIT * 3.).py(UNIT * 2.).child(text);
         let status = self.cut_short(item).map(|sha256| match self.read.get(&sha256) {
             Some(Whole::Reading(_)) => LOADING.to_owned(),
             Some(Whole::Failed(why)) => load_failed(why),
             _ => PREVIEW_ONLY.to_owned(),
         });
-        let status = status.map(|status| div().pt(UNIT).child(status));
-        Some(div().pl(UNIT * 4.).text_color(colors.muted).child(text).children(status))
+        let status = status.map(|status| parts::aside(status, cx));
+        Some(div().flex().flex_col().gap(UNIT).child(well).children(status))
     }
 }

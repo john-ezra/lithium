@@ -6,13 +6,14 @@
 
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Heard, View};
-use crate::keys;
-use crate::look::{LANE, Look, MARGIN, SMALL, UNIT};
+use crate::keys::{self, Command, guide};
+use crate::look::{EMPHASIS, HEADLINE, HEADLINE_LINE, LANE, Look, MARGIN, SMALL_LINE, UNIT};
+use crate::parts;
 use crate::preferences;
 use crate::shown::Showing;
 use gpui::{
-    App, Context, EventEmitter, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    App, Context, EventEmitter, InteractiveElement, IntoElement, ParentElement, Pixels, Render,
+    StatefulInteractiveElement, Styled, Window, div,
 };
 use lithium_client::client::MachineState;
 use lithium_client::client::{Notice, Part, Snapshot};
@@ -20,11 +21,17 @@ use lithium_client::daemons::{MachinesListed, Page};
 use lithium_client::group::{self, Group, GroupKey};
 use lithium_client::home::{Aside, BUILD_IN, Finding, Headline, NewPage, controller_setup};
 use lithium_client::machine::{Machine, ProjectAt};
+use lithium_client::search::capitalized;
 use lithium_client::unsent::DraftOf;
 use lithium_client::welcome::Setup;
 
-/// The headline's size: the page's one large line, as the terminal sets its headline apart by place alone.
-const HEADLINE: f32 = 18.;
+/// Allow room for the headline, the project action and the first-use invitation.
+pub fn prompt_height() -> Pixels {
+    UNIT * 3. + HEADLINE_LINE + (PROMPT_GAP + SMALL_LINE) * 2. + BELOW_PROMPT
+}
+
+const PROMPT_GAP: Pixels = gpui::px(8.);
+const BELOW_PROMPT: Pixels = gpui::px(24.);
 
 pub struct Home {
     /// Whether the new thread is home's to place.
@@ -159,14 +166,19 @@ impl View for Home {
 impl Render for Home {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = Look::global(cx);
-        let (colors, mono) = (look.colors, look.mono.clone());
+        let (foreground, quiet) = (look.colors.foreground, look.colors.muted);
         let project = project_name(cx);
-        let column = div().size_full().flex().flex_col().justify_end().items_center().px(MARGIN * 2.).pb(MARGIN);
+        let column = div().size_full().flex().flex_col().justify_end().items_center().px(MARGIN * 2.).pb(BELOW_PROMPT);
         let snapshot = Daemons::global(cx).snapshot();
         let (listed, roster) = (snapshot.machines_listed(), snapshot.roster());
         let pairing = controller_setup(listed.as_ref(), &roster);
         let Some(asking) = self.asking(project.as_deref(), pairing, cx) else { return column };
         let (headline, chooses, aside) = (asking.headline(), asking.chooses(), asking.aside());
+        let first = !asking.starting
+            && !asking.unplaced
+            && !unlisted(snapshot)
+            && snapshot.list().threads.is_empty()
+            && snapshot.draft(DraftOf::New).is_empty();
         let (words, named) = headline.words();
         let choose = |id: &'static str, cx: &mut Context<Self>| {
             div().id(id).cursor_pointer().on_click(cx.listener(move |_, _, _, cx| {
@@ -175,30 +187,37 @@ impl Render for Home {
                 }
             }))
         };
-        let line = div().max_w(LANE).flex().flex_row().text_size(px(HEADLINE)).text_color(colors.foreground);
+        let line = div().max_w(LANE).flex().flex_row().text_size(HEADLINE).line_height(HEADLINE_LINE);
+        let line = line.text_color(foreground);
+        // The project is what the line is about and what a click on it changes, so the words around it step back.
         let line = match (&headline, named) {
             (Headline::BuildIn(_), Some(named)) => line
+                .text_color(quiet)
                 .child(BUILD_IN)
-                .child(choose("project", cx).font_weight(FontWeight::SEMIBOLD).child(named.to_owned()))
+                .child(choose("project", cx).text_color(foreground).font_weight(EMPHASIS).child(named.to_owned()))
                 .child("?"),
             (Headline::Unplaced(_), _) => line.child(choose("unplaced", cx).child(words)),
             _ => line.child(words),
         };
         let aside = aside.and_then(|aside| {
-            let key = match aside.command() {
-                None => "enter".to_owned(),
-                Some(command) => keys::bindings(cx).hint(command, aside.words(), |_| true)?.key.to_string(),
-            };
-            let run = chooses.filter(|_| aside == Aside::Pair).or(aside.command());
-            let key = div().font_family(mono).text_color(colors.foreground).child(key);
-            let row = div().id("aside").flex().gap(UNIT).text_size(SMALL).text_color(colors.muted);
-            let row = row.cursor_pointer().on_click(cx.listener(move |_, _, _, cx| {
-                if let Some(command) = run {
-                    cx.emit(Ask::Run(command));
-                }
-            }));
-            Some(row.child(key).child(aside.words()))
+            let run = chooses.filter(|_| aside == Aside::Pair).or(aside.command())?;
+            Some(
+                parts::aside(capitalized(aside.words()), cx)
+                    .id("aside")
+                    .cursor_pointer()
+                    .hover(move |label| label.text_color(foreground))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(Ask::Run(run)))),
+            )
         });
-        column.child(div().flex().flex_col().items_center().gap(UNIT).child(line).children(aside))
+        let invitation = keys::bindings(cx).leader().filter(|_| first).map(|leader| {
+            parts::aside(guide::invitation(leader), cx)
+                .id("shortcuts")
+                .cursor_pointer()
+                .hover(move |label| label.text_color(foreground))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(Ask::Run(Command::Leader))))
+        });
+        column.child(
+            div().flex().flex_col().items_center().gap(PROMPT_GAP).child(line).children(aside).children(invitation),
+        )
     }
 }

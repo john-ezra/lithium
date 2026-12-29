@@ -16,7 +16,7 @@ use lithium_client::listing;
 use lithium_client::local::edit_interface;
 use lithium_client::panes::kept::Layouts;
 use lithium_client::panes::{Panes, StoredChild};
-use lithium_client::settings::Kept;
+use lithium_client::settings::{Kept, Scope};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -117,16 +117,16 @@ impl Interface {
         self.preferences.update_channel()
     }
 
-    pub fn checks_updates_on_startup(&self) -> bool {
-        self.preferences.checks_updates_on_startup()
+    pub fn startup_check(&self) -> Option<Scope> {
+        self.preferences.startup_check()
     }
 
-    pub fn refresh_startup_checks(&mut self) -> bool {
-        self.preferences.refresh_startup_checks()
+    pub fn refresh_startup_check(&mut self) -> Option<Scope> {
+        self.preferences.refresh_startup_check()
     }
 
-    pub fn toggle_startup_checks(&mut self) -> bool {
-        self.preferences.toggle_startup_checks()
+    pub fn set_startup_check(&mut self, scope: Option<Scope>) -> bool {
+        self.preferences.set_startup_check(scope)
     }
 
     pub fn keeps_readable(&self) -> bool {

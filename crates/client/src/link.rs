@@ -161,6 +161,8 @@ pub trait Transport {
     fn reconnected(&mut self, machine: Machine);
     /// Asks on a connection of its own. The answer is heard as [`Heard::Machines`], numbered `request`.
     fn ask_machines(&mut self, request: u64, asked: MachinesRequest);
+    /// Withdraw a pending Tailscale pairing by closing its dedicated connection.
+    fn cancel_pairing(&mut self, _request: u64) {}
 }
 
 /// Its links run on the runtime it owns, on threads of the runtime's own, which end with it.
@@ -169,6 +171,7 @@ pub struct Links {
     path: PathBuf,
     listener: Arc<dyn Listener>,
     carried: HashMap<Machine, LinkTask>,
+    pairings: HashMap<u64, AbortHandle>,
 }
 
 /// Aborting `task` ends the link.
@@ -192,7 +195,7 @@ impl LinkTask {
 impl Links {
     /// `runtime` is the one any link to be carried was made on.
     pub fn new(runtime: Runtime, path: PathBuf, listener: Arc<dyn Listener>) -> Self {
-        Self { runtime, path, listener, carried: HashMap::new() }
+        Self { runtime, path, listener, carried: HashMap::new(), pairings: HashMap::new() }
     }
 
     /// Of a link made before the app began.
@@ -244,17 +247,28 @@ impl Transport for Links {
             }
         }
         let (path, listener) = (self.path.clone(), self.listener.clone());
-        self.runtime.spawn(async move {
-            let answer = ask_machine(&path, &asked).await.map_err(|error| error.to_string());
+        let pairing = asked.waits_for_approval();
+        let task = self.runtime.spawn(async move {
             let told = Told { machine: Machine::HERE, listener };
+            let answer = ask_machine(&path, &asked, Some((&told, request))).await.map_err(|error| error.to_string());
             told.tell(Heard::Machines(MachinesReply { request, answer })).await;
         });
+        if pairing {
+            self.pairings.retain(|_, task| !task.is_finished());
+            self.pairings.insert(request, task.abort_handle());
+        }
+    }
+
+    fn cancel_pairing(&mut self, request: u64) {
+        if let Some(task) = self.pairings.remove(&request) {
+            task.abort();
+        }
     }
 }
 
 /// Command-line updates use the same confirmation and version verification as Settings.
 pub async fn local_release(path: &Path, action: ReleaseAction) -> io::Result<crate::data::ReleaseStatus> {
-    match ask_machine(path, &MachinesRequest::Release { machine: None, action }).await? {
+    match ask_machine(path, &MachinesRequest::Release { machine: None, action }, None).await? {
         MachinesAnswer::Release { status } => Ok(status),
         MachinesAnswer::Refused { reason } => Err(io::Error::other(reason)),
         _ => Err(answered_otherwise()),
@@ -263,8 +277,20 @@ pub async fn local_release(path: &Path, action: ReleaseAction) -> io::Result<cra
 
 /// Losing the service connection is expected during a restart. Only a fresh daemon
 /// reporting the selected version confirms it. Never repeat the install request.
-async fn ask_machine(path: &Path, asked: &MachinesRequest) -> io::Result<MachinesAnswer> {
-    let answer = Link::for_request(path, asked).await?.ask(asked).await;
+async fn ask_machine(
+    path: &Path,
+    asked: &MachinesRequest,
+    progress: Option<(&Told, u64)>,
+) -> io::Result<MachinesAnswer> {
+    let mut link = Link::for_request(path, asked).await?;
+    let answer = link.ask(asked).await;
+    if let (Ok(pending @ MachinesAnswer::PairingPending { .. }), Some((told, request))) = (&answer, progress) {
+        let reply = MachinesReply { request, answer: Ok(pending.clone()) };
+        if !told.tell(Heard::Machines(reply)).await {
+            return Err(io::Error::other("Pairing cancelled."));
+        }
+        return link.machine_answer().await;
+    }
     let MachinesRequest::Release { machine, action: ReleaseAction::Install { target, changes, .. } } = asked else {
         return answer;
     };
@@ -358,7 +384,7 @@ fn unmatched(daemon: &str, on: Option<&str>, theirs: u32, ours: u32) -> ConnectF
     let (outage, reason) = match theirs < ours {
         true => {
             let upgrade = match on {
-                Some(on) => format!("open Settings > Updates and update {on}"),
+                Some(on) => format!("open Settings > Remote machines > {on} > Updates"),
                 None => "finish active work, then run lithium update or restart the updated daemon".to_owned(),
             };
             (Outage::Older, format!("{daemon} runs an older Lithium ({versions}): {upgrade}"))
@@ -506,6 +532,10 @@ impl Link {
             }
         };
         self.writer.write_all(&encode(request)).await?;
+        self.machine_answer().await
+    }
+
+    pub(crate) async fn machine_answer(&mut self) -> io::Result<MachinesAnswer> {
         let line = next_line(&mut self.lines).await?;
         self.received += 1;
         decode(&line).map_err(|error| unreadable(self.received, error))

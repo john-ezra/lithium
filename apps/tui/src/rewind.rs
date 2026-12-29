@@ -131,7 +131,7 @@ impl Rewind {
         self.said.set_text(said.join("\n")).height(u16::try_from(said.len()).unwrap_or(u16::MAX));
         let keys = match &self.confirming {
             Some(choice) => choice.draw(app, &self.named, width, height.saturating_sub(1)),
-            None => self.named.asked(app, &rewind::KEYS, width),
+            None => self.named.row(app, rewind::KEYS.to_vec(), width),
         };
         self.keys.set_text(keys);
         let room = height.saturating_sub(self.named.rows());
@@ -220,6 +220,11 @@ impl Feature for Rewind {
         thread.is_some_and(|thread| rewind::available(&thread, model.reachable(), model.rewinding(shown)))
     }
 
+    fn why_not(&self, _: &App, _: Command, model: &Model) -> Option<&'static str> {
+        let shown = model.shown().filter(|_| model.reachable())?;
+        rewind::why_not(&*model.thread(shown)?, model.rewinding(shown))
+    }
+
     fn run(&mut self, _: &App, _: Command, cx: &mut dyn Context) {
         cx.cover(DialogKind::Rewind);
     }
@@ -246,6 +251,7 @@ mod tests {
             questions: None,
             todos: Vec::new(),
             send_id: None,
+            scheduled_task: None,
             started: None,
             ended: None,
             input: None,

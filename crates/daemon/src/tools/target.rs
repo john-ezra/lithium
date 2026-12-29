@@ -238,6 +238,7 @@ impl Target {
                     steer,
                     attachments: Vec::new(),
                     unattended: true,
+                    scheduled_task: None,
                 };
                 // A message new to the thread is refused only by one deleted meanwhile, or as the daemon stops.
                 let taken =

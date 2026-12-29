@@ -6,6 +6,7 @@
 use crate::reopen;
 use futures::StreamExt;
 use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use futures::channel::oneshot;
 use gpui::{App, AppContext, AsyncApp, Entity, EventEmitter, Global};
 use lithium_client::client::{Client, Notice, Observer, Snapshot, StartFailed};
 use lithium_client::down;
@@ -102,11 +103,14 @@ impl Daemons {
         Some(down::word(machine, outage, updating, reopen::reopens(cx)))
     }
 
-    /// Each machine whose link is down, with what is said of it, in the order of the machines.
+    /// Each permitted workspace link that is down, in the order of the machines.
     pub fn down_words(&self, cx: &App) -> Vec<(Machine, &'static str, Tone)> {
         let machines = match self.client {
             None => vec![Machine::HERE],
-            Some(_) => self.snapshot.machines().into_iter().map(|state| state.machine).collect(),
+            Some(_) => {
+                let roster = self.snapshot.roster();
+                roster.all().into_iter().filter(|machine| roster.permits_link(*machine)).collect()
+            }
         };
         let mut words: Vec<_> =
             machines.into_iter().filter_map(|machine| Some((machine, self.down_word(machine, cx)?))).collect();
@@ -139,12 +143,15 @@ impl Observer for Forward {
 /// Starts the client, trying again quietly until this machine's daemon answers, and from then on has each notice
 /// bring the snapshot up to date and go to whatever hears it. Nothing is drawn again here: each view redraws itself
 /// from what it hears. With `on`, a linked machine's name, it opens on that machine. What the app an update replaced
-/// had typed, the client holds from its first snapshot.
-pub fn start(on: Option<String>, cx: &mut App) {
+/// had typed, the client holds from its first snapshot. It looks for no daemon until `settled` is, sent to or let go:
+/// the app first sets itself up, which can stop the daemon of an installation it takes over
+/// ([`lithium_client::local::set_up_installation`]).
+pub fn start(on: Option<String>, settled: oneshot::Receiver<()>, cx: &mut App) {
     let daemons = cx.new(|_| Daemons { client: None, failed: None, snapshot: Arc::default() });
     cx.set_global(Held(daemons.clone()));
     let typed = reopen::take_typed(cx);
     cx.spawn(async move |cx| {
+        _ = settled.await;
         let Some((client, mut notices)) = started(&daemons, on, typed, cx).await else { return };
         while let Some(notice) = notices.next().await {
             daemons.update(cx, |daemons, cx| {

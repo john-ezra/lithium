@@ -78,6 +78,7 @@ fn up_recalls_the_prompts_sent_newest_first_and_never_replaces_what_is_typed() {
         attachments: Vec::new(),
         held: false,
         unattended: false,
+        scheduled_task: None,
     });
     thread.apply(&ThreadEvent::TurnStarted { message: ItemId(2), at: None });
     let (app, sent) = showing(80, 20, thread);
@@ -236,9 +237,9 @@ fn a_threads_draft_outlasts_switching_to_it_from_a_thread_with_a_pane_open() {
     app.type_text("For the notes");
     crate::testing::shortcut(&app, "g c");
     crate::testing::shortcut(&app, "v b");
-    let back = settled(&app);
+    let back = beside_details(&settled(&app), 200);
     crate::testing::shortcut(&app, "v f");
-    let forward = settled(&app);
+    let forward = beside_details(&settled(&app), 200);
 
     assert!(boxed(&back).contains("Half a thought") && !back.contains("For the notes"), "{back}");
     assert!(boxed(&forward).contains("For the notes") && !forward.contains("Half a thought"), "{forward}");

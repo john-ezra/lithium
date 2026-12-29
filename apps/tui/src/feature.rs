@@ -12,6 +12,7 @@
 use crate::confirm::Confirm;
 use crate::dialogs::DialogOpen;
 use crate::links::Target;
+use crate::page::Note;
 use lithium_client::daemons::{DaemonOffer, Daemons, MachinesListed, NextMessage, Ticket};
 use lithium_client::data::{
     BranchList, CommandList, GitStanding, ItemId, ModelList, OrganizeAction, Project, Selection, SendId, Thread,
@@ -40,9 +41,10 @@ pub trait Feature {
         false
     }
 
-    /// The word a keys line names its key by, or `None` where no keys line names it.
-    fn hint(&self, app: &App, command: Command, model: &Model) -> Option<&'static str> {
-        self.available(app, command, model).then(|| entry_of(command).hint)
+    /// Why the command cannot run, as its own rule says it, where it has one: a slash command's, or the thread's it acts
+    /// on. Asked where the command does not work. `None`, the default, leaves search to say why.
+    fn why_not(&self, _app: &App, _command: Command, _model: &Model) -> Option<&'static str> {
+        None
     }
 
     /// What the palette calls the command.
@@ -432,6 +434,8 @@ pub enum Ask {
     },
     /// Said under the bar of the page it was asked from, a side chat's in its pane, or else the thread's.
     Note(String),
+    /// Said of the key just pressed, where the user is, until the next key or click.
+    Remark(Note),
     /// What that page's message box holds changed, as though typed: the conversation marks the message edited, the box's
     /// menu follows what it holds, and the panes show what goes with it.
     Typed,
@@ -576,6 +580,11 @@ pub trait Context {
 
     fn note(&mut self, note: String) {
         self.queue(Ask::Note(note));
+    }
+
+    /// Said of the key just pressed, until the next key or click.
+    fn remark(&mut self, said: Note) {
+        self.queue(Ask::Remark(said));
     }
 }
 

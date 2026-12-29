@@ -8,6 +8,9 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 
+/// The file in a set that records its packages, each in a row, under the release they came from.
+pub(crate) const RECORD: &str = "components";
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Components {
     pub channel: Channel,
@@ -22,7 +25,7 @@ pub struct Components {
 
 impl Components {
     pub fn read(folder: &Path) -> Result<Option<Self>, String> {
-        match std::fs::read_to_string(folder.join("components")) {
+        match std::fs::read_to_string(folder.join(RECORD)) {
             Ok(text) => Self::parse(text).map(Some),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(format!("Cannot read the installed packages: {e}")),
@@ -133,6 +136,7 @@ impl Installer {
     /// package, which gives every program one version.
     pub fn components(&self) -> Result<Option<Components>, String> {
         match self {
+            Self::App { app } => Components::read(&app.join(crate::RESOURCES)),
             Self::Mise { .. } => Ok(None),
             Self::MisePackages { installs, .. } => mise::installed(installs).map(Some),
             Self::Script { versions, .. } => Components::read(&crate::set(versions)?.1),
@@ -161,15 +165,19 @@ impl Installer {
     }
 
     fn script_command(&self, action: &str, channel: Channel) -> Result<Command, String> {
-        let Self::Script { versions, script } = self else {
-            return Err("Use the installer to migrate this installation first".into());
+        let mut command = match self {
+            Self::Script { versions, script } => {
+                let mut command = Command::new("sh");
+                command.arg(script).env("LITHIUM_HOME", versions.parent().ok_or("Cannot locate Lithium's home")?);
+                command
+            }
+            Self::App { app } => crate::app_script(app),
+            _ => return Err("Use the installer to migrate this installation first".into()),
         };
-        let mut command = Command::new("sh");
-        command.arg(script).arg(action).arg(match channel {
+        command.arg(action).arg(match channel {
             Channel::Stable => "--stable",
             Channel::Dev => "--dev",
         });
-        command.env("LITHIUM_HOME", versions.parent().ok_or("Cannot locate Lithium's home")?);
         Ok(command)
     }
 
@@ -199,7 +207,11 @@ impl Installer {
 }
 
 pub(crate) fn run(command: &mut Command) -> Result<String, String> {
-    let output = command.output().map_err(|e| format!("Cannot run the installer: {e}"))?;
+    answered(command.output().map_err(|e| format!("Cannot run the installer: {e}"))?)
+}
+
+/// What the installer said, or why it failed, which is the last thing it said of that.
+pub(crate) fn answered(output: std::process::Output) -> Result<String, String> {
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr);
         return Err(error.lines().last().unwrap_or("The installer failed").to_owned());

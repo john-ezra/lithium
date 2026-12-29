@@ -15,8 +15,8 @@ use lithium_client::limits::LimitsText;
 pub use lithium_client::limits::by_provider;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
+use lithium_client::meters;
 pub use lithium_client::models::provider_name;
-use lithium_client::pool;
 use lithium_client::response::Response;
 use lithium_client::revision::Revision;
 use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
@@ -45,6 +45,7 @@ use lithium_client::settings::launch::{self, Action, LaunchAsk};
 pub struct Accounts {
     pub view: View,
     title: Text,
+    switcher: crate::settings::MachinePicker,
     rows: View,
     prompt: Text,
     notice: Text,
@@ -86,13 +87,15 @@ impl Accounts {
         let prompt = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
         let keys = Text::new(app, "").wrap(WrapMode::None);
         let body = View::new(app).column().child(&rows).child(&notice).child(&prompt);
-        let view = dialog::content(app, &title, None, &body, &keys);
+        let switcher = crate::settings::MachinePicker::new(app, clicks);
+        let view = dialog::content(app, &title, Some(&switcher.label), &body, &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
         let (cursor, asking) = (None, None);
         Self {
             view,
             title,
+            switcher,
             rows,
             prompt,
             notice,
@@ -250,9 +253,9 @@ impl Accounts {
     fn keys_now(&self) -> Vec<Hint> {
         if let Some((AccountPrompt::Edit(ask, _), typed)) = &self.asking {
             return vec![
-                Hint::own("enter", ask.submit(typed.trim().is_empty())),
-                Hint::own("esc", "cancel"),
-                Hint::own("ctrl+u", "clear"),
+                Hint::control("enter", ask.submit(typed.trim().is_empty())),
+                Hint::control("esc", "cancel"),
+                Hint::control("ctrl+u", "clear"),
             ];
         }
         let mut keys = self
@@ -282,14 +285,21 @@ impl Accounts {
 
     pub fn draw(&mut self, app: &App) {
         let theme = app.theme();
-        dialog::apply_theme(app, &self.title, None, &self.keys);
+        dialog::apply_theme(app, &self.title, Some(&self.switcher.label), &self.keys);
         self.notice.fg(theme.error);
         self.prompt.fg(theme.foreground);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
-        self.title.set_text(
-            self.machine.as_ref().map_or_else(|| "Launch options".to_owned(), |on| format!("Launch options on {on}")),
+        self.title.set_text("Launch options");
+        self.switcher.draw(
+            app,
+            self.machine.as_deref().filter(|_| self.on != Machine::HERE),
+            self.asking.is_none(),
+            inside,
         );
+        if self.switcher.waiting(app, &self.rows, &self.keys, &self.named, width) {
+            return;
+        }
         let asked = self.asked(app);
         let prompt = match (&self.asking, &asked) {
             (Some((AccountPrompt::Remove { .. }, _)), Some(text)) => wrapped(app, text, inside),
@@ -301,7 +311,7 @@ impl Accounts {
             Some((AccountPrompt::Remove { choice, .. }, _)) => {
                 choice.draw(app, &self.named, usize::from(width), usize::from(height).saturating_sub(1 + prompt.len()))
             }
-            _ => self.named.row(app, self.keys_now(), usize::from(width)),
+            _ => self.named.row(app, self.switcher.hints(self.keys_now()), usize::from(width)),
         };
         self.keys.set_text(named);
         self.rows.clear();
@@ -326,7 +336,7 @@ impl Accounts {
                         view
                     }
                     Row::Account(_) => {
-                        let said = pool::text(&account.id, &account.limits, offer.as_ref(), (self.now)());
+                        let said = meters::text(offer.as_ref(), &account.id, &account.limits, (self.now)());
                         self.account_line(app, &said, &row, &name, inside)
                     }
                     _ => self.detail(app, &row, &name, &one_line(app, &said)),
@@ -407,11 +417,15 @@ impl Dialog for Accounts {
 
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
         self.on = self.opening.take().unwrap_or_else(|| around.on());
+        self.switcher.connect(app, self.on, around);
         let machine = around.machine_named(app, self.on);
         self.show(app, machine);
     }
 
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
+        if let Some(outcome) = self.switcher.key(key, back) {
+            return outcome;
+        }
         match Accounts::key(self, app, key, back) {
             Some(AccountsChoice::Change(change)) => {
                 let on = self.on;
@@ -456,7 +470,11 @@ impl Dialog for Accounts {
 impl Feature for Accounts {
     fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
         let now = (self.on, self.offers.revision());
-        if now == self.drawn || !cx.model().has_keys() {
+        if !cx.model().has_keys() {
+            return false;
+        }
+        let changed = self.asking.is_none() && self.switcher.follow(app, self.on, cx);
+        if now == self.drawn && !changed {
             return false;
         }
         self.drawn = now;

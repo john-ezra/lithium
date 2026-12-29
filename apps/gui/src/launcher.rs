@@ -1,16 +1,38 @@
 //! `lithium-gui launcher install` lists the app in the desktop's app launcher, with a desktop entry in the user's own
 //! applications folder that starts this program as it was started, links kept, as `lithiumd service install` names the
 //! daemon to the service. So an app started through the install script's link, or the folder mise keeps for its newest
-//! version, is started through it by the launcher too, and an upgrade moves what the entry starts without rewriting it.
-//! `launcher uninstall` takes the entry away again, where it still starts this program.
+//! version, is started through it by the launcher too. An upgrade keeps that path.
+//! `launcher uninstall` takes the entry and icons away again, where it still starts this program.
 
+use gpui::{App, WindowOptions};
+use image::RgbaImage;
 use lithium_client::local::{LauncherEntry, canonical, started_as};
+use std::sync::Arc;
 
 pub const HELP: &str = "\
 Usage: lithium-gui launcher (install | uninstall)
 
-install lists the app in your desktop's app launcher. The launcher starts this program by the path you ran it by.
-uninstall removes that entry, and leaves one that starts another copy of the app.";
+install adds the app and its icon to your desktop's launcher, using the path you ran this program through.
+uninstall removes the entry and icons if the entry still starts this copy of the app.";
+
+/// Wayland identifies a window by the desktop entry. X11 also takes the icon itself, in RGBA order.
+pub fn window(cx: &App) -> WindowOptions {
+    WindowOptions {
+        app_id: Some(LauncherEntry::APP_ID.to_owned()),
+        icon: if cx.compositor_name() == "X11" { window_icon(cx) } else { None },
+        ..Default::default()
+    }
+}
+
+fn window_icon(cx: &App) -> Option<Arc<RgbaImage>> {
+    let image = cx.svg_renderer().render_single_frame(LauncherEntry::ICON, 1.).ok()?;
+    let size = image.size(0);
+    let mut icon = RgbaImage::from_raw(size.width.0 as u32, size.height.0 as u32, image.as_bytes(0)?.to_vec())?;
+    for pixel in icon.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Some(Arc::new(icon))
+}
 
 /// Writes the entry and says where.
 pub fn install() -> Result<String, String> {

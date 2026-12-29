@@ -246,6 +246,8 @@ pub struct SentMessage {
     /// Already kept by the store.
     pub attachments: Vec<Attachment>,
     pub unattended: bool,
+    /// As [`WaitingMessage::scheduled_task`] says.
+    pub scheduled_task: Option<String>,
 }
 
 /// What a proxy knows a thread's conversation by.
@@ -270,8 +272,16 @@ pub(crate) struct Sent {
 #[cfg(test)]
 impl SentMessage {
     pub(crate) fn typed(text: impl Into<String>) -> Self {
-        let (text, send_id) = (text.into(), SendId::new().unwrap());
-        Self { text, send_id, agent: None, selection: None, steer: None, attachments: Vec::new(), unattended: false }
+        Self {
+            text: text.into(),
+            send_id: SendId::new().unwrap(),
+            agent: None,
+            selection: None,
+            steer: None,
+            attachments: Vec::new(),
+            unattended: false,
+            scheduled_task: None,
+        }
     }
 }
 
@@ -400,15 +410,15 @@ impl Thread {
         if sent.unattended || sent.agent.as_ref().is_none_or(|agent| *agent == self.record.peek().log.thread().agent) {
             self.attendance.lock().state.require()?;
         }
-        let SentMessage { text, send_id, agent, selection, steer, attachments, unattended } = sent;
+        let steer = sent.steer;
         let (added, at, stopping, starts) = {
             let mut state = self.record.lock();
             let thread = state.log.thread();
-            let command = goal::command(&text).filter(|_| attachments.is_empty());
-            let here = agent.as_ref().is_none_or(|agent| *agent == thread.agent);
+            let command = goal::command(&sent.text).filter(|_| sent.attachments.is_empty());
+            let here = sent.agent.as_ref().is_none_or(|agent| *agent == thread.agent);
             let stops = here && command.is_some_and(|command| command.stops(thread.goal.as_ref()));
             let stopping = thread.running_turn.filter(|_| stops);
-            let Some(added) = state.wait(text, send_id, agent, selection, attachments, unattended)? else {
+            let Some(added) = state.wait(sent)? else {
                 return Ok(None);
             };
             let next = state.log.thread().next_waiting().map(|next| next.id);
@@ -1063,16 +1073,10 @@ impl State {
         Some(thread)
     }
 
-    /// As [`Thread::send`] says. The caller wakes the task that answers, once the lock is let go.
-    fn wait(
-        &mut self,
-        text: String,
-        send_id: SendId,
-        agent: Option<String>,
-        selection: Option<Selection>,
-        attachments: Vec<Attachment>,
-        unattended: bool,
-    ) -> Result<Option<ItemId>, String> {
+    /// As [`Thread::send`] says, but for the steering, which is the caller's once the message waits. The caller wakes
+    /// the task that answers, once the lock is let go.
+    fn wait(&mut self, sent: SentMessage) -> Result<Option<ItemId>, String> {
+        let SentMessage { text, send_id, agent, selection, steer: _, attachments, unattended, scheduled_task } = sent;
         if self.log.thread().holds(send_id) {
             return Ok(None);
         }
@@ -1095,8 +1099,17 @@ impl State {
             text: text.clone(),
             attachments: attachments.clone(),
         });
-        let waiting =
-            ThreadEvent::MessageWaiting { item, text, send_id, agent, selection, attachments, held, unattended };
+        let waiting = ThreadEvent::MessageWaiting {
+            item,
+            text,
+            send_id,
+            agent,
+            selection,
+            attachments,
+            held,
+            unattended,
+            scheduled_task,
+        };
         match self.log.publish_whole(waiting) {
             Ok(()) => {}
             Err(RecordFailure::Closed) => return Ok(None),
@@ -1630,7 +1643,7 @@ mod tests {
                         (
                             record
                                 .lock()
-                                .wait("First".to_owned(), first, None, None, Vec::new(), false)
+                                .wait(SentMessage { send_id: first, ..SentMessage::typed("First") })
                                 .map(|added| added.is_some()),
                             events.try_recv().is_ok(),
                         )
@@ -1645,6 +1658,7 @@ mod tests {
                             attachments: Vec::new(),
                             held: false,
                             unattended: false,
+                            scheduled_task: None,
                         };
                         let mut file = std::fs::OpenOptions::new().append(true).open(directory.thread_file(1)).unwrap();
                         std::io::Write::write_all(&mut file, &lithium_protocol::encode(&waiting)).unwrap();
@@ -1657,7 +1671,7 @@ mod tests {
             let record = Record::open(store.resume(store.load(ThreadId(1)).unwrap()), unlisted());
             let again = record
                 .lock()
-                .wait("First".to_owned(), first, None, None, Vec::new(), false)
+                .wait(SentMessage { send_id: first, ..SentMessage::typed("First") })
                 .map(|added| added.is_some());
             let waiting: Vec<_> = record.subscribe().unwrap().0.waiting.iter().map(|message| message.send_id).collect();
             let file = std::fs::read_to_string(directory.thread_file(1)).unwrap();
@@ -2772,7 +2786,7 @@ mod tests {
         let record =
             Record::open(store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(), unlisted());
         let sent = SendId::new().unwrap();
-        record.lock().wait("Fix the flaky test".to_owned(), sent, None, None, Vec::new(), false).unwrap();
+        record.lock().wait(SentMessage { send_id: sent, ..SentMessage::typed("Fix the flaky test") }).unwrap();
 
         let titling = {
             let state = &mut *record.lock();

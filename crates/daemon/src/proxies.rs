@@ -24,8 +24,8 @@
 //! slow or gone holds nothing up. The limits read go to
 //! [`Subscriptions`], which holds them with those of the machine's own accounts, since one of those can be a
 //! subscription the proxy pools too. What is read is held in memory alone. The list is told each pooled account's
-//! provider, a number, and its limits, under an id that is never another account's; what the proxy calls the account
-//! names its owner, and is told only to an interface that asks for it.
+//! provider, a number, the user's own name for it and its limits, under an id that is never another account's; the
+//! address it is signed in with names its owner, and is told only to an interface that asks for it.
 
 pub(crate) mod affinity;
 mod api;
@@ -62,6 +62,7 @@ const NAME: &str = "Proxy";
 /// The name the file and each connection's agents carried in the one build that named them for CLIProxyAPI.
 const FORMER: &str = "cliproxyapi";
 
+/// Of a connection's name, and of a pooled account's.
 const LONGEST_NAME: usize = 64;
 
 const LONGEST_KEY: usize = 4096;
@@ -189,6 +190,7 @@ struct Pooled {
     provider: Provider,
     id: SendId,
     number: u32,
+    name: Option<String>,
     email: Option<String>,
     failed: Option<PooledFailure>,
 }
@@ -264,8 +266,8 @@ impl Held {
                 // An account that cannot be given an id is left out, and is seen again at the next reading.
                 let (id, number) = self.known(listed.provider, &listed.file).ok()?;
                 let (subscription, failed) = (listed.subscription(), said.as_ref().err().copied());
-                let Listed { index, provider, email, .. } = listed;
-                let pooled = Pooled { index, provider, id, number, email, failed };
+                let Listed { index, provider, name, email, .. } = listed;
+                let pooled = Pooled { index, provider, id, number, name, email, failed };
                 Some((pooled, Relayed { id, subscription, windows: said.ok() }))
             })
             .collect();
@@ -288,6 +290,7 @@ impl Held {
                         id: pooled.id,
                         provider: pooled.provider.name().to_owned(),
                         number: pooled.number,
+                        name: pooled.name.clone(),
                         limits: match subscriptions.pooled(pooled.id) {
                             Some(windows) => Limits::Heard { windows },
                             None => Limits::Unavailable,
@@ -734,8 +737,7 @@ fn on(stored: &Stored) -> Result<(), String> {
     match stored.enabled {
         true => Ok(()),
         false => Err(format!(
-            "{} is switched off, so nothing runs through it. Switch it on in Settings > Providers > Proxies on its \
-             machine.",
+            "{} is switched off, so nothing runs through it. Open Proxies in the machine’s settings to switch it on.",
             stored.name
         )),
     }

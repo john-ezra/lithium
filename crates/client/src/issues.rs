@@ -24,7 +24,7 @@ const MOST_DOTS: usize = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     Issues,
-    /// The key that connects Linear, as Settings > Linear opens it.
+    /// The key that connects Linear, as Settings > Group > Linear opens it.
     Key,
     /// The teams the page's project is bound to, the cursor on one of all the workspace's.
     Teams {
@@ -551,13 +551,13 @@ impl<T: Copy + PartialEq> Issues<T> {
         let chosen = self.chosen().map(|(team, issue)| (team.team.clone(), issue.key.clone()));
         let hints = match self.stage {
             Stage::Key => vec![
-                (reachable && !self.key.is_empty()).then_some(Hint::own("enter", "connect")),
+                (reachable && !self.key.is_empty()).then_some(Hint::control("enter", "connect")),
                 Some(Hint::own("esc", "back")),
             ],
             Stage::Teams { .. } => vec![
                 Some(Hint::own("↑↓", "team")),
                 reachable.then_some(Hint::own("space", "bind")),
-                Some(Hint::own("esc", "done")),
+                Some(Hint::control("esc", "done")),
             ],
             Stage::Issues => {
                 let linked =
@@ -565,14 +565,14 @@ impl<T: Copy + PartialEq> Issues<T> {
                 vec![
                     chosen.is_some().then_some(Hint::own("↑↓", "issue")),
                     (reachable && chosen.is_some() && here.thread.is_some()).then_some(if linked {
-                        Hint::own("l", "unlink")
+                        Hint::control("l", "unlink")
                     } else {
-                        Hint::own("l", "link")
+                        Hint::control("l", "link")
                     }),
-                    (reachable && chosen.is_some() && here.starts).then_some(Hint::own("n", "new thread")),
-                    (reachable && self.connected() && here.project.is_some()).then_some(Hint::own("t", "teams")),
-                    reachable.then_some(Hint::own("r", "refresh")),
-                    (reachable && connected).then_some(Hint::own("x", "disconnect group")),
+                    (reachable && chosen.is_some() && here.starts).then_some(Hint::control("n", "new thread")),
+                    (reachable && self.connected() && here.project.is_some()).then_some(Hint::control("t", "teams")),
+                    reachable.then_some(Hint::control("r", "refresh")),
+                    (reachable && connected).then_some(Hint::control("x", "disconnect group")),
                     Some(Hint::own("esc", "back")),
                 ]
             }

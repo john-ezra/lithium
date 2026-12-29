@@ -1,15 +1,15 @@
-//! The hairlines between panes, which the pointer drags to move the edge between two, as it drags the terminal
-//! interface's: the panes follow the pointer from where they were when it took hold, keep their least, and come back to
-//! as they were if it returns, and once it lets go undo puts them back. A double click shares the two panes' room
-//! evenly, and escape lets go with nothing changed. How far an edge may move is the client library's
-//! ([`Divider`]); this draws a handle over each line, wider than the line, and follows the pointer.
+//! The gaps between panes, which the pointer drags to move the edge between two, as it drags the terminal
+//! interface's lines: the panes follow the pointer from where they were when it took hold, keep their least, and come
+//! back to as they were if it returns, and once it lets go undo puts them back. A double click shares the two panes'
+//! room evenly, and escape lets go with nothing changed. How far an edge may move is the client library's
+//! ([`Divider`]); this makes each gap a handle, which shows nothing until it is held, and follows the pointer.
 
 use super::Shell;
-use crate::look::{Look, UNIT};
+use crate::look::{HAIRLINE, Look, round};
 use crate::shown::Showing;
 use gpui::{
     AnyElement, Context, CursorStyle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    Pixels, Point, Styled, Window, div, prelude::*, px,
+    Pixels, Point, Styled, Window, div, px,
 };
 use lithium_client::panes::layout::{Area, PaneLayout};
 use lithium_client::panes::{Axis, Divider};
@@ -39,30 +39,33 @@ fn cursor(axis: Axis) -> CursorStyle {
 }
 
 impl Shell {
-    /// A handle over each line between panes, lit while it is held.
+    /// A handle in each gap between panes: the gap itself, and while it is held a line in the accent along its
+    /// middle, clear of the panes' corners.
     pub(super) fn dividers(&self, laid: &PaneLayout, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let accent = Look::global(cx).colors.accent;
         let held = self.workspace.grip.as_ref().map(|grip| grip.line);
+        let thick = HAIRLINE * 2.;
         laid.rules
             .iter()
             .enumerate()
             .map(|(line, &(axis, area))| {
-                let (x, y) = (px(f32::from(area.x)), px(f32::from(area.y)));
                 let (width, height) = (px(f32::from(area.width)), px(f32::from(area.height)));
-                let handle = match axis {
-                    Axis::Across => div().left(x - UNIT).top(y).w(width + UNIT * 2.).h(height),
-                    Axis::Down => div().left(x).top(y - UNIT).w(width).h(height + UNIT * 2.),
-                };
-                handle
+                let lit = (held == Some(line)).then(|| {
+                    let lit = div().absolute().bg(accent);
+                    match axis {
+                        Axis::Across => lit.left((width - thick) / 2.).w(thick).top(round::PANE).bottom(round::PANE),
+                        Axis::Down => lit.top((height - thick) / 2.).h(thick).left(round::PANE).right(round::PANE),
+                    }
+                });
+                div()
                     .id(("pane-divider", line))
                     .absolute()
+                    .left(px(f32::from(area.x)))
+                    .top(px(f32::from(area.y)))
+                    .w(width)
+                    .h(height)
                     .cursor(cursor(axis))
-                    .when(held == Some(line), |handle| {
-                        handle.child(match axis {
-                            Axis::Across => div().absolute().left(UNIT).top_0().w(width).h_full().bg(accent),
-                            Axis::Down => div().absolute().top(UNIT).left_0().h(height).w_full().bg(accent),
-                        })
-                    })
+                    .children(lit)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |shell, event: &MouseDownEvent, window, cx| {

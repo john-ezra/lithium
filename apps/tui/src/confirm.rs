@@ -6,8 +6,8 @@
 use crate::click::Click;
 use crate::fit::columns;
 use crate::keys::{key_named, press};
-use crate::keys_line::{self, KeysLine, Line};
-use crate::theme::{fill, mixed, painted};
+use crate::keys_line::{KeysLine, Line};
+use crate::theme::{fill, mixed};
 use lithium_client::confirm::Choosing;
 pub use lithium_client::confirm::KEYS;
 use opentui::input::{KeyEvent, KeyEventKind};
@@ -20,9 +20,9 @@ use std::ops::Range;
 const PADDING: usize = 1;
 
 /// Between two buttons.
-const GAP: usize = 2;
+pub const GAP: usize = 2;
 
-/// Before a dialog's buttons, as before its keys.
+/// A dialog's buttons align with its text.
 const MARGIN: usize = 1;
 
 /// How far a button that Enter does not take is filled from what it lies on toward the text there.
@@ -35,20 +35,29 @@ pub struct Confirm {
     visible: Cell<bool>,
 }
 
-/// The colors of buttons, the one Enter takes filled as the page's own button is.
-struct Fills {
-    marked: Style,
-    other: Style,
+pub struct Fills {
+    pub marked: Style,
+    pub other: Style,
 }
 
 impl Fills {
-    fn of(theme: &Theme) -> Self {
-        let (ground, text, fill) = (painted(theme).background, theme.foreground, fill());
+    pub fn of(theme: &Theme) -> Self {
+        let (ground, text, fill) = (theme.background, theme.foreground, fill());
         Self {
             marked: Style::new().fg(fill.ink).bg(fill.ground),
             other: Style::new().fg(text).bg(mixed(ground, text, FILL)),
         }
     }
+}
+
+/// A button's label within its fill.
+pub fn label(label: &str) -> String {
+    format!("{:PADDING$}{label}{:PADDING$}", "", "")
+}
+
+/// The columns a button of the label takes.
+pub fn wide(app: &App, of: &str) -> usize {
+    columns(app, &label(of))
 }
 
 /// Buttons side by side, or the clear row between two such rows.
@@ -70,7 +79,7 @@ impl Row {
     }
 }
 
-/// A clear row separates the fills from the keys below and, in a pane, the details above.
+/// In a pane, a clear row separates the buttons from the details above.
 pub fn buttons(
     app: &App,
     labels: impl IntoIterator<Item = &'static str>,
@@ -85,8 +94,7 @@ pub fn buttons(
         rows.push(Row::default());
     }
     for (index, label) in labels.into_iter().enumerate() {
-        let button = format!("{:PADDING$}{label}{:PADDING$}", "", "");
-        let wide = columns(app, &button);
+        let (button, wide) = (self::label(label), wide(app, label));
         if rows.last().is_some_and(|row| !row.buttons.is_empty() && row.columns + GAP + wide + margin > width) {
             rows.extend([Row::default(), Row::default()]);
         }
@@ -98,7 +106,6 @@ pub fn buttons(
         row.buttons.push((from..from + wide, index));
         row.columns = from + wide;
     }
-    rows.push(Row::default());
     rows
 }
 
@@ -138,21 +145,21 @@ impl Confirm {
         key_named(key).expect("the keys that move the mark are keys")
     }
 
-    fn above_keys(&self, app: &App, width: usize, apart: bool) -> Vec<Row> {
+    fn button_rows(&self, app: &App, width: usize, apart: bool) -> Vec<Row> {
         buttons(app, self.labels().iter().copied(), Some(self.choosing.at()), width, MARGIN, apart)
     }
 
     fn needs(&self, app: &App, width: usize, apart: bool) -> Option<usize> {
-        let above = self.above_keys(app, width, apart);
+        let above = self.button_rows(app, width, apart);
         let whole = above.iter().all(|row| row.fits(width.saturating_sub(MARGIN)));
-        whole.then(|| above.len() + keys_line::lines(app, &KEYS, width, usize::MAX).len())
+        whole.then_some(above.len())
     }
 
     fn drawn(&self, app: &App, line: &KeysLine, width: usize, rows: usize, apart: bool) -> Vec<Span<'static>> {
         self.visible(self.needs(app, width, apart).is_some_and(|needed| needed <= rows));
         let above =
-            self.above_keys(app, width, apart).into_iter().map(|row| row.line(|index| Click::Key(self.click(index))));
-        line.under(app, above.collect(), &KEYS, width)
+            self.button_rows(app, width, apart).into_iter().map(|row| row.line(|index| Click::Key(self.click(index))));
+        line.buttons(above.collect(), KEYS.to_vec())
     }
 
     /// The rows [`Self::draw`] takes in a dialog `width` wide. None where a button does not fit one.
@@ -160,12 +167,12 @@ impl Confirm {
         self.needs(app, width, false)
     }
 
-    /// In a dialog, whose keys stand clear of what is above them.
+    /// The dialog already leaves space above its buttons.
     pub fn draw(&self, app: &App, line: &KeysLine, width: usize, rows: usize) -> Vec<Span<'static>> {
         self.drawn(app, line, width, rows, false)
     }
 
-    /// In a pane, whose keys lie against what is above them, which a button's fill would run into.
+    /// In a pane, separate the button fills from what is above them.
     pub fn draw_apart(&self, app: &App, line: &KeysLine, width: usize, rows: usize) -> Vec<Span<'static>> {
         self.drawn(app, line, width, rows, true)
     }

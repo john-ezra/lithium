@@ -1,7 +1,8 @@
 //! The group of machines, asked of this machine's daemon on a connection of its own. Each command is always sent and
-//! answered once, with a [`MachinesResponse`](crate::response::machines::MachinesResponse) or a refusal: where the
+//! answered with a [`MachinesResponse`](crate::response::machines::MachinesResponse) or a refusal: where the
 //! daemon cannot be reached, the answer says so. [`Daemons`] tells the answer under the command's ticket; a [`Link`]
-//! made with [`Link::connect_for_machines`] returns it, for a program that asks once and ends.
+//! made with [`Link::connect_for_machines`] returns it, for a program that asks once and ends. Tailscale pairing
+//! can also report a request number before its final answer.
 
 use crate::daemons::{Daemons, Ticket};
 use crate::link::{Link, answered_otherwise};
@@ -200,6 +201,11 @@ impl Link {
 
     pub async fn refresh_machines(&mut self) -> Response {
         self.ask_group(MachinesRequest::Refresh).await
+    }
+
+    /// Read the final answer on the connection that reported a pending Tailscale request.
+    pub async fn finish_pairing(&mut self) -> Response {
+        machines::read(self.machine_answer().await.map_err(|error| error.to_string()))
     }
 
     pub async fn pair_tailnet_device(

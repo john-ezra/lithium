@@ -83,6 +83,7 @@ fn asked_in(id: u64, folder: &str, text: &str) -> Thread {
                 attachments: Vec::new(),
                 held: false,
                 unattended: false,
+                scheduled_task: None,
             },
             ThreadEvent::TurnStarted { message: ItemId(0), at: None },
             ThreadEvent::ItemStarted {
@@ -124,6 +125,7 @@ fn notes(id: u64) -> Thread {
             attachments: Vec::new(),
             held: false,
             unattended: false,
+            scheduled_task: None,
         },
         ThreadEvent::TurnStarted { message: ItemId(0), at: None },
         ThreadEvent::ItemStarted {

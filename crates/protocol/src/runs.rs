@@ -253,6 +253,7 @@ mod tests {
             attachments: Vec::new(),
             held: false,
             unattended: false,
+            scheduled_task: None,
         }
     }
 

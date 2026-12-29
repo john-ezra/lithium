@@ -2,8 +2,9 @@
 //! by hand: a setting is found by what its page says of it, and can neither be missing from the search nor found where
 //! its page does not show it.
 
-use super::{Line, Mark, Section};
+use super::{Choice, Host, Line, Mark, Section};
 use crate::data::score_search_terms;
+use crate::machine::Machine;
 
 pub const NONE_FOUND: &str = "No matching settings.";
 
@@ -25,61 +26,89 @@ pub(super) fn section<A>(section: Section) -> Entry<A> {
         mark: Mark::Section(section),
         opens: None,
         name: section.name().to_owned(),
-        said: section.holds().to_owned(),
+        said: if section.root(None) == section {
+            section.holds().to_owned()
+        } else {
+            section.root(None).name().to_owned()
+        },
         words: words.map(str::to_owned).collect(),
     }
 }
 
-/// The settings of a section's page, each marked by the first of its rows, which stays as its value changes.
-pub(super) fn settings<A: Copy>(section: Section, page: &[Line<A>]) -> Vec<Entry<A>> {
-    Line::blocks(page).flat_map(|block| of_block(section, block)).collect()
-}
-
-fn of_block<A: Copy>(section: Section, block: &[Line<A>]) -> Vec<Entry<A>> {
-    let rows = || {
-        block.iter().filter_map(|line| match line {
-            Line::Choice { mark: Mark::Act(act), name, said, chosen } => Some((*act, name, said, *chosen)),
-            _ => None,
-        })
-    };
-    let entry = |first: A, opens: A, name: &str, said: String, words: Vec<String>| Entry {
-        mark: Mark::Setting(section, first),
-        opens: Some(opens),
-        name: name.to_owned(),
-        said,
-        words,
-    };
-    match block.first() {
-        // The rows are its values, so they find it, and it opens at the one chosen.
-        Some(Line::Setting { name, source }) => {
-            let first = rows().next().map(|(act, ..)| act);
-            let chosen = rows().find(|(.., chosen)| *chosen).map(|(act, ..)| act);
-            let explained = block.iter().filter_map(|line| match line {
-                Line::Said(said) => Some(said.clone()),
-                _ => None,
+/// Search uses only the known roster. Looking up a machine must never connect it or inspect its accounts.
+pub(super) fn machines<A: From<Choice>>(hosts: &[Host], entries: &mut Vec<Entry<A>>) {
+    for host in hosts {
+        let machine = host.machine;
+        let here = machine == Machine::HERE;
+        let root = if here { Section::Local } else { Section::Remote };
+        let mut add = |act: Choice, name: &str, said: &str, words: &[&str]| {
+            let mut words: Vec<String> = words.iter().copied().map(str::to_owned).collect();
+            words.push(format!("{} {name}", host.name));
+            words.push(format!("{name} {}", host.name));
+            entries.push(Entry {
+                mark: Mark::Setting(root, act.into()),
+                opens: None,
+                name: name.into(),
+                said: said.into(),
+                words,
             });
-            let values = rows().flat_map(|(_, name, said, _)| [name.clone(), said.clone()]);
-            let words = source.iter().cloned().chain(explained).chain(values).collect();
-            let found =
-                first.map(|first| entry(first, chosen.unwrap_or(first), name, section.name().to_owned(), words));
-            found.into_iter().collect()
+        };
+        if !host.controller {
+            add(Choice::Proxies(machine), "Proxies", &host.name, &["proxy", "proxy connections"]);
         }
-        // Each row is a setting of its own, of whatever the heading names.
-        first => {
-            let group = match first {
-                Some(Line::Heading(group)) => Some(group),
-                _ => None,
-            };
-            let place = match group {
-                Some(group) => format!("{} · {group}", section.name()),
-                None => section.name().to_owned(),
-            };
-            let entries = rows().map(|(act, name, said, _)| {
-                entry(act, act, name, place.clone(), group.into_iter().chain([said]).cloned().collect())
-            });
-            entries.collect()
+        if here {
+            continue;
+        }
+        add(Choice::Remote(machine), &host.name, root.name(), &[]);
+        for &section in
+            super::AGENTS.iter().filter(|_| !host.controller).chain([&Section::Configuration]).chain(super::SYSTEM)
+        {
+            add(Choice::On(machine, section), section.name(), &host.name, section.words());
         }
     }
+}
+
+/// A dropdown keeps its first mark as the search identity. It opens on whichever value is now selected.
+pub(super) fn settings<A: Copy>(section: Section, page: &[Line<A>]) -> Vec<Entry<A>> {
+    let mut group = None;
+    let root = section.root(None);
+    let mut place = section.name().to_owned();
+    if section != root {
+        place = format!("{} · {place}", root.name());
+    }
+    page.iter()
+        .filter_map(|line| {
+            let (first, opens, name, mut words) = match line {
+                Line::Heading(text) => {
+                    group = Some(text.clone());
+                    return None;
+                }
+                Line::Select { name, options, in_force, source } => {
+                    let act = |at: usize| match options.get(at)?.0 {
+                        Mark::Act(act) => Some(act),
+                        _ => None,
+                    };
+                    let first = act(0)?;
+                    let words = source.iter().chain(options.iter().map(|(_, label)| label)).cloned().collect();
+                    (first, in_force.and_then(act).unwrap_or(first), name, words)
+                }
+                Line::Switch { mark: Mark::Act(act), other: Mark::Act(other), name, on, source } => {
+                    let words = source.iter().cloned().chain(["On".into(), "Off".into()]).collect();
+                    (if *on { *act } else { *other }, *act, name, words)
+                }
+                Line::Choice { mark: Mark::Act(act), name, said, .. } => (*act, *act, name, vec![said.clone()]),
+                _ => return None,
+            };
+            words.extend(group.iter().cloned());
+            Some(Entry {
+                mark: Mark::Setting(section, first),
+                opens: Some(opens),
+                name: name.clone(),
+                said: place.clone(),
+                words,
+            })
+        })
+        .collect()
 }
 
 /// The row `page` opens at for a setting found on it.

@@ -40,6 +40,10 @@ impl Asked for Shell {
     fn asked(&mut self, by: EntityId, ask: Ask, window: &mut Window, cx: &mut Context<Self>) {
         match ask {
             Ask::Close => self.close(by, window, cx),
+            Ask::LeaveSearch => {
+                self.dismiss_dialogs(window, cx);
+                self.give_keys(window, cx);
+            }
             Ask::PutUp(opening) => self.put_up(opening, window, cx),
             Ask::Confirm(confirmation) => self.confirm(super::confirming::Asker::View(by), confirmation, window, cx),
             Ask::Run(command) => {
@@ -47,7 +51,7 @@ impl Asked for Shell {
                     self.put_away_dialog(window, cx);
                     self.give_keys(window, cx);
                 }
-                if self.works(command, window, cx) {
+                if self.works_asked(command, window, cx) {
                     self.run(command, window, cx);
                 }
             }
@@ -80,6 +84,7 @@ impl Asked for Shell {
             Ask::MoveNew { machine, folder } => self.move_new(machine, folder, window, cx),
             Ask::Start { alone, then_new, text } => self.start(alone, then_new, text, window, cx),
             Ask::Note(note) => self.showing(|showing| showing.note(note), window, cx),
+            Ask::Remark(remark) => self.remark(remark, window, cx),
             Ask::ClearNotes(of) => self.showing(|showing| showing.clear_notes(of), window, cx),
             Ask::Tell(at, said) => self.showing(|showing| showing.tell(at, said), window, cx),
             Ask::OpenPane(pane) => {
@@ -125,9 +130,9 @@ impl Shell {
                 if let Some(client) = Daemons::global(cx).client() {
                     client.choose_new_mode(lithium_client::data::RuntimeMode::ApprovalRequired);
                 }
-                Word::FirstFolder(on)
+                return self.put_up(Opening::ProjectFolder { on, first: true }, window, cx);
             }
-            Next::Projects(project) => Word::FirstProject(project),
+            Next::Projects(project) => Word::SelectProject(project),
             Next::Unavailable => return,
         };
         if self.column != Some(Column::Threads) {

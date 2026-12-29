@@ -3,11 +3,13 @@
 //! how hard that model reasons; the permission mode and plan; the machine and workspace a new thread starts in; and a
 //! project's defaults for its new threads. What it lists, in what order, what it marks as chosen or starred, where its
 //! cursor starts, what a choice takes, and when it can be opened at all are written here once, and every app draws it.
+//! Where it chooses the model alone, what is typed filters the models, and the app holds that in a field of its own.
 //!
 //! An app reads what it needs of the page through [`Facts`], and the models the agents list through [`Models`], each
 //! implemented over whatever the app reads from.
 
 use crate::daemons::DaemonOffer;
+use crate::data::{fold_search_query, score_search_terms};
 use crate::keys::{Command, Hint, entry_of};
 use crate::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
 use crate::models::Catalog;
@@ -46,10 +48,24 @@ const UNSET: &str = "Not set";
 pub const CURRENT_CHECKOUT: &str = "Current checkout";
 pub const NEW_WORKTREE: &str = "New worktree";
 
+pub const ASKS: &str = "Search models...";
+const NONE_FOUND: &str = "No matching models.";
+
 const KEYS: &[Hint] = &[Hint::own("enter", "choose"), Hint::own("esc", "back"), Hint::own("↑↓", "move")];
 
+/// The key that stars the model under the cursor, or takes its star away. Held with Ctrl, so that the letter alone is
+/// typed into a search.
+pub const STAR: &str = "ctrl+f";
+
 pub fn favorite_hint(starred: bool) -> Hint {
-    Hint::own("f", if starred { "unfavorite" } else { "favorite" })
+    Hint::control(STAR, if starred { "unstar" } else { "star" })
+}
+
+/// Whether what is typed finds the model, listed by the agent shown as `agent`: each word typed starts a word of the
+/// model's name or of the agent's. `query` is folded as [`fold_search_query`] folds it, and finds every model while
+/// it is empty.
+fn found(query: &str, agent: &str, model: &Model) -> bool {
+    query.is_empty() || score_search_terms(query, &[&format!("{} {agent}", model.name)], false).is_some()
 }
 
 /// The models each machine's agents list, and the user's favorites among them, as the app reads them.
@@ -362,6 +378,8 @@ pub struct Chooser {
     cursor: Option<Choice>,
     /// Until the user acts, follow the first available favorite as providers answer.
     placed: bool,
+    /// As typed, which filters the models.
+    typed: String,
     /// The project whose defaults show.
     defaults: Option<ProjectAt>,
     /// The thread chosen for, where it is not the page's new thread: the page's own, or a side chat's.
@@ -382,6 +400,7 @@ impl Default for Chooser {
             names: BTreeMap::new(),
             cursor: None,
             placed: false,
+            typed: String::new(),
             defaults: None,
             thread: None,
         }
@@ -439,6 +458,7 @@ impl Chooser {
         self.remembered = offered.map(|offered| offered.remembered.clone()).unwrap_or_default();
         self.names = offered.map(DaemonOffer::names).unwrap_or_default();
         self.defaults = defaults;
+        self.typed.clear();
         match choosing {
             Subject::Model { agents, agent, selection, reported, effort } => {
                 (self.cursor, self.placed) = (None, false);
@@ -527,10 +547,32 @@ impl Chooser {
         true
     }
 
+    /// Whether what is typed filters what it lists, which the app then takes in a field: while it chooses the model
+    /// alone.
+    pub fn searches(&self) -> bool {
+        matches!(self.shows, Shows::Model)
+    }
+
+    /// What is typed changed: the cursor goes to the first model found, and back to where it opened once nothing is
+    /// typed.
+    pub fn typed(&mut self, models: &impl Models, typed: &str) {
+        if !self.searches() || self.typed == typed {
+            return;
+        }
+        self.typed = typed.to_owned();
+        (self.cursor, self.placed) = (None, false);
+        self.listed(models);
+    }
+
     /// As the agents' models are listed: until the user acts, the cursor goes to the first favorite listed, or else the
-    /// model chosen, and on how hard the model reasons where that shows.
+    /// model chosen, to the first model found while something is typed, and on how hard the model reasons where that
+    /// shows.
     pub fn listed(&mut self, models: &impl Models) {
         if self.placed {
+            return;
+        }
+        if !fold_search_query(&self.typed).is_empty() {
+            self.cursor = self.choices(models).into_iter().next();
             return;
         }
         if matches!(self.shows, Shows::Effort) {
@@ -620,6 +662,7 @@ impl Chooser {
             let (agent, selection) = (self.agent.clone()?, self.selection.clone());
             if let (Choice::Model(..), Some(level)) = (choice, self.reasoning(models)) {
                 self.shows = Shows::Effort;
+                self.typed.clear();
                 self.cursor = Some(level);
                 return Some(Taken::Picked { agent, selection });
             }
@@ -749,27 +792,29 @@ impl Chooser {
         self.agents.len() > 1 || self.replacing_agent()
     }
 
+    /// While something is typed, the models it finds, and of an agent with none to find only that it is still asked.
     fn model_rows(&self, models: &impl Models, rows: &mut Vec<Row>) {
+        let query = fold_search_query(&self.typed);
         let mut favorites = Vec::new();
         let mut others = Vec::new();
         for agent in &self.agents {
+            let name = self.names.get(agent).unwrap_or(agent);
             let mut listed = Vec::new();
             let said = match self.list(models, agent) {
                 None => Some("Asking the agent which models it offers.".to_owned()),
-                Some(ModelList::Unavailable { reason }) => Some(reason),
-                Some(ModelList::Listed { models: none, .. }) if none.is_empty() => {
-                    Some("The agent lists none.".to_owned())
-                }
-                Some(ModelList::Listed { models: all, .. }) => {
-                    for model in all {
+                Some(ModelList::Listed { models: all, .. }) if !all.is_empty() => {
+                    for model in all.into_iter().filter(|model| found(&query, name, model)) {
                         let target = if self.favorite(models, agent, &model) { &mut favorites } else { &mut listed };
                         target.push(Row::Choice(Choice::Model(agent.clone(), model)));
                     }
                     None
                 }
+                Some(_) if !query.is_empty() => None,
+                Some(ModelList::Unavailable { reason }) => Some(reason),
+                Some(ModelList::Listed { .. }) => Some("The agent lists none.".to_owned()),
             };
             if self.show_agent() && (said.is_some() || !listed.is_empty()) {
-                others.push(Row::Agent(self.names.get(agent).unwrap_or(agent).clone()));
+                others.push(Row::Agent(name.clone()));
             }
             others.extend(said.map(Row::Said));
             others.extend(listed);
@@ -786,6 +831,9 @@ impl Chooser {
                 rows.push(Row::Choice(Choice::NoModel));
             }
             rows.extend(others);
+        }
+        if !query.is_empty() && rows.is_empty() {
+            rows.push(Row::Said(NONE_FOUND.to_owned()));
         }
     }
 
@@ -888,7 +936,7 @@ impl Chooser {
         }
     }
 
-    /// The keys it takes, as the keys line names them.
+    /// The keys it takes.
     pub fn hints(&self, models: &impl Models) -> Vec<Hint> {
         let mut keys = if matches!(self.shows, Shows::Effort) && self.cursor.is_none() {
             vec![Hint::own("esc", "back")]

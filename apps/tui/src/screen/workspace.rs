@@ -4,16 +4,18 @@
 use super::*;
 use crate::companions::{self, PaneDrawFacts};
 use crate::launcher::Offer;
+use crate::theme::toned;
 use lithium_client::beside;
 use lithium_client::data::TerminalNumber;
+use lithium_client::palette::Tone;
 use lithium_client::panes::menu::Action;
 use lithium_client::panes::{Adjustment, Arrangement, Axis, NoRoom, Panes, kept, menu, offers};
 
 pub(super) struct Layout {
     pub(super) current: Arrangement,
-    /// Why the pane that has the keys was not split, until the next key or click.
-    refused: View,
-    refused_text: Text,
+    /// What is said of the key just pressed, over the pane that has the keys, until the next key or click.
+    remark: View,
+    remark_text: Text,
 }
 
 // Let focus and drawing inspect the tree. Every change to it goes through this module.
@@ -27,14 +29,14 @@ impl std::ops::Deref for Layout {
 
 impl Layout {
     pub(super) fn new(app: &App, main: &View) -> Self {
-        let refused_text = Text::new(app, "").wrap(WrapMode::None);
-        let refused = View::new(app).absolute().height(1).z_index(1).child(&refused_text).visible(false);
-        main.add(&refused);
-        Self { current: Arrangement::default(), refused, refused_text }
+        let remark_text = Text::new(app, "").wrap(WrapMode::None);
+        let remark = View::new(app).absolute().z_index(1).padding_x(1).child(&remark_text).visible(false);
+        main.add(&remark);
+        Self { current: Arrangement::default(), remark, remark_text }
     }
 
-    pub(super) fn clear_refusal(&self) {
-        self.refused.visible(false);
+    pub(super) fn clear_remark(&self) {
+        self.remark.visible(false);
     }
 }
 
@@ -170,7 +172,7 @@ impl Screen {
         let proposed = self.panes.propose(change, frame::space(w, h));
         let room = frame::space(self.share_for(app, proposed.panes(), false).middle, h);
         if self.panes.current.adopt(proposed, room).is_err() {
-            return self.refuse_layout(app, NoRoom::SAID);
+            return self.remark(app, NoRoom::SAID.to_owned());
         }
         self.reveal(app);
     }
@@ -202,7 +204,7 @@ impl Screen {
         if end && let Companion::Terminal(number) = old {
             let Some(id) = self.shown_id() else { return };
             if self.daemons.close_terminal(lithium_client::commands::terminal::TerminalAt::new(id, number)).is_err() {
-                return self.refuse_layout(app, "Could not close this terminal.");
+                return self.remark(app, "Could not close this terminal.".to_owned());
             }
         }
         self.reset_arrangement();
@@ -229,15 +231,29 @@ impl Screen {
             Err(Axis::Across) => format!("Split needs {} columns.", 2 * frame::COMPANION_LEAST + frame::RULE),
             Err(Axis::Down) => format!("Split needs {} rows.", 2 * frame::COMPANION_ROWS + frame::RULE),
         };
-        self.refuse_layout(app, &refused);
+        self.remark(app, refused);
     }
 
-    fn refuse_layout(&mut self, app: &App, refused: &str) {
-        let Some(Area { x, y, width, .. }) = self.laid.area(self.panes.keys()) else { return };
+    /// Says of the key just pressed why it did nothing, or what it did where nothing else shows it, where the user is
+    /// and until the next key or click: in the projects list while it has the keys and asks nothing, and else over the
+    /// pane that has them. What the user has to deal with later is a note on the page instead, as [`Screen::note`]
+    /// leaves it.
+    pub(super) fn remark(&mut self, app: &App, remark: impl Into<Note>) {
+        let Note { said, tone } = remark.into();
+        if self.stack().place() == CommandPlace::List && !self.list.asks_the_user() {
+            match tone {
+                Tone::Error => self.list.tell(said),
+                _ => self.list.say(said),
+            }
+            return self.marks.list(app);
+        }
+        let Some(Area { x, y, width, height }) = self.laid.area(self.panes.keys()) else { return };
         let theme = app.theme();
-        let said = cut_end(app, &format!(" {refused}"), usize::from(width));
-        self.panes.refused_text.fg(theme.error).set_text(said);
-        self.panes.refused.position(Edge::Left, x).position(Edge::Top, y).width(width).bg(theme.surface).visible(true);
+        let lines = wrapped(app, &said, usize::from(width.saturating_sub(2)));
+        let rows = u16::try_from(lines.len()).unwrap_or(height).min(height);
+        self.panes.remark_text.fg(toned(&theme, tone)).set_text(lines.join("\n"));
+        let remark = self.panes.remark.position(Edge::Left, x).position(Edge::Top, y);
+        remark.width(width).height(rows).bg(theme.surface).visible(true);
     }
 
     pub(super) fn open_pane(&mut self, app: &App, companion: Companion) {
@@ -691,7 +707,7 @@ impl Screen {
         }
         let rules = frame::rules(&self.laid.panes, self.columns.middle, height);
         self.rules.size(self.columns.middle, height).visible(!self.laid.alone).set_text(rules);
-        self.panes.clear_refusal();
+        self.panes.clear_remark();
     }
 
     fn companion_view(&self, companion: Companion) -> (&View, &Room) {
@@ -767,15 +783,8 @@ impl Screen {
         (made, panes)
     }
 
-    /// Which commands work, for the keys the panes' bars name, what the launcher offers where it shows, and how the
-    /// list names each child's pane.
     fn drawing(&self, app: &App) -> PaneDrawFacts {
-        // A pane names only keys that reach it, and only a command that can take a key in a pane can take one of those.
-        let takes = keys::COMMANDS.iter().filter(|entry| keys::takes_keys_in_panes(entry));
-        let works = takes.map(|entry| entry.command).filter(|command| self.works(app, *command));
         PaneDrawFacts {
-            keys: self.keys.clone(),
-            works: works.collect(),
             offers: if self.panes.vacant().is_some() { self.offers(app) } else { Vec::new() },
             terminals: self.companions.terminals().len(),
             readable: self.interface.keeps_readable(),

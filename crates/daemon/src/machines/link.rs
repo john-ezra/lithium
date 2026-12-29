@@ -64,7 +64,9 @@ impl StandingLink {
         if !roster.full(self.key) {
             return Some(Snapshot::default());
         }
-        Some(lock(&self.machines.seen).snapshot(&roster))
+        let mut snapshot = lock(&self.machines.seen).snapshot(&roster);
+        snapshot.pairing_requests = self.machines.requests(roster.group_id());
+        Some(snapshot)
     }
 
     pub(super) fn report(&self, id: u64, snapshot: Snapshot) {

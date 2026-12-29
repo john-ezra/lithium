@@ -1,7 +1,7 @@
 //! Issues, Alt+I and `/issues`, as the terminal interface shows them: how the page's machine's connection to Linear
 //! stands, the open issues of the teams each project is bound to, a team bound or let go for the page's project, and an
-//! issue linked to the page's thread, which its details then list, or started in a new thread. Settings > Source
-//! control & issues opens it at the personal API key that connects the group, typed into a field that draws only a dot
+//! issue linked to the page's thread, which its details then list, or started in a new thread. Settings > Group > Linear
+//! opens it at the personal API key that connects the group, typed into a field that draws only a dot
 //! for each character, which no text field, and so no field's undo, selection or clipboard, ever sees, and which is
 //! cleared as it is sent and as the dialog opens or goes. What it shows, what its keys do and every word said are the
 //! client library's, in [`lithium_client::issues`]; this draws them.
@@ -11,12 +11,12 @@ use crate::daemons::Daemons;
 use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View};
 use crate::keys::{self, Command, DialogKind, Hint, Owner};
-use crate::look::{self, LINE, Look, MARGIN, SMALL, TEXT, UNIT};
+use crate::look::{self, EMPHASIS, LINE, Look, MARGIN, SMALL, UNIT, tabular};
 use crate::shown::Showing;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Context, FocusHandle, FontFeatures, InteractiveElement, IntoElement, Keystroke, ParentElement,
-    Pixels, Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, App, Context, FocusHandle, InteractiveElement, IntoElement, Keystroke, ParentElement, Pixels, Render,
+    ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use lithium_client::client::{Notice, Outcome, Ticket};
 use lithium_client::data::{IssueLink, LinearAsk, ProjectId, ThreadId};
@@ -25,7 +25,6 @@ use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::response::Response;
 use lithium_client::response::linear::LinearResponse;
 use lithium_client::settings::Fit;
-use std::sync::Arc;
 
 /// An issue's key, in a column of its own, as "ENG-123".
 const KEY: Pixels = px(88.);
@@ -74,11 +73,6 @@ impl Fit for DesktopFit {
     fn wrapped(&self, text: &str) -> Vec<String> {
         vec![look::one_line(text)]
     }
-}
-
-/// Figures in a column line up, as an issue's key does over the next.
-fn tabular() -> FontFeatures {
-    FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
 }
 
 impl Issues {
@@ -136,20 +130,23 @@ impl Issues {
     }
 
     fn row(&self, at: usize, row: Row, cx: &mut Context<Self>) -> AnyElement {
-        let colors = Look::global(cx).colors;
-        let inset = |depth: f32| div().pl(MARGIN + UNIT * depth).pr(MARGIN).line_height(LINE);
+        let look = Look::global(cx);
+        let (colors, tones) = (look.colors, look.tones);
+        let line = || div().flex_none().px(MARGIN).line_height(LINE);
         match row {
             Row::Loading => dialog::said(LOADING, cx).into_any_element(),
-            Row::Team(name) => dialog::heading(name).into_any_element(),
-            Row::TeamRefused(reason) => inset(0.).text_color(colors.error).child(reason).into_any_element(),
-            Row::NoIssues => inset(0.).text_color(colors.muted).child(NO_ISSUES).into_any_element(),
+            Row::Team(name) => dialog::heading(name, cx).into_any_element(),
+            Row::TeamRefused(reason) => line().text_color(colors.error).child(reason).into_any_element(),
+            Row::NoIssues => line().text_color(colors.muted).child(NO_ISSUES).into_any_element(),
             Row::Issue { at: issue, key, title, end, closed, chosen } => {
+                let on = dialog::lit(chosen);
+                // An issue that is closed is told by where it stands, at its right, and by its words, which are quiet.
                 let name = div()
                     .flex()
-                    .text_color(if closed { colors.muted } else { colors.foreground })
+                    .when(closed, |name| name.text_color(on.note(cx)))
                     .child(div().w(KEY).flex_none().font_features(tabular()).child(key))
                     .child(div().min_w_0().truncate().child(title));
-                dialog::row(("issue", at), chosen, name, Some(end.into()), cx)
+                dialog::row(("issue", at), on, name, Some(end.into()), cx)
                     .on_click(cx.listener(move |issues, _, window, cx| {
                         issues.state.point(issue);
                         window.focus(&issues.focus, cx);
@@ -157,28 +154,29 @@ impl Issues {
                     }))
                     .into_any_element()
             }
-            Row::Said(said) => inset(0.).text_color(colors.muted).child(said).into_any_element(),
-            Row::Plain(plain) => inset(0.).child(plain).into_any_element(),
+            Row::Said(said) => line().text_color(colors.muted).child(said).into_any_element(),
+            Row::Plain(plain) => line().text_color(tones.rest).child(plain).into_any_element(),
             Row::Key { masked, refused } => {
                 let (text, color) = match (refused, masked) {
                     (Some(refused), _) => (refused.to_owned(), colors.error),
                     (None, Some(masked)) => (masked, colors.foreground),
-                    (None, None) => (PASTE_KEY.to_owned(), colors.muted),
+                    (None, None) => (PASTE_KEY.to_owned(), tones.note),
                 };
-                inset(0.).truncate().text_color(color).child(format!("› {text}")).into_any_element()
+                dialog::hidden(text, color, cx).my(UNIT).into_any_element()
             }
             Row::Project { title, teams } => div()
+                .flex_none()
                 .px(MARGIN)
                 .flex()
                 .justify_between()
+                .gap(UNIT * 4.)
                 .line_height(LINE)
-                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
-                .child(div().text_color(colors.muted).child(teams))
+                .child(div().min_w_0().truncate().font_weight(EMPHASIS).child(title))
+                .child(div().flex_none().text_size(SMALL).text_color(tones.note).child(teams))
                 .into_any_element(),
             Row::Choice { at: team, name, bound, chosen } => {
-                let mark = div().w(UNIT * 5.).flex_none().text_color(colors.accent).when(bound, |mark| mark.child("●"));
-                let name = div().flex().child(mark).child(div().min_w_0().truncate().child(name));
-                dialog::row(("team", at), chosen, name, None, cx)
+                let on = dialog::lit(chosen);
+                dialog::row(("team", at), on, dialog::valued(on, bound, name, "", cx), None, cx)
                     .on_click(cx.listener(move |issues, _, window, cx| {
                         issues.state.point(team);
                         let place = Around::of(issues.on(), cx);
@@ -189,7 +187,7 @@ impl Issues {
                     }))
                     .into_any_element()
             }
-            Row::Blank => div().h(UNIT * 2.).into_any_element(),
+            Row::Blank => div().flex_none().h(UNIT * 2.).into_any_element(),
         }
     }
 }
@@ -265,7 +263,9 @@ impl View for Issues {
 
     fn opened(&mut self, opening: &Opening, window: &mut Window, cx: &mut Context<Self>) {
         self.let_go(cx);
-        self.state.open(Showing::global(cx).machine(), matches!(opening, Opening::LinearKey));
+        let key = matches!(opening, Opening::LinearKey);
+        let on = if key { Machine::HERE } else { Showing::global(cx).machine() };
+        self.state.open(on, key);
         self.send(Awaited::Status, LinearAsk::Status, cx);
         self.scroll.scroll_to_item(0);
         window.focus(&self.focus, cx);
@@ -289,7 +289,7 @@ impl Feature for Issues {
 impl gpui::EventEmitter<Ask> for Issues {}
 
 impl Render for Issues {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Look::global(cx).colors;
         let place = Around::of(self.on(), cx);
         let here = place.here();
@@ -303,23 +303,15 @@ impl Render for Issues {
         let rows = self.state.rows(&here, &DesktopFit);
         let rows: Vec<AnyElement> = rows.into_iter().enumerate().map(|(at, row)| self.row(at, row, cx)).collect();
         let head = div()
+            .flex_none()
             .px(MARGIN)
-            .pb(UNIT * 2.)
+            .pb(UNIT)
+            .text_size(SMALL)
             .line_height(LINE)
             .text_color(look::tone(tone, cx))
             .child(summary)
             .children(failed.map(|failed| div().text_color(colors.error).child(failed)));
-        let list = div()
-            .id("issues")
-            .max_h(window.viewport_size().height * 0.6)
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .pb(UNIT * 2.)
-            .children(rows);
-        dialog::frame(title, Some(beside), cx)
-            .track_focus(&self.focus)
-            .text_size(TEXT)
-            .child(head.text_size(SMALL))
-            .child(list)
+        let list = dialog::list("issues", &self.scroll).children(rows);
+        dialog::frame(title, Some(beside), cx).track_focus(&self.focus).child(head).child(list)
     }
 }

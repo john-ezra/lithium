@@ -54,20 +54,14 @@ impl Navigation {
         Self { view, title, input, hint, rows, rule, keys, window }
     }
 
-    pub fn placement(&self, app: &App, editor: Option<Section>) -> Placement {
+    pub fn placement(&self, app: &App, editor: Option<Section>, clickable: bool) -> Placement {
         let (width, height) = size(app);
         let left = if wide(app) { SIDEBAR } else { 0 };
         if let Some(section) = editor {
             if left == 0 {
                 self.view.visible(false);
             } else {
-                self.draw(
-                    app,
-                    &settings::sections(),
-                    Some(Mark::Section(section)),
-                    false,
-                    section != Section::SourceControl,
-                );
+                self.draw(app, &settings::sections(), Some(Mark::Section(section)), false, clickable);
             }
         }
         Placement::Fixed { width, height, left }
@@ -127,7 +121,9 @@ impl Navigation {
                     }
                 }
                 Line::Said(text) => rows.push(Row::Note(None, text.clone())),
-                Line::Setting { .. } | Line::Status { .. } => unreachable!(),
+                Line::Switch { .. } | Line::Status { .. } | Line::Select { .. } | Line::Chart { .. } => {
+                    unreachable!()
+                }
             }
         }
         let shown = self.window.show(rows.len(), room, selected);

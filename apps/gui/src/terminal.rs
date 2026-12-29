@@ -1,6 +1,5 @@
 //! A thread's terminal in a pane, as the terminal interface shows it: the shell the daemon runs for the thread on its
-//! machine, with every key but the few that leave it, pastes, its history, and its bar saying how it stands and what
-//! its keys do. How it stands from opening to its end, and every word, are the client library's
+//! machine, with its input, history, status and controls. The client library tracks the session and names the actions
 //! ([`lithium_client::terminal_pane`]); the screen is kept by the emulator ([`emulator`]); this draws the screen and
 //! carries what the user does to the shell.
 //!
@@ -12,8 +11,9 @@ mod screen;
 
 use crate::daemons::{Daemons, Link};
 use crate::feature::{Ask, BarPart, Confirmation, Heard, KeyState, PaneBar, View};
-use crate::keys::{self, Command, KeyContext};
-use crate::look::{Look, TEXT, UNIT};
+use crate::keys::{Command, KeyContext};
+use crate::look::{CODE, Look, MARGIN, UNIT};
+use crate::parts;
 use crate::shown::{PaneOf, Showing};
 use emulator::{Emulator, Pointer, PointerAction, PointerButton};
 use gpui::{
@@ -31,7 +31,8 @@ use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::palette::Rgb;
 use lithium_client::response::Response;
 use lithium_client::response::terminal::TerminalResponse;
-use lithium_client::terminal_pane::{self, BarKeys, Closing, Session, Typing};
+use lithium_client::search::capitalized;
+use lithium_client::terminal_pane::{self, Closing, Session, Typing};
 
 /// Rows one step of the wheel scrolls the history, as the terminal interface's emulator scrolls it.
 const WHEEL_ROWS: i32 = 3;
@@ -488,23 +489,21 @@ impl View for Terminal {
         let down = down(at.machine, cx);
         let asking = beside::asking(&thread, down.is_some());
         let word = terminal_pane::bar_word(self.session.as_ref(), down, asking, thread.terminal_hint(self.number));
-        let bindings = keys::bindings(cx);
-        let works = |command| matches!(command, Command::Terminal | Command::ClosePane);
         let terminals = Showing::global(cx).panes().companions().into_iter();
-        let keys = BarKeys {
-            back: bindings.key_of(Command::Terminal, works),
-            close: bindings.key_of(Command::ClosePane, works),
-            several: terminals.filter(|pane| matches!(pane, PaneOf::Terminal(_))).count() > 1,
-        };
+        let several = terminals.filter(|pane| matches!(pane, PaneOf::Terminal(_))).count() > 1;
         let session = self.session.as_ref();
-        let parts = |plain| terminal_pane::bar_parts(&word, session, down.is_some(), asking, &keys, plain);
+        let parts = |plain| terminal_pane::bar_parts(&word, session, down.is_some(), asking, several, plain);
         let parts = parts(true)
             .into_iter()
             .zip(parts(false))
-            .map(|(full, short)| BarPart { key: full.key, words: full.words, short: short.words })
+            .map(|(full, short)| {
+                let label = |words: String| if full.command.is_some() { capitalized(&words) } else { words };
+                BarPart { command: full.command, words: label(full.words), short: label(short.words) }
+            })
             .collect();
         let folder = folder_as_shown(&thread.folder, self.home.as_deref());
-        Some(PaneBar { title: Some(terminal_pane::name(self.number)), detail: Some(folder), parts, asking })
+        let title = Some(terminal_pane::name(self.number));
+        Some(PaneBar { title, detail: Some(folder), parts, asking, ..PaneBar::default() })
     }
 }
 
@@ -518,8 +517,7 @@ impl Render for Terminal {
             }
         }
         let look = Look::global(cx);
-        let (background, muted, error, mono) =
-            (look.colors.background, look.colors.muted, look.colors.error, look.mono.clone());
+        let (well, mono) = (look.tones.well, look.mono.clone());
         let cell = screen::cell(&mono, window);
         let shows = self.session.as_ref().is_some_and(Session::shows_screen);
         let grid = self.emulator.as_ref().filter(|_| shows).map(Emulator::grid).unwrap_or_default();
@@ -534,9 +532,10 @@ impl Render for Terminal {
             .track_focus(&self.focus)
             .size_full()
             .relative()
-            .bg(background)
-            .p(UNIT * 2.)
-            .text_size(TEXT)
+            .bg(well)
+            .px(MARGIN)
+            .py(UNIT * 3.)
+            .text_size(CODE)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|terminal, event, window, cx| terminal.pressed(event, window, cx)),
@@ -555,9 +554,6 @@ impl Render for Terminal {
             .on_mouse_up(MouseButton::Right, cx.listener(|terminal, event, _, cx| terminal.released(event, cx)))
             .on_scroll(cx.listener(|terminal, event, _, cx| terminal.wheeled(event, cx)))
             .child(drawn)
-            .children(said.map(|said| {
-                let color = if said.fault { error } else { muted };
-                div().absolute().top(UNIT * 2.).left(UNIT * 2.).right(UNIT * 2.).text_color(color).child(said.text)
-            }))
+            .children(said.map(|said| parts::instead(said.text, said.fault, cx).absolute().top_0().left_0().right_0()))
     }
 }

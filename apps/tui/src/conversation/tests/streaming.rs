@@ -70,6 +70,7 @@ fn a_late_client_draws_what_a_watching_client_draws_after_every_event() {
             attachments: Vec::new(),
             held: false,
             unattended: false,
+            scheduled_task: None,
         },
         ThreadEvent::TurnStarted { message: item(2), at: None },
         ThreadEvent::MessageWaiting {
@@ -81,6 +82,7 @@ fn a_late_client_draws_what_a_watching_client_draws_after_every_event() {
             attachments: Vec::new(),
             held: false,
             unattended: false,
+            scheduled_task: None,
         },
         ThreadEvent::ItemStarted { item: item(4), kind: ItemKind::Thinking, text: text("Planning"), at: None },
         ThreadEvent::TextAppended { item: item(4), text: text(" the notes.") },

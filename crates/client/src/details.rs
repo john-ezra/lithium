@@ -12,14 +12,15 @@ use crate::amounts::dollars;
 use crate::conversation::skills::Loaded;
 use crate::conversation::todos;
 use crate::daemons::DaemonOffer;
-use crate::data::{BackgroundCommand, ContextUsage, IssueLink, Limits, PooledAccount, PullRequestLink};
+use crate::data::{BackgroundCommand, ContextUsage, IssueLink, PullRequestLink};
 use crate::data::{PullRequestStanding, TerminalHint, Thread, Todo};
 use crate::keys::Command;
-use crate::limits::{Fill, Gauge, LimitGauges, NOT_AVAILABLE, NOT_YET_KNOWN, averaged_gauges, fill, gauges};
+use crate::limits::{Fill, NOT_YET_KNOWN, fill};
 use crate::machine::ThreadAt;
+use crate::message_box::{Chosen, RunSettings};
+use crate::meters::{self, Meter, Source};
 use crate::palette::Tone;
 use crate::panes::{Companion, FileId, Panes, PullRequestId};
-use crate::pool::{Pool, Pooled};
 use crate::terminal_pane;
 
 /// Named in place of the title of a thread yet to start.
@@ -28,9 +29,6 @@ pub const NEW: &str = "New thread";
 /// The rows a title, or a linked issue's, wraps to before it is cut.
 pub const TITLE_ROWS: usize = 2;
 
-/// The rows the model wraps to before it is cut.
-pub const MODEL_ROWS: usize = 2;
-
 /// Of the linked issues and pull requests. The column has no key that shows the rest.
 pub const LINKS_MOST: usize = 3;
 
@@ -38,15 +36,6 @@ pub const LINKS_MOST: usize = 3;
 pub const COMMANDS_MOST: usize = 4;
 
 const MODELS_MOST: usize = 4;
-
-/// Of the accounts a proxy pools. `/usage` lists them all.
-const POOLED_MOST: usize = 4;
-
-/// Beside the pooled account a thread is on.
-const ON_ACCOUNT: &str = "this thread";
-
-/// Beside a pool whose windows say several accounts as one, after how many.
-const AVERAGE: &str = "average";
 
 /// The list of prices that comes with the daemon has none for the model.
 const UNPRICED: &str = "no price";
@@ -61,10 +50,10 @@ pub struct Facts<'a> {
     /// Whether the daemon of the thread can be told of it, without which what runs beside it now is not known.
     pub current: bool,
     /// What its next message runs on, as the line under the message box says it.
-    pub runs_on: Option<RunsOn>,
+    pub runs_on: Option<RunSettings>,
     /// What the daemon of the page's machine offers, once that is known.
     pub offer: Option<DaemonOffer>,
-    /// The agent the new thread would start on. Read only where there is no thread.
+    /// The agent the new thread would start on, whose limits show. Read only where there is no thread.
     pub starts_on: Option<String>,
     /// Seconds since the Unix epoch.
     pub now: u64,
@@ -88,10 +77,24 @@ pub struct PaneRow {
     pub open: bool,
 }
 
-/// The model with the options chosen for it, and the mode.
-pub struct RunsOn {
-    pub model: String,
-    pub mode: String,
+/// A row of the thread's own facts, its name at the left.
+pub enum Fact {
+    /// One thing the thread runs on: what it is a choice of, and at the right what was chosen.
+    Chosen { name: String, value: String },
+    /// At the right the total, then what is under it.
+    Cost(Cost),
+    /// At the right how many tokens and how full, then the meter under it.
+    Context(Context),
+}
+
+impl Fact {
+    pub fn name(&self) -> &str {
+        match self {
+            Fact::Chosen { name, .. } => name,
+            Fact::Cost(_) => "Estimated API cost",
+            Fact::Context(_) => "Context",
+        }
+    }
 }
 
 /// A section of the column, in the order shown.
@@ -105,21 +108,16 @@ pub enum Section<'a> {
     Commands(Listed<Running>),
     /// The thread's terminals and how each stands, which nothing chooses.
     Terminals(Listed<Terminal>),
-    /// Under the heading, the model in up to [`MODEL_ROWS`], then the mode; either may be empty.
-    Model(RunsOn),
-    Context(Context),
-    /// Of the thread, on an account of its provider's own.
-    Limits(LimitGauges),
-    /// Of the thread, through a proxy connection: the pool as one, then what is in it, where that is more than the one
-    /// account the pool's own windows say already. A conversation goes on when the proxy moves it off a full account,
-    /// so the pool is what the thread has left.
-    PoolLimits {
-        pool: AccountLimits,
-        under: UnderPool,
+    /// The thread's own facts, a row each under no heading, and a row from its title: the model, each option chosen
+    /// for it and the permissions, then what that has cost, then how full its context is.
+    Thread(Vec<Fact>),
+    /// Of what the thread runs on, or a new one would start on: an account, or a pool, and then the account in it that
+    /// the thread is on, where the proxy says which. A conversation goes on when the proxy moves it off a full account,
+    /// so the pool is what the thread has left. The meter's name is the section's heading.
+    Limits {
+        meter: Meter,
+        on: Option<Meter>,
     },
-    /// Of what the new thread could start on: each account, and each pool its choices run through.
-    AccountLimits(Vec<AccountLimits>),
-    Cost(Cost),
     PullRequests(Listed<PullRequest>),
     Skills(Vec<Skill>),
     /// The threads delegated or forked from, those delegated to, and the previous agents: the app's own.
@@ -132,15 +130,11 @@ impl Section<'_> {
     /// Over the section, where it has one.
     pub fn heading(&self) -> Option<&'static str> {
         Some(match self {
-            Section::Title(_) | Section::Agents => return None,
+            Section::Title(_) | Section::Thread(_) | Section::Limits { .. } | Section::Agents => return None,
             Section::Panes(_) => "Panes",
             Section::Issues(_) => "Linear issues",
             Section::Commands(_) => "Commands",
             Section::Terminals(_) => "Terminals",
-            Section::Model(_) => "Model",
-            Section::Context(_) => "Context",
-            Section::Limits(_) | Section::PoolLimits { .. } | Section::AccountLimits(_) => "Limits",
-            Section::Cost(_) => "Estimated API cost",
             Section::PullRequests(_) => "Pull requests",
             Section::Skills(_) => "Skills loaded",
             Section::Tasks(_) => todos::HEADING,
@@ -226,42 +220,21 @@ impl Listed<Running> {
 pub struct Context {
     /// How full the window is, with its meter in that tone; `None` where its size is not known.
     pub full: Option<(u8, Tone)>,
-    /// Under it, muted.
+    /// At the right of the row, before how full it is.
     pub says: String,
 }
 
 impl Context {
-    /// At the right of the heading.
+    /// At the right of the row.
     pub fn percent(&self) -> Option<(String, Tone)> {
         self.full.map(|(full, tone)| (format!("{full}%"), tone))
     }
 }
 
-/// The accounts of a pool, as a thread that runs through it shows them.
-pub enum UnderPool {
-    /// The one the thread is on, whole as the pool is.
-    On(AccountLimits),
-    /// Every one, where the proxy does not say which the thread is on. Each says no more than its meters. None under a
-    /// pool of one account, or one with none to show.
-    Any(Listed<AccountLimits>),
-}
-
-/// An account's limits, or a pool's.
-pub struct AccountLimits {
-    /// The account's, or the connection's whose pool it is.
-    pub name: String,
-    /// At the right of the name, muted: the accounts a pool's windows cover, that the thread is on the account, how old
-    /// they are, or that there are none.
-    pub beside: Option<String>,
-    pub windows: Vec<Gauge>,
-    /// Under the name in place of the windows, muted, in a sentence: why a connection shows no pool.
-    pub why: Option<String>,
-}
-
 pub struct Cost {
-    /// At the right of the heading, muted.
+    /// At the right of the row.
     pub total: String,
-    /// Each a muted line under the heading.
+    /// Each a muted line under the row.
     pub notes: Vec<&'static str>,
     /// Each model and its price, where more than one has been used.
     pub models: Listed<(String, String)>,
@@ -290,38 +263,36 @@ pub fn lines(added: u64, removed: u64) -> (String, String) {
     (format!("+{added}"), format!("−{removed}"))
 }
 
-/// Every section the column shows, in order.
-pub fn sections<'a>(facts: &Facts<'a>) -> Vec<Section<'a>> {
+/// What the column shows, in the order it shows it.
+pub struct Column<'a> {
+    /// The sections that answer one question stand together, apart from the next group's: what the thread is, with
+    /// what it runs on, what that has cost and how full its context is; how much its account has left; what it is doing
+    /// now; what it is tied to; and what it has loaded.
+    pub groups: Vec<Vec<Section<'a>>>,
+    /// At the foot of the column, however much stands over it: the panes, which are for doing and not for reading.
+    pub foot: Option<Section<'a>>,
+}
+
+pub fn sections<'a>(facts: &Facts<'a>) -> Column<'a> {
     let thread = facts.thread;
     let current = thread.filter(|_| facts.current);
-    let offer = facts.offer.as_ref();
-    let limits = match thread {
-        Some(thread) => match offer.and_then(|offer| Pool::of(offer, &thread.agent, &thread.limits, facts.now)) {
-            Some(pool) => Some(pool_limits(&pool, facts.now)),
-            None => thread_limits(&thread.limits, facts.now),
-        },
-        None => {
-            offer.zip(facts.starts_on.as_deref()).and_then(|(offer, agent)| starting_limits(offer, agent, facts.now))
-        }
-    };
-    [
-        Some(Section::Title(title(thread))),
-        facts.workspace.as_ref().map(|workspace| panes(workspace, thread)),
-        thread.and_then(issues),
-        current.and_then(commands),
-        current.and_then(terminals),
-        facts.runs_on.as_ref().and_then(model),
-        thread.map(|thread| Section::Context(context(thread.context))),
-        limits,
-        thread.and_then(cost),
-        thread.and_then(pull_requests),
-        thread.zip(facts.skills).and_then(|(thread, skills)| loaded(&thread.folder, skills)),
-        Some(Section::Agents),
-        thread.and_then(todos::latest).map(Section::Tasks),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
+    let groups = [
+        vec![Some(Section::Title(title(thread))), own(facts)],
+        vec![limits(facts)],
+        vec![
+            thread.and_then(todos::latest).map(Section::Tasks),
+            Some(Section::Agents),
+            current.and_then(commands),
+            current.and_then(terminals),
+        ],
+        vec![thread.and_then(pull_requests), thread.and_then(issues)],
+        vec![thread.zip(facts.skills).and_then(|(thread, skills)| loaded(&thread.folder, skills))],
+    ];
+    let groups = groups.into_iter().map(|group| group.into_iter().flatten().collect::<Vec<_>>());
+    Column {
+        groups: groups.filter(|group| !group.is_empty()).collect(),
+        foot: facts.workspace.as_ref().map(|workspace| panes(workspace, thread)),
+    }
 }
 
 fn panes(Workspace { panes, changes }: &Workspace, thread: Option<&Thread>) -> Section<'static> {
@@ -381,9 +352,24 @@ fn terminals(thread: &Thread) -> Option<Section<'static>> {
     (!entries.is_empty()).then_some(Section::Terminals(Listed { entries, most: COMMANDS_MOST }))
 }
 
-fn model(runs_on: &RunsOn) -> Option<Section<'static>> {
-    let shown = !runs_on.model.is_empty() || !runs_on.mode.is_empty();
-    shown.then(|| Section::Model(RunsOn { model: runs_on.model.clone(), mode: runs_on.mode.clone() }))
+fn own(facts: &Facts) -> Option<Section<'static>> {
+    let runs = facts.runs_on.iter().flat_map(runs);
+    let cost = facts.thread.and_then(cost).map(Fact::Cost);
+    let context = facts.thread.map(|thread| Fact::Context(context(thread.context)));
+    let rows: Vec<Fact> = runs.chain(cost).chain(context).collect();
+    (!rows.is_empty()).then_some(Section::Thread(rows))
+}
+
+/// An option whose name is not yet known is said beside the model, as the line under the message box says it.
+fn runs(runs_on: &RunSettings) -> Vec<Fact> {
+    let (named, unnamed): (Vec<&Chosen>, Vec<&Chosen>) =
+        runs_on.options.iter().partition(|chosen| !chosen.of.is_empty());
+    let model = [runs_on.model.as_str()].into_iter().chain(unnamed.iter().map(|chosen| chosen.value.as_str()));
+    let model = model.filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+    let options = named.iter().map(|chosen| (chosen.of.as_str(), chosen.value.clone()));
+    let rows = [("Model", model)].into_iter().chain(options).chain([("Permissions", runs_on.mode.clone())]);
+    let rows = rows.filter(|(_, value)| !value.is_empty());
+    rows.map(|(name, value)| Fact::Chosen { name: name.to_owned(), value }).collect()
 }
 
 fn context(context: Option<ContextUsage>) -> Context {
@@ -396,89 +382,22 @@ fn context(context: Option<ContextUsage>) -> Context {
     }
 }
 
-/// None where the provider reported no windows.
-fn thread_limits(limits: &Limits, now: u64) -> Option<Section<'static>> {
-    match gauges(limits, now) {
-        LimitGauges::Heard { windows, .. } if windows.is_empty() => None,
-        said => Some(Section::Limits(said)),
-    }
-}
-
-fn pool_limits(pool: &Pool, now: u64) -> Section<'static> {
-    // A pool of one account is that account, which under it would only be said again.
-    let pooled = pool.pooled.as_ref().ok().filter(|pooled| pooled.accounts.len() > 1);
-    let account = |(name, account): &(String, &PooledAccount)| account_limits(name, &account.limits, now);
-    let under = match pooled.and_then(Pooled::on) {
-        Some(on) => UnderPool::On(noted(ON_ACCOUNT, account(on))),
+/// None of a new thread until what it starts on is known.
+fn limits(facts: &Facts) -> Option<Section<'static>> {
+    let offer = facts.offer.as_ref();
+    let Source { mut meter, accounts } = match facts.thread {
+        Some(thread) => meters::source(offer, &thread.agent, &thread.limits, facts.now),
         None => {
-            let entries = pooled.into_iter().flat_map(|pooled| &pooled.accounts).map(account).collect();
-            UnderPool::Any(Listed { entries, most: POOLED_MOST })
+            let account = offer?.accounts.iter().find(|account| Some(&account.id) == facts.starts_on.as_ref())?;
+            meters::source(offer, &account.id, &account.limits, facts.now)
         }
     };
-    Section::PoolLimits { pool: whole_pool(pool, now), under }
-}
-
-/// An account of the provider's own whose limits are not yet known says so, one that reported windows lists them, and
-/// the rest are left out. Choices that run through one connection share its pool, which shows once.
-fn starting_limits(offer: &DaemonOffer, agent: &str, now: u64) -> Option<Section<'static>> {
-    let (mut shown, mut pools) = (Vec::new(), Vec::new());
-    for account in offer.provider_accounts(agent) {
-        if let Some(pool) = Pool::of(offer, &account.id, &account.limits, now) {
-            let id = pool.connection.id.as_str();
-            if !pools.contains(&id) {
-                pools.push(id);
-                shown.push(whole_pool(&pool, now));
-            }
-            continue;
-        }
-        let listed = match &account.limits {
-            Limits::NotYetKnown => true,
-            Limits::Heard { windows } => !windows.is_empty(),
-            Limits::NoSource { .. } | Limits::Unavailable => false,
-        };
-        if listed {
-            shown.push(account_limits(&account.name, &account.limits, now));
-        }
-    }
-    (!shown.is_empty()).then_some(Section::AccountLimits(shown))
-}
-
-fn whole_pool(pool: &Pool, now: u64) -> AccountLimits {
-    let name = &pool.connection.name;
-    match &pool.pooled {
-        Err(why) => AccountLimits { name: name.clone(), beside: None, windows: Vec::new(), why: Some(why.said()) },
-        Ok(pooled) => {
-            let (limits, covers) = match pooled.averaged() {
-                true => (averaged_gauges(&pooled.limits, now), format!("{} · {AVERAGE}", pooled.covers())),
-                false => (gauges(&pooled.limits, now), pooled.covers()),
-            };
-            let said = gauged(name, limits);
-            if said.windows.is_empty() { said } else { noted(&covers, said) }
-        }
-    }
-}
-
-/// With `note` before what is beside the name already.
-fn noted(note: &str, said: AccountLimits) -> AccountLimits {
-    let beside = said.beside.map_or_else(|| note.to_owned(), |beside| format!("{note} · {beside}"));
-    AccountLimits { beside: Some(beside), ..said }
-}
-
-fn account_limits(name: &str, limits: &Limits, now: u64) -> AccountLimits {
-    gauged(name, gauges(limits, now))
-}
-
-fn gauged(name: &str, limits: LimitGauges) -> AccountLimits {
-    let (windows, beside) = match limits {
-        LimitGauges::Unknown(why) => (Vec::new(), Some(why.to_owned())),
-        LimitGauges::Heard { windows, .. } if windows.is_empty() => (windows, Some(NOT_AVAILABLE.to_owned())),
-        LimitGauges::Heard { windows, age } => (windows, age),
-    };
-    AccountLimits { name: name.to_owned(), beside, windows, why: None }
+    meter.name.push_str(" limits");
+    Some(Section::Limits { meter, on: accounts.into_iter().next() })
 }
 
 /// Each model has a row of its own only where there are more than one.
-fn cost(thread: &Thread) -> Option<Section<'static>> {
+fn cost(thread: &Thread) -> Option<Cost> {
     let usage = &thread.usage;
     if usage.is_empty() {
         return None;
@@ -497,7 +416,7 @@ fn cost(thread: &Thread) -> Option<Section<'static>> {
         1 => Vec::new(),
         _ => usage.iter().map(|used| (used.model.clone(), price(used.cost))).collect(),
     };
-    Some(Section::Cost(Cost { total: price(total), notes, models: Listed { entries: models, most: MODELS_MOST } }))
+    Some(Cost { total: price(total), notes, models: Listed { entries: models, most: MODELS_MOST } })
 }
 
 fn pull_requests(thread: &Thread) -> Option<Section<'static>> {

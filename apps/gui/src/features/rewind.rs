@@ -85,6 +85,13 @@ impl View for Rewind {
         rewind::available(&of.thread(), reachable, of.rewinding())
     }
 
+    fn why_not(&self, _command: Command, cx: &App) -> Option<&'static str> {
+        let daemons = Daemons::global(cx);
+        let of = daemons.snapshot().thread(Showing::global(cx).chat(cx).thread()?)?;
+        let reachable = daemons.link() == Link::Linked && of.follows();
+        reachable.then(|| rewind::why_not(&of.thread(), of.rewinding())).flatten()
+    }
+
     fn run(&mut self, _command: Command, _window: &mut Window, cx: &mut Context<Self>) {
         cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Rewind)));
     }

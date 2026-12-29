@@ -11,6 +11,8 @@ pub struct Waiting<'a> {
     pub wake: bool,
     /// The user's words or a notification with its pending state inline.
     pub said: String,
+    /// What to say over a message no person typed, as [`words::scheduled`] gives it.
+    pub sent_by: Option<String>,
     /// The label under a message, empty for a notification or a turn about to start.
     pub word: &'static str,
     /// The message box edits it.
@@ -41,13 +43,14 @@ pub fn shown<'a>(
             };
             if let Some(wake) = wake {
                 let said = format!("{wake} · {word}");
-                return Waiting { message, wake: true, said, word: "", edited: false };
+                return Waiting { message, wake: true, said, sent_by: None, word: "", edited: false };
             }
             let said = match message.requests_compaction() {
                 true => words::COMPACTION.to_owned(),
                 false => comments::shown(&message.text),
             };
-            Waiting { message, wake: false, said, word, edited }
+            let sent_by = message.scheduled_task.as_deref().map(|title| words::scheduled(title, &message.text, &line));
+            Waiting { message, wake: false, said, sent_by, word, edited }
         })
         .collect()
 }
@@ -70,6 +73,7 @@ mod tests {
             attachments: Vec::new(),
             held: false,
             unattended: false,
+            scheduled_task: None,
         });
         thread.apply(&ThreadEvent::WakeWaiting {
             item: ItemId(2),

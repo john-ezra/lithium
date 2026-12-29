@@ -4,7 +4,7 @@
 use crate::client::{Client, SocketPath, temp_folder};
 use lithium_protocol::machines::{
     Availability, MachineKind, MachinesAnswer, MachinesHello, MachinesRequest, Member, PairingCode, PairingGoal,
-    PairingPlan, ReachableBy,
+    PairingPlan, PairingRequest, ReachableBy,
 };
 use lithium_protocol::request::{EditProject, ProjectChange};
 use lithium_protocol::{Defaults, ItemKind, Project, ProjectAction, RuntimeMode, Writer, decode, encode, request};
@@ -55,6 +55,10 @@ impl<'a> Daemon<'a> {
     }
 
     fn ask(&self, request: &MachinesRequest) -> MachinesAnswer {
+        self.answers(request)()
+    }
+
+    fn answers(&self, request: &MachinesRequest) -> impl FnMut() -> MachinesAnswer + use<> {
         let began = Instant::now();
         let stream = loop {
             #[cfg(unix)]
@@ -73,7 +77,14 @@ impl<'a> Daemon<'a> {
         lines.next().unwrap().unwrap();
         (&stream).write_all(&[encode(&MachinesHello::current()), encode(request)].concat()).unwrap();
         assert_eq!(decode::<MachinesHello>(&lines.next().unwrap().unwrap()).unwrap(), MachinesHello::current());
-        decode(&lines.next().unwrap().unwrap()).unwrap()
+        move || decode(&lines.next().unwrap().unwrap()).unwrap()
+    }
+
+    fn requests(&self) -> Vec<PairingRequest> {
+        match self.ask(&MachinesRequest::List) {
+            MachinesAnswer::Machines { pairing_requests, .. } => pairing_requests,
+            _ => panic!("no list"),
+        }
     }
 
     fn listed(&self) -> Vec<Member> {
@@ -500,14 +511,10 @@ fn listening(daemon: &Daemon) -> SocketAddr {
     code_for(daemon, "nobody").1
 }
 
-fn approve(target: &Daemon, name: &str, kind: MachineKind) {
-    let MachinesAnswer::Machines { pairing_requests, .. } = target.ask(&MachinesRequest::List) else {
-        panic!("no list")
-    };
-    assert_eq!(pairing_requests.len(), 1);
-    let request = &pairing_requests[0];
-    assert_eq!(request.name, name);
-    assert_eq!(target.ask(&MachinesRequest::Approve { id: request.id, kind }), MachinesAnswer::Done);
+fn approve(target: &Daemon, pending: MachinesAnswer, name: &str, kind: MachineKind) {
+    let MachinesAnswer::PairingPending { id } = pending else { panic!("no request") };
+    until("the matching request arrived", || target.requests().iter().any(|r| r.id == id && r.name == name));
+    assert_eq!(target.ask(&MachinesRequest::Approve { id, kind }), MachinesAnswer::Done);
 }
 
 #[tokio::test]
@@ -538,10 +545,11 @@ async fn tailscale_requires_the_same_user_and_approval_for_the_requesting_machin
 
     tailscale(&target_path, "framework", Some(1), &[("mac-mini", 1, false)]);
     whois(&target_tailscale, "mac-mini", Some(1));
-    assert!(matches!(caller.ask(&pair), MachinesAnswer::Refused { .. }));
+    let mut join = caller.answers(&pair);
+    let pending = join();
     assert!(target.members().is_empty() && caller.members().is_empty());
-    approve(&target, "mac-mini", MachineKind::Both);
-    assert_eq!(caller.ask(&pair), MachinesAnswer::Paired { name: "framework".to_owned(), address: target_at });
+    approve(&target, pending, "mac-mini", MachineKind::Both);
+    assert_eq!(join(), MachinesAnswer::Paired { name: "framework".to_owned(), address: target_at });
 
     assert_eq!(caller.members(), [member("framework", &[target_at])]);
     // A listener at every address publishes the caller's own addresses after the one the target found it at.
@@ -571,23 +579,72 @@ fn headless_approval_defaults_to_worker_and_only_the_original_caller_can_redeem_
         name: None,
         port: Some(listening(&target).port()),
     };
-    assert!(matches!(caller.ask(&pair), MachinesAnswer::Refused { .. }));
-    let MachinesAnswer::Machines { pairing_requests, .. } = target.ask(&MachinesRequest::List) else {
-        panic!("no list")
-    };
+    let mut join = caller.answers(&pair);
+    let MachinesAnswer::PairingPending { id } = join() else { panic!("no request") };
+    let mut second_join = other.answers(&pair);
+    let MachinesAnswer::PairingPending { id: other_id } = second_join() else { panic!("no second request") };
+    assert_ne!(id, other_id);
+    until("both devices have pending requests", || target.requests().len() == 2);
     let mut command = Command::new(env!("CARGO_BIN_EXE_lithiumd"));
     desk.set_daemon_paths(&mut command);
     let approved = command
         .env("HOME", desk.home())
         .env("PATH", desk.without_providers())
-        .args(["pair", "--approve", &pairing_requests[0].id.to_string()])
+        .args(["pair", "--approve", &id.to_string()])
         .output()
         .unwrap();
     assert!(approved.status.success(), "{}", String::from_utf8_lossy(&approved.stderr));
-    assert!(matches!(other.ask(&pair), MachinesAnswer::Refused { .. }));
-    assert!(target.members().is_empty());
-    assert!(matches!(caller.ask(&pair), MachinesAnswer::Paired { .. }));
+    assert!(matches!(join(), MachinesAnswer::Paired { .. }));
+    assert!(other.members().is_empty());
     assert_eq!(target.member("laptop").kind, MachineKind::Worker);
+}
+
+#[test]
+fn only_full_members_can_review_and_approve_a_join_through_another_member() {
+    let [hub, entry, viewer, worker, joining] = std::array::from_fn(|_| SocketPath::new());
+    let devices = tailscale(&entry, "entry", Some(1), &[("laptop", 1, false)]);
+    whois(&devices, "laptop", Some(1));
+    let peers = tailscale(&joining, "laptop", Some(1), &[("entry", 1, false)]);
+    let hub = Daemon::start(&hub, "127.0.0.1:0");
+    let entry = Daemon::start_asking(&entry, "127.0.0.1:0", Some(&devices));
+    let viewer = Daemon::start(&viewer, "");
+    let worker = Daemon::start(&worker, "");
+    let laptop = Daemon::start_asking(&joining, "", Some(&peers));
+    let add = |machine: &Daemon, name, kind| {
+        let (code, address) = invite(&hub, name, kind);
+        let pair = MachinesRequest::Pair { kind: Some(kind), name: "hub".into(), address, alternates: vec![], code };
+        assert_eq!(machine.ask(&pair), MachinesAnswer::Done);
+    };
+    add(&entry, "entry", MachineKind::Both);
+    add(&viewer, "viewer", MachineKind::Controller);
+    let kind = MachineKind::Controller;
+    let mut join = laptop.answers(&MachinesRequest::PairTailnet {
+        kind: Some(kind),
+        device: "entry".into(),
+        name: None,
+        port: Some(listening(&entry).port()),
+    });
+    let MachinesAnswer::PairingPending { id } = join() else { panic!("no request") };
+    until("the controller saw the same request", || {
+        viewer.requests().iter().any(|r| r.id == id && r.name == "laptop" && r.requested == Some(kind))
+    });
+    // The group can gain a member while the request waits.
+    add(&worker, "worker", MachineKind::Worker);
+    until("the entry learned of the worker", || entry.members().iter().any(|m| m.name == "worker"));
+    assert!(worker.requests().is_empty());
+    let allow = MachinesRequest::Approve { id, kind };
+    assert!(matches!(worker.ask(&allow), MachinesAnswer::Refused { .. }));
+    assert!(matches!(
+        viewer.ask(&MachinesRequest::Approve { id, kind: MachineKind::Both }),
+        MachinesAnswer::Refused { .. }
+    ));
+    assert!(laptop.members().is_empty());
+    assert_eq!(viewer.ask(&allow), MachinesAnswer::Done);
+    let joined = join();
+    assert!(matches!(joined, MachinesAnswer::Paired { .. }), "{joined:?}");
+    assert_eq!(hub.member("laptop").kind, kind);
+    assert!(matches!(hub.ask(&allow), MachinesAnswer::Refused { .. }));
+    until("the request disappeared", || viewer.requests().is_empty());
 }
 
 #[test]
@@ -625,9 +682,9 @@ fn an_offline_controller_is_still_recognized_after_a_restart_and_tailnet_rename(
         name: None,
         port: Some(listening(&target).port()),
     };
-    assert!(matches!(caller.ask(&pair), MachinesAnswer::Refused { .. }));
-    approve(&target, "laptop", MachineKind::Controller);
-    assert!(matches!(caller.ask(&pair), MachinesAnswer::Paired { .. }));
+    let mut join = caller.answers(&pair);
+    approve(&target, join(), "laptop", MachineKind::Controller);
+    assert!(matches!(join(), MachinesAnswer::Paired { .. }));
     until("controller in group", || target.member("laptop").kind == MachineKind::Controller);
     caller.stop();
     target.stop();
@@ -1136,10 +1193,16 @@ async fn shared_provider_defaults_keep_existing_native_choices_until_reset() {
         serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["model"].clone()
     };
     let work = second.home().join(".claude-work/settings.json");
-    until("the new account follows the group", || model(&work) == "opus");
-    assert_eq!(model(&native), "sonnet");
-    let primary = member.workspace().await.accounts.into_iter().find(|a| a.id == "claude").unwrap();
-    let before = primary.preferences.into_iter().find(|p| p.key == ProviderSetting::Model).unwrap();
+    // The files are written before the change is listed, and an edit made from an earlier listing is refused.
+    let before = crate::client::until("listed the group's model", async || {
+        let primary = member.workspace().await.accounts.into_iter().find(|a| a.id == "claude")?;
+        primary
+            .preferences
+            .into_iter()
+            .find(|p| p.key == ProviderSetting::Model && p.default.as_deref() == Some("opus"))
+    })
+    .await;
+    assert_eq!((model(&work), model(&native)), ("opus".into(), "sonnet".into()));
     member.call(edit(before, PreferenceEdit::Inherit)).await.unwrap();
     assert_eq!(model(&native), "opus");
     let attribution = |path: &Path| {

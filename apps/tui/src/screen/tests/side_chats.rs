@@ -150,6 +150,7 @@ fn side_chat_with_a_message() -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         attachments: Vec::new(),
         held: false,
         unattended: false,
+        scheduled_task: None,
     };
     app.proxy().send(event_of(ThreadId(2), waits)).unwrap();
     (app, sent)
@@ -321,6 +322,7 @@ fn editing_and_steering_a_side_chats_queue_leaves_both_drafts_in_their_own_boxes
                 attachments: Vec::new(),
                 held: false,
                 unattended: false,
+                scheduled_task: None,
             },
         ))
         .unwrap();

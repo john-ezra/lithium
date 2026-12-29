@@ -40,8 +40,6 @@ pub struct Down<'a> {
     /// The reason, as the app shows it; never empty.
     pub reason: &'a str,
     pub updating: bool,
-    /// The key that checks for updates, where one does.
-    pub updates_key: Option<&'a str>,
     /// Whether the app replaces itself once this machine's daemon is updated, so that a newer daemon here means it is
     /// about to.
     pub reopens: bool,
@@ -58,8 +56,7 @@ impl Down<'_> {
         if self.machine != Machine::HERE
             && let Some(apart) = apart(name, outage)
         {
-            let key = self.updates_key.map(|key| format!(" ({key})")).unwrap_or_default();
-            return format!("{apart}{key}. What you type stays in the box.");
+            return format!("{apart}. What you type stays in the box.");
         }
         let reason = self.reason;
         match outage {
@@ -84,19 +81,18 @@ impl Down<'_> {
 pub const CATCHING_UP: &str = "Catching up with the daemon; nothing is sent until then.";
 
 /// What to choose before the next message can run. The page bar alone can lose its agent on a narrow screen.
-pub fn provider_notice(facts: &impl Facts, key: Option<&str>) -> Option<String> {
-    let shortcut = || key.map(|key| format!(" ({key})")).unwrap_or_default();
+pub fn provider_notice(facts: &impl Facts) -> Option<String> {
     if chooser::needs_provider(facts) {
-        return Some(format!("Choose an agent{} to start a conversation.", shortcut()));
+        return Some("Choose an agent to start a conversation.".to_owned());
     }
     let chooser::RemovedAgent { name, can_choose } = chooser::removed_agent(facts)?;
     if !facts.thread_shown()?.allows(Action::Send) {
         return Some(format!("The {name} was removed."));
     }
     let next = if can_choose {
-        format!("Choose another agent{}.", shortcut())
+        "Choose another agent.".to_owned()
     } else {
-        "Enable a provider in Settings > Providers, then choose another agent.".to_owned()
+        "Enable a provider in the machine’s settings, then choose another agent.".to_owned()
     };
     Some(format!("The {name} was removed. {next}"))
 }

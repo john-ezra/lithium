@@ -6,28 +6,30 @@
 //!
 //! A management key is the secret this page asks for, typed as [`Typing`] takes one, and told to the machine once.
 
-use super::machine_page::{DROPPED, Keyed, MachinePage, Prompt, Typing, UNREACHED, titled};
-use super::{Act, Line, Mark, Settings};
+use super::machine_page::{DROPPED, Keyed, MachinePage, Prompt, Typing, UNREACHED};
+use super::{Act, Line, Mark, Settings, switched};
 use crate::daemons::Daemons;
 use crate::dialog;
 use crate::feature::Confirmation;
 use crate::keys::Hint;
 use crate::look::{self, LINE, Look, UNIT};
+use crate::parts::Lit;
 use gpui::{App, Context, Div, FocusHandle, Keystroke, ParentElement, Styled, Window, div};
 use lithium_client::client::{Outcome, Ticket};
-use lithium_client::data::{ProxyChange, ProxyConnection};
+use lithium_client::data::{ProxyChange, ProxyConnection, ProxyRouting};
 use lithium_client::machine::Machine;
 use lithium_client::proxy::found;
 use lithium_client::response::Response;
 use lithium_client::settings::Choice;
 use lithium_client::settings::proxies::{self, Action, ProxyAsk};
+use std::cell::RefCell;
 
-/// By the connection's place among the machine's.
+/// The index of the connection's id on this page, unchanged by another connection being removed.
 pub type Row = proxies::Row<usize>;
 
 pub struct Proxies {
     machine: Machine,
-    options: proxies::Options,
+    ids: RefCell<Vec<String>>,
     /// What is asked, and of which connection by its id, which is empty for a new one.
     asking: Option<(ProxyAsk, String)>,
     typing: Typing,
@@ -51,16 +53,35 @@ fn row_of(marked: Option<Act>) -> Option<Row> {
     }
 }
 
-/// The row's own connection, among the machine's.
-fn own(row: Row, connections: &[ProxyConnection]) -> Option<&ProxyConnection> {
-    connections.get(*row.connection()?)
+fn routing(at: usize, name: String, mode: ProxyRouting) -> Line {
+    let options = proxies::MODES
+        .into_iter()
+        .map(|mode| (Mark::Act(Act::Proxy(Row::Mode(at, mode))), proxies::label(mode).to_owned()))
+        .collect();
+    let in_force = proxies::MODES.iter().position(|value| *value == mode);
+    let source = (mode != ProxyRouting::Optional).then(|| proxies::TO_DISABLE.to_owned());
+    Line::Select { name, options, in_force, source }
 }
 
 impl Proxies {
+    fn index(&self, id: &str) -> usize {
+        let mut ids = self.ids.borrow_mut();
+        ids.iter().position(|held| held == id).unwrap_or_else(|| {
+            ids.push(id.to_owned());
+            ids.len() - 1
+        })
+    }
+
+    fn own<'a>(&self, row: Row, connections: &'a [ProxyConnection]) -> Option<&'a ProxyConnection> {
+        let ids = self.ids.borrow();
+        let id = ids.get(*row.connection()?)?;
+        connections.iter().find(|c| c.id == *id)
+    }
+
     pub fn new(machine: Machine, window: &mut Window, cx: &mut App) -> Self {
         Self {
             machine,
-            options: proxies::Options::default(),
+            ids: RefCell::default(),
             asking: None,
             typing: Typing::new(window, cx),
             changing: Vec::new(),
@@ -89,8 +110,8 @@ impl MachinePage for Proxies {
         Choice::Proxies(self.machine)
     }
 
-    fn title(&self, cx: &App) -> String {
-        titled("Proxies", self.machine, cx)
+    fn title(&self) -> &'static str {
+        "Proxies"
     }
 
     fn lines(&self, cx: &App) -> Vec<Line> {
@@ -103,9 +124,13 @@ impl MachinePage for Proxies {
         };
         let apart = || Line::Said(String::new());
         let mut lines = vec![choice(proxies::connect())];
-        for (at, connection) in connections.iter().enumerate() {
+        for connection in &connections {
+            let at = self.index(&connection.id);
             lines.push(apart());
-            lines.extend(self.options.lines(connection, at).into_iter().map(choice));
+            lines.extend(proxies::lines(connection, at).into_iter().map(|line| match line.row {
+                Row::Routing(_) => routing(at, line.name, connection.routing),
+                _ => choice(line),
+            }));
         }
         if connections.is_empty() {
             lines.extend([apart(), Line::Said(proxies::NONE_YET.to_owned())]);
@@ -113,34 +138,37 @@ impl MachinePage for Proxies {
         lines
     }
 
-    /// A connection's own row is marked while the connection is on, as a provider's is, with what failed at its proxy
-    /// under it, and its fields are set in under it.
-    fn row(&self, act: Act, name: &str, said: &str, _: &Window, cx: &Context<Settings>) -> (Div, Vec<Div>) {
-        let valued = |on| dialog::valued(on, look::one_line(name), look::one_line(said), cx);
+    /// A connection's own row has a switch that says whether the connection is on, as a provider's has, with what
+    /// failed at its proxy under it, and its fields are set in under it.
+    fn row(&self, act: Act, name: &str, said: &str, on: Lit, _: &Window, cx: &Context<Settings>) -> (Div, Vec<Div>) {
+        let valued = |in_force| dialog::valued(on, in_force, look::one_line(name), look::one_line(said), cx);
         match act {
             Act::Proxy(row @ Row::Connection(_)) => {
                 let connections = connections(self.machine, cx);
-                let Some(connection) = own(row, &connections) else { return (valued(false), Vec::new()) };
+                let Some(connection) = self.own(row, &connections) else { return (valued(false), Vec::new()) };
                 let error = Look::global(cx).colors.error;
                 let failed = found(connection)
                     .failed
                     .into_iter()
                     .map(|why| div().pl(UNIT * 5.).line_height(LINE).text_color(error).child(look::one_line(&why)));
-                (valued(connection.enabled), failed.collect())
-            }
-            Act::Proxy(row @ Row::Mode(_, mode)) => {
-                let active = own(row, &connections(self.machine, cx)).is_some_and(|c| c.routing == mode);
-                (valued(active).pl(UNIT * 10.), Vec::new())
+                (switched(valued(false), connection.enabled, cx), failed.collect())
             }
             Act::Proxy(row) if row.field() => (valued(false).pl(UNIT * 5.), Vec::new()),
             _ => (valued(false), Vec::new()),
         }
     }
 
+    fn opens_menu(&self, act: Act, cx: &App) -> Option<Act> {
+        let Act::Proxy(row @ Row::Connection(at)) = act else { return None };
+        let connections = connections(self.machine, cx);
+        let mode = row.routing(self.own(row, &connections)?)?;
+        Some(Act::Proxy(Row::Mode(at, mode)))
+    }
+
     fn chose(&mut self, act: Act, window: &mut Window, cx: &mut App) {
         let Act::Proxy(row) = act else { return };
         let connections = connections(self.machine, cx);
-        match self.options.choose(&row, own(row, &connections), &connections) {
+        match proxies::choose(&row, self.own(row, &connections), &connections) {
             Some(Action::Ask(ask, connection, typed)) => self.ask(ask, connection, typed, window, cx),
             Some(Action::Change(change)) => self.change(change, cx),
             None => {}
@@ -178,7 +206,8 @@ impl MachinePage for Proxies {
             return (false, None);
         };
         let connections = connections(self.machine, cx);
-        let Some((change, question)) = own(row, &connections).and_then(|connection| row.removal(connection)) else {
+        let Some((change, question)) = self.own(row, &connections).and_then(|connection| row.removal(connection))
+        else {
             return (false, None);
         };
         self.removing = Some(change);
@@ -190,8 +219,8 @@ impl MachinePage for Proxies {
             let blank = self.typing.is_blank(ask.masked(), cx);
             return vec![Hint::own("enter", ask.submit(blank)), Hint::own("esc", "cancel")];
         }
-        let Some(row) = row_of(marked) else { return Vec::new() };
-        row.hints(own(row, &connections(self.machine, cx)))
+        let Some(row) = row_of(marked).filter(|row| !matches!(row, Row::Mode(..))) else { return Vec::new() };
+        row.hints(self.own(row, &connections(self.machine, cx)))
     }
 
     fn asks(&self) -> bool {

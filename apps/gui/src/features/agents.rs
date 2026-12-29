@@ -10,12 +10,12 @@ use crate::daemons::Daemons;
 use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View};
 use crate::keys::{self, Command, DialogKind, Hint, Owner};
-use crate::look::{self, LINE, Look, MARGIN, UNIT};
+use crate::look::{self, Look, UNIT};
+use crate::parts::{self, Icon, Lit};
 use crate::shown::{PaneOf, Showing};
-use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke, ParentElement,
-    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Task, Window, div, px,
+    AnyElement, App, Context, Div, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke,
+    ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, Task, Window, div, px,
 };
 use lithium_client::agents::{
     self, Agent, AgentRow, AgentsChoice, AgentsList, KEYS, Lineage, NONE, PREVIOUS, UNREACHED, state_tone,
@@ -26,9 +26,6 @@ use std::time::Duration;
 
 /// The width the state is said in, which holds its longest word.
 const STATE: gpui::Pixels = px(132.);
-
-/// The most its rows run down before they scroll.
-const TALL: gpui::Pixels = px(480.);
 
 pub struct Agents {
     focus: FocusHandle,
@@ -86,54 +83,40 @@ impl Agents {
     }
 
     fn row(&self, at: usize, row: AgentRow, cx: &mut Context<Self>) -> AnyElement {
-        let colors = Look::global(cx).colors;
-        let chosen = at == self.list.cursor();
-        let line = div()
-            .id(("agent", at))
-            .flex()
-            .items_center()
-            .gap(UNIT * 3.)
-            .h(LINE + UNIT * 2.)
-            .px(MARGIN)
-            .whitespace_nowrap()
-            .overflow_hidden()
-            .cursor_pointer()
-            .when(chosen, |line| line.bg(colors.highlight))
+        let on = dialog::lit(at == self.list.cursor());
+        let line = div().flex().items_center().gap(UNIT * 3.);
+        let line = match row {
+            AgentRow::Agent(..) => match self.list.agent(row) {
+                Some(agent) => self.agent(line, agent, on, cx),
+                None => line,
+            },
+            AgentRow::Previous => {
+                let open = self.list.previous_open();
+                let fold = parts::icon(if open { Icon::Unfolded } else { Icon::Folded }, on.note(cx));
+                let said = self.list.agents().previous_said(open).into_iter();
+                let said =
+                    said.map(|(said, tone)| dialog::beside(said, on, cx).flex_none().text_color(look::tone(tone, cx)));
+                let name = div().flex_1().min_w_0().truncate().text_color(on.note(cx)).child(PREVIOUS);
+                line.gap(UNIT * 2.).child(fold).child(name).children(said)
+            }
+            AgentRow::More(group) => line.text_color(on.note(cx)).child(self.list.more_said(group)),
+        };
+        dialog::row(("agent", at), on, line, None, cx)
             .on_click(cx.listener(move |view, _, _, cx| {
                 let choice = view.list.point(at);
                 view.carry(choice, cx);
-            }));
-        let muted = |text: String| div().flex_none().text_color(colors.muted).child(text);
-        match row {
-            AgentRow::Agent(..) => {
-                let Some(agent) = self.list.agent(row) else { return line.into_any_element() };
-                self.agent(line, agent, cx)
-            }
-            AgentRow::Previous => {
-                let open = self.list.previous_open();
-                let mark = if open { "▾" } else { "▸" };
-                let said = self.list.agents().previous_said(open).into_iter();
-                let said = said.map(|(said, tone)| div().text_color(look::tone(tone, cx)).child(said));
-                line.child(
-                    div().flex_1().min_w_0().truncate().text_color(colors.muted).child(format!("{mark} {PREVIOUS}")),
-                )
-                .children(said)
-                .into_any_element()
-            }
-            AgentRow::More(group) => line.child(muted(self.list.more_said(group))).into_any_element(),
-        }
+            }))
+            .into_any_element()
     }
 
-    /// How it stands, its title, and muted after it what it runs on and how long it ran.
-    fn agent(&self, line: gpui::Stateful<gpui::Div>, agent: &Agent, cx: &App) -> AnyElement {
-        let colors = Look::global(cx).colors;
+    /// How it stands, its title, and quiet after it what it runs on and how long it ran.
+    fn agent(&self, line: Div, agent: &Agent, on: Lit, cx: &App) -> Div {
         let state = self.list.state(agent);
-        let muted = |text: String| div().flex_none().text_color(colors.muted).child(text);
+        let quiet = |text: String| dialog::beside(text, on, cx).flex_none();
         line.child(div().w(STATE).flex_none().text_color(look::tone(state_tone(state), cx)).child(state))
             .child(div().flex_1().min_w_0().truncate().child(look::one_line(&agent.title)))
-            .child(muted(look::one_line(&agent.runs_on)))
-            .children(agent.ran_for().map(muted))
-            .into_any_element()
+            .child(quiet(look::one_line(&agent.runs_on)))
+            .children(agent.ran_for().map(quiet))
     }
 
     /// While it is up, it is drawn again each second.
@@ -233,7 +216,6 @@ impl Render for Agents {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (title, lineage) = Self::lineage(cx).unwrap_or_default();
         self.list.follow(lineage);
-        let colors = Look::global(cx).colors;
         let heading = self.list.title(&look::one_line(&title));
         let rows: Vec<AnyElement> =
             self.list.rows().to_vec().into_iter().enumerate().map(|(at, row)| self.row(at, row, cx)).collect();
@@ -241,23 +223,14 @@ impl Render for Agents {
             self.scroll.scroll_to_item(self.list.cursor());
         }
         let none = rows.is_empty().then(|| dialog::said(NONE, cx));
-        let note = self.list.note().map(|note| {
-            div().px(MARGIN).line_height(LINE).text_color(colors.error).child(SharedString::from(note.to_owned()))
-        });
+        let note = self
+            .list
+            .note()
+            .map(|note| dialog::said(note.to_owned(), cx).pt_0().text_color(Look::global(cx).colors.error));
         dialog::frame(heading, None::<String>, cx)
             .track_focus(&self.focus)
             .children(none)
-            .child(
-                div()
-                    .id("agents")
-                    .max_h(TALL)
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .flex()
-                    .flex_col()
-                    .children(rows),
-            )
+            .child(dialog::list("agents", &self.scroll).children(rows))
             .children(note)
-            .child(div().h(MARGIN))
     }
 }

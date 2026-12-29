@@ -4,9 +4,10 @@
 //! library changes it, so that a draft outlives a page left and a dropped link, and is the one the terminal interface
 //! shows. What Enter and the box's commands do as the page stands is the library's, in
 //! [`lithium_client::message_box`], as are the menu that completes it, Lithium's slash commands, the prompts Up and Down
-//! recall, and the files it attaches. Its text input is `gpui-component`'s, drawn in Lithium's palette; the block around
-//! it, with the line down its left that shows it has the keys, the menu above it and what it carries, are Lithium's own. It copies,
-//! cuts, pastes, selects and undoes with the keys every text field in the desktop does, and a pasted image attaches.
+//! recall, and the files it attaches. Its text input is `gpui-component`'s, drawn in Lithium's palette; the field
+//! around it, whose edge shows it has the keys, the menu that floats above it and what it carries, are Lithium's own.
+//! It copies, cuts, pastes, selects and undoes with the keys every text field in the desktop does, and a pasted image
+//! attaches.
 //!
 //! A side chat's pane has a box of its own, made by [`MessageBox::of`] for its thread: it writes to the side chat as
 //! the page's writes to the page's thread.
@@ -18,15 +19,18 @@ use super::chooser::Page as ChooserPage;
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Enlarged, Feature, Heard, KeyState, Opening, Place, View, Word};
 use crate::keys::{self, Command, DialogKind, Hint, KeyContext, Owner, PageLayer, ThreadPane};
-use crate::look::{LINE, Look, MARGIN, SMALL, UNIT};
+use crate::look::{
+    CODE, HAIRLINE, HEAD, ICON, LINE, Look, MARGIN, READING, READING_LINE, ROW, SMALL_LINE, UNIT, round, tabular,
+};
+use crate::parts::{self, Edge, Icon, Lit};
 use crate::pictures::Standing;
 use crate::preferences;
 use crate::shown::PaneOf;
 use crate::shown::Showing;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext, ClipboardEntry, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, Hsla, Image,
-    InteractiveElement, IntoElement, Keystroke, ParentElement, Pixels, Render, SharedString,
+    App, AppContext, Bounds, ClipboardEntry, Context, Div, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
+    Image, InteractiveElement, IntoElement, Keystroke, ParentElement, Pixels, Render, SharedString, Stateful,
     StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, div, px, relative,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
@@ -50,20 +54,26 @@ use lithium_client::response::thread::ThreadResponse;
 use lithium_client::unsent::{Draft, DraftOf, EditEnd};
 use std::sync::Arc;
 
-/// The block's line, as wide as the terminal's heavy bar.
-const BAR: f32 = 3.;
-
-/// The mark that takes a thing off the draft, beside it.
-const REMOVE: Pixels = px(16.);
+const DRAFT_ROWS: usize = 12;
+const MENU_GAP: Pixels = px(8.);
+const MENU_PADDING: Pixels = px(6.);
 
 /// The count of a draft's images before those its strip shows, which keeps room for four figures.
-const COUNT: Pixels = px(32.);
+fn count_wide() -> Pixels {
+    UNIT * 8.
+}
 
-/// A send that cannot go yet is the button faded into the box.
-const IDLE: f32 = 0.64;
+/// How far in from the box's edge its text starts: the room the box leaves about its text area, and the text area's
+/// own about its text. What stands over the text starts there too, and what a request holds in its place. The line
+/// under it keeps the room its button keeps from the box's edge instead.
+pub(super) fn inset() -> Pixels {
+    UNIT + gpui_component::Size::Medium.input_px()
+}
 
 pub struct MessageBox {
     input: Entity<TextareaState>,
+    draft_rows: usize,
+    menu_rows: usize,
     /// The thread it writes to, a side chat's in its pane, or else the page's thread or new thread.
     thread: Option<ThreadAt>,
     /// Whose draft the box holds.
@@ -102,7 +112,7 @@ impl MessageBox {
     }
 
     fn writing(thread: Option<ThreadAt>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| TextareaState::new(window, cx).placeholder(PLACEHOLDER).auto_grow(2, 12));
+        let input = cx.new(|cx| TextareaState::new(window, cx).placeholder(PLACEHOLDER).auto_grow(2, DRAFT_ROWS));
         let typing = cx.subscribe_in(&input, window, |this: &mut Self, _, event: &InputEvent, _, cx| {
             if let InputEvent::Change = event {
                 this.typed(cx);
@@ -111,6 +121,8 @@ impl MessageBox {
         let moving = cx.observe(&input, |this: &mut Self, _, cx| this.follow_menu(false, cx));
         let mut writing = Self {
             input,
+            draft_rows: DRAFT_ROWS,
+            menu_rows: MOST_SHOWN,
             thread,
             of: DraftOf::New,
             draft: Draft::default(),
@@ -278,6 +290,7 @@ impl MessageBox {
         if of != self.of {
             self.of = of;
             self.typed.clear();
+            self.fit(DRAFT_ROWS, MOST_SHOWN, cx);
         }
         let snapshot = Daemons::global(cx).snapshot();
         self.draft = snapshot.draft(of);
@@ -430,8 +443,8 @@ impl MessageBox {
         let at = page.thread();
         match typed {
             Typed::Sent => {}
-            Typed::Refused(name) => cx.emit(Ask::Note(format!("Lithium has no /{name} command"))),
-            Typed::Unavailable(why) => cx.emit(Ask::Note(why.to_owned())),
+            Typed::Refused(name) => cx.emit(Ask::Remark(format!("Lithium has no /{name} command").into())),
+            Typed::Unavailable(why) => cx.emit(Ask::Remark(why.into())),
             Typed::Carried(Command::Rename, title) if !title.is_empty() => {
                 let Some(at) = at else { return true };
                 cx.emit(Ask::Say(Word::Organize(at, OrganizeAction::Rename(title.to_owned()))));
@@ -439,7 +452,7 @@ impl MessageBox {
             }
             Typed::Carried(Command::SideChat, rest) if !rest.is_empty() => self.side_chat(Some(rest), cx),
             Typed::Carried(command @ (Command::Compact | Command::Handoff), rest) if !rest.is_empty() => {
-                cx.emit(Ask::Note(format!("Use /{} on its own", slash::name(command).unwrap_or(""))));
+                cx.emit(Ask::Remark(format!("Use /{} on its own", slash::name(command).unwrap_or("")).into()));
             }
             Typed::Carried(command @ (Command::Compact | Command::Handoff), _) => {
                 if self.direct(command, cx) {
@@ -476,7 +489,7 @@ impl MessageBox {
     /// went.
     fn goal(&mut self, text: String, cx: &mut Context<Self>) -> bool {
         if let Some(reason) = self.here(cx, |here| slash::reason(Command::Goal, here)) {
-            cx.emit(Ask::Note(reason.to_owned()));
+            cx.emit(Ask::Remark(reason.into()));
             return false;
         }
         if !self.ready(cx) {
@@ -647,52 +660,76 @@ impl MessageBox {
         cx.emit(Ask::Say(Word::Typed));
     }
 
-    /// The menu's entries above the box, as many as fit, the marked one among them; or what it says while it has none.
+    /// Centering leaves less room for suggestions. Measure it after layout, when the heights of
+    /// the attachments and controls are known, and let the text scroll before Send goes out of view.
+    fn fit_new_thread(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = self.input.read(cx).text_bounds() else { return };
+        let pane = window.content_mask().bounds;
+        let above = bounds.top() - pane.top() - HEAD;
+        let room = above - MENU_GAP - (MENU_PADDING + HAIRLINE) * 2.;
+        let menu = ((room / ROW).floor() as usize).clamp(1, MOST_SHOWN);
+
+        let controls = bounds.size.height - text.size.height;
+        let room = pane.size.height - HEAD - crate::home::prompt_height() - controls - SMALL_LINE;
+        let draft = ((room / READING_LINE).floor() as usize).clamp(2, DRAFT_ROWS);
+        if (draft, menu) != (self.draft_rows, self.menu_rows) {
+            cx.defer_in(window, move |this, _, cx| this.fit(draft, menu, cx));
+        }
+    }
+
+    fn fit(&mut self, draft: usize, menu: usize, cx: &mut Context<Self>) {
+        if self.draft_rows != draft {
+            self.draft_rows = draft;
+            self.input.update(cx, |input, cx| input.set_auto_grow(2, draft, cx));
+        }
+        if self.menu_rows != menu {
+            self.menu_rows = menu;
+            cx.notify();
+        }
+    }
+
+    /// The menu's entries, floating above the box and as wide as it: as many as fit, the marked one lit among them; or
+    /// what it says while it has none.
     fn menu_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = Look::global(cx).colors;
+        let mono = Look::global(cx).mono.clone();
         let entries = self.menu.entries();
-        let mut list = div()
+        let list = parts::float(cx)
             .absolute()
             .left_0()
             .right_0()
             .bottom(relative(1.))
-            .mb(UNIT)
-            .py(UNIT * 2.)
-            .bg(colors.surface)
-            .border_1()
-            .border_color(colors.border)
-            .text_size(SMALL)
+            .mb(MENU_GAP)
+            .p(MENU_PADDING)
             .flex()
             .flex_col();
         if entries.is_empty() {
-            let said = self.menu.empty().into_owned();
-            return list.child(div().px(MARGIN).text_color(colors.muted).child(said));
+            let said = parts::aside(self.menu.empty().into_owned(), cx);
+            return list.child(div().h(ROW).px(UNIT * 2.).flex().items_center().child(said));
         }
         let mark = self.menu.mark();
-        let first = mark.map_or(0, |mark| mark.saturating_sub(MOST_SHOWN - 1));
-        for (at, entry) in entries.iter().enumerate().skip(first).take(MOST_SHOWN) {
-            let marked = Some(at) == mark;
-            let row = div()
-                .id(("menu", at))
-                .flex()
-                .gap(UNIT * 3.)
-                .px(MARGIN)
-                .h(LINE)
-                .items_center()
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .cursor_pointer()
-                .when(marked, |row| row.bg(colors.highlight))
-                .child(div().flex_none().text_color(colors.foreground).child(entry.label.clone()))
-                .child(div().min_w_0().overflow_hidden().text_color(colors.muted).child(entry.description.clone()))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if this.menu.mark_at(at) {
-                        this.menu_key(MenuKey::Enter, window, cx);
-                    }
-                }));
-            list = list.child(row);
-        }
-        list
+        let first = mark.map_or(0, |mark| mark.saturating_sub(self.menu_rows - 1));
+        let rows: Vec<Stateful<Div>> = (entries.iter().enumerate().skip(first).take(self.menu_rows))
+            .map(|(at, entry)| {
+                let lit = if Some(at) == mark { Lit::Marked } else { Lit::No };
+                // What choosing it writes in the box, in the face of what is typed as written.
+                let label = div().flex_none().font_family(mono.clone()).text_size(CODE).child(entry.label.clone());
+                parts::row(lit, cx)
+                    .id(("menu", at))
+                    .flex_none()
+                    .gap(UNIT * 3.)
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .child(label)
+                    .child(parts::aside(entry.description.clone(), cx).min_w_0().truncate())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.menu.mark_at(at) {
+                            this.menu_key(MenuKey::Enter, window, cx);
+                        }
+                    }))
+            })
+            .collect();
+        list.children(rows)
     }
 
     /// The draft's images shown large, from the one at `index` among its files, or else the last.
@@ -706,26 +743,28 @@ impl MessageBox {
         cx.emit(Ask::PutUp(Opening::Large(enlarged)));
     }
 
-    /// What the draft carries, as the terminal shows it: its images as thumbnails in a row, the latest that fit after
-    /// the count of those before them, each opening large where it is clicked; and under them its other files and its
-    /// contexts as chips. Each has a mark that takes it off.
+    /// What the draft carries, over its text: its images as thumbnails in a row, the latest that fit after the count of
+    /// those before them, each opening large where it is clicked; and under them its other files and its contexts as
+    /// pills. Each has a mark that takes it off.
     fn tray(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if !self.draft.carries() {
             return None;
         }
-        let colors = Look::global(cx).colors;
+        let tones = Look::global(cx).tones;
         let remove = |id: (&'static str, usize), index: Option<usize>, cx: &mut Context<Self>| {
             div()
                 .id(id)
-                .w(REMOVE)
+                .flex_none()
+                .size(ICON)
                 .flex()
+                .items_center()
                 .justify_center()
-                .text_color(colors.muted)
+                .rounded(round::CHIP)
                 .cursor_pointer()
-                .child("×")
+                .hover(|mark| mark.bg(tones.hover))
+                .child(parts::small_icon(Icon::Remove, tones.note))
                 .on_click(cx.listener(move |this, _, _, cx| this.unattach(index, cx)))
         };
-        let inset = gpui_component::Size::Medium.input_px();
         let thumbnailed: Vec<(usize, &Upload)> = self
             .draft
             .files
@@ -734,13 +773,14 @@ impl MessageBox {
             .filter(|(_, file)| lithium_client::pictures::thumbnailed(file))
             .collect();
         let side = LINE * f32::from(THUMBNAIL_ROWS);
-        let each = f64::from(side + REMOVE + UNIT * 2.);
-        let room = f64::from(self.tray_wide - inset + UNIT * 2.);
-        let shown = lithium_client::pictures::strip(thumbnailed.len(), room, each, |_| f64::from(COUNT + UNIT * 2.));
+        let each = f64::from(side + ICON + UNIT * 2.);
+        let room = f64::from(self.tray_wide - inset() * 2. + UNIT * 2.);
+        let shown =
+            lithium_client::pictures::strip(thumbnailed.len(), room, each, |_| f64::from(count_wide() + UNIT * 2.));
         let earlier = thumbnailed.len() - shown;
         let count = (earlier > 0).then(|| {
-            let count = div().w(COUNT).flex_none().text_color(colors.muted);
-            count.child(lithium_client::pictures::earlier(earlier))
+            let count = parts::aside(lithium_client::pictures::earlier(earlier), cx);
+            count.w(count_wide()).flex_none().font_features(tabular())
         });
         let mut strip = div().flex().items_center().gap(UNIT * 2.).children(count);
         for &(index, file) in &thumbnailed[earlier..] {
@@ -761,28 +801,24 @@ impl MessageBox {
                 cx,
             )));
         }
-        let mut chips = div().flex().flex_wrap().items_center().gap(UNIT * 2.);
+        // A pill that holds the mark taking it off keeps less room at that end, where the mark has its own.
+        let chip = |label: String, cx: &App| parts::pill(cx).pr(UNIT).gap(UNIT).max_w_full().child(cut_short(label));
+        let mut chips = div().flex().flex_wrap().items_center().gap(UNIT * 1.5);
         for (index, file) in self.draft.files.iter().enumerate() {
             if lithium_client::pictures::thumbnailed(file) {
                 continue;
             }
-            let chip = div().flex().items_center().gap(UNIT).px(UNIT * 2.).border_1().border_color(colors.border);
-            let label = div().text_color(colors.foreground).child(attach::upload_label(file));
-            chips = chips.child(chip.child(label).child(remove(("unattach", index), Some(index), cx)));
+            let chip = chip(attach::upload_label(file), cx);
+            chips = chips.child(chip.child(remove(("unattach", index), Some(index), cx)));
         }
         let files = self.draft.files.len();
         for (at, context) in self.draft.contexts.iter().enumerate() {
             let last = at + 1 == self.draft.contexts.len();
-            let chip = div()
-                .flex()
-                .items_center()
-                .gap(UNIT)
-                .px(UNIT * 2.)
-                .border_1()
-                .border_color(colors.border)
-                .child(div().text_color(colors.foreground).child(context.chip()));
             // Contexts go only from the last, as backspace takes them in the terminal.
-            chips = chips.child(if last { chip.child(remove(("unattach", files + at), None, cx)) } else { chip });
+            chips = chips.child(match last {
+                true => chip(context.chip(), cx).child(remove(("unattach", files + at), None, cx)),
+                false => parts::pill(cx).max_w_full().child(cut_short(context.chip())),
+            });
         }
         let measured = cx.entity().downgrade();
         let measure = canvas(
@@ -799,88 +835,77 @@ impl MessageBox {
         .absolute()
         .size_full();
         let chipped = files > thumbnailed.len() || !self.draft.contexts.is_empty();
-        let tray = div().relative().pl(inset).flex().flex_col().gap(UNIT * 2.).text_size(SMALL).child(measure);
+        let tray = div().relative().px(inset()).pt(UNIT * 3.).flex().flex_col().gap(UNIT * 2.).child(measure);
         Some(tray.when(!thumbnailed.is_empty(), |tray| tray.child(strip)).when(chipped, |tray| tray.child(chips)))
     }
 
-    /// The model, its options and the mode, each running the command that chooses it, and the button.
+    /// Under the text: the model, its options and the mode as pills, each running the command that chooses it, and
+    /// the button.
     fn line(&self, stands: &Stands, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = Look::global(cx).colors;
-        let mut named = div().flex().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().gap(UNIT);
+        // Where room runs out the model's name gives way, the longest of them, and the rest keep their words.
+        let mut named = div().flex_1().min_w_0().overflow_hidden().flex().items_center().gap(UNIT * 1.5);
         if let Some(runs) = &self.runs {
-            let options = runs.options.join(" · ");
+            let options = runs.options_said();
             let mode = if stands.new_thread { "" } else { runs.mode.as_str() };
-            let parts = [
-                (runs.model.as_str(), colors.foreground, Command::Model),
-                (options.as_str(), colors.muted, Command::Effort),
-                (mode, colors.muted, Command::Mode),
-            ];
-            let mut first = true;
-            for (at, (part, color, command)) in parts.into_iter().enumerate() {
-                if part.is_empty() {
-                    continue;
+            let parts =
+                [(runs.model.as_str(), Command::Model), (options.as_str(), Command::Effort), (mode, Command::Mode)];
+            for (at, (part, command)) in parts.into_iter().enumerate() {
+                if !part.is_empty() {
+                    let pill = chooser(("runs-on", at), part.to_owned(), command, cx);
+                    named = named.child(if command == Command::Model { pill.flex_shrink_1().min_w_0() } else { pill });
                 }
-                if !first {
-                    named = named.child(div().text_color(colors.muted).child("·"));
-                }
-                first = false;
-                named = named.child(chooser(("runs-on", at), part.to_owned(), color, command, cx));
             }
         }
         let primary = stands.primary(self.stopping(stands, cx).map(|_| Command::Stop));
-        // From where the text area sets its text, so that the line starts under the text.
-        let inset = gpui_component::Size::Medium.input_px();
-        div()
-            .flex()
-            .items_center()
-            .gap(UNIT * 2.)
-            .pl(inset)
-            .text_size(SMALL)
-            .child(named)
-            .child(self.button(primary, cx))
+        let line = div().px(UNIT * 2.).pb(UNIT * 2.).flex().items_center().gap(UNIT * 1.5);
+        let queue = (primary == Primary::Steer && !self.menu.is_open()).then(|| {
+            parts::button(false, cx)
+                .id("queue")
+                .child(Primary::Queue.word())
+                .on_click(cx.listener(|this, _, window, cx| this.send(SendMode::Queued, window, cx)))
+        });
+        line.child(named).children(queue).child(self.button(primary, cx))
     }
 
-    /// Sends, steers, resumes or saves, or stops the turn while nothing is typed; faded while sending cannot go.
+    /// Sends, steers, resumes or saves, filled as what a click on it takes; outlined where it stops the turn while
+    /// nothing is typed, and where sending cannot go yet, when it is quiet and does nothing.
     fn button(&self, primary: Primary, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = Look::global(cx).colors;
-        let (fill, ink) = match primary {
-            Primary::Halt(_) => (colors.error, colors.background),
-            _ => (colors.fill, colors.on_fill),
+        let look = Look::global(cx);
+        let (colors, tones) = (look.colors, look.tones);
+        let (drawn, ink) = match primary {
+            Primary::Halt(_) => (Icon::Stop, colors.error),
+            Primary::Idle => (Icon::Send, tones.note),
+            Primary::Save => (Icon::Save, colors.on_fill),
+            Primary::Resume => (Icon::Resume, colors.on_fill),
+            Primary::Queue | Primary::Steer | Primary::Send => (Icon::Send, colors.on_fill),
         };
-        let button = div()
-            .id("send")
-            .flex_none()
-            .px(UNIT * 2.)
-            .h(LINE)
-            .flex()
-            .items_center()
-            .bg(fill)
-            .text_color(ink)
-            .child(primary.word());
+        let button = match primary {
+            Primary::Halt(_) => parts::button(false, cx),
+            Primary::Idle => parts::button(parts::Lit::Off, cx),
+            _ => parts::button(true, cx),
+        };
+        let button = button.id("send").child(parts::small_icon(drawn, ink)).child(primary.word());
         match primary {
-            Primary::Idle => button.opacity(IDLE),
-            Primary::Halt(_) => button.cursor_pointer().on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
-            _ => button
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, window, cx| this.send(SendMode::Steering, window, cx))),
+            Primary::Idle => button,
+            Primary::Halt(_) => button.on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+            _ => button.on_click(cx.listener(|this, _, window, cx| this.send(SendMode::Steering, window, cx))),
         }
     }
 }
 
-/// A part of the line under the box, which a click on opens the chooser of what it names, as its key would.
-fn chooser(
-    id: (&'static str, usize),
-    text: String,
-    color: Hsla,
-    command: Command,
-    cx: &mut Context<MessageBox>,
-) -> impl IntoElement {
-    div()
+/// Words that give way where their room runs out, as a pill's do in a box narrower than they are.
+fn cut_short(words: String) -> Div {
+    div().min_w_0().truncate().child(words)
+}
+
+/// A pill of the line under the text, which a click on opens the chooser of what it names, as its key would.
+fn chooser(id: (&'static str, usize), text: String, command: Command, cx: &mut Context<MessageBox>) -> Stateful<Div> {
+    let hover = Look::global(cx).tones.hover;
+    parts::pill(cx)
         .id(id)
-        .flex_none()
-        .text_color(color)
         .cursor_pointer()
-        .child(SharedString::from(text))
+        .hover(move |pill| pill.bg(hover))
+        .child(cut_short(text))
         .on_click(cx.listener(move |_, _, _, cx| cx.emit(Ask::Run(command))))
 }
 
@@ -960,14 +985,18 @@ impl View for MessageBox {
         match command {
             command if slash::name(command).is_some() => self.why_not(command, cx).is_none(),
             Command::OpenImage => lithium_client::pictures::opens(&self.draft),
+            // The text field's own paste takes an image, so no command does.
+            Command::Image => false,
             command => self.stands(cx).available(command),
         }
     }
 
-    /// A slash command's reason, of the thread the box sends to.
     fn why_not(&self, command: Command, cx: &App) -> Option<&'static str> {
-        slash::name(command)?;
-        self.here(cx, |here| slash::reason(command, here))
+        match command {
+            command if slash::name(command).is_some() => self.here(cx, |here| slash::reason(command, here)),
+            Command::Image => Some("Paste the image into the message box"),
+            command => self.stands(cx).refuses(command),
+        }
     }
 
     fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
@@ -1035,20 +1064,14 @@ impl View for MessageBox {
             return self.menu.hints().to_vec();
         }
         let stands = self.stands(cx);
-        let queue = |command| command == Command::Queue && stands.available(command);
-        let mut hints: Vec<Hint> = stands.enter().map(|enter| Hint::own("enter", enter)).into_iter().collect();
-        if stands.steers() {
-            hints.extend(keys::bindings(cx).hint(Command::Queue, "queue", queue));
+        let mut hints = Vec::new();
+        if let Some(action) = stands.enter().or_else(|| stands.saves().then_some("save")) {
+            hints.push(Hint::own("enter", action));
         }
-        if stands.saves() {
-            hints.push(Hint::own("enter", "save"));
-        }
+        hints.push(Hint::NEWLINE);
         if stands.reachable && stands.editing {
             hints.extend([Hint::own("esc", "cancel"), Hint::own(keys::DISCARD, "remove")]);
         }
-        hints.push(Hint::own("shift+enter", "new line"));
-        // As the terminal's message box names it: the key that reaches every command.
-        hints.extend(keys::bindings(cx).hint(Command::Leader, "shortcuts", |command| command == Command::Leader));
         hints
     }
 
@@ -1136,39 +1159,38 @@ impl MessageBox {
         let thread = of.thread();
         let goal = thread.goal.as_ref()?;
         let working = matches!(thread.state(), ThreadState::Working | ThreadState::Asking);
-        let muted = Look::global(cx).colors.muted;
-        let line = div().w_full().max_w(preferences::lane(cx)).h(LINE).line_height(LINE).mb(UNIT).pl(UNIT * 3.).flex();
-        let objective = div().min_w_0().truncate().text_color(muted).child(format!(" · {}", goal::objective(goal)));
+        let look = Look::global(cx);
+        let (muted, note) = (look.colors.muted, look.tones.note);
+        // In line with the box's text, which starts inside the box's edge.
+        let line = div().w_full().max_w(preferences::lane(cx)).h(ROW).mb(UNIT).px(HAIRLINE + inset());
+        let line = line.flex().items_center().text_color(muted);
+        let objective = div().min_w_0().truncate().text_color(note).child(format!(" · {}", goal::objective(goal)));
         Some(line.child(div().flex_none().child(goal::standing(goal.status, working))).child(objective))
     }
 }
 
 impl Render for MessageBox {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = Look::global(cx).colors;
         let keyed = self.input.focus_handle(cx).is_focused(window);
         let stands = self.stands(cx);
-        let block = div()
+        // The kit's text area keeps its own room about its text, and the box a little more.
+        let text = Textarea::new(&self.input).appearance(false).text_size(READING).line_height(READING_LINE);
+        let field = parts::message_field(if keyed { Edge::Keyed } else { Edge::Rest }, cx)
             .w_full()
             .max_w(preferences::lane(cx))
             .flex()
             .flex_col()
-            .gap(UNIT * 2.)
-            .bg(colors.raised)
-            .border_l(px(BAR))
-            .border_color(if keyed { colors.accent } else { colors.border })
-            .pl(MARGIN - px(BAR))
-            .pr(MARGIN)
-            .py(UNIT * 3.)
-            .relative()
             .children(self.tray(cx))
-            .child(Textarea::new(&self.input).appearance(false))
+            .child(div().px(UNIT).pt(UNIT).child(text))
             .child(self.line(&stands, cx))
-            .when(self.menu.is_open(), |block| block.child(self.menu_view(cx)))
+            .when(self.menu.is_open(), |field| field.child(self.menu_view(cx)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach_dropped(paths, cx)));
-        let inset = gpui_component::Size::Medium.input_px();
-        let placed = self.thread.is_none().then(|| placement::row(self.runs.as_ref(), inset, cx)).flatten();
-        let page = div().w_full().flex().flex_col().items_center().px(MARGIN * 2.).pb(MARGIN / 2.);
-        page.children(self.goal_line(cx)).child(block).children(placed)
+        let placed = self.thread.is_none().then(|| placement::row(self.runs.as_ref(), cx)).flatten();
+        let page = div().w_full().flex().flex_col().items_center().px(MARGIN * 2.).pb(UNIT * 2.);
+        let page = page.children(self.goal_line(cx)).child(field).children(placed);
+        page.when(stands.new_thread, |page| {
+            let measure = canvas(cx.processor(Self::fit_new_thread), |_, _, _, _| {}).absolute().size_full();
+            page.relative().child(measure)
+        })
     }
 }

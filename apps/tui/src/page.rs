@@ -30,11 +30,11 @@ use lithium_client::keys::{Command, Hint, Owner, PageLayer, ThreadPane, entry_of
 use lithium_client::link::Disconnected;
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::message_box::recall::Direction;
-use lithium_client::message_box::{Primary, RunSettings, Stands};
+use lithium_client::message_box::{Chosen, Primary, RunSettings, Stands};
+use lithium_client::meters;
 use lithium_client::new_thread::NewThread;
 use lithium_client::page_bar;
 use lithium_client::placement;
-use lithium_client::pool;
 use lithium_client::settings::{found, keeps_lane};
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent};
 use opentui::input::KeyEvent;
@@ -42,7 +42,6 @@ use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -55,7 +54,7 @@ pub struct WantedRows {
     pub choice: u16,
     pub notice: bool,
     pub goal: bool,
-    pub cue: bool,
+    pub cue: u16,
     /// At least one.
     pub message: u16,
     pub footer: bool,
@@ -127,7 +126,7 @@ pub fn share(height: u16, wants: WantedRows) -> Rows {
     rows.refusal = left.take(wants.refusal);
     rows.notice = left.take(u16::from(wants.notice));
     rows.goal = left.take(u16::from(wants.goal));
-    rows.cue = left.take(u16::from(wants.cue));
+    rows.cue = left.take(wants.cue);
     if rows.message > 0 {
         rows.message += left.take(wants.message.saturating_sub(1));
     }
@@ -183,7 +182,7 @@ pub struct Page {
     pub choice: WorktreeChoice,
     /// Said under the bar until cleared.
     pub notes: Vec<Note>,
-    /// The keys the page names, which the keys view lists too.
+    /// The page's local actions for the keyboard guide.
     pub named: KeysLine,
     pub view: View,
     /// The pane it shows in.
@@ -212,7 +211,8 @@ pub struct Page {
     /// A click on the project the page names chooses another.
     asks_keys: keys_line::NamedKeys,
     aside: Text,
-    aside_keys: KeysLine,
+    aside_keys: keys_line::NamedKeys,
+    invitation: Text,
     others: Text,
     others_row: View,
     goal: Text,
@@ -230,13 +230,9 @@ pub struct Page {
 
 /// What the page draws from that is worked out by the shell, once for each time it is drawn.
 pub struct PageFacts {
-    /// The key of each command [`Page::named_commands`] gives and of [`Self::halts`], where the command works and its
-    /// key is its own.
-    pub keys: HashMap<Command, String>,
-    pub leader: Option<lithium_client::keys::Key>,
-    /// The command the table puts on the send button that stands in for sending now, as stopping a turn does.
-    pub halts: Option<Command>,
-    pub keyed: Keyed,
+    /// The configured leader, only on the first new thread.
+    pub introduction: Option<lithium_client::keys::Key>,
+    pub keyed: bool,
     /// Whether the page's pane is the one the panes give the keys to, which lights the box's edge.
     pub lit: bool,
     /// Whether a pane beside covers the thread's, which then keeps only its bar and session row.
@@ -258,21 +254,18 @@ pub struct PageFacts {
     pub detailed: bool,
 }
 
-impl PageFacts {
-    fn key(&self, command: Command) -> Option<String> {
-        self.keys.get(&command).cloned()
-    }
-
-    fn hint(&self, command: Command, does: &'static str) -> Option<Hint> {
-        Some(Hint::command(command, self.key(command)?, does))
-    }
-}
-
-/// Said under the page's bar.
+/// Said under the page's bar, or, of the key just pressed, over the pane that has the keys.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Note {
     pub said: String,
     pub tone: Tone,
+}
+
+impl Note {
+    /// Of something done as asked, rather than refused or failed.
+    pub fn done(said: impl Into<String>) -> Self {
+        Self { said: said.into(), tone: Tone::Muted }
+    }
 }
 
 impl From<String> for Note {
@@ -281,28 +274,12 @@ impl From<String> for Note {
     }
 }
 
-/// The commands whose keys every page names.
-const NAMED: [Command; 6] =
-    [Command::Project, Command::Model, Command::Mode, Command::Settings, Command::Updates, Command::Queue];
-
-/// Those a new thread's page names besides, for where and how the thread starts.
-const NAMED_NEW: [Command; 4] = [Command::NewWithoutProject, Command::Host, Command::Worktree, Command::Branch];
-
-/// Whether the page has the keys, and so names its own on its keys line.
-pub enum Keyed {
-    Here,
-    /// What has the keys names these on the page's line.
-    Elsewhere(Vec<Hint>),
-}
-
-/// The threads besides the one shown that ask, and the keys that go to them, where those keys reach the page.
+/// The threads besides the one shown that ask.
 #[derive(Default)]
 pub struct Asking {
     pub threads: usize,
     /// Those of the thread shown whose panes are not on screen.
     pub side_chats: usize,
-    pub threads_key: Option<String>,
-    pub side_chats_key: Option<String>,
 }
 
 /// The page's features, as each acts through a context of its own, so that what it asks is carried out as its own and
@@ -371,12 +348,12 @@ struct Unmarked {
 struct Footing {
     notice: bool,
     goal: bool,
-    cue: bool,
+    cue: u16,
 }
 
 const RUNS_ALONE: &str = "Runs on its own";
 
-/// What the page asks, the key to start another way, and a blank row.
+/// What the page asks, the alternative project action and a blank row.
 const HERO_ROWS: u16 = 3;
 
 /// A blank row between the strip and the box, and the strip's own.
@@ -393,14 +370,7 @@ type SessionLine = Vec<Span<'static>>;
 
 impl Page {
     /// `room` is the page's pane, and `lane` what `shown`'s conversation was made in and the box keeps to.
-    pub fn new(
-        app: &App,
-        shown: PageContents,
-        room: Room,
-        lane: Room,
-        clicks: &Clicks,
-        named: impl Fn() -> KeysLine,
-    ) -> Self {
+    pub fn new(app: &App, shown: PageContents, room: Room, lane: Room, clicks: &Clicks) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
         let margins = |row: View| row.padding_edge(Edge::Left, LEFT).padding_edge(Edge::Right, RIGHT);
@@ -422,6 +392,8 @@ impl Page {
             View::new(app).row().justify(Justify::SpaceBetween).child(&subagent_lead).child(&runs_alone).visible(false);
         let asks = Text::new(app, "").wrap(WrapMode::None);
         let aside = Text::new(app, "").wrap(WrapMode::None);
+        let invitation = Text::new(app, "").wrap(WrapMode::None).visible(false);
+        clicks.on(&invitation, Click::Command(Command::Leader));
         let hero = View::new(app)
             .column()
             .grow(1.0)
@@ -429,7 +401,8 @@ impl Page {
             .align_items(Align::Center)
             .padding_edge(Edge::Bottom, 1)
             .child(&asks)
-            .child(&aside);
+            .child(&aside)
+            .child(&invitation);
         let footer = composer::Row::new(app, clicks);
         footer.view.padding_edge(Edge::Top, FOOTER_ROWS - 1);
         let message_box = MessageBox::new(app, message.clone(), &lane, clicks, [&subagent_bar, &footer.view]);
@@ -443,7 +416,7 @@ impl Page {
             .padding_edge(Edge::Left, LEFT)
             .padding_edge(Edge::Right, RIGHT + within)
             .visible(false);
-        // A column outside the page's words at each end, for the space that leads the keys and the one that ends them.
+        // The controls already have a column of their own on either side.
         let cue = Text::new(app, "").wrap(WrapMode::None);
         let cue_row = View::new(app)
             .padding_edge(Edge::Left, LEFT - 1)
@@ -479,9 +452,9 @@ impl Page {
             .child(&refusal_row)
             .child(&across)
             .child(&foot);
-        let named_page = named();
-        named_page.clicked_in(&cue);
-        let aside_keys = named();
+        let named = KeysLine::new(clicks);
+        named.clicked_in(&cue);
+        let aside_keys = keys_line::NamedKeys::new(clicks);
         aside_keys.clicked_in(&aside);
         let asks_keys = keys_line::NamedKeys::new(clicks);
         asks_keys.clicked_in(&asks);
@@ -492,7 +465,7 @@ impl Page {
             message_box,
             choice,
             notes: Vec::new(),
-            named: named_page,
+            named,
             view,
             room,
             lane,
@@ -515,6 +488,7 @@ impl Page {
             asks_keys,
             aside,
             aside_keys,
+            invitation,
             others,
             others_row,
             goal,
@@ -536,12 +510,6 @@ impl Page {
         self.body.clear();
         fill(&self.body, &self.hero, &shown);
         self.shown.replace(leave, shown)
-    }
-
-    /// The commands whose keys the page names for what it shows, which [`PageFacts::keys`] carries.
-    pub fn named_commands(&self) -> impl Iterator<Item = Command> + use<> {
-        let new = matches!(*self.shown, PageContents::New(_));
-        NAMED.into_iter().chain(NAMED_NEW.into_iter().filter(move |_| new))
     }
 
     /// The thread's pane is `width` wide on a screen `height` tall. A pane beside that covers it leaves the page only
@@ -685,7 +653,8 @@ impl Page {
         // The bar's margins, and a gap before the status.
         let room = width.saturating_sub(margins + 2 + columns(app, &status));
         let parts = page_bar::Parts { title, project: &project, branch: &branch, agent: &agent };
-        let (title, rest) = parts.fit(room, &Columns(app));
+        let fitted = parts.fit(room, &Columns(app));
+        let (rest, title) = (fitted.rest(), fitted.title);
         // An empty title would still take a column of the bar, which the status may need.
         self.title.visible(!title.is_empty() || !rest.is_empty());
         self.title.set_text(vec![title.fg(theme.foreground).bold(), rest.into()]);
@@ -705,65 +674,61 @@ impl Page {
             editing,
             ..message_box::stands(model, &self.message_box.text())
         };
-        let primary = stands.primary(facts.halts);
-        let steers = stands.steers();
-        let enter = stands.enter().map(|enter| Hint::own("enter", enter));
-        let cue = [
-            enter.clone().filter(|_| steers),
-            facts.hint(Command::Queue, "queue").filter(|_| steers),
+        let on_button = lithium_client::keys::COMMANDS.iter().filter(|entry| entry.on_button);
+        let halts = on_button.map(|entry| entry.command).find(|&command| {
+            reachable && self.feature(command, |feature| feature.available(app, command, model)) == Some(true)
+        });
+        let primary = stands.primary(halts);
+        let hints = [
+            stands.enter().map(|enter| Hint::own("enter", enter)),
             stands.saves().then(|| Hint::own("enter", "save")),
-            (reachable && editing).then(|| Hint::own("esc", "cancel")),
-            subagent.then(|| Hint::own("enter", "open parent")),
+            (reachable && editing).then(|| Hint::control("esc", "cancel")),
+            (reachable && editing).then(|| Hint::control(lithium_client::keys::DISCARD, "remove")),
+            subagent.then(|| Hint::control("enter", "open parent")),
             naming.then(|| Hint::own("tab", "message")),
             (worktree && !naming).then(|| Hint::own("tab", "branch")),
-        ];
-        // The page names no command's key here: the keys view lists every command's, and the cue its own.
-        let hints = [
-            enter.filter(|_| !steers),
-            (reachable && editing).then(|| Hint::own(lithium_client::keys::DISCARD, "remove")),
             away.then(|| Hint::own("ctrl+end", "latest")),
             self.unattaches(unsent, on).then(|| Hint::own("backspace", "unattach")),
             (!naming && !subagent).then(|| Hint::own("ctrl+j", "new line")),
             scrolls.then(|| Hint::own("pgup pgdn", "scroll")),
         ];
-        let asking = self.asking(model, facts, None);
-        let aside = asking.as_ref().and_then(NewPage::aside).and_then(|aside| match aside.command() {
-            None => Some(Hint::own("enter", aside.words())),
-            Some(command) => facts.hint(command, aside.words()),
-        });
-        let headline_key = match asking.as_ref().and_then(NewPage::chooses) {
-            Some(Command::Pair) => key_named("enter").map(Click::Key),
-            _ => facts.key(Command::Project).map(|_| Click::Command(Command::Project)),
-        };
         let menu = self.message_box.menu_shown();
         let untaken = |hint: &Hint| menu.is_none_or(|menu| !menu.rules.takes(&hint.key));
-        let finding = matches!(&*self.shown, PageContents::Thread(conversation) if conversation.borrow().finding());
-        let (hints, cue): (Vec<Hint>, Vec<Hint>) = match (among_steps, finding) {
-            (_, true) => {
+        let hints = match among_steps {
+            _ if !facts.keyed => Vec::new(),
+            _ if self.open().finding => {
                 let scroll = scrolls.then(|| Hint::own("pgup pgdn", "scroll"));
-                let cue = find::hints();
-                (cue.iter().cloned().chain(scroll).collect(), cue)
+                find::hints().into_iter().chain(scroll).collect()
             }
-            (Some(cue), false) => (cue.clone(), cue),
-            (None, false) => {
-                let cue: Vec<Hint> = cue.into_iter().flatten().filter(untaken).collect();
-                let menu = self.message_box.menu_hints().iter().cloned();
-                (menu.chain(cue.iter().cloned()).chain(hints.into_iter().flatten().filter(untaken)).collect(), cue)
-            }
-        };
-        let (hints, cue, aside) = match &facts.keyed {
-            Keyed::Here => (hints, cue, aside),
-            Keyed::Elsewhere(named) => (named.clone(), named.clone(), None),
+            Some(hints) => hints,
+            None => self
+                .message_box
+                .menu_hints()
+                .iter()
+                .cloned()
+                .chain(hints.into_iter().flatten().filter(untaken))
+                .collect(),
         };
         let width = usize::from(self.lane.room.width());
         let room = width.saturating_sub(margins);
         let (asks, chooses) = self.asks(app, model, facts, room);
         self.asks.set_text(asks);
-        let chooses = chooses.zip(headline_key);
-        self.asks_keys.show(vec![keys_line::Line::clickable(chooses.into_iter().collect())]);
-        self.aside.set_text(self.aside_keys.beside(app, &Vec::from_iter(aside), room));
+        let asking = self.asking(model, facts, None);
+        let headline_key = match asking.as_ref().and_then(NewPage::chooses) {
+            Some(Command::Pair) => key_named("enter").map(Click::Key),
+            _ => Some(Click::Command(Command::Project)),
+        };
+        self.asks_keys.show(vec![keys_line::Line::clickable(chooses.zip(headline_key).into_iter().collect())]);
+        let aside = asking.as_ref().and_then(NewPage::aside);
+        let label = cut_end(app, aside.map_or("", |aside| aside.words()), room);
+        let click = aside.and_then(|aside| match aside.command() {
+            Some(command) => Some(Click::Command(command)),
+            None => key_named("enter").map(Click::Key),
+        });
+        self.aside_keys.show(vec![keys_line::Line::of(app, 0, [(label.as_str(), click)], room)]);
+        self.aside.set_text(label);
         // The box's sides, which the strip's words keep to as well.
-        self.say_composer(app, model, facts, primary, usize::from(self.lane.room.width().saturating_sub(BLOCK_SIDES)));
+        self.say_composer(app, model, primary, width.saturating_sub(usize::from(BLOCK_SIDES)));
         if let PageContents::Thread(conversation) = &*self.shown
             && subagent
         {
@@ -778,23 +743,16 @@ impl Page {
             let room = width.saturating_sub(5 + columns(app, RUNS_ALONE));
             self.subagent_lead.set_text(cut_end(app, &lead, room));
         }
-        self.named.take(hints);
-        // The row's margins, less the column its words begin with.
-        let cue = self.named.beside(app, &cue, width.saturating_sub(margins - 2));
-        let cued = !keys_line::plain(&cue).is_empty();
+        let cue = self.named.row(app, hints, width.saturating_sub(margins - 2));
+        let cued = u16::try_from(self.named.rows()).unwrap_or(u16::MAX);
         self.cue.set_text(cue);
-        let reached = |key: &Option<String>| key.as_ref().map(|key| format!(" · {key}")).unwrap_or_default();
-        let Asking { threads: others, side_chats, threads_key, side_chats_key } = &facts.asking;
-        let (others, side_chats, threads_key, agents_key) =
-            (*others, *side_chats, reached(threads_key), reached(side_chats_key));
-        let says = match (side_chats, others) {
+        let Asking { threads, side_chats } = facts.asking;
+        let says = match (side_chats, threads) {
             (0, 0) => Vec::new(),
-            (1, _) => vec![format!("a side chat is asking{agents_key}"), "a side chat is asking".to_owned()],
-            (0, 1) => vec![format!("another thread is asking{threads_key}"), "another thread is asking".to_owned()],
-            (0, others) => {
-                vec![format!("{others} other threads are asking{threads_key}"), format!("{others} others are asking")]
-            }
-            (chats, _) => vec![format!("{chats} side chats are asking{agents_key}"), format!("{chats} side chats ask")],
+            (1, _) => vec!["a side chat is asking".to_owned()],
+            (0, 1) => vec!["another thread is asking".to_owned()],
+            (0, others) => vec![format!("{others} other threads are asking"), format!("{others} others are asking")],
+            (chats, _) => vec![format!("{chats} side chats are asking"), format!("{chats} side chats ask")],
         };
         let said = says.into_iter().find(|said| columns(app, said) <= width.saturating_sub(margins));
         let notice = said.is_some();
@@ -834,7 +792,7 @@ impl Page {
         let thread = conversation.thread();
         let theme = app.theme();
         let said = lithium_client::limits::with_context(
-            pool::text(&thread.agent, &thread.limits, model.offered(model.on()).as_ref(), model.now()),
+            meters::text(model.offered(model.on()).as_ref(), &thread.agent, &thread.limits, model.now()),
             thread.context,
         );
         said.fitting(width.saturating_sub(usize::from(LEFT + RIGHT)), &Columns(app))
@@ -871,13 +829,14 @@ impl Page {
             PageContents::New(_) => None,
         };
         let runs = RunSettings::of(thread.as_deref(), next, listed.as_ref())?;
-        let options = runs.options.iter().map(|option| shown(option)).filter(|option| !option.is_empty()).collect();
+        let options = runs.options.into_iter().map(|chosen| Chosen { value: shown(&chosen.value), ..chosen });
+        let options = options.filter(|chosen| !chosen.value.is_empty()).collect();
         Some(RunSettings { model: shown(&runs.model), options, mode: shown(&runs.mode) })
     }
 
-    fn say_composer(&self, app: &App, model: &Model, facts: &PageFacts, primary: Primary, room: usize) {
+    fn say_composer(&self, app: &App, model: &Model, primary: Primary, room: usize) {
         let runs_on = self.runs_on(app, model);
-        let key = |command| facts.key(command).map(|_| Click::Command(command));
+        let click = |command| Some(Click::Command(command));
         let label = |text: &str, color, lead, click, gives_way| {
             let style = Style::new().fg(color);
             (!text.is_empty()).then(|| Label { text: one_line(app, text), style, lead, click, gives_way })
@@ -885,25 +844,16 @@ impl Page {
         let theme = app.theme();
         let new = self.new_shown(model.unsent());
         let mut left = Vec::new();
-        if let Some(RunSettings { model, options, mode }) = &runs_on {
-            left.extend(label(model, theme.foreground, "", key(Command::Model), 0));
+        if let Some(runs) = &runs_on {
+            left.extend(label(&runs.model, theme.foreground, "", click(Command::Model), 0));
             let effort = Some(Click::Command(Command::Effort));
-            left.extend(label(&options.join(" · "), theme.muted, " · ", effort, 2));
+            left.extend(label(&runs.options_said(), theme.muted, " · ", effort, 2));
             if new.is_none() {
-                left.extend(label(mode, theme.muted, " · ", key(Command::Mode), 3));
+                left.extend(label(&runs.mode, theme.muted, " · ", click(Command::Mode), 3));
             }
         }
-        if let Some(leader) = facts.leader {
-            left.extend(label(
-                &format!("{leader} shortcuts"),
-                theme.muted,
-                STRIP_LEAD,
-                Some(Click::Key(crate::keys::event(leader))),
-                4,
-            ));
-        }
         let pressed = match primary {
-            Primary::Halt(command) => key(command),
+            Primary::Halt(command) => click(command),
             Primary::Idle => None,
             Primary::Save | Primary::Resume | Primary::Queue | Primary::Steer | Primary::Send => {
                 key_named("enter").map(Click::Key)
@@ -911,7 +861,7 @@ impl Page {
         };
         let theme::Fill { ground: fill, ink } = match primary {
             // The theme keeps the error color legible on the page, so the page's color is legible on it.
-            Primary::Halt(_) => theme::Fill { ground: theme.error, ink: theme::painted(&theme).background },
+            Primary::Halt(_) => theme::Fill { ground: theme.error, ink: theme.background },
             _ => theme::fill(),
         };
         // A send that cannot go yet is the same button faded into the box.
@@ -920,14 +870,19 @@ impl Page {
         };
         let style = Style::new().fg(shown(ink)).bg(shown(fill));
         let text = format!(" {} ", primary.word());
-        let button = Label { text, style, lead: "", click: pressed, gives_way: 0 };
-        self.footer.show(app, left, vec![button], room);
+        let button = Label { text, style, lead: "  ", click: pressed, gives_way: 0 };
+        let mut right = Vec::new();
+        if primary == Primary::Steer {
+            right.extend(label("Queue", theme.muted, "", click(Command::Queue), 1));
+        }
+        right.push(button);
+        self.footer.show(app, left, right, room);
         let mode = runs_on.as_ref().map(|runs| runs.mode.as_str());
         let Some(row) = placement::row(model, mode) else { return };
         let labels = |parts: Vec<placement::Part>| -> Vec<Label> {
             parts
                 .iter()
-                .filter_map(|part| label(&part.said, theme.muted, STRIP_LEAD, key(part.opens), part.gives_way))
+                .filter_map(|part| label(&part.said, theme.muted, STRIP_LEAD, click(part.opens), part.gives_way))
                 .collect()
         };
         let (left, right) = (labels(row.left), labels(row.right));
@@ -938,11 +893,10 @@ impl Page {
         let link = match &facts.down {
             Some(disconnected) => {
                 let tone = model.down_tone(model.on()).unwrap_or(Tone::Error);
-                Some(Note { said: down_said(app, model, facts, disconnected), tone })
+                Some(Note { said: down_said(app, model, disconnected), tone })
             }
             None if !model.reachable() => Some(CATCHING_UP.to_owned().into()),
-            None => provider_notice(model, facts.key(Command::Model).as_deref())
-                .map(|said| Note { said, tone: Tone::Muted }),
+            None => provider_notice(model).map(|said| Note { said, tone: Tone::Muted }),
         };
         let not_listed = facts.not_listed.iter().cloned().map(Note::from);
         link.into_iter().chain(not_listed).chain(self.notes.iter().cloned()).collect()
@@ -966,19 +920,17 @@ impl Page {
         let page = self.draft(unsent, on);
         let tray = if subagent || self.editing().is_some() { 0 } else { Tray::rows_wanted(&page) };
         let rows = |count: usize| u16::try_from(count).unwrap_or(u16::MAX);
-        // While the menu shows, what asks neither shows nor answers, since its keys must be seen to act. The menu takes
+        // While the menu shows, what asks neither shows nor answers, since its choices must be seen to act. The menu takes
         // no key while find is open, so it does not show then.
         let finding = conversation.is_some_and(|conversation| conversation.borrow().finding());
         let menu = if finding { 0 } else { self.message_box.menu.wants() };
         let wants = WantedRows {
             session,
-            request: conversation
-                .filter(|_| menu == 0)
-                .and_then(|conversation| conversation.borrow_mut().wants(app, facts.hint(Command::Review, "review"))),
+            request: conversation.filter(|_| menu == 0).and_then(|conversation| conversation.borrow_mut().wants(app)),
             refusal: rows(about.len() + usize::from(facts.updates > 0)),
             notice,
             goal,
-            cue: cue && !conversation.is_some_and(|shown| shown.borrow().reviewing_approval()),
+            cue: if conversation.is_some_and(|shown| shown.borrow().reviewing_approval()) { 0 } else { cue },
             choice: match conversation {
                 None => u16::from(self.wants_worktree(unsent) && model.offers_worktree()),
                 Some(_) if finding => find::ROWS,
@@ -996,8 +948,9 @@ impl Page {
         self.refusal.visible(!about.is_empty()).set_text(about_shown(app, about, room, usize::from(given.refusal)));
         self.updates.visible(show_updates);
         if show_updates {
-            let key = facts.key(Command::Updates).unwrap_or_else(|| "Settings > Updates".into());
-            let (notice, short) = found(facts.updates, &key);
+            let page = crate::settings::updates_section(model);
+            let path = format!("Settings > {} > {}", page.root(None).name(), page.name());
+            let (notice, short) = found(facts.updates, &path);
             let notice = if columns(app, &notice) <= room { notice } else { short };
             self.updates.fg(app.theme().accent).set_text(cut_end(app, &notice, room));
         }
@@ -1014,7 +967,13 @@ impl Page {
             None => around_box(given.conversation - strip),
         };
         self.body.margin_edge(Edge::Top, above).height(body);
-        self.hero.visible(conversation.is_none() && given.conversation - strip >= HERO_ROWS);
+        self.hero.visible(conversation.is_none() && body >= HERO_ROWS);
+        let invitation = facts
+            .introduction
+            .filter(|_| body > HERO_ROWS && !unplaced && !self.shown.starting() && self.box_empty(unsent, on))
+            .map(lithium_client::keys::guide::invitation)
+            .filter(|text| columns(app, text) <= usize::from(self.lane.room.width()));
+        self.invitation.visible(invitation.is_some()).set_text(invitation.unwrap_or_default());
         self.strip.view.height(strip).visible(strip > 0);
         let padding = below.min(1);
         self.foot.padding_edge(Edge::Bottom, padding).margin_edge(Edge::Bottom, below - padding);
@@ -1041,7 +1000,7 @@ impl Page {
         self.composer.visible(given.message > 0 && !unplaced);
         let shows = !subagent && !unplaced;
         let naming = self.choice.has_keyboard();
-        let keyed = matches!(facts.keyed, Keyed::Here);
+        let keyed = facts.keyed;
         let keyboard = given.message > 0 && keyed && !finding && !naming && shows;
         self.message_box.lay_out(app, &page, inside, given.message, tray, shows, keyboard, given.footer);
         if let Some(conversation) = conversation.filter(|_| keyed) {
@@ -1092,7 +1051,7 @@ impl Page {
     /// Only the widgets whose colors stay as they are drawn.
     fn apply_theme(&self, app: &App, lit: bool) {
         let theme = app.theme();
-        for quiet in [&self.title, &self.status, &self.runs_alone, &self.aside, &self.cue] {
+        for quiet in [&self.title, &self.status, &self.runs_alone, &self.aside, &self.invitation, &self.cue] {
             quiet.fg(theme.muted);
         }
         for plain in [&self.asks, &self.subagent_lead, &self.limits] {
@@ -1413,18 +1372,11 @@ fn about_shown(app: &App, mut lines: Vec<(String, Tone)>, room: usize, rows: usi
     lines.into_iter().enumerate().map(ended).collect()
 }
 
-fn down_said(app: &App, model: &Model, facts: &PageFacts, disconnected: &Disconnected) -> String {
+fn down_said(app: &App, model: &Model, disconnected: &Disconnected) -> String {
     let on = model.on();
     let name = one_line(app, &model.machine_name(on));
-    let (reason, updates_key) = (shown_reason(app, &disconnected.reason), facts.key(Command::Updates));
-    let down = Down {
-        machine: on,
-        name: &name,
-        disconnected,
-        reason: &reason,
-        updating: model.updating(on),
-        updates_key: updates_key.as_deref(),
-        reopens: true,
-    };
+    let reason = shown_reason(app, &disconnected.reason);
+    let down =
+        Down { machine: on, name: &name, disconnected, reason: &reason, updating: model.updating(on), reopens: true };
     down.said()
 }

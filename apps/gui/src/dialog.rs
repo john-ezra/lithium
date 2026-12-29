@@ -1,170 +1,290 @@
-//! What a dialog is drawn with, whichever it is: its frame, with its title and what is said at the right of its bar;
-//! the heading of a group of rows; a row of a list, chosen or not, with its name and what is said at its right, such
-//! as a key; and a row of buttons, one for each named choice. Square and flat, in the look's palette.
+//! The shell draws a dialog on a floating surface ([`parts::float`]). This module provides a title bar, a search
+//! field, a scrolling list with headings and selectable rows, and a body for other content.
+//!
+//! The surface is rounded and clips nothing, so what is drawn on it stands clear of its edge: a row a little in from
+//! it, and everything else at the dialog's margin.
 
-use crate::look::{HAIRLINE, LINE, Look, MARGIN, SMALL, UNIT};
-use gpui::prelude::FluentBuilder as _;
-use gpui::{
-    App, Context, Div, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, Window, div, px,
+use crate::look::{
+    self, CHOICE, EMPHASIS, FINDING, GIVES_WAY, HAIRLINE, ICON, LINE, Look, MARGIN, ROW, SMALL, SMALL_LINE, UNIT,
 };
+use crate::parts::{self, Edge, Icon, Lit};
+use gpui::{
+    App, Context, Div, ElementId, Entity, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, ScrollHandle,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Svg, Window, div, px, relative,
+};
+use gpui_component::input::{Input, InputState};
 
 /// How wide a dialog of rows is.
 pub const WIDE: Pixels = px(640.);
 
-/// The panel, with its bar: the title, and what is said at the right of it. What the dialog shows goes under it.
+/// The most a dialog's rows run down before they scroll.
+pub const TALL: Pixels = px(480.);
+
+/// How far a row stands in from the dialog's edge: with the room at a row's own sides, the dialog's margin, so that
+/// a row's words begin where a heading's do.
+const INSET: Pixels = px(8.);
+
+/// What a dialog shows, under its bar: the title, small and quiet, and what is said at the right of it. As wide as
+/// a dialog of rows, and as tall as what it holds; where the window has less room than that, what it holds in a
+/// [`list`] scrolls under the bar.
 pub fn frame(title: impl IntoElement, status: Option<impl IntoElement>, cx: &App) -> Div {
-    let colors = Look::global(cx).colors;
-    let status = status.map(|status| div().min_w_0().truncate().text_color(colors.muted).child(status));
-    let bar = div()
-        .px(MARGIN)
-        .pt(MARGIN)
-        .pb(UNIT * 2.)
+    let look = Look::global(cx);
+    // Cut short where it is words too long for the bar, and left unclipped, since a title of boxes may hang one into
+    // the margin to keep its words in line with what is under them.
+    let title = div()
+        .flex_1()
+        .min_w_0()
+        .whitespace_nowrap()
+        .text_ellipsis()
+        .font_weight(EMPHASIS)
+        .text_color(look.colors.muted)
+        .child(title);
+    let status = status
+        .map(|status| div().flex_none().max_w(relative(0.5)).truncate().text_color(look.tones.note).child(status));
+    // As high as a pill, which what is said at its right may be.
+    let bar = parts::float_head()
+        .min_h(UNIT * 9.)
         .flex()
-        .justify_between()
+        .items_center()
         .gap(UNIT * 4.)
-        .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).line_height(LINE).child(title))
+        .text_size(SMALL)
+        .line_height(SMALL_LINE)
+        .child(title)
         .children(status);
+    div().w(WIDE).max_w_full().min_h_0().self_start().flex().flex_col().child(bar)
+}
+
+/// The field at a dialog's head, typed into to find among its rows: an icon for what it does, then what is typed, at
+/// the size of what is found by typing, with no box of its own and a hairline under it that rules the head off.
+pub fn field(icon: Icon, input: &Entity<InputState>, cx: &App) -> Div {
+    let look = Look::global(cx);
+    let typed = Input::new(input).appearance(false).px_0().text_size(FINDING);
     div()
-        .w(WIDE)
-        .max_w_full()
-        .self_start()
+        .flex_none()
+        .h(UNIT * 12.)
+        .px(MARGIN)
+        .flex()
+        .items_center()
+        .gap(UNIT * 2.5)
+        .border_b(HAIRLINE)
+        .border_color(look.tones.line)
+        .child(parts::icon(icon, look.colors.muted))
+        .child(div().flex_1().min_w_0().child(typed))
+}
+
+/// A column under the bar for content that fits without scrolling.
+pub fn body() -> Div {
+    div().min_h_0().overflow_hidden().pt(UNIT).pb(UNIT * 3.).flex().flex_col()
+}
+
+/// A line typed into in a dialog's body, such as a thread's new name: a text field at the dialog's margin, with the
+/// edge of what has the keys while it does (`keyed`).
+pub fn typed(input: &Entity<InputState>, keyed: bool, cx: &App) -> Div {
+    let edge = if keyed { Edge::Keyed } else { Edge::Rest };
+    line_field(edge, cx).child(div().flex_1().min_w_0().child(Input::new(input).appearance(false).px_0()))
+}
+
+/// A line typed out of sight, such as a key: a text field at the dialog's margin that has the keys and shows `shown`
+/// in place of what is typed, in `tone`: its marks, what it asks for while it is empty, or why it was refused.
+pub fn hidden(shown: impl Into<SharedString>, tone: Hsla, cx: &App) -> Div {
+    line_field(Edge::Keyed, cx).child(div().min_w_0().truncate().text_color(tone).child(shown.into()))
+}
+
+/// How wide the insertion mark of [`typing`] is.
+const INSERTION: Pixels = px(1.5);
+
+/// A line typed where no text field holds what is typed, as a code, a name or a secret's marks are the library's: a
+/// text field at the dialog's margin that has the keys and shows `typed` with the insertion mark after it, as a text
+/// field's own. `label`, where the line has one, says before that what the line is, in the note tone.
+pub fn typing(label: Option<&str>, typed: impl Into<SharedString>, cx: &App) -> Div {
+    let look = Look::global(cx);
+    let label = label.map(|label| div().flex_none().mr(UNIT * 3.).text_color(look.tones.note).child(label.to_owned()));
+    let typed = div().min_w_0().truncate().text_color(look.colors.foreground).child(typed.into());
+    let mark = div().flex_none().w(INSERTION).h(LINE - UNIT).bg(look.colors.accent);
+    line_field(Edge::Keyed, cx).children(label).child(typed).child(mark)
+}
+
+/// A text field of one line as a dialog draws one: its height and the room inside it. Its place is the caller's.
+pub fn line(edge: Edge, cx: &App) -> Div {
+    parts::field(edge, cx).h(CHOICE).px(UNIT * 2.5).flex().items_center()
+}
+
+/// A [`line`] at the dialog's margin.
+fn line_field(edge: Edge, cx: &App) -> Div {
+    line(edge, cx).flex_none().mx(MARGIN)
+}
+
+/// The dialog's rows scroll under the fixed header. The list grows up to [`TALL`] or the space available.
+pub fn list(id: impl Into<ElementId>, scroll: &ScrollHandle) -> Stateful<Div> {
+    div()
+        .id(id)
+        .min_h_0()
+        .max_h(TALL)
+        .overflow_y_scroll()
+        .track_scroll(scroll)
+        .pt(UNIT)
+        .pb(UNIT * 1.5)
         .flex()
         .flex_col()
-        .bg(colors.surface)
-        .border(HAIRLINE)
-        .border_color(colors.border)
-        .child(bar)
 }
 
-/// A text field under the bar, such as a filter over the rows, ruled off from them.
-pub fn field(input: impl IntoElement, cx: &App) -> Div {
-    div().px(MARGIN).pb(UNIT * 2.).border_b_1().border_color(Look::global(cx).colors.border).child(input)
+/// The share of the window's height a page's rows run down before they scroll: what shows as many rows, now that a
+/// row is a sixth higher, as the three fifths a page had before.
+const PAGE: f32 = 0.7;
+
+/// A [`list`] for what is read whole and not chosen from, as a page of Settings or the usage is: its rows run down
+/// to a share of the window, and not to [`TALL`], so that a higher window shows more of them.
+pub fn page(id: impl Into<ElementId>, scroll: &ScrollHandle, window: &Window) -> Stateful<Div> {
+    list(id, scroll).max_h(window.viewport_size().height * PAGE)
 }
 
-/// Over a group of rows.
-pub fn heading(text: impl Into<SharedString>) -> Div {
-    div().px(MARGIN).pt(UNIT * 3.).pb(UNIT).font_weight(FontWeight::SEMIBOLD).line_height(LINE).child(text.into())
+/// Over a group of rows: a quiet label.
+pub fn heading(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .flex_none()
+        .h(ROW)
+        .px(MARGIN)
+        .pt(UNIT * 2.)
+        .truncate()
+        .text_size(SMALL)
+        .line_height(SMALL_LINE)
+        .font_weight(EMPHASIS)
+        .text_color(Look::global(cx).tones.note)
+        .child(text.into())
 }
 
-/// A row's name where the row is one of a setting's values: marked where it is the value in force, then its name,
-/// and muted beside it what is said of it.
-pub fn valued(in_force: bool, name: impl Into<SharedString>, said: impl Into<SharedString>, cx: &App) -> Div {
-    let colors = Look::global(cx).colors;
+/// A group's [`heading`] where another group stands over it: ruled off from that one, at the dialog's margin.
+pub fn ruled(heading: Div, cx: &App) -> Div {
+    div().flex_none().pt(UNIT * 2.).child(parts::rule(cx).mx(MARGIN)).child(heading)
+}
+
+/// What is said of a row lit so on it, beside its name or at its right: small, and in the tone that reads on the
+/// row.
+pub fn beside(text: impl Into<SharedString>, on: Lit, cx: &App) -> Div {
+    div().text_size(SMALL).text_color(on.note(cx)).child(text.into())
+}
+
+/// What a row holds beside its name, which gives way first where the two do not fit the row.
+pub fn giving_way(beside: Div) -> Div {
+    beside.min_w_0().flex_shrink(GIVES_WAY).truncate()
+}
+
+/// What a row holds beside its name that the name gives way to, up to half a dialog's width: what tells the row from
+/// another of the same name.
+pub fn kept(beside: Div) -> Div {
+    beside.flex_none().max_w(WIDE / 2.).truncate()
+}
+
+/// A row's name where the row, lit so, is one of a setting's values: marked where it is the value in force, then
+/// its name, and beside it what is said of it, which gives way first where the two do not fit.
+pub fn valued(on: Lit, in_force: bool, name: impl Into<SharedString>, said: impl Into<SharedString>, cx: &App) -> Div {
+    let accent = Look::global(cx).colors.accent;
+    led(in_force.then(|| parts::icon(Icon::InForce, accent)), on, name, said, cx)
+}
+
+/// A row's name behind the room of a mark, which holds `mark` where the row has one: the mark of the value in force,
+/// or an icon for what the row opens, which may bring more room with it. Then its name, and beside it what is said
+/// of it, as [`valued`] lays them.
+pub fn led(mark: Option<Svg>, on: Lit, name: impl Into<SharedString>, said: impl Into<SharedString>, cx: &App) -> Div {
     div()
         .flex()
-        .gap(UNIT * 2.)
-        .child(div().w(UNIT * 3.).flex_none().text_color(colors.accent).when(in_force, |mark| mark.child("●")))
-        .child(div().flex_none().child(name.into()))
-        .child(div().min_w_0().truncate().text_color(colors.muted).child(said.into()))
+        .items_center()
+        .gap(UNIT)
+        .child(div().flex_none().min_w(ICON).h(ICON).children(mark))
+        .child(div().min_w_0().truncate().child(name.into()))
+        .child(giving_way(beside(said, on, cx).pl(UNIT * 1.5)))
 }
 
-/// Said among the rows, muted, set in to where the names of [`valued`] rows begin.
+/// How far in from the dialog's edge the name of a [`valued`] row begins, past the mark of the value in force.
+pub fn set_in() -> Pixels {
+    MARGIN + ICON + UNIT
+}
+
+/// Said among the rows, set in to where the names of [`valued`] rows begin.
 pub fn note(text: impl Into<SharedString>, cx: &App) -> Div {
     div()
-        .pl(MARGIN + UNIT * 5.)
+        .flex_none()
+        .pl(set_in())
         .pr(MARGIN)
         .text_color(Look::global(cx).colors.muted)
         .line_height(LINE)
         .child(text.into())
 }
 
-/// A row of a list: what it is named, and muted at its right what is said beside it. The chosen row is marked by the
-/// look's highlight. Lines under it, such as why a command cannot run, are added to it.
+/// A row of a list: what it is named, and at its right what is said beside it. The row the keys are on is lit
+/// (`true`, or how [`lit`] says a row is), and one that does nothing as things stand is quiet. Lines under it, such
+/// as why a command cannot run, are added to it.
 pub fn row(
     id: impl Into<ElementId>,
-    chosen: bool,
+    on: impl Into<Lit>,
     name: impl IntoElement,
-    beside: Option<SharedString>,
+    said: Option<SharedString>,
     cx: &App,
 ) -> Stateful<Div> {
-    let colors = Look::global(cx).colors;
-    let beside =
-        beside.map(|beside| div().flex_none().max_w(WIDE / 2.).truncate().text_color(colors.muted).child(beside));
+    let on = on.into();
+    let said = said.map(|said| kept(beside(said, on, cx)));
     let first = div()
+        .h(CHOICE)
         .flex()
+        .items_center()
         .justify_between()
         .gap(UNIT * 4.)
-        .line_height(LINE)
         .child(div().min_w_0().flex_1().truncate().child(name))
-        .children(beside);
-    div()
-        .id(id)
-        .px(MARGIN)
-        .py(UNIT / 2.)
-        .flex()
-        .flex_col()
-        .cursor_pointer()
-        .when(chosen, |row| row.bg(colors.highlight))
-        .child(first)
+        .children(said);
+    let row = parts::entry(on, cx).id(id).flex_none().mx(INSET).child(first);
+    if on == Lit::Off { row } else { row.cursor_pointer() }
 }
 
-/// A line under a row's first, muted and smaller.
-pub fn under(text: impl IntoElement, cx: &App) -> Div {
-    div().text_size(SMALL).line_height(LINE).truncate().text_color(Look::global(cx).colors.muted).child(text)
+/// How a [`row`] is lit: the one the keys are on, or as the rest.
+pub fn lit(chosen: bool) -> Lit {
+    chosen.into()
+}
+
+/// A line under the first of a row lit so, small and quiet, close under the row's name.
+pub fn under(text: impl IntoElement, on: Lit, cx: &App) -> Div {
+    div()
+        .mt(-UNIT)
+        .pb(UNIT * 1.5)
+        .text_size(SMALL)
+        .line_height(SMALL_LINE)
+        .truncate()
+        .text_color(on.note(cx))
+        .child(text)
 }
 
 /// Said in place of rows, or under them.
 pub fn said(text: impl Into<SharedString>, cx: &App) -> Div {
-    div().px(MARGIN).py(UNIT * 2.).text_color(Look::global(cx).colors.muted).line_height(LINE).child(text.into())
+    div()
+        .flex_none()
+        .px(MARGIN)
+        .py(UNIT * 2.)
+        .text_color(Look::global(cx).colors.muted)
+        .line_height(LINE)
+        .child(text.into())
 }
-
-/// A button for each choice, side by side and each outlined, so that it reads as one on any ground, the one `chosen`
-/// filled in the accent apart from the rest, as the terminal fills the button Enter takes. A click on one tells `clicked` which, counted from the first.
-pub fn buttons<V: 'static>(
-    labels: impl IntoIterator<Item = impl Into<SharedString>>,
-    chosen: Option<usize>,
-    clicked: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + Clone + 'static,
-    cx: &mut Context<V>,
-) -> Div {
-    let colors = Look::global(cx).colors;
-    let buttons = labels.into_iter().enumerate().map(|(at, label)| {
-        let clicked = clicked.clone();
-        let on = chosen == Some(at);
-        div()
-            .id(("button", at))
-            .px(UNIT * 3.)
-            .py(UNIT)
-            .line_height(LINE)
-            .cursor_pointer()
-            .border(HAIRLINE)
-            .border_color(if on { colors.fill } else { colors.border })
-            .bg(if on { colors.fill } else { colors.raised })
-            .text_color(if on { colors.on_fill } else { colors.foreground })
-            .child(label.into())
-            .on_click(cx.listener(move |view, _, window, cx| clicked(view, at, window, cx)))
-    });
-    div().flex().flex_wrap().gap(UNIT * 2.).children(buttons)
-}
-
-/// The most a dialog's list runs down before it scrolls.
-const LISTED: Pixels = px(480.);
 
 /// A dialog that lists lines of text to choose one from, as Edit from here lists messages: its title, what choosing does,
 /// and a line for each, the cursor's lit. Where `follow`, the cursor's line scrolls into view. A click on a line tells
 /// `clicked` which.
 pub fn listing<V: 'static>(
     title: &'static str,
-    said: &'static str,
+    says: &'static str,
     lines: &[(impl Sized, String)],
     cursor: usize,
-    (focus, scroll, follow): (&gpui::FocusHandle, &gpui::ScrollHandle, bool),
+    (focus, scroll, follow): (&gpui::FocusHandle, &ScrollHandle, bool),
     clicked: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + Clone + 'static,
     cx: &mut Context<V>,
 ) -> Div {
     let rows = lines.iter().enumerate().map(|(at, (_, text))| {
         let clicked = clicked.clone();
-        row(("line", at), at == cursor, crate::look::one_line(text), None, cx)
+        row(("line", at), at == cursor, look::one_line(text), None, cx)
             .on_click(cx.listener(move |view, _, window, cx| clicked(view, at, window, cx)))
     });
     if follow {
         scroll.scroll_to_item(cursor);
     }
-    let list =
-        div().id("lines").max_h(LISTED).overflow_y_scroll().track_scroll(scroll).flex().flex_col().children(rows);
     frame(title, None::<SharedString>, cx)
         .track_focus(focus)
-        .child(note(said, cx).pl(MARGIN).pb(UNIT * 2.))
-        .child(list)
-        .child(div().h(MARGIN))
+        .child(said(says, cx).pb_0())
+        .child(list("lines", scroll).children(rows))
 }

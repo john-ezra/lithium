@@ -3,8 +3,8 @@
 const { execFileSync } = require("node:child_process");
 const { hash } = require("node:crypto");
 const {
-  copyFileSync, existsSync, globSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync,
-  writeFileSync,
+  copyFileSync, existsSync, globSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync,
+  symlinkSync, writeFileSync,
 } = require("node:fs");
 const { join } = require("node:path");
 const { tmpdir } = require("node:os");
@@ -20,6 +20,11 @@ const forPlatform = p => packages.filter(item => item.platforms.includes(p));
 const platforms = new Set(packages.flatMap(item => item.platforms));
 const desktop = packages.find(item => item.name === "lithium-gui");
 const download = p => `lithium-desktop-${p}.tar.gz`;
+// A Mac has its download twice: the archive for the app to update itself from, and the disk image for a person.
+const downloads = p => p.startsWith("macos-") ? [download(p), `lithium-desktop-${p}.dmg`] : [download(p)];
+// Only a changed macOS package is replaced after its check, with the archive the signing job made from exactly that
+// build. The Mac's download holds the release's own record, so it is signed anew for every release.
+const signs = p => p === "macos-arm64" && Boolean(previous);
 // The oldest glibc, 2.35, that the Linux programs must start on. The installer and the technical manual state it.
 const glibc = 35;
 
@@ -77,6 +82,51 @@ function desktopDownload(dir, home) {
   return join(extracted, file.slice(0, -7));
 }
 
+// The Mac's download is one app made of the three tested packages, carrying this release's rows as its record. Check
+// it as a person's Mac meets it: the app verifies, its programs are the tested ones, and opening it sets Lithium up.
+function macDownload(dir, home, env, rows) {
+  const unpacked = name => join(home, archive(packages.find(item => item.name === name), platform).slice(0, -7));
+  execFileSync("bin/mac-app", [...["lithium-gui", "lithiumd", "lithium"].map(unpacked), join(dir, "components")],
+    { stdio: "inherit" });
+  for (const file of downloads(platform)) {
+    for (const part of [file, file + ".sha256"]) copyFileSync(join("target/dist", part), join(dir, part));
+  }
+  const file = download(platform);
+  const extracted = join(home, "Desktop download");
+  mkdirSync(extracted);
+  execFileSync("tar", ["-xzf", join(dir, file), "-C", extracted]);
+  const app = join(extracted, file.slice(0, -7), "Lithium.app");
+  const set = join(app, "Contents/Resources");
+  execFileSync("codesign", ["--verify", "--deep", "--strict", app], { stdio: "inherit" });
+  if (read(join(set, "components")) !== read(join(dir, "components"))) throw Error("Wrong record in the Mac app");
+  for (const row of rows) {
+    const [name, version] = row.split(" ");
+    const program = join(set, "bin", name);
+    if (execFileSync(program, ["--version"], { encoding: "utf8", env }).trim() !== `${name} ${version}` ||
+        execFileSync(program, ["--package-info"], { encoding: "utf8", env }).trim() !== row.split(" ").slice(0, 4).join(" ")) {
+      throw Error(`The Mac app does not hold the tested ${name}`);
+    }
+  }
+  // As the app does each time it opens, in a home with no Lithium, under a service name of this check's own.
+  const opened = {
+    ...env, LITHIUM_HOME: join(home, "app/.lithium"), LITHIUM_SOCKET: join(home, "app.sock"),
+    LITHIUM_INSTALL_BIN_DIR: join(home, "app/bin"), LITHIUM_SERVICE: `lithiumd-check-${process.pid}`, LITHIUM_LISTEN: "",
+  };
+  const service = join(home, "Library/LaunchAgents", opened.LITHIUM_SERVICE + ".plist");
+  const daemon = join(set, "bin/lithiumd");
+  try {
+    execFileSync("sh", ["./install.sh", "app"], { cwd: set, env: opened, stdio: "inherit" });
+    if (realpathSync(join(opened.LITHIUM_INSTALL_BIN_DIR, "lithium")) !== realpathSync(join(set, "bin/lithium")) ||
+        !read(service).includes(realpathSync(daemon))) {
+      throw Error("Opening the Mac app should link its command and register its daemon to start at login");
+    }
+  } finally {
+    execFileSync(daemon, ["service", "uninstall"], { env: opened, stdio: "inherit" });
+  }
+  if (existsSync(service)) throw Error("The check's login service is still registered");
+  rmSync(extracted, { recursive: true });
+}
+
 // Use the same published files and installer as a new user, including a carried-forward daemon.
 function check(home) {
   const dir = join(folder, tag);
@@ -104,7 +154,9 @@ function check(home) {
     return checkRow(item, platform, info(program), sha);
   });
   writeFileSync(join(dir, "components"), manifest(rows));
-  if (desktop.platforms.includes(platform)) {
+  if (platform.startsWith("macos-") && desktop.platforms.includes(platform)) {
+    macDownload(dir, home, env, rows);
+  } else if (desktop.platforms.includes(platform)) {
     const root = desktopDownload(dir, home);
     const setup = { cwd: join(root, ".install"), env, encoding: "utf8" };
     if (!info(join(root, "Install Lithium")).startsWith(`${desktop.name} ${desktop.version} `)) {
@@ -126,38 +178,54 @@ function check(home) {
   }
   for (const row of rows) {
     const name = row.split(" ")[0];
+    // The install script leaves the desktop app on a Mac to the app itself.
+    if (name === desktop.name && platform.startsWith("macos-")) continue;
     if (info(join(home, "bin", name)) !== row.split(" ").slice(0, 4).join(" ")) {
       throw Error(`The installer did not select the tested ${name}`);
     }
   }
 }
 
-// Each runner's inventory covers its own platform. Only a changed macOS package can be
-// replaced after this check, with the archive the signing job made from exactly that build.
+// A platform's rows as they are published, each with the folder its archive is taken from. Each runner's inventory
+// covers its own platform.
+function inventory(p) {
+  const dir = join(folder, p);
+  const [title, ...tested] = read(join(dir, "components")).trimEnd().split("\n");
+  const required = forPlatform(p);
+  if (title !== header || tested.length !== required.length) throw Error(`Wrong collection for ${p}`);
+  return required.map(item => {
+    const file = archive(item, p);
+    const row = tested.find(r => r.startsWith(item.name + " "));
+    if (!row) throw Error(`Missing ${file}`);
+    const info = row.split(" ").slice(0, 4).join(" ");
+    if (row !== checkRow(item, p, info, checksum(dir, file))) throw Error(`Wrong inventory for ${file}`);
+    if (!signs(p) || item.rows) return { file, source: dir, row };
+    const source = join(folder, "signed");
+    return { file, source, row: checkRow(item, p, info, checksum(source, file)) };
+  });
+}
+
 function assemble() {
   const rows = [];
   const out = join(folder, tag);
   mkdirSync(out);
   for (const p of platforms) {
-    const dir = join(folder, p);
-    const [title, ...inventory] = read(join(dir, "components")).trimEnd().split("\n");
-    const required = forPlatform(p);
-    if (title !== header || inventory.length !== required.length) throw Error(`Wrong collection for ${p}`);
-    for (const item of required) {
-      const file = archive(item, p);
-      const row = inventory.find(r => r.startsWith(item.name + " "));
-      if (!row) throw Error(`Missing ${file}`);
-      const info = row.split(" ").slice(0, 4).join(" ");
-      if (row !== checkRow(item, p, info, checksum(dir, file))) throw Error(`Wrong inventory for ${file}`);
-      const signed = p === "macos-arm64" && previous && !item.rows;
-      const source = signed ? join(folder, "signed") : dir;
-      rows.push(signed ? checkRow(item, p, info, checksum(source, file)) : row);
-      for (const part of [file, file + ".sha256"]) copyFileSync(join(source, part), join(out, part));
-    }
+    const parts = inventory(p);
+    rows.push(...parts.map(part => part.row));
     if (desktop.platforms.includes(p)) {
-      const file = download(p);
-      checksum(dir, file);
-      for (const part of [file, file + ".sha256"]) copyFileSync(join(dir, part), join(out, part));
+      const source = signs(p) ? join(folder, "signed") : join(folder, p);
+      if (p.startsWith("macos-")) {
+        const inside = `${download(p).slice(0, -7)}/Lithium.app/Contents/Resources/components`;
+        const record = execFileSync("tar", ["-xOzf", join(source, download(p)), inside], { encoding: "utf8" });
+        if (record !== manifest(parts.map(part => part.row))) throw Error("The Mac app's record is not this release's");
+      }
+      for (const file of downloads(p)) {
+        checksum(source, file);
+        parts.push({ file, source });
+      }
+    }
+    for (const { file, source } of parts) {
+      for (const part of [file, file + ".sha256"]) copyFileSync(join(source, part), join(out, part));
     }
   }
   writeFileSync(join(out, "components"), manifest(rows));
@@ -168,12 +236,21 @@ function assemble() {
     console.log("```\n");
     console.log(`Still on the older combined package, from its installer or as one mise tool? [Read the one-time migration steps](https://github.com/john-ezra/lithium/blob/${tag}/docs/TECHNICAL.md#from-the-older-combined-package) before updating.\n`);
   }
-  const links = desktop.platforms.map(p =>
-    `[${p.split("-")[1]}](https://github.com/john-ezra/lithium/releases/download/${tag}/${download(p)})`);
+  const files = `https://github.com/john-ezra/lithium/releases/download/${tag}`;
+  const mac = desktop.platforms.find(p => p.startsWith("macos-"));
+  if (mac) {
+    console.log(`**Mac desktop** · [Apple silicon](${files}/${downloads(mac)[1]})\n`);
+    console.log("Open the disk image and drag **Lithium** to Applications. The app is all of Lithium on that Mac, with the background server and the terminal interface inside.\n");
+  }
+  const links = desktop.platforms.filter(p => p.startsWith("linux-"))
+    .map(p => `[${p.split("-")[1]}](${files}/${download(p)})`);
   console.log(`**Linux desktop (experimental)** · ${links.join(" · ")}\n`);
   console.log("Extract the download and open **Install Lithium**. It includes the background server and reuses an existing installation.\n");
   console.log("| Package | Version | In this collection |\n| --- | --- | --- |");
-  const labels = { lithiumd: "Daemon", lithium: "Terminal interface", "lithium-gui": "Linux desktop app (experimental)" };
+  const labels = {
+    lithiumd: "Daemon", lithium: "Terminal interface",
+    "lithium-gui": mac ? "Desktop app (experimental on Linux)" : "Linux desktop app (experimental)",
+  };
   for (const item of packages) {
     console.log(`| ${labels[item.name]} | ${item.version} | ${item.rows ? "Unchanged" : "Updated"} |`);
   }
@@ -191,10 +268,7 @@ function verifyDraft() {
       expected.add(file).add(file + ".sha256");
     }
   }
-  for (const p of desktop.platforms) {
-    const file = download(p);
-    expected.add(file).add(file + ".sha256");
-  }
+  for (const file of desktop.platforms.flatMap(downloads)) expected.add(file).add(file + ".sha256");
   for (const { name, state, digest: uploaded } of draft.assets) {
     if (!expected.delete(name) || state !== "uploaded" || uploaded !== `sha256:${digest(join(folder, tag, name))}`) {
       throw Error(`Unexpected or incomplete upload: ${name}`);
@@ -212,8 +286,11 @@ if (action === "check" && platforms.has(platform)) {
   }
 } else if (action === "assemble") {
   assemble();
+} else if (action === "record" && platforms.has(platform)) {
+  // What the signing job writes into the Mac app before sealing it, from the tested rows and the signed archives.
+  process.stdout.write(manifest(inventory(platform).map(part => part.row)));
 } else if (action === "verify-draft") {
   verifyDraft();
 } else {
-  throw Error("Expected check <directory> <platform>, assemble <directory> or verify-draft <directory>");
+  throw Error("Expected check|record <directory> <platform>, assemble <directory> or verify-draft <directory>");
 }

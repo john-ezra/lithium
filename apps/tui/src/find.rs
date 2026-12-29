@@ -33,7 +33,7 @@ impl FindStyles {
     pub fn new(theme: &Theme) -> Self {
         Self {
             found: Style::new().fg(theme.foreground).bg(mixed(theme.background, theme.warning, FOUND)),
-            active: Style::new().fg(crate::theme::painted(theme).background).bg(theme.warning),
+            active: Style::new().fg(theme.background).bg(theme.warning),
         }
     }
 }

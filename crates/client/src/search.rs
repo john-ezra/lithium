@@ -34,7 +34,7 @@ const SECONDARY_LIMIT: usize = 3;
 pub const ACTIONS_ONLY: &str = ">";
 
 const SEARCH_ASKS: &str = "Search commands, projects, and threads. Type > for actions.";
-const KEYS_ASK: &str = "Search keys...";
+const KEYS_ASK: &str = "Search shortcuts...";
 
 const HINTS: &[Hint] = &[Hint::own("enter", "open"), Hint::own("esc", "back"), Hint::own("↑↓", "choose")];
 const KEYS_VIEW_HINTS: &[Hint] = &[Hint::own("esc", "back"), Hint::own("↑↓", "move")];
@@ -61,13 +61,13 @@ pub struct Offered {
     pub command: Command,
     /// As the part of the app that owns it calls it.
     pub title: &'static str,
-    /// The key that runs it from there, as the keys line writes it.
+    /// The key that runs it from there.
     pub key: Option<String>,
     pub slash: Option<&'static str>,
     /// What it acts on, where that is not plain.
     pub target: Option<String>,
     /// Why it cannot run, as [`unavailable`] says.
-    pub unavailable: Option<&'static str>,
+    pub unavailable: Option<String>,
 }
 
 /// A page of Settings, which search finds by its name and its words.
@@ -216,7 +216,7 @@ impl Palette {
     }
 
     pub fn title(&self) -> &'static str {
-        if self.is_keys() { "Keys" } else { "Search" }
+        if self.is_keys() { entry_of(Command::Keys).title } else { "Search" }
     }
 
     /// What the empty field asks for.
@@ -572,7 +572,7 @@ impl Palette {
         let actions_only = self.typed.starts_with(ACTIONS_ONLY);
         let answered = self.answer.as_ref().is_some_and(|answer| answer.query == self.query());
         match (self.is_keys(), actions_only) {
-            (true, _) => Some("No keys match your search."),
+            (true, _) => Some("No shortcuts match your search."),
             (false, true) => Some("No matching actions."),
             (false, false) => answered.then_some("No matching commands, projects, or threads."),
         }

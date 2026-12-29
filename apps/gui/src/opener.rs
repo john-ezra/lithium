@@ -15,11 +15,11 @@ use std::future::Future;
 use std::path::PathBuf;
 
 /// The file in an editor, at the line, counted from one, where it is on this machine, which an editor here can reach;
-/// else a note says why not. Once what opened it ends, every pane showing the file reads it again, since the editor may
-/// have written it, and a note says why where it did not open as asked.
+/// elsewhere it is said that it is not. Once what opened it ends, every pane showing the file reads it again, since the
+/// editor may have written it, and a note says why where it did not open as asked.
 pub fn edit<V: EventEmitter<Ask>>(file: FileId, line: u32, cx: &mut Context<V>) {
     if file.machine(Showing::global(cx).machine()) != Machine::HERE {
-        cx.emit(Ask::Note(ELSEWHERE.to_owned()));
+        cx.emit(Ask::Remark(ELSEWHERE.into()));
         return;
     }
     let path = local(&file.path());

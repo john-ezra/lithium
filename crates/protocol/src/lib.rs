@@ -975,6 +975,9 @@ pub enum ThreadEvent {
         /// No person wrote it, as [`WaitingMessage::unattended`] says.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         unattended: bool,
+        /// As [`WaitingMessage::scheduled_task`] says.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scheduled_task: Option<String>,
     },
     /// Sent as the agent takes the message up; the message then joins the conversation.
     TurnStarted {
@@ -2221,6 +2224,9 @@ pub struct WaitingMessage {
     /// An agent, a scheduled task, or the daemon's wake sent it, so a hold on it ends once a later turn completes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unattended: bool,
+    /// The title, as it was then, of the scheduled task that sent it. The message keeps it once that task is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_task: Option<String>,
     /// The agent's program has it, as [`ThreadEvent::Steering`] says, and the agent has yet to take it in.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub steering: bool,
@@ -2259,6 +2265,9 @@ pub struct Item {
     /// Only on a [`ItemKind::UserMessage`], as it waited with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_id: Option<SendId>,
+    /// Only on a [`ItemKind::UserMessage`] a scheduled task sent, as [`WaitingMessage::scheduled_task`] says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_task: Option<String>,
     /// Milliseconds since the Unix epoch by the daemon's clock; `None` for an item kept before times were.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<u64>,
@@ -2324,6 +2333,7 @@ impl Item {
             todos: Vec::new(),
             switch: None,
             send_id: None,
+            scheduled_task: None,
             started: at,
             ended,
         }
@@ -2551,7 +2561,17 @@ impl Thread {
     /// waiting, which still runs.
     pub fn apply(&mut self, event: &ThreadEvent) {
         match event {
-            ThreadEvent::MessageWaiting { item, text, send_id, agent, selection, attachments, held, unattended } => {
+            ThreadEvent::MessageWaiting {
+                item,
+                text,
+                send_id,
+                agent,
+                selection,
+                attachments,
+                held,
+                unattended,
+                scheduled_task,
+            } => {
                 let (text, selection, attachments) = (text.clone(), selection.clone(), attachments.clone());
                 let (send_id, agent, held, unattended) = (*send_id, agent.clone(), *held, *unattended);
                 self.waiting.push(WaitingMessage {
@@ -2563,6 +2583,7 @@ impl Thread {
                     attachments,
                     held,
                     unattended,
+                    scheduled_task: scheduled_task.clone(),
                     steering: false,
                 });
             }
@@ -2739,6 +2760,7 @@ impl Thread {
                     attachments: Vec::new(),
                     held: *held,
                     unattended: true,
+                    scheduled_task: None,
                     steering: false,
                 });
                 for task in tasks {
@@ -2849,9 +2871,9 @@ impl Thread {
 
     fn join(&mut self, message: ItemId, at: Option<u64>) {
         let Some(position) = self.waiting.iter().position(|waiting| waiting.id == message) else { return };
-        let WaitingMessage { id, text, send_id, attachments, .. } = self.waiting.remove(position);
+        let WaitingMessage { id, text, send_id, attachments, scheduled_task, .. } = self.waiting.remove(position);
         let joined = Item::new(id, ItemKind::UserMessage, text, ItemState::Complete, at);
-        self.items.push(Item { attachments, send_id, ..joined });
+        self.items.push(Item { attachments, send_id, scheduled_task, ..joined });
     }
 
     fn hold(&mut self, items: &[ItemId], held: bool) {
@@ -3143,6 +3165,7 @@ mod tests {
             attachments: Vec::new(),
             held: false,
             unattended: false,
+            scheduled_task: None,
         }
     }
 

@@ -81,8 +81,8 @@ impl ModelRequest {
     }
 }
 
-pub(crate) const FAST_MODE_OFF: &str = "Fast mode is off for what agents start. The user can allow it in Settings > \
-                                        Threads, on the machine this thread runs on.";
+pub(crate) const FAST_MODE_OFF: &str = "Fast mode is off for what agents start. The user can allow it under Thread defaults \
+                                        in the settings for the machine running this thread.";
 
 /// The speed a thread that an agent here starts on `agent` is held to, `accounts` being those of the machine it is to
 /// run on. It has to be said, since a provider told nothing can go fast by the user's own settings. `None` where the

@@ -12,12 +12,13 @@ use lithium_client::daemons::MachinesListed;
 use lithium_client::data::ReleaseAction;
 use lithium_client::link::Outage;
 use lithium_client::revision::Revision;
-use lithium_client::settings::{Manage, Releases};
+use lithium_client::settings::{Manage, Releases, Scope, UpdateTarget};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
     Manage(Manage),
-    StartupChecks,
+    /// Which machines are checked for updates as the app opens, none where it checks nothing.
+    StartupCheck(Option<Scope>),
 }
 
 impl From<Manage> for super::Act {
@@ -30,7 +31,7 @@ impl Act {
     pub fn does(self) -> &'static str {
         match self {
             Act::Manage(action) => action.verb(),
-            Act::StartupChecks => "toggle",
+            Act::StartupCheck(_) => "choose",
         }
     }
 }
@@ -101,16 +102,8 @@ impl Updates {
     /// The confirmation shows which machines are selected, so the rows say they are ready, as they are again where the
     /// user backs out.
     pub fn lines(&self, cx: &App) -> Vec<Line> {
-        let startup = (super::Act::Updates(Act::StartupChecks), preferences::checks_updates_on_startup(cx));
-        self.model.lines(&DesktopFit, startup)
-    }
-
-    pub fn detail_title(&self) -> Option<String> {
-        self.model.detail_title().map(|name| crate::look::one_line(&name))
-    }
-
-    pub fn back(&mut self) -> Option<Manage> {
-        self.model.back()
+        let set_startup = |scope| super::Act::Updates(Act::StartupCheck(scope));
+        self.model.lines(&DesktopFit, (preferences::startup_check(cx), set_startup))
     }
 
     /// Whether the rules asked for the app to be replaced with the one installed here, once.
@@ -145,29 +138,23 @@ impl Updates {
         }
     }
 
-    /// The page opens: the versions are read again, and what the check as the app opened found is reviewed, its
-    /// install marked, as the terminal interface's page does.
-    pub fn entered(&mut self, cx: &App) -> Option<Manage> {
-        let marked = self.model.review();
-        self.with(cx, |model, releasing| model.run(Manage::Enter, releasing));
-        marked
-    }
-
-    /// Opened by its own key: what the check as the app opened found is reviewed, and else every machine is checked
-    /// for a newer release. The install to mark, where there is one.
-    pub fn opened(&mut self, cx: &App) -> Option<Manage> {
-        let marked = self.model.review();
-        self.with(cx, |model, releasing| match marked {
-            Some(_) => model.run(Manage::Enter, releasing),
-            None => model.look(releasing),
+    /// The shortcut runs a fresh check unless there is already an update to review.
+    pub fn open(&mut self, target: UpdateTarget, check: bool, cx: &App) -> Option<Manage> {
+        let marked = self.model.review(target);
+        self.with(cx, |model, releasing| {
+            if check && marked.is_none() {
+                model.look(releasing);
+            } else {
+                model.run(Manage::Enter, releasing);
+            }
         });
         marked
     }
 
-    /// As the app opened: every machine is checked for a newer release, where the user chose that it is.
+    /// As the app opened: the machines the user chose are checked for a newer release, where they chose any.
     pub fn check_on_startup(&mut self, cx: &mut App) {
-        if preferences::refresh_startup_checks(cx) {
-            self.with(cx, |model, releasing| model.check_on_startup(releasing));
+        if let Some(scope) = preferences::refresh_startup_check(cx) {
+            self.with(cx, |model, releasing| model.check_on_startup(scope, releasing));
         }
     }
 
@@ -186,7 +173,7 @@ impl Updates {
                 self.with(cx, |model, releasing| model.run(manage, releasing));
                 None
             }
-            Act::StartupChecks => (!preferences::toggle_startup_checks(cx))
+            Act::StartupCheck(scope) => (!preferences::set_startup_check(scope, cx))
                 .then(|| "Could not save startup checks. The setting is unchanged.".to_owned()),
         }
     }

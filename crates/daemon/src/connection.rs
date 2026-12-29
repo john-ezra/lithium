@@ -13,7 +13,7 @@ use crate::delegation::remote;
 use crate::machines::{MachinesReply, carry};
 use crate::terminal::{PrivateInput, TerminalFollower};
 use crate::thread::Thread;
-use lithium_protocol::machines::{ConnectionHello, MachinesAnswer, MachinesHello};
+use lithium_protocol::machines::{ConnectionHello, MachinesAnswer, MachinesHello, PAIRING_WAIT};
 use lithium_protocol::{
     ClientLine, ClientMessage, DaemonLine, DecodeError, Failure, Hello, Replied, Replies, RequestId, SendId,
     TerminalNumber, ThreadId, decode, encode,
@@ -258,7 +258,36 @@ async fn machines(
             return Ok(());
         }
         let telling = async |machine: &str| remote::tell_to_stop(daemon, machine).await;
-        match daemon.machines.answer(request, telling).await {
+        let reply = if request.waits_for_approval() {
+            if !hello.supports(PAIRING_WAIT) {
+                writer
+                    .send(&MachinesAnswer::Refused {
+                        reason: "Update this Lithium app to wait for Tailscale pairing approval.".into(),
+                    })
+                    .await?;
+                continue;
+            }
+            let (progress, pending) = oneshot::channel();
+            let answer = daemon.machines.answer(request, Some(progress), telling);
+            // Closing the app withdraws a pending request. Once approved, finish installing
+            // membership and listener settings even if the client goes away.
+            let report = async {
+                if let Ok((id, mut cancel)) = pending.await {
+                    writer.send(&MachinesAnswer::PairingPending { id }).await?;
+                    tokio::select! {
+                        _ = cancel.closed() => (),
+                        closed = lines.reader.fill_buf() => { closed?; }
+                    }
+                }
+                io::Result::Ok(())
+            };
+            let (sent, reply) = tokio::join!(report, answer);
+            sent?;
+            reply
+        } else {
+            daemon.machines.answer(request, None, telling).await
+        };
+        match reply {
             MachinesReply::Said(answer) => writer.send(&answer).await?,
             MachinesReply::Linked(channel) => {
                 writer.send(&MachinesAnswer::Done).await?;

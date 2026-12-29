@@ -14,8 +14,8 @@ use crate::feature::{Ask, Enlarged, Opening};
 use crate::look::{LINE, UNIT, one_line};
 use crate::pictures;
 use gpui::{
-    AnyElement, App, Context, InteractiveElement, IntoElement, ParentElement, Pixels, StatefulInteractiveElement,
-    Styled, WeakEntity, Window, div,
+    AnyElement, App, Context, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
+    StatefulInteractiveElement, Styled, WeakEntity, Window, div,
 };
 use gpui_component::text::markdown_ast::Node;
 use gpui_component::text::{InlineElement, InlineRenderContext, MarkdownNode, MarkdownParseContext, MarkdownPlugin};
@@ -88,7 +88,7 @@ fn hanging<'a>(hangs: Hangs, hung: Hung, attachments: impl IntoIterator<Item = &
 }
 
 /// The pictures of a step hung at the row, under what it draws of the item: a closed run's under its line, an open
-/// run's under its last step, and a step's alone under it. A message hangs its own inside its bar, so has none here.
+/// run's under its last step, and a step's alone under it. A message hangs its own inside its block, so has none here.
 pub(super) fn returned_at(row: usize, thread: &Thread, folding: &Folding) -> Option<Hanging> {
     let (item, place) = (thread.items.get(row)?, folding.place(row)?);
     let hangs = match &place.run {
@@ -141,7 +141,9 @@ pub(super) fn draw(hanging: &Hanging, drawing: &Drawing, cx: &mut Context<Conver
             .child(picture)
             .on_click(cx.listener(move |conversation, _, _, cx| conversation.enlarge(hangs, at, cx)))
     });
-    div().flex().flex_wrap().gap(UNIT * 2.).line_height(LINE).children(each).into_any_element()
+    // Named by where it hangs, so that a picture's own name, its place in the row, is not another row's too.
+    let row = div().id(SharedString::from(format!("{hangs:?}"))).flex().flex_wrap().gap(UNIT * 2.);
+    row.line_height(LINE).children(each).into_any_element()
 }
 
 impl Conversation {

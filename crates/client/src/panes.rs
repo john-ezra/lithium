@@ -579,11 +579,12 @@ impl Divider {
             let sizes = sizes(*axis, parts, space);
             let pos = if *axis == Axis::Across { &mut x } else { &mut y };
             let mut at = 0;
-            while *pos > *sizes.get(at)? {
+            // The line may be wider than a unit, as a gap is in a window, and the pointer is anywhere on it.
+            while *pos >= *sizes.get(at)? + rule {
                 *pos -= sizes[at] + rule;
                 at += 1;
             }
-            if *pos == sizes[at] {
+            if *pos >= sizes[at] {
                 let right = *sizes.get(at + 1)?;
                 let total = sizes[at] + right;
                 let left = match to {
@@ -608,5 +609,26 @@ impl Divider {
             node = &mut parts[at].0;
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_divider_is_held_anywhere_on_a_line_wider_than_a_unit() {
+        let measures = Measures { thread: (10, 4), companion: (10, 4), rule: 6, aspect: 1, step: (1, 1) };
+        let space = Space { width: 106, height: 40, measures };
+        let mut panes = Panes::default();
+        panes.open(Companion::Changes, space);
+        let (_, line) = layout::lay_out(&panes, space, 0).rules[0];
+        let wide = |panes: &Panes| layout::placed(panes.tree(), space)[0].1.width;
+        let before = wide(&panes);
+        for x in line.x..line.x + line.width {
+            let held = Divider::at(&panes, (x, 20), space).expect("the pointer is on the line");
+            let moved = held.adjust(Some((x - 5, 20))).expect("the line moves with the pointer");
+            assert_eq!(wide(&moved), before - 5, "held at {x}");
+        }
     }
 }

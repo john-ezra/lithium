@@ -3204,8 +3204,11 @@ dependencies = [
  "gpui",
  "gpui-base",
  "gpui-component",
+ "gpui-kit-assets",
  "gpui_platform",
+ "image",
  "lithium-client",
+ "notify-rust",
  "opentui",
  "serde_json",
 ]
@@ -3234,7 +3237,9 @@ dependencies = [
 name = "lithium-update"
 version = "0.0.0"
 dependencies = [
+ "libc",
  "lithium-protocol",
+ "rustix",
  "semver",
  "serde",
  "serde_json",
