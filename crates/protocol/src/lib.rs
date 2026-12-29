@@ -34,6 +34,7 @@ mod held;
 mod hex;
 mod input;
 mod linear;
+mod listing;
 mod local;
 mod log;
 mod login;
@@ -72,6 +73,7 @@ pub use linear::{
     Binding, IssueLink, IssueLinkSource, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, Team,
     TeamIssues,
 };
+pub use listing::{CachedListing, Edits, Keyed, ListingChange};
 pub use local::{
     Home, LONGEST_SOCKET_PATH, LoginService, ON_OPEN, RESTART_PENDING, edit_interface, lock_userdata,
     refuse_unread_settings, started_as, temporary_path_for_sockets,
@@ -143,7 +145,8 @@ pub const ARCHIVE_SUBAGENTS: &str = "archive_subagents";
 pub const PROXIES: &str = "proxies";
 pub const PROXY_ROUTING: &str = "proxy_routing";
 
-/// Offered by a reader, not a daemon: the whole of what a stream follows may come compressed.
+/// Offered by a reader, not a daemon: the whole of what a stream follows may come compressed, as may any item of the
+/// group's stream.
 pub const PACKED_WHOLES: &str = "packed_wholes";
 
 /// The version field never changes shape. An older peer offers no optional features.
@@ -651,22 +654,8 @@ pub struct MachinesListed {
     pub pairing_requests: Vec<machines::PairingRequest>,
 }
 
-/// A member's last listing. It can identify an open request but carries no request text or authority to act.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CachedListing {
-    pub machine: String,
-    pub confirmed: u64,
-    /// The owner has confirmed this listing over the current hub subscription. Older daemons
-    /// provide only cached contents. Even a current listing cannot authorize a thread action.
-    #[serde(default)]
-    pub current: bool,
-    pub projects: Vec<Project>,
-    pub repositories: Vec<ProjectRepository>,
-    pub scratch: Option<String>,
-    pub threads: Vec<ThreadSummary>,
-}
-
-/// An item of the group's stream: each replaces what the client was told of the same before.
+/// An item of the group's stream: each but [`GroupUpdate::Listings`] replaces what the client was told of the same
+/// before.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum GroupUpdate {
@@ -674,8 +663,15 @@ pub enum GroupUpdate {
     /// revoked. A code running out sends nothing: `codes` says when each does. A roster the daemon cannot read is
     /// not sent, and the next change sends it.
     Machines(Box<MachinesListed>),
-    Catalogue {
-        listings: Vec<CachedListing>,
+    /// What every other member lists, whenever any of it changes.
+    Catalogue { listings: Vec<CachedListing> },
+    /// In place of [`GroupUpdate::Catalogue`], to a client that asked for [`request::Group::changes`]: what changed of
+    /// the listings the stream has told of so far, which are none as it opens, and the machines no longer listed.
+    Listings {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        changed: Vec<ListingChange>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        gone: Vec<String>,
     },
     /// Whenever this machine's kind or how it is paired with is set, or the daemon listens at another address. Each is
     /// as [`machines::MachinesAnswer::Reachability`] gives it.
@@ -1494,7 +1490,7 @@ impl ForkedFrom {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ThreadId(pub u64);
 

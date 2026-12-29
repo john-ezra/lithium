@@ -100,8 +100,13 @@ pub struct Workspace {
 
 /// Opens the group's stream: the machines of this machine's group, then how the daemon may be reached, then each change
 /// to either. Refused over a link from another machine, whose clients have no say in this machine's group.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Group {}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Group {
+    /// Whether what the other machines list comes as [`crate::GroupUpdate::Listings`], which only a client that keeps
+    /// a copy can read. A daemon from before that sends [`crate::GroupUpdate::Catalogue`] whatever is asked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changes: bool,
+}
 
 /// Answered once the thread's file holds the message. A `send_id` the thread already holds changes nothing, whatever
 /// the text, and is answered as taken. A message the daemon cannot keep in the thread's file is not taken, and fails.

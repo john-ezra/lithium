@@ -49,7 +49,8 @@ pub struct Streamer<I, O> {
 }
 
 impl<I: Serialize, O: Serialize> Streamer<I, O> {
-    /// Compresses each whole worth it, where `reader` offered to take it so.
+    /// Compresses each item worth it of a stream that counts its own, and each whole worth it of another, where
+    /// `reader` offered to take it so.
     pub fn packing_for(self, reader: &Hello) -> Self {
         Self { packs: reader.offers(PACKED_WHOLES), ..self }
     }
@@ -57,7 +58,11 @@ impl<I: Serialize, O: Serialize> Streamer<I, O> {
     /// Of a stream that counts its own items.
     pub fn item(&mut self, item: &I) -> DaemonLine {
         self.number += 1;
-        let line = StreamLine::Item { number: self.number, value: raw(item) };
+        let (number, value) = (self.number, raw(item));
+        let line = match self.packed(&value) {
+            Some(value) => StreamLine::Packed { number, change: true, value },
+            None => StreamLine::Item { number, value },
+        };
         DaemonLine::Stream { stream: self.stream, line }
     }
 
@@ -69,8 +74,8 @@ impl<I: Serialize, O: Serialize> Streamer<I, O> {
         let value = raw(item);
         let line = if item.whole() {
             debug_assert!(number >= self.number, "a stream went back from {} to {number}", self.number);
-            match self.packs.then(|| Packed::of(value.get())).flatten() {
-                Some(value) => StreamLine::Packed { number, value },
+            match self.packed(&value) {
+                Some(value) => StreamLine::Packed { number, change: false, value },
                 None => StreamLine::Whole { number, value },
             }
         } else {
@@ -79,6 +84,11 @@ impl<I: Serialize, O: Serialize> Streamer<I, O> {
         };
         self.number = number;
         DaemonLine::Stream { stream: self.stream, line }
+    }
+
+    /// `None` where it goes as it is.
+    fn packed(&self, value: &RawValue) -> Option<Packed> {
+        self.packs.then(|| Packed::of(value.get())).flatten()
     }
 
     pub fn end(self, end: Ended<O>) -> DaemonLine {
@@ -115,9 +125,11 @@ pub enum StreamLine {
         number: u64,
         value: Box<RawValue>,
     },
-    /// As `Whole`, only to a reader that offered [`PACKED_WHOLES`].
+    /// As `Whole`, or as `Item` where it is a `change`, only to a reader that offered [`PACKED_WHOLES`].
     Packed {
         number: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        change: bool,
         value: Packed,
     },
     End(End),
@@ -179,7 +191,7 @@ impl StreamLine {
     /// Whether it may come after the item numbered `last`, where `0` is none; one that may not says a line was lost.
     pub fn follows(&self, last: u64) -> Result<(), String> {
         match *self {
-            Self::Item { number, .. } if number != last + 1 => {
+            Self::Item { number, .. } | Self::Packed { number, change: true, .. } if number != last + 1 => {
                 Err(format!("the daemon skipped part of a stream: its item {number} came after {last}"))
             }
             Self::Whole { number, .. } | Self::Packed { number, .. } if number < last => {
