@@ -17,7 +17,7 @@ Lithium runs as a local daemon (`lithiumd`), a terminal interface (`lithium`), a
 
 Lithium supports Linux on x86-64 and ARM64 and macOS on Apple silicon. Windows on x86-64 is experimental and ships separately. You need no compiler, Node.js, npm, or provider SDK to install or run Lithium.
 
-`lithiumd`, `lithium`, and `lithium-gui` each have their own package and semantic version. The terminal installer and the Linux desktop download manage the same installation, so a machine with both interfaces runs one daemon and updates as a unit. Opening either interface starts the local daemon if it is not running. Closing the interface leaves agents and terminals running.
+`lithiumd`, `lithium`, and `lithium-gui` each have their own package and semantic version. The terminal installer and the Linux desktop download manage the same installation, so a machine with both interfaces runs one daemon and updates as a unit. On a Mac, the desktop app is all of Lithium in one app: it carries the daemon and the terminal interface and holds the installation itself. Opening either interface starts the local daemon if it is not running. Closing the interface leaves agents and terminals running.
 
 ### What each machine needs
 
@@ -87,7 +87,11 @@ From a conversation, use `Leader a s` to sign in on its machine with its account
 
 ### The desktop download
 
-Download `lithium-desktop-linux-x64.tar.gz` or `lithium-desktop-linux-arm64.tar.gz` from the [latest Stable release](https://github.com/john-ezra/lithium/releases/latest) or a [dated Dev release](https://github.com/john-ezra/lithium/releases). The desktop app requires Linux with glibc 2.35 or newer.
+On a Mac with Apple silicon, download `lithium-desktop-macos-arm64.dmg` from the [latest Stable release](https://github.com/john-ezra/lithium/releases/latest) or a [dated Dev release](https://github.com/john-ezra/lithium/releases). Open it and drag **Lithium** onto **Applications**, then open Lithium from there. Opened from the disk image, it says only that it must be moved to Applications.
+
+There is no setup step. Each time it opens, the app starts the daemon it carries if none is running, registers that daemon to start at login where no service is registered, and links the `lithium` command into the [command directory](#the-command-directory-and-path). Startup turned off stays off, and the app never changes a shell's startup file. Where the install script or mise already holds Lithium, the app [moves that installation into itself](#the-desktop-app) as it opens, and asks first only where that would end a running turn or a thread terminal process. The app [updates itself](#upgrading), and moving it to the Trash [removes it](#uninstalling).
+
+On Linux, download `lithium-desktop-linux-x64.tar.gz` or `lithium-desktop-linux-arm64.tar.gz` from the [latest Stable release](https://github.com/john-ezra/lithium/releases/latest) or a [dated Dev release](https://github.com/john-ezra/lithium/releases). The desktop app requires Linux with glibc 2.35 or newer.
 
 Extract the full archive, keep the hidden `.install` directory beside **Install Lithium** until setup finishes, and open **Install Lithium**. Setup installs the desktop app and a compatible daemon, adds a launcher entry, and leaves your shell startup files alone.
 
@@ -273,7 +277,7 @@ A full uninstall stops the daemon for that installation, removes its login servi
 
 Interactive full uninstalls keep local data by default. A separate cleanup prompt lets you delete `userdata/`, export an agent library inside `~/.lithium` to `~/Lithium-Config/` with numeric suffixes if needed, and pick individual scratch folders or worktrees to remove.
 
-To remove the Mac app, move it to the Trash. Within a few seconds everything that runs from it ends, with nothing asked: the daemon it carries, with its running turns and thread terminal processes, the desktop app, and terminal interfaces started from it. Its login service and the `lithium` link go with it, where they are the app's own. Lithium's home stays, and so does the machine's place in its group, so a fresh copy of the app picks up where the old one left off. An update, a new copy put in the app's place, and a move to another folder on the same disk end nothing. A move to another disk copies the app and deletes the original, which ends what runs from it until the copy is opened. Where the install script's folders or mise still hold Lithium, as when the app could not take the installation over or was not opened since, removing the app ends the app's own programs and leaves that installation as it is.
+To remove the Mac app, quit it and move it to the Trash, as Finder moves no app that is open. Within a few seconds everything that runs from it ends, with nothing asked: the daemon it carries, with its running turns and thread terminal processes, the desktop app, and terminal interfaces started from it. Its login service and the `lithium` link go with it, where they are the app's own. Lithium's home stays, and so does the machine's place in its group, so a fresh copy of the app picks up where the old one left off. An update, a new copy put in the app's place, and a move to another folder on the same disk end nothing. A move to another disk copies the app and deletes the original, which ends what runs from it until the copy is opened. Where the install script's folders or mise still hold Lithium, as when the app could not take the installation over or was not opened since, removing the app ends the app's own programs and leaves that installation as it is.
 
 `lithium uninstall` under the Mac app removes what the app set up, the login service and the `lithium` link, and the data it removes for any installation, with the same prompts. It leaves the app itself and ends by saying to move it to the Trash. Opening the app again sets Lithium up again. The app carries its programs as one, so `--tui` and `--desktop` remove nothing there.
 
@@ -910,9 +914,9 @@ Each release publishes a complete collection tagged `dev-YYYY-MM-DD.N` or `stabl
 - **Versioning.** Source builds report `0.0.0`. For each package, compare its minor line in `workspace.metadata.release-lines` in [Cargo.toml](../Cargo.toml) with the latest Stable release. Keep the Stable line for fixes alone. Advance it once for the first feature or breaking change since Stable. Keep that line for all further Dev builds until the next Stable release. `bin/next-version` calculates each package's next Stable patch or Dev `-build.<number>` version.
 - **Dev schedule.** [Release](../.github/workflows/release.yml) runs from `main` at 6 AM and 6 PM Pacific on the latest passing `dev` push, or on demand from **Actions > Release > Run workflow**.
 - **Stable.** Merging `dev` into `main` triggers Release after Check passes whenever `AUTOMATIC_RELEASES` is `true`.
-- **Mac desktop app.** No release holds it yet. `const publishMacDesktop = false;` in [bin/next-version](../bin/next-version) keeps `lithium-gui` for `macos-arm64` out of every release's plan, and with it the package, its inventory row, both downloads and their line in the notes. Changing that one line to `true` publishes them, from the first release planned after the change reaches `main`, whose tooling plans every release. A check plans the Mac app whatever the switch says, so a pull request's dry run and `bin/next-version check HEAD` build and check its files.
+- **Mac desktop app.** `const publishMacDesktop = true;` in [bin/next-version](../bin/next-version) puts `lithium-gui` for `macos-arm64` in every release's plan, and with it the package, its inventory row, both downloads and their line in the notes. Changing that one line to `false` keeps them out, from the first release planned after the change reaches `main`, whose tooling plans every release. A check plans the Mac app whatever the switch says, so a pull request's dry run and `bin/next-version check HEAD` build and check its files.
 
-With the switch on, a release adds these for the Mac:
+With the switch on, a release holds these for the Mac:
 
 | File | What it is |
 | --- | --- |

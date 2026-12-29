@@ -9,9 +9,9 @@ const [mode, candidate, stable, lastDev] = process.argv.slice(2);
 const names = ["lithiumd", "lithium", "lithium-gui"];
 const platforms = ["linux-x64", "linux-arm64", "macos-arm64"];
 const check = mode === "check";
-// The Mac desktop app, Lithium.app, is built, checked and signed, and published nowhere until this says true. A
-// check plans it regardless, so that its files are proven before the day they are published.
-const publishMacDesktop = false;
+// The Mac desktop app, Lithium.app, is in every release while this says true, and in none planned after it says
+// false. A check plans it regardless, so that its files are proven whatever this says.
+const publishMacDesktop = true;
 const macDesktop = check || publishMacDesktop;
 const channel = check ? "dev" : mode;
 const previous = lastDev || stable;
