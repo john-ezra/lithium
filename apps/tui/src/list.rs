@@ -20,7 +20,7 @@ use crate::keys;
 use crate::keys_line::KeysLine;
 use crate::not_loaded;
 use crate::window::Window;
-pub use display::{StandingWord, branch_shown, standing_word};
+pub use display::StandingWord;
 use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::data::{OrganizeAction, Thread};
 pub use lithium_client::group::PickableProject;
@@ -117,8 +117,6 @@ pub struct List {
     grouping: Grouping,
     page: Page,
     covered: bool,
-    /// Seconds since the Unix epoch, by the machine's clock.
-    now: Box<dyn Fn() -> u64>,
     window: Window<Spot>,
     home: Option<String>,
     machines: Machines,
@@ -211,7 +209,6 @@ impl Presentation {
 }
 
 impl List {
-    /// `now` gives the time in seconds since the Unix epoch.
     pub fn new(
         app: &App,
         room: &Room,
@@ -219,7 +216,6 @@ impl List {
         daemons: &Daemons,
         bindings: Rc<RefCell<Keys>>,
         clicks: &Clicks,
-        now: impl Fn() -> u64 + 'static,
     ) -> Self {
         // Cut to fit, never wrapped, so each line takes the one row counted for it and the row chosen is always drawn.
         // The bar keeps its row while it says nothing, so the rows under it never move as a status comes and goes.
@@ -263,7 +259,6 @@ impl List {
             grouping: daemons.grouping(),
             page: Page { machine: Machine::HERE, project: None, folder: String::new() },
             covered: false,
-            now: Box::new(now),
             window,
             home,
             machines: daemons.machines(),

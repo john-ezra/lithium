@@ -11,7 +11,7 @@ use crate::fit::{columns, cut_end, one_line, wrapped, wrapped_within};
 use crate::frame::Room;
 use crate::limits::{self, Grid};
 use crate::links;
-use crate::list::{StandingWord, ThreadStanding, standing_word};
+use crate::list::{StandingWord, ThreadStanding};
 use crate::pull_request::line_counts;
 use crate::theme::toned;
 use crate::todos;
@@ -23,6 +23,7 @@ use lithium_client::machine::ThreadAt;
 use lithium_client::meters::{Meter, Shows};
 use lithium_client::palette::Tone;
 use lithium_client::panes::{FileId, PullRequestId};
+use lithium_client::standing::pull_request_word;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
@@ -425,8 +426,7 @@ impl Pen<'_> {
     fn pull_requests(&self, heading: &'static str, pull_requests: Listed<PullRequest>) -> Section {
         let theme = self.theme;
         let entry = |PullRequest { name, standing, watched, title, lines, .. }: &PullRequest| {
-            let stands = standing.map(|standing| standing_word(standing, theme));
-            let stands = stands.map(|(word, color)| format!(" {word}").fg(color));
+            let stands = standing.map(pull_request_word).map(|(word, tone)| format!(" {word}").fg(toned(theme, tone)));
             let watched = watched.then(|| format!(" · {}", details::WATCHED).fg(theme.muted));
             let named = [Some(name.clone().fg(theme.foreground)), stands, watched];
             let mut first: Line = named.into_iter().flatten().collect();

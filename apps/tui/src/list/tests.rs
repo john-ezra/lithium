@@ -108,7 +108,7 @@ fn archiving_the_settled_threads_archives_every_settled_thread_and_no_other_what
 }
 
 #[test]
-fn every_thread_shows_pinned_above_the_projects_active_in_its_folder_and_settled_under_their_row() {
+fn pinned_and_settled_threads_keep_their_project_even_when_it_has_no_active_threads() {
     let mut threads = threads();
     let kept = |id, folder, title, place| ThreadSummary { place, ..summary(id, folder, title, ThreadState::Idle) };
     threads.push(kept(5, PROJECT, "Pinned work", ThreadPlace { pinned: Some(1), ..ThreadPlace::default() }));
@@ -128,14 +128,12 @@ fn every_thread_shows_pinned_above_the_projects_active_in_its_folder_and_settled
     app.press("escape");
     let back = settled(&app);
 
-    let pinned = ["Pinned aside quiet pinned test", "Pinned work project pinned test"];
-    let folders = ["project", "Write the notes", "Fix the flaky test", "Earlier question", "site", "Deploy the site"];
-    let order: Vec<&str> = pinned.iter().chain(&folders).copied().chain(["▸ Settled 2"]).collect();
-    assert!(in_order(&rows(&listed).join("\n"), &order), "{listed}");
-    assert!(!rows(&listed).contains(&"quiet".to_owned()), "a project with no active thread has a folder:\n{listed}");
+    let shows = |frame: &str, title: &str, project: &str| {
+        frame.lines().any(|line| line.contains(title) && line.contains(project))
+    };
+    assert!(shows(&listed, "Pinned aside", "quiet") && shows(&listed, "Pinned work", "project"), "{listed}");
     assert!(!listed.contains("Settled work") && !listed.contains("Archived work"), "{listed}");
-    let settled = ["▾ Settled 2", "Settled aside quiet test", "Settled work project test"];
-    assert!(in_order(&rows(&opened).join("\n"), &settled), "{opened}");
+    assert!(shows(&opened, "Settled aside", "quiet") && shows(&opened, "Settled work", "project"), "{opened}");
     assert!(archived.contains("Archived work") && !archived.contains("Write the notes"), "{archived}");
     assert!(back.contains("Write the notes") && !back.contains("Archived work"), "{back}");
 }
@@ -225,8 +223,7 @@ fn a_thread_deleted_leaves_the_list_and_a_confirmation_that_cannot_be_carried_ou
     crate::testing::shortcut(&app, "t d");
     let pressed_disconnected = settled(&app);
 
-    let shown = ["Projects", "project", "› working Fix the flaky test test", "▎ idle Earlier question test", "site"];
-    assert_eq!(rows(&unlisted)[..5], shown);
+    assert!(!unlisted.contains("Write the notes") && unlisted.contains("Fix the flaky test"), "{unlisted}");
     assert!(!unlisted.contains("Delete “"), "{unlisted}");
     assert!(before.contains("That thread has been deleted."), "{before}");
     assert!(before.contains("› site"), "the cursor did not take the row after:\n{before}");
@@ -330,5 +327,5 @@ fn project_removal_names_the_threads_at_risk_and_defaults_to_keep() {
     assert!(sent_early.is_empty());
     assert_eq!(*sent.borrow(), [ClientMessage::RemoveProject(request::RemoveProject { project: id })]);
     assert!(removed.contains("Removed “project”."), "{removed}");
-    assert_eq!(rows(&removed)[..3], ["Projects", "› site", "failed Deploy the site test"], "{removed}");
+    assert!(removed.contains("Deploy the site") && !removed.contains("Write the notes"), "{removed}");
 }

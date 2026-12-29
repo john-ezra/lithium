@@ -10,7 +10,7 @@ On a new machine, choose **Start working on this machine**, **Form a group with 
 
 To sign in to Claude Code or Codex, choose **This machine** or a machine under **Remote machines** in Settings, then open **Accounts**. Use **Add or edit accounts** for another login. If a conversation needs you to sign in again, press `Leader a s` there. Your draft stays in place.
 
-Both apps share three columns. **Projects** on the left lists folders and threads, newest activity first, with **Settings**, **Usage**, and **Shortcuts** at the foot. The center **workspace** holds your conversation and any panes beside it, and remembers each thread's layout. **Details** on the right shows the model, permissions, context size and live limits, then tasks and agents, linked PRs and issues, and loaded skills, with buttons for panes at the foot. Everything works from the keyboard, and clicks, drags, and right-clicks work everywhere too.
+Both apps share three columns. **Projects** on the left lists each project's threads by title and status, newest activity first. **Settings**, **Usage**, and **Shortcuts** sit at the foot. The center **workspace** holds your conversation and any panes beside it, and remembers each thread's layout. **Details** on the right shows the selected thread's model, permissions, context size and live limits. Below those are its tasks, agents, running commands, linked PRs and issues, and loaded skills, with buttons for panes at the foot. Everything works from the keyboard, and clicks, drags, and right-clicks work everywhere too.
 
 In the desktop app, click outside a dialog to close it. If a confirmation is open, the click cancels just that confirmation.
 
