@@ -17,7 +17,7 @@ use crate::thread::Thread;
 pub use caller::Caller;
 use lithium_protocol::machines::{ConnectionHello, MachinesAnswer, MachinesHello, PAIRING_WAIT};
 use lithium_protocol::{
-    ClientLine, ClientMessage, DaemonLine, DecodeError, Failure, Hello, Replied, Replies, RequestId, SendId,
+    ClientLine, ClientMessage, DaemonLine, DecodeError, Failure, Held, Hello, Replied, Replies, RequestId, SendId,
     TerminalNumber, ThreadId, decode, encode,
 };
 use serde::{Deserialize, Serialize};
@@ -50,8 +50,8 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, cal
     let Some(line) = lines.next_line().await? else {
         return Ok(());
     };
-    match decode::<ConnectionHello>(&line).map_err(|error| unreadable(1, error))? {
-        ConnectionHello::Threads(hello) if hello.is_compatible() => {}
+    let hello = match decode::<ConnectionHello>(&line).map_err(|error| unreadable(1, error))? {
+        ConnectionHello::Threads(hello) if hello.is_compatible() => hello,
         ConnectionHello::Threads(_) => return Ok(()),
         // A link is made only for a client of this machine's own.
         ConnectionHello::Machines(_) if caller.is_linked() => return Ok(()),
@@ -59,9 +59,9 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, cal
         // An agent's own.
         ConnectionHello::Tools(_) if caller == Caller::Phone => return Ok(()),
         ConnectionHello::Tools(hello) => return crate::tools::serve(hello, lines, writer, daemon).await,
-    }
+    };
 
-    let mut connection = Connection::new(daemon, caller, writer);
+    let mut connection = Connection::new(daemon, caller, hello, writer);
     loop {
         tokio::select! {
             line = lines.next_line() => {
@@ -88,6 +88,8 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, cal
 struct Connection<'d, W> {
     daemon: &'d Arc<Daemon>,
     caller: Caller,
+    /// The client's.
+    hello: Hello,
     writer: Writer<W>,
     /// What the connection's tasks have to write, in the order they have it.
     outbox: mpsc::Sender<DaemonLine>,
@@ -142,12 +144,13 @@ impl Replying {
 }
 
 impl<'d, W> Connection<'d, W> {
-    fn new(daemon: &'d Arc<Daemon>, caller: Caller, writer: Writer<W>) -> Self {
+    fn new(daemon: &'d Arc<Daemon>, caller: Caller, hello: Hello, writer: Writer<W>) -> Self {
         let (outbox, queue) = mpsc::channel(MESSAGES_IN_FLIGHT);
         let (starts, started) = mpsc::unbounded_channel();
         Self {
             daemon,
             caller,
+            hello,
             writer,
             outbox,
             queue,
@@ -210,13 +213,13 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
         self.caller.is_linked().then(|| self.daemon.machines.clone())
     }
 
-    fn thread_feed(&self, thread: Arc<Thread>) -> Result<ThreadFeed, Failure> {
-        ThreadFeed::of(thread, self.linked())
+    fn thread_feed(&self, thread: Arc<Thread>, held: Option<Held>) -> Result<ThreadFeed, Failure> {
+        ThreadFeed::of(thread, self.linked(), held)
     }
 
     /// A thread deleted between its start and its stream's opening is started afresh, as a start sent again is.
     async fn opened(&mut self, starting: Starting, opened: Result<Arc<Thread>, Failure>) -> io::Result<()> {
-        let source = match opened.map(|thread| self.thread_feed(thread)) {
+        let source = match opened.map(|thread| self.thread_feed(thread, None)) {
             Ok(Err(_)) => {
                 self.start(starting);
                 return Ok(());

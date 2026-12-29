@@ -114,8 +114,7 @@ struct Press: View {
                     Icon(name: icon, color: tint ?? ink, side: Size.small)
                 }
                 Text(word)
-                    .font(.sans(Size.small, relativeTo: .footnote))
-                    .fontWeight(stands == .filled ? .strong : nil)
+                    .font(.sans(Size.small, relativeTo: .footnote, face: stands == .filled ? .strong : .regular))
                     .foregroundStyle(ink)
                     .lineLimit(1)
                     .fixedSize()

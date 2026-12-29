@@ -128,7 +128,7 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
             send_id: send_id(),
         })
         .into(),
-        request::Open { thread }.into(),
+        request::Open { thread, held: None }.into(),
         request::Outline { thread }.into(),
         request::FollowTask { thread, message: Some(send_id()) }.into(),
         request::Fork { thread, reply: item, send_id: send_id() }.into(),

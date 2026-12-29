@@ -7,11 +7,12 @@
 //! A stream is numbered one of two ways. One that counts its own items numbers the first 1 and each after one more.
 //! One that follows something the daemon counts the changes of, such as a thread or the workspace, numbers each item as
 //! that count stands, the same on every connection, so that a number names a point in what it follows: it opens on the
-//! whole of it as it stands, at the count it was read at, and each change after is one more. Only an item that restates
-//! the whole may skip ahead, as one sent in place of changes a connection fell too far behind for does, so a change
-//! that goes missing is always noticed.
+//! whole of it as it stands, or on all but what its client said it holds, at the count it was read at, and each change
+//! after is one more. Only an item that restates the whole may skip ahead, as one sent in place of changes a connection
+//! fell too far behind for does, so a change that goes missing is always noticed.
 
-use crate::{Call, DaemonLine, Failure, RequestId, ThreadId};
+use crate::packed::Packed;
+use crate::{Call, DaemonLine, Failure, Hello, PACKED_WHOLES, RequestId, ThreadId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -27,13 +28,14 @@ pub trait Subscription: Call<Reply = (), Kind = crate::Reads> {
 
     /// What makes the lines of the stream the request sent under `request` opens.
     fn streamer(&self, request: RequestId) -> Streamer<Self::Item, Self::Outcome> {
-        Streamer { stream: request, number: 0, carries: PhantomData }
+        Streamer { stream: request, number: 0, packs: false, carries: PhantomData }
     }
 }
 
 /// An item of a stream numbered by what it follows.
 pub trait Sourced {
-    /// Whether it restates the whole of what the stream follows, in place of everything before it.
+    /// Whether it restates the whole of what the stream follows, in place of everything before it, but for what the
+    /// client said it holds.
     fn whole(&self) -> bool;
 }
 
@@ -42,10 +44,16 @@ pub trait Sourced {
 pub struct Streamer<I, O> {
     stream: RequestId,
     number: u64,
+    packs: bool,
     carries: PhantomData<fn(I, O)>,
 }
 
 impl<I: Serialize, O: Serialize> Streamer<I, O> {
+    /// Compresses each whole worth it, where `reader` offered to take it so.
+    pub fn packing_for(self, reader: &Hello) -> Self {
+        Self { packs: reader.offers(PACKED_WHOLES), ..self }
+    }
+
     /// Of a stream that counts its own items.
     pub fn item(&mut self, item: &I) -> DaemonLine {
         self.number += 1;
@@ -61,7 +69,10 @@ impl<I: Serialize, O: Serialize> Streamer<I, O> {
         let value = raw(item);
         let line = if item.whole() {
             debug_assert!(number >= self.number, "a stream went back from {} to {number}", self.number);
-            StreamLine::Whole { number, value }
+            match self.packs.then(|| Packed::of(value.get())).flatten() {
+                Some(value) => StreamLine::Packed { number, value },
+                None => StreamLine::Whole { number, value },
+            }
         } else {
             debug_assert_eq!(number, self.number + 1, "a stream skipped a change");
             StreamLine::Item { number, value }
@@ -98,10 +109,16 @@ pub enum StreamLine {
         number: u64,
         value: Box<RawValue>,
     },
-    /// The whole of what the stream follows, as it stands at `number`, which is never short of the item before it.
+    /// What the stream follows, as it stands at `number`, which is never short of the item before it. It is whole but
+    /// for what the reader said it holds.
     Whole {
         number: u64,
         value: Box<RawValue>,
+    },
+    /// As `Whole`, only to a reader that offered [`PACKED_WHOLES`].
+    Packed {
+        number: u64,
+        value: Packed,
     },
     End(End),
 }
@@ -113,6 +130,9 @@ impl std::fmt::Debug for StreamLine {
             Self::Item { number, .. } => formatter.debug_struct("Item").field("number", number).finish_non_exhaustive(),
             Self::Whole { number, .. } => {
                 formatter.debug_struct("Whole").field("number", number).finish_non_exhaustive()
+            }
+            Self::Packed { number, .. } => {
+                formatter.debug_struct("Packed").field("number", number).finish_non_exhaustive()
             }
             Self::End(_) => formatter.debug_struct("End").finish_non_exhaustive(),
         }
@@ -142,7 +162,8 @@ impl StreamLine {
     /// An item that is not an `I` is a failure of the daemon's.
     pub fn read<I: DeserializeOwned, O: DeserializeOwned>(&self) -> Result<Streamed<I, O>, Failure> {
         match self {
-            Self::Item { value, .. } | Self::Whole { value, .. } => read(value).map(Streamed::Item),
+            Self::Item { value, .. } | Self::Whole { value, .. } => read(value.get()).map(Streamed::Item),
+            Self::Packed { value, .. } => read(&value.json()?).map(Streamed::Item),
             Self::End(end) => Ok(Streamed::End(end.read())),
         }
     }
@@ -150,7 +171,7 @@ impl StreamLine {
     /// `None` of the end.
     pub fn number(&self) -> Option<u64> {
         match *self {
-            Self::Item { number, .. } | Self::Whole { number, .. } => Some(number),
+            Self::Item { number, .. } | Self::Whole { number, .. } | Self::Packed { number, .. } => Some(number),
             Self::End(_) => None,
         }
     }
@@ -161,7 +182,7 @@ impl StreamLine {
             Self::Item { number, .. } if number != last + 1 => {
                 Err(format!("the daemon skipped part of a stream: its item {number} came after {last}"))
             }
-            Self::Whole { number, .. } if number < last => {
+            Self::Whole { number, .. } | Self::Packed { number, .. } if number < last => {
                 Err(format!("the daemon went back in a stream: its item {number} came after {last}"))
             }
             _ => Ok(()),
@@ -193,14 +214,14 @@ impl End {
         match self {
             Self::Left => Ended::Left,
             Self::Deleted => Ended::Deleted,
-            Self::Completed(outcome) => read(outcome).map_or_else(Ended::Failed, Ended::Completed),
+            Self::Completed(outcome) => read(outcome.get()).map_or_else(Ended::Failed, Ended::Completed),
             Self::Failed(failure) => Ended::Failed(failure.clone()),
         }
     }
 }
 
-fn read<T: DeserializeOwned>(value: &RawValue) -> Result<T, Failure> {
-    serde_json::from_str(value.get()).map_err(|error| {
+fn read<T: DeserializeOwned>(value: &str) -> Result<T, Failure> {
+    serde_json::from_str(value).map_err(|error| {
         let error = crate::frame::described(&error);
         Failure::failed(format!("the daemon answered with what was not asked: it sent {error}"))
     })

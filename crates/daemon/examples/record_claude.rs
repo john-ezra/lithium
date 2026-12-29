@@ -181,6 +181,7 @@ async fn talk(socket: &Path, session: Session<'_>) -> Result<(), String> {
         };
         match update {
             ThreadUpdate::Snapshot { thread: whole } if thread.is_some() => thread = Some(*whole),
+            ThreadUpdate::Resumed { .. } => return Err("the daemon left out what was never said to be held".to_owned()),
             ThreadUpdate::Snapshot { thread: opened } => {
                 let send = ClientMessage::Send(request::Send {
                     agent: None,

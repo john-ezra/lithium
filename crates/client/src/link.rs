@@ -95,6 +95,14 @@ impl Route {
         }
     }
 
+    /// What a link to the daemon itself says first.
+    fn hello(&self) -> Hello {
+        match &self.0 {
+            Through::Local(..) => Hello::current(),
+            Through::Paired(_) => Hello::over_network(),
+        }
+    }
+
     /// Who answers there, as an error names it.
     fn answerer(&self) -> String {
         match &self.0 {
@@ -591,7 +599,7 @@ impl Link {
     }
 
     pub fn supports_thread(&self, name: &str) -> bool {
-        self.threads.capabilities.iter().any(|s| s == name)
+        self.threads.offers(name)
     }
 
     async fn for_request(route: &Route, request: &MachinesRequest) -> io::Result<Self> {
@@ -623,7 +631,7 @@ impl Link {
             _ => return Err(ConnectFailure::refused(io::Error::other("the daemon answered with what was not asked"))),
         }
         let exchange = async {
-            link.writer.write_all(&encode(&Hello::current())).await?;
+            link.writer.write_all(&encode(&Hello::over_network())).await?;
             next_line(&mut link.lines).await
         };
         let line = tokio::time::timeout(HELLO_WITHIN, exchange)
@@ -697,7 +705,7 @@ impl Link {
     }
 
     async fn connect_within(route: &Route, hello_within: Duration) -> Result<Self, ConnectFailure> {
-        let link = Self::meet(route, hello_within, &encode(&Hello::current())).await?;
+        let link = Self::meet(route, hello_within, &encode(&route.hello())).await?;
         if !link.threads.is_compatible() {
             return Err(unmatched(route.paired_with(), None, link.threads.protocol, PROTOCOL_VERSION));
         }
@@ -741,7 +749,7 @@ impl Link {
     /// Only for a link never carried: the thread as it stands, and the stream that goes on with it, which the app reads
     /// once the link is carried, or [`Self::follow`] reads. Every other line before the thread is held for the app.
     pub async fn open(&mut self, thread: ThreadId) -> io::Result<Opened> {
-        let asked = asking(request::Open { thread });
+        let asked = asking(request::Open { thread, held: None });
         self.writer.write_all(&encode(&asked)).await?;
         loop {
             match self.read().await? {
@@ -815,10 +823,9 @@ impl Link {
                 DaemonLine::Stream { stream: of, line } if of == *stream => match line.read::<ThreadUpdate, ()>() {
                     Ok(Streamed::Item(item)) => {
                         *number = line.number().unwrap_or(*number);
-                        match item {
-                            ThreadUpdate::Event { event } => thread.apply(&event),
-                            ThreadUpdate::Snapshot { thread: now } => *thread = *now,
-                        }
+                        thread
+                            .take(item)
+                            .map_err(|failure| io::Error::new(io::ErrorKind::InvalidData, failure.message))?;
                         return Ok(Followed::Changed);
                     }
                     Ok(Streamed::End(Ended::Deleted)) => return Ok(Followed::Gone),

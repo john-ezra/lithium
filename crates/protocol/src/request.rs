@@ -5,12 +5,12 @@
 
 use crate::environment::CheckoutId;
 use crate::{
-    AccountChange, Bytes, ContentHash, Defaults, ItemId, LinearAsk, NewWorktree, OrganizeAction, ProjectAction,
+    AccountChange, Bytes, ContentHash, Defaults, Held, ItemId, LinearAsk, NewWorktree, OrganizeAction, ProjectAction,
     ProjectId, RequestId, RuntimeMode, ScheduleAct, Selection, SendId, TerminalId, TerminalNumber, TerminalSize,
     ThreadId, Upload, Writer,
 };
 #[cfg(doc)]
-use crate::{ClientMessage, ItemKind, Retitled, Thread, ThreadEvent, ThreadNotLoaded, WorkspaceUpdate};
+use crate::{ClientMessage, ItemKind, Retitled, Thread, ThreadEvent, ThreadNotLoaded, ThreadUpdate, WorkspaceUpdate};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -46,6 +46,10 @@ pub struct StartTask(pub Start);
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Open {
     pub thread: ThreadId,
+    /// Of the copy the client holds from before, which the stream then opens without, as [`ThreadUpdate::Resumed`]
+    /// says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<Held>,
 }
 
 /// The thread's outline as it stands, then whole again each time any of it changes, numbered as [`Open`]'s stream is:

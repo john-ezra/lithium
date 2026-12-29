@@ -42,14 +42,17 @@ impl<W> Connection<'_, W> {
         self.open(reply, streamer, source, Streamer::item)
     }
 
-    /// As [`Self::open_stream`], of a stream numbered by what it follows.
+    /// As [`Self::open_stream`], of a stream numbered by what it follows, its wholes compressed where the client takes
+    /// them so.
     pub(super) fn open_numbered<I: Serialize + Sourced + Send + 'static, O: Serialize + Send + 'static>(
         &mut self,
         reply: Replier<()>,
         streamer: Streamer<I, O>,
         source: Result<impl Source<(u64, I), O>, Failure>,
     ) -> Replied {
-        self.open(reply, streamer, source, |streamer, (number, item)| streamer.at(*number, item))
+        self.open(reply, streamer.packing_for(&self.hello), source, |streamer, (number, item)| {
+            streamer.at(*number, item)
+        })
     }
 
     fn open<S: Send + 'static, I: Serialize + Send + 'static, O: Serialize + Send + 'static>(
