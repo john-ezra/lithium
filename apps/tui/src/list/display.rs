@@ -5,7 +5,7 @@ use crate::fit::{columns, cut_end, one_line, wrapped};
 use crate::theme::toned;
 use lithium_client::data::ThreadSummary;
 use lithium_client::family::Activity;
-use lithium_client::listing::{self, NO_ARCHIVED, NO_THREADS, Row};
+use lithium_client::listing::{self, NO_THREADS, Row};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::standing::ThreadStanding;
 use lithium_client::thread_list::ThreadList;
@@ -74,8 +74,7 @@ impl List {
             }
             status.push(said);
         }
-        let title = if self.shows_archive() { "Archived threads" } else { "Projects" };
-        let title = cut_end(app, title, inside);
+        let title = cut_end(app, "Projects", inside);
         let wide: usize = status.iter().map(|said| columns(app, &said.content)).sum();
         if columns(app, &title) + 1 + wide > inside {
             status.clear();
@@ -87,10 +86,7 @@ impl List {
         self.spinning.clear();
         let Visible { rows, open, marked: cursor } = self.visible(&list, &family, presentation.keyboard());
         let empty = match () {
-            () if self.shows_archive() && rows.is_empty() => Some(&NO_ARCHIVED[..]),
-            () if list.projects.is_empty() && !self.shows_archive() => {
-                Some(listing::empty_projects(model.machines_listed()))
-            }
+            () if list.projects.is_empty() => Some(listing::empty_projects(model.machines_listed())),
             () if rows.is_empty() => Some(&[NO_THREADS][..]),
             () => None,
         };

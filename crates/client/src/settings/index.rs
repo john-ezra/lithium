@@ -83,7 +83,7 @@ pub(super) fn settings<A: Copy>(section: Section, page: &[Line<A>]) -> Vec<Entry
                     group = Some(text.clone());
                     return None;
                 }
-                Line::Select { name, options, in_force, source } => {
+                Line::Select { name, options, in_force, source, .. } => {
                     let act = |at: usize| match options.get(at)?.0 {
                         Mark::Act(act) => Some(act),
                         _ => None,

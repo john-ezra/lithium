@@ -177,7 +177,7 @@ pub fn build(
     let panes = workspace::Layout::new(app, &main);
     app.root().add(&View::new(app).row().grow(1.0).child(&list.view).child(&main).child(&details.view));
     app.root().add(&popup.view);
-    // Added last, over everything, as they ask only while it has the keyboard.
+    // Deletion can ask for confirmation over Settings as well as the projects list.
     app.root().add(&list.popup.view);
     app.root().add(&list.menu.view);
     let controls = arrange::Controls::new(app, &clicks);
@@ -714,6 +714,12 @@ impl Screen {
             self.confirming_key(app, key);
             return true;
         }
+        if self.list.confirming_over_dialog() {
+            return self.list_key(app, key, None);
+        }
+        if self.stack().dialog() == Some(DialogKind::Settings) {
+            self.list.cancel_pending_delete();
+        }
         if self.guide.pending() {
             return self.follow_leader(app, key);
         }
@@ -785,8 +791,11 @@ impl Screen {
         if self.guide.pending() && !self.guide.visible() && matches!(event.kind, MouseEventKind::Down(_)) {
             self.guide.dismiss(app);
         }
-        if self.confirming.asks() || self.guide.visible() {
+        if self.confirming.asks() || self.list.confirming_over_dialog() || self.guide.visible() {
             return self.overlay_click(event);
+        }
+        if self.stack().dialog() == Some(DialogKind::Settings) && matches!(event.kind, MouseEventKind::Down(_)) {
+            self.list.cancel_pending_delete();
         }
         if self.control_mouse(app, event) {
             return None;
@@ -982,6 +991,12 @@ impl Screen {
             return self.pane_menu(app);
         }
         let Some(Click::Row(row)) = on.filter(|_| !self.starting()) else { return };
+        if self.stack().dialog() == Some(DialogKind::Settings) {
+            if self.dialogs.borrow_mut().settings.archive_menu(row) {
+                self.marks.over(app);
+            }
+            return;
+        }
         if !self.list.mark_thread(row) {
             return;
         }
@@ -1212,7 +1227,7 @@ impl Screen {
 
     fn page_list_action(&self, command: Command) -> bool {
         let entry = keys::entry_of(command);
-        (entry.owner == Owner::List || command == Command::ProjectSettings)
+        (self.stack().owner(command) == Owner::List || command == Command::ProjectSettings)
             && command != Command::NewWithoutProject
             && self.stack().place() == CommandPlace::Page
             && entry.offered(CommandPlace::Page)
@@ -1275,8 +1290,7 @@ impl Screen {
     }
 
     fn listed(&self) -> Option<Listed> {
-        let shows = |archive| if archive { Listed::Archive } else { Listed::Projects(self.list.chosen_project()) };
-        (self.stack().place() == CommandPlace::List).then(|| shows(self.list.shows_archive()))
+        (self.stack().place() == CommandPlace::List).then(|| Listed(self.list.chosen_project()))
     }
 
     fn page_conversation(&self) -> Option<Rc<RefCell<Conversation>>> {
@@ -1501,6 +1515,10 @@ impl Screen {
                 Ask::Leave { thread, to } => self.go_on(app, thread, to),
                 Ask::Tell(thread, said) => self.tell(app, thread, &said),
                 Ask::Organize(thread, change) => self.list_acts(app, |list, cx| list.organize_one(thread, change, cx)),
+                Ask::Archived(thread, command) => {
+                    self.list_acts(app, |list, cx| list.archived(app, thread, command, cx));
+                    self.list_changed(app);
+                }
                 Ask::Forget(started_by) => self.forget(started_by),
                 Ask::Enter(project) => self.enter(app, project),
                 Ask::ChooseDefaults(project) => self.show_defaults(app, project),
@@ -1960,7 +1978,8 @@ impl Screen {
     fn draw_list(&mut self, app: &App) {
         let (folder, _, project) = self.here();
         let here = self.list_here(&folder, project);
-        if !self.threads_show() {
+        if !self.threads_show() && !self.list.confirming_over_dialog() {
+            self.list.popup.show(false);
             self.list.take_here(&here);
             return;
         }
@@ -2342,7 +2361,6 @@ impl Screen {
             Some(ListChoice::Resume(project)) => self.resume_project(app, project),
             Some(ListChoice::Open(id)) => self.open(app, id),
             Some(ListChoice::Draft(id)) => self.open_draft(app, id),
-            Some(ListChoice::LeftArchive) => return self.back_to_settings(app),
             Some(ListChoice::Run(command)) => return self.run(app, command),
             None => {}
         }
@@ -2468,8 +2486,16 @@ impl Screen {
     }
 
     fn list_changed(&mut self, app: &App) {
-        if let Some(message) = self.list.page_notice() {
-            self.note(message);
+        if let Some(notice) = self.list.page_notice() {
+            if self.stack().dialog() == Some(DialogKind::Settings) && self.dialogs.borrow().settings.in_archive() {
+                // On success the row leaves the archive. Reserve the page's warning for a refusal.
+                if notice.refusing {
+                    self.dialogs.borrow_mut().settings.tell(&notice.text);
+                    self.marks.over(app);
+                }
+            } else {
+                self.note(notice.text);
+            }
         }
         self.find_home(app);
         self.browse(app);

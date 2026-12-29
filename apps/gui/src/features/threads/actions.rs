@@ -7,7 +7,7 @@ use super::super::projects;
 use super::prompts::Asking;
 use super::{Threads, current_draft};
 use crate::daemons::Daemons;
-use crate::feature::{Ask, Confirmation, Opening, Question};
+use crate::feature::{Ask, Confirmation, Opening, Question, SaidIn, Word};
 use crate::keys::Command;
 use crate::listing::Listed;
 use crate::look::one_line;
@@ -23,7 +23,7 @@ use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::project::ProjectResponse;
 use lithium_client::response::thread::{RetitleOutcome, ThreadResponse};
-use lithium_client::settings::adding;
+use lithium_client::settings::{self, adding};
 
 /// What the list asked of a daemon, kept by the ticket its answer comes back under.
 pub(super) enum Awaiting {
@@ -41,23 +41,25 @@ pub(super) enum Awaiting {
     Retitle,
     Unread,
     /// The worktree deleting the thread could remove, which the deletion's question offers.
-    Worktree(ThreadAt),
+    Worktree(DeleteTarget),
     /// With the thread's name, which the list tells of once it is gone, and whether its worktree goes too.
-    Delete(ThreadAt, String, bool),
+    Delete(DeleteTarget, String, bool),
     /// With the project's name, as the list tells of it once it is gone.
     Remove(String),
     RenameProject,
 }
 
+/// A deletion from Settings stays there, and must not follow a thread out of the archive.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct DeleteTarget {
+    at: ThreadAt,
+    archived: bool,
+}
+
 /// What the list asked to confirm, with its name as the list tells of it once it is gone.
 pub(super) enum Removal {
-    /// With whether its question is asked: not while its machine is yet to say what deleting it would remove of its
-    /// worktree.
-    Thread {
-        at: ThreadAt,
-        named: String,
-        asked: bool,
-    },
+    Checking(DeleteTarget),
+    Thread(DeleteTarget, String),
     Project(ProjectAt, String),
     Draft(DraftId),
 }
@@ -74,14 +76,7 @@ impl Threads {
             read.snapshot().group_of(project) == Some(GroupKey::NoProject)
         });
         let page_folder = !read.snapshot().new_thread().choices.folder.is_empty();
-        Chosen {
-            spot,
-            thread: thread.map(|(_, thread)| thread),
-            alone,
-            archive: self.archive,
-            page_folder,
-            shelf: false,
-        }
+        Chosen { spot, thread: thread.map(|(_, thread)| thread), alone, page_folder, shelf: false }
     }
 
     /// The row the command acts on: the row chosen while the list has the keys, and else the page's own. A project's
@@ -125,7 +120,7 @@ impl Threads {
                 let thread = read.list().threads.get(&at)?;
                 let listed = read.list().projects.contains_key(&ProjectAt::new(at.machine, thread.project))
                     && read.family().lists(at, thread);
-                (!self.archive && listed).then_some(Spot::Thread(at))
+                listed.then_some(Spot::Thread(at))
             }
             Page::New(_) => (command == Command::Delete && self.drafted(read, cx).is_some())
                 .then(|| Spot::Draft(current_draft(read))),
@@ -208,7 +203,7 @@ impl Threads {
                 let machine = Showing::global(cx).machine();
                 let avoided = read.snapshot().avoided();
                 let current = read.current_group(cx);
-                let rows = self.ordered(read, self.jumps(read, cx), cx);
+                let rows = self.ordered(read, self.listing(read, cx), cx);
                 let projects: Vec<GroupKey> = rows
                     .into_iter()
                     .filter_map(|row| {
@@ -314,6 +309,27 @@ impl Threads {
         }
     }
 
+    pub(super) fn archived(&mut self, at: ThreadAt, command: Command, cx: &mut Context<Self>) {
+        let read = Listed::of(cx);
+        if !settings::archive_allows(read.list(), at, command) {
+            return;
+        }
+        match command {
+            Command::Archive => self.organize_one(at, OrganizeAction::Unarchive, cx),
+            Command::Delete => self.ask_delete(&read, at, cx),
+            _ => {}
+        }
+    }
+
+    /// A successful action removes its row from Settings. Only errors need a message there.
+    fn report(&mut self, archived: bool, said: String, refusing: bool, cx: &mut Context<Self>) {
+        if !archived {
+            self.say(said, refusing);
+        } else if refusing {
+            cx.emit(Ask::Say(Word::Say(SaidIn::Settings, said)));
+        }
+    }
+
     /// A new thread in the project of the row, or the page's folder with none.
     fn new_thread(&mut self, row: Option<Spot>, read: &Listed, cx: &mut Context<Self>) {
         let (machine, folder) = match row {
@@ -349,7 +365,8 @@ impl Threads {
     pub(super) fn organize_one(&mut self, thread: ThreadAt, change: OrganizeAction, cx: &mut Context<Self>) {
         let Some(client) = Daemons::global(cx).client() else {
             let (_, done) = listing::organized_words(&change);
-            return self.say(format!("Not {done}, as the daemon could not be reached."), true);
+            let said = format!("Not {done}, as the daemon could not be reached.");
+            return self.report(change == OrganizeAction::Unarchive, said, true, cx);
         };
         let read = Listed::of(cx);
         let leaving = match change {
@@ -384,37 +401,48 @@ impl Threads {
     /// Deleting a thread asks first, in the terminal's words.
     fn ask_delete(&mut self, read: &Listed, at: ThreadAt, cx: &mut Context<Self>) {
         let Some(thread) = read.list().threads.get(&at) else { return };
+        let target = DeleteTarget { at, archived: thread.place.archived.is_some() };
         if self.deleting.contains(&at) {
-            return self.say("It is being deleted already: the daemon has yet to answer.".to_owned(), true);
+            let said = "It is being deleted already: the daemon has yet to answer.".to_owned();
+            return self.report(target.archived, said, true, cx);
         }
-        if matches!(self.confirming, Some(Removal::Thread { at: asking, asked: false, .. }) if asking == at) {
+        if matches!(self.confirming, Some(Removal::Checking(asking)) if asking == target) {
             return;
         }
         if !thread.worktree {
-            return self.ask_deletion(read, at, None, cx);
+            return self.ask_deletion(read, target, None, cx);
         }
         // As the terminal's list does, the question waits for the thread's machine to say what deleting it would
         // remove of its worktree, since the list can be behind it.
         let Some(client) = Daemons::global(cx).client() else {
-            return self.say("Not deleted, as the daemon could not be reached.".to_owned(), true);
+            return self.report(
+                target.archived,
+                "Not deleted, as the daemon could not be reached.".to_owned(),
+                true,
+                cx,
+            );
         };
-        let named = listing::named(&one_line(&thread.title));
-        self.confirming = Some(Removal::Thread { at, named, asked: false });
-        self.awaiting.insert(client.find_removable_worktree(at), Awaiting::Worktree(at));
+        self.confirming = Some(Removal::Checking(target));
+        self.awaiting.insert(client.find_removable_worktree(at), Awaiting::Worktree(target));
     }
 
     /// The deletion's question, with the worktree its machine said it could remove, if any.
     fn ask_deletion(
         &mut self,
         read: &Listed,
-        at: ThreadAt,
+        target: DeleteTarget,
         removable: Option<&RemovableWorktree>,
         cx: &mut Context<Self>,
     ) {
+        let at = target.at;
         let Some(thread) = read.list().threads.get(&at) else {
             self.confirming = None;
-            return self.say("That thread has been deleted.".to_owned(), true);
+            return self.report(target.archived, "That thread has been deleted.".to_owned(), true, cx);
         };
+        if target.archived && thread.place.archived.is_none() {
+            self.confirming = None;
+            return;
+        }
         let title = one_line(&thread.title);
         let question = match title.as_str() {
             "" => "Delete this new thread?".to_owned(),
@@ -425,7 +453,7 @@ impl Threads {
         says.extend(offer);
         let choices = listing::deletion_choices(removable.is_some()).iter().copied();
         let asked = Confirmation::new(question, says.join("\n\n"), choices).warning(losing.flatten());
-        self.confirm(Removal::Thread { at, named: listing::named(&title), asked: true }, asked, cx);
+        self.confirm(Removal::Thread(target, listing::named(&title)), asked, cx);
     }
 
     /// Of the project the page's machine acts on in the group chosen.
@@ -479,15 +507,19 @@ impl Threads {
         let Some(removal) = self.confirming.take() else { return };
         let Some(client) = Daemons::global(cx).client() else {
             let not = if matches!(removal, Removal::Project(..)) { "Not removed" } else { "Not deleted" };
-            return self.say(format!("{not}, as the daemon could not be reached."), true);
+            let archived = matches!(removal, Removal::Thread(target, _) if target.archived);
+            return self.report(archived, format!("{not}, as the daemon could not be reached."), true, cx);
         };
         match removal {
-            Removal::Thread { asked: false, .. } => {}
-            Removal::Thread { at, named, asked: true } => {
+            Removal::Checking(_) => {}
+            Removal::Thread(target, named) => {
+                if target.archived && !settings::archive_allows(Listed::of(cx).list(), target.at, Command::Delete) {
+                    return self.report(true, "That thread is no longer archived.".to_owned(), true, cx);
+                }
                 let remove_worktree = choice == 2;
-                self.deleting.insert(at);
-                let ticket = client.delete_thread(at, remove_worktree);
-                self.awaiting.insert(ticket, Awaiting::Delete(at, named, remove_worktree));
+                self.deleting.insert(target.at);
+                let ticket = client.delete_thread(target.at, remove_worktree);
+                self.awaiting.insert(ticket, Awaiting::Delete(target, named, remove_worktree));
             }
             Removal::Project(at, named) => {
                 self.awaiting.insert(client.remove_project(at), Awaiting::Remove(named));
@@ -595,31 +627,31 @@ impl Threads {
                     self.say(format!("Cannot rename it: {reason}"), true);
                 }
             }
-            (Awaiting::Worktree(at), outcome) => {
-                if !matches!(self.confirming, Some(Removal::Thread { at: asking, asked: false, .. }) if asking == at) {
+            (Awaiting::Worktree(target), outcome) => {
+                if !matches!(self.confirming, Some(Removal::Checking(asking)) if asking == target) {
                     return true;
                 }
                 match outcome {
                     Outcome::Response(Response::Thread(ThreadResponse::Worktree(removable))) => {
-                        self.ask_deletion(&Listed::of(cx), at, removable.as_ref(), cx);
+                        self.ask_deletion(&Listed::of(cx), target, removable.as_ref(), cx);
                     }
                     outcome => {
                         self.confirming = None;
                         if let Some(reason) = refused(outcome) {
-                            self.say(format!("Cannot delete it: {}", one_line(&reason)), true);
+                            self.report(target.archived, format!("Cannot delete it: {}", one_line(&reason)), true, cx);
                         }
                     }
                 }
             }
-            (Awaiting::Delete(at, named, remove_worktree), outcome) => {
-                self.deleting.remove(&at);
+            (Awaiting::Delete(target, named, remove_worktree), outcome) => {
+                self.deleting.remove(&target.at);
                 match (outcome, refused(outcome)) {
                     (Outcome::Response(Response::Thread(ThreadResponse::Deleted(not_removed))), _) => {
                         let not_removed = not_removed.as_deref().map(one_line);
                         let said = listing::deleted_said(&named, remove_worktree, not_removed.as_deref());
-                        self.say(said, not_removed.is_some());
+                        self.report(target.archived, said, not_removed.is_some(), cx);
                     }
-                    (_, Some(reason)) => self.say(format!("Cannot delete it: {reason}"), true),
+                    (_, Some(reason)) => self.report(target.archived, format!("Cannot delete it: {reason}"), true, cx),
                     _ => {}
                 }
             }
@@ -641,12 +673,13 @@ impl Threads {
             return;
         }
         let (verb, _) = listing::organized_words(change);
+        let archived = *change == OrganizeAction::Unarchive;
         match refused {
-            Some(reason) => self.say(format!("Cannot {verb} it: {reason}"), true),
+            Some(reason) => self.report(archived, format!("Cannot {verb} it: {reason}"), true, cx),
             None => {
                 let title = read.list().threads.get(&thread).map(|thread| one_line(&thread.title)).unwrap_or_default();
                 if let Some(said) = listing::organized_said(change, &title) {
-                    self.say(said, false);
+                    self.report(archived, said, false, cx);
                 }
             }
         }

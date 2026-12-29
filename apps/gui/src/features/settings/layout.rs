@@ -309,7 +309,7 @@ impl Settings {
         }
     }
 
-    fn body(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn body(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         let colors = Look::global(cx).colors;
         let preview = self.page.is_none() && !self.searching(cx);
         let section = self.section();
@@ -327,7 +327,11 @@ impl Settings {
         } else {
             self.page_lines(section, cx)
         };
-        let marked = if preview || self.menu.is_some() { None } else { self.marked(&lines) };
+        let marked = match self.page {
+            Some(Section::Archive) => self.mark_archive(&lines, cx),
+            _ if preview || self.menu.is_some() => None,
+            _ => self.marked(&lines),
+        };
         let rows: Vec<AnyElement> = match lines.iter().all(|line| matches!(line, Line::Said(_))) {
             true => lines.iter().map(|line| said_alone(line, cx)).collect(),
             false => lines.iter().enumerate().map(|(at, line)| self.row(at, line, marked, window, cx)).collect(),

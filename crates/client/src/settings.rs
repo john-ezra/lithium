@@ -22,7 +22,10 @@ mod updates;
 
 pub use index::NONE_FOUND;
 pub use kept::{Kept, StoredToolCalls, in_force, keeps_lane};
-pub use pages::{Fit, General, Host, Providers, general, overview, providers, switcher, threads, unavailable};
+pub use pages::{
+    Fit, General, Host, Providers, archive, archive_allows, archive_title, general, overview, providers, switcher,
+    threads, unavailable,
+};
 pub use sign_ins::{Reveal, Revealed, SignIns};
 pub use updates::{
     Manage, Releases, STARTUP_CHECK_AFTER, Scope, UPDATE_ACTIONS, UpdateReview, UpdateTarget, Updates, availability,
@@ -30,7 +33,8 @@ pub use updates::{
 };
 
 use crate::data::{Preference, PreferenceAction, RuntimeMode, ToolCalls};
-use crate::machine::Machine;
+use crate::keys::Command;
+use crate::machine::{Machine, ThreadAt};
 use crate::search::SettingsPage;
 use crate::theme::ThemeChoice;
 
@@ -77,7 +81,6 @@ pub enum Apart {
     Schedules,
     Linear,
     Machines,
-    Archived,
 }
 
 /// What typing on the first page asks for, before anything is typed.
@@ -316,7 +319,6 @@ impl Section {
             Section::ScheduledTasks => Some(Apart::Schedules),
             Section::SourceControl => Some(Apart::Linear),
             Section::Environments | Section::Connection => Some(Apart::Machines),
-            Section::Archive => Some(Apart::Archived),
             _ => None,
         }
     }
@@ -348,6 +350,8 @@ pub enum Line<A> {
         name: String,
         options: Vec<(Mark<A>, String)>,
         in_force: Option<usize>,
+        /// An action menu has no saved value.
+        placeholder: &'static str,
         source: Option<String>,
     },
     /// A switch holds both marks so the cursor stays here after the daemon acknowledges the change.
@@ -375,7 +379,12 @@ pub struct ChartRow {
 
 impl<A> Line<A> {
     pub fn values(name: &str, options: Vec<(Mark<A>, String)>, in_force: Option<usize>) -> Self {
-        Self::Select { name: name.to_owned(), options, in_force, source: None }
+        Self::Select { name: name.to_owned(), options, in_force, placeholder: "Mixed", source: None }
+    }
+
+    pub fn selected(&self) -> Option<&str> {
+        let Self::Select { options, in_force, placeholder, .. } = self else { return None };
+        Some(in_force.and_then(|at| options.get(at)).map_or(placeholder, |(_, label)| label))
     }
 }
 
@@ -428,6 +437,12 @@ pub fn landing<A: Copy + Eq>(stops: &[Stop<A>], at: Mark<A>) -> Option<Mark<A>> 
     stops.iter().find(|stop| stop.holds(at)).map(|stop| stop.at)
 }
 
+/// When the selected row leaves the page, stay near it even if another row arrived above it.
+pub fn neighbor<A: Copy + Eq>(before: &[Stop<A>], after: &[Stop<A>], mark: Mark<A>) -> Option<Mark<A>> {
+    let row = before.iter().position(|stop| stop.holds(mark))?;
+    before[row + 1..].iter().chain(before[..row].iter().rev()).find_map(|stop| landing(after, stop.at))
+}
+
 /// Where Enter opens a dropdown, the mark to put on its current value.
 pub fn dropdown<A: Copy + Eq>(stops: &[Stop<A>], at: Mark<A>) -> Option<Mark<A>> {
     stops.iter().find(|s| s.select && s.holds(at)).map(|s| s.at)
@@ -436,8 +451,8 @@ pub fn dropdown<A: Copy + Eq>(stops: &[Stop<A>], at: Mark<A>) -> Option<Mark<A>>
 /// Replace a closed dropdown by its current value and choices. While open, only those choices take keys.
 pub fn expand<A: Copy + Eq>(lines: &mut Vec<Line<A>>, at: Mark<A>) -> Option<Vec<Stop<A>>> {
     let i = lines.iter().position(|l| l.holds(at))?;
-    let Line::Select { name, options, in_force, .. } = &lines[i] else { return None };
-    let said = in_force.and_then(|n| options.get(n)).map_or_else(|| "Mixed".into(), |(_, label)| label.clone());
+    let Line::Select { name, .. } = &lines[i] else { return None };
+    let said = lines[i].selected()?.to_owned();
     let current = Line::Status { name: name.clone(), said };
     let Line::Select { options, in_force, .. } = std::mem::replace(&mut lines[i], current) else { unreachable!() };
     let end = i + 1 + options.len();
@@ -471,6 +486,7 @@ pub enum Mark<A> {
 /// What choosing a row of a page the library makes does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Choice {
+    Archived(ThreadAt, Command),
     Theme(ThemeChoice),
     Open(Section),
     Remote(Machine),
@@ -541,6 +557,7 @@ impl Choice {
             | Choice::Mode(_) => "choose",
             Choice::AgentsStartFast(_) | Choice::LoadedSkills(_) => "toggle",
             Choice::Open(_) | Choice::On(..) | Choice::Remote(_) => "open",
+            Choice::Archived(..) => "choose",
             Choice::ResetPreference(_) => "reset",
             Choice::Connect(_) => "connect",
             Choice::Provider(..) | Choice::ShowAccounts(..) => "toggle",

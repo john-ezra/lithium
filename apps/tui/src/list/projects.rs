@@ -7,7 +7,7 @@ use lithium_client::home::{self, Finding, LastProject};
 use lithium_client::listing::{self, Row, cycle};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::search::Listing;
-use lithium_client::settings::projects;
+use lithium_client::settings::{self, projects};
 use lithium_client::thread_list::ThreadList;
 use opentui::prelude::{App, Color, Theme};
 use std::sync::Arc;
@@ -106,6 +106,11 @@ impl List {
 
     pub(super) fn groups<'a>(&self, list: &'a ThreadList) -> Vec<Group<'a>> {
         group::groups(&list.projects, |at, project| self.grouping.key_of(at, &project.folder))
+    }
+
+    pub fn archive<A: From<settings::Choice>>(&self, fit: &dyn settings::Fit) -> Vec<settings::Line<A>> {
+        let list = self.copy.read();
+        settings::archive(&list, &self.family(), self.groups(&list), &self.machines.read(), fit)
     }
 
     pub(super) fn placed(&self, group: &Group) -> String {

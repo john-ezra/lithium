@@ -237,8 +237,8 @@ pub enum Word {
     Say(SaidIn, String),
     /// Select the project in the list without opening a conversation.
     SelectProject(Option<ProjectAt>),
-    /// The projects list shows the archived threads, with the keys, as Settings' Archive opens it.
-    Archive,
+    /// The list handles the action chosen on an archived thread in Settings, without taking focus.
+    Archived(ThreadAt, Command),
     /// The projects list, which has the keys, asks whether the page's new thread goes, and gives the keys back to the
     /// page once it is answered.
     DiscardDraft,
@@ -544,7 +544,7 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
 
     fn run(&mut self, _command: Command, _window: &mut Window, _cx: &mut Context<Self>) {}
 
-    /// Of the projects column: what the row the command would act on now is called, which the leader's list names
+    /// What the row the command would act on now is called, which the leader's list names
     /// over its actions. `None` where it would act on none.
     fn acts_on(&self, _command: Command, _cx: &App) -> Option<String> {
         None

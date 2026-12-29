@@ -15,7 +15,7 @@ use gpui::{
     Styled, Window, div, prelude::*, px,
 };
 use lithium_client::data::ThreadState;
-use lithium_client::listing::{self, NO_ARCHIVED, NO_THREADS, Row, Spot};
+use lithium_client::listing::{self, NO_THREADS, Row, Spot};
 use lithium_client::machine::ThreadAt;
 use lithium_client::palette::Tone;
 use lithium_client::standing::ThreadStanding;
@@ -59,7 +59,6 @@ impl Threads {
     /// machine is down, each that is and how, on as many lines as they take: a machine is named as long as its user
     /// named it.
     pub(super) fn head(&self, read: &Listed, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = if self.archive { "Archived threads" } else { "Projects" };
         let roster = read.snapshot().roster();
         let down = Daemons::global(cx).down_words(cx).into_iter().map(|(machine, word, tone)| {
             let said = roster.paired_name(machine).map_or_else(|| word.to_owned(), |name| format!("{name} {word}"));
@@ -77,7 +76,7 @@ impl Threads {
             .flex()
             .items_center()
             .gap(UNIT * 2.)
-            .child(look::heading(title).flex_none())
+            .child(look::heading("Projects").flex_none())
             .child(div().flex_1().min_w_0().flex().children(asking))
             .child(div().flex_none().flex().gap(UNIT / 2.).children(buttons));
         div().flex_none().mb(UNIT).child(line).when(!down.is_empty(), |head| {
@@ -118,8 +117,7 @@ impl Threads {
     pub(super) fn rows(&mut self, read: &Listed, keyed: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let rows = self.ordered(read, self.listing(read, cx), cx);
         let empty: Option<&[&str]> = match () {
-            () if self.archive && rows.is_empty() => Some(&NO_ARCHIVED),
-            () if read.list().projects.is_empty() && !self.archive => {
+            () if read.list().projects.is_empty() => {
                 Some(listing::empty_projects(read.snapshot().machines_listed().as_ref()))
             }
             () if rows.is_empty() => Some(&[NO_THREADS]),
