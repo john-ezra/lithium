@@ -176,7 +176,8 @@ pub fn end_with_app(app: &lithium_update::Installer) {
 }
 
 /// Use an enabled service's saved settings without replacing a daemon that is already starting. Windows tasks
-/// always stop a previous instance, so leave them to their login trigger.
+/// always stop a previous instance, so leave them to their login trigger. A service whose program is gone, as a
+/// move between owners leaves it where it stopped part way, starts nothing, so this daemon serves in its place.
 pub fn start_if_enabled() -> Result<bool, String> {
     if cfg!(windows) {
         return Ok(false);
@@ -184,6 +185,7 @@ pub fn start_if_enabled() -> Result<bool, String> {
     let service = service()?;
     if !service.file.try_exists().map_err(|e| format!("Cannot check the login service: {e}"))?
         || !service.manager.enabled(&service.name)?
+        || service.program().is_some_and(|program| !program.exists())
     {
         return Ok(false);
     }

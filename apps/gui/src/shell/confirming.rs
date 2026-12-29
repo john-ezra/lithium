@@ -28,6 +28,8 @@ pub(super) enum Asker {
     EndTerminal(PaneOf, PaneOf),
     /// The shell, before the app ends with unsent work.
     Quit,
+    /// The shell, before the app moves into itself an installation whose daemon has work running.
+    TakeOver,
 }
 
 /// A confirmation asked by `by`, and the choice the user is on.
@@ -104,6 +106,7 @@ impl Shell {
     pub(super) fn decided(&mut self, choice: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Confirming { by, .. }) = self.confirming.take() else { return };
         match by {
+            Asker::TakeOver => self.take_over(choice != 0, window, cx),
             _ if choice == 0 => {}
             Asker::Quit => cx.quit(),
             Asker::View(by) => {

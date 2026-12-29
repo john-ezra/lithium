@@ -33,13 +33,53 @@ pub fn misplaced() -> bool {
     installer.is_some_and(|installer| installer.misplaced())
 }
 
+/// What came of an installation setting itself up as its app opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetUp {
+    /// It is set up, or is another owner's to set up.
+    Done,
+    /// Another owner holds Lithium here, and moving it into the app would end the work this names, so nothing was
+    /// changed: the person is asked [`TAKE_OVER`] first, with what would end as the warning.
+    Asks(String),
+    /// It could not be, for the reason given in words for the user. The app still opens.
+    Failed(String),
+}
+
+/// What the Mac app asks before it moves into itself an installation whose daemon has work running.
+pub const TAKE_OVER: &str = "Move Lithium into the app?";
+
+/// What going on with it does, under the question.
+pub const TAKE_OVER_SAYS: &str = "Another installation holds Lithium on this Mac. The app takes its place and restarts \
+                                  the daemon from inside itself. Your threads and settings are kept.";
+
+/// Its choices, the safe one first, which leaves the app working with the installation as it is until it next opens.
+pub const TAKE_OVER_CHOICES: [&str; 2] = ["Not now", "Move"];
+
 /// Has an installation that sets itself up as its app opens do so: see [`lithium_update::Installer::set_up`]. Done
-/// before the app looks for its daemon, which is then the one its login service started. An app that cannot be set
-/// up still opens.
-pub fn set_up_installation() {
+/// before the app looks for its daemon, which is then the one its login service started, and never while it holds a
+/// link to one, since a move stops the daemon of the installation it takes over. `agreed` once the person has
+/// answered [`TAKE_OVER`] with going on.
+pub fn set_up_installation(agreed: bool) -> SetUp {
     let installer = std::env::current_exe().and_then(canonical).ok().and_then(|p| lithium_update::Installer::at(&p));
-    if let Some(Err(error)) = installer.map(|installer| installer.set_up()) {
-        eprintln!("Could not set Lithium up: {error}");
+    match installer.map(|installer| installer.set_up(agreed)) {
+        None | Some(Ok(None)) => SetUp::Done,
+        Some(Ok(Some(ends))) => SetUp::Asks(ending(&ends)),
+        Some(Err(error)) => {
+            let error = error.strip_prefix("lithium install: ").unwrap_or(&error);
+            SetUp::Failed(format!("Could not set Lithium up: {error}."))
+        }
+    }
+}
+
+/// What a move would end, as an update that restarts the daemon says it: from the first line, which says what, and
+/// the lines after it, each a thread's name.
+fn ending(ends: &str) -> String {
+    let mut lines = ends.lines().map(str::trim).filter(|line| !line.is_empty());
+    let what = lines.next().unwrap_or_default().to_owned();
+    let threads: Vec<_> = lines.collect();
+    match threads.is_empty() {
+        true => what,
+        false => format!("{what} Affected threads include “{}”.", threads.join("”, “")),
     }
 }
 

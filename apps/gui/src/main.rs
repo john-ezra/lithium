@@ -136,7 +136,7 @@ fn main() -> ExitCode {
         }
     };
     let places = Places { home: home(), state: Home::of_this_user().ok().map(|home| home.userdata()) };
-    set_up_installation();
+    let set_up = set_up_installation(false);
     maintain_installation();
     gpui_platform::application().with_assets(parts::Icons).run(move |cx: &mut App| {
         gpui_component::init(cx);
@@ -146,7 +146,7 @@ fn main() -> ExitCode {
         reopen::start(&places, resumed, cx);
         look::start(&places, cx);
         preferences::start(places.state.as_deref(), cx);
-        shell::open(places, on, request, cx);
+        shell::open(places, on, request, set_up, cx);
     });
     if let Some(failed) = reopen::replace_now() {
         eprintln!("lithium-gui: {failed}");

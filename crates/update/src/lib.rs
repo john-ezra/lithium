@@ -126,6 +126,9 @@ const RESOURCES: &str = "Contents/Resources";
 /// until no program started from it runs.
 const REPLACED: &str = "replaced";
 
+/// The status the install script ends with where the Mac app is to ask its person before a move that ends work.
+const ASKS: i32 = 3;
+
 /// The folder the install script makes among the versions while it selects one, which is its lock and no version.
 const SWITCHING: &str = ".switching";
 
@@ -289,9 +292,22 @@ impl Installer {
     /// service, by the install script the app carries, which says what is the app's to do. Asked each time the app
     /// opens, as the app can have been moved, and nothing changes where all is in place. Every other owner's
     /// installer has done it.
-    pub fn set_up(&self) -> Result<(), String> {
-        let Self::App { app } = self else { return Ok(()) };
-        components::run(app_script(app).stdin(Stdio::null())).map(drop)
+    ///
+    /// Where another owner holds Lithium, the app moves that installation into itself, and nobody is asked unless
+    /// the move would end running work. Then nothing changes and what would end comes back, in the words of the copy
+    /// that holds it: its first line says what, and each line after names a thread. Once the person has `agreed` to
+    /// that, the move is made whatever it ends.
+    pub fn set_up(&self, agreed: bool) -> Result<Option<String>, String> {
+        let Self::App { app } = self else { return Ok(None) };
+        let mut script = app_script(app);
+        if agreed {
+            script.arg("--migrate");
+        }
+        let asked = script.stdin(Stdio::null()).output().map_err(|e| format!("Cannot run the installer: {e}"))?;
+        if asked.status.code() == Some(ASKS) {
+            return Ok(Some(String::from_utf8_lossy(&asked.stdout).trim_end().to_owned()));
+        }
+        components::answered(asked).map(|_| None)
     }
 
     /// Whether this is the Mac app, opened where it cannot stay: on its disk image, or in the folder macOS shows a
