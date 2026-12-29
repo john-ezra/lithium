@@ -780,8 +780,7 @@ impl Shell {
             self.features.at(place).map(|feature| feature.view.clone().cached(StyleRefinement::default().size_full()));
         let threads = column == Column::Threads;
         let wordmark = threads.then(|| {
-            // Twice the mark's 15-unit grid keeps the dotted frame on whole pixels.
-            let mark = parts::icon(Icon::Lithium, Look::global(cx).colors.foreground).size(px(30.));
+            let mark = parts::icon(Icon::Lithium, Look::global(cx).colors.foreground).size(px(26.));
             div()
                 .flex_none()
                 .h(look::HEAD)

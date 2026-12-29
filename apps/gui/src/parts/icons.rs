@@ -126,7 +126,7 @@ icons! {
     Library = lucide!("library"),
     /// The agent's list of its work.
     List = lucide!("list-todo"),
-    /// The launcher mark without its tile, so it takes the sidebar's colors.
+    /// The launcher mark without its tile, fitted to a 26-pixel grid to keep the dots even.
     Lithium = include_bytes!("lithium.svg"),
     /// The section of Settings for the group's machines.
     Machines = lucide!("monitor"),
