@@ -15,6 +15,7 @@ use lithium_client::response::project::ProjectResponse;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
+use std::sync::Arc;
 
 pub(super) enum ListPrompt {
     /// The machine under the cursor.
@@ -244,9 +245,10 @@ impl List {
     fn start_from(&self, machine: Machine) -> Option<String> {
         let (page, list) = (&self.page, self.copy.read());
         let project = match page.machine == machine {
-            true => {
-                page.project.and_then(|id| list.projects.get(&id)).or_else(|| list.project_in(machine, &page.folder))
-            }
+            true => page
+                .project
+                .and_then(|id| list.projects.get(&id).map(Arc::as_ref))
+                .or_else(|| list.project_in(machine, &page.folder)),
             false => None,
         };
         project.map(|project| project.folder.clone())

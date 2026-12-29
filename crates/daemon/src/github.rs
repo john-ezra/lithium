@@ -13,10 +13,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tokio::task::JoinSet;
 
 const LIMIT: Duration = Duration::from_secs(60);
 
 const PRINTED: usize = 1024 * 1024;
+
+/// GitHub refuses a user who asks too much of it at the same time.
+const AT_ONCE: usize = 12;
 
 const QUIET: [(&str, &str); 4] = [
     ("GH_PROMPT_DISABLED", "1"),
@@ -158,6 +162,25 @@ pub(crate) async fn log(git: &Git, folder: &Path, host: &str, path: &str, kept: 
         }
         printed => printed,
     }
+}
+
+/// Runs these reads together, `AT_ONCE` at most, and gives what they found in the order they were given. One that
+/// panics is left out.
+pub(crate) async fn at_once<T: Send + 'static>(
+    reads: impl IntoIterator<Item = impl Future<Output = T> + Send + 'static>,
+) -> Vec<T> {
+    let (mut running, mut found) = (JoinSet::new(), Vec::new());
+    for (place, read) in reads.into_iter().enumerate() {
+        if running.len() == AT_ONCE {
+            found.extend(running.join_next().await.and_then(Result::ok));
+        }
+        running.spawn(async move { (place, read.await) });
+    }
+    while let Some(ended) = running.join_next().await {
+        found.extend(ended.ok());
+    }
+    found.sort_by_key(|(place, _)| *place);
+    found.into_iter().map(|(_, found)| found).collect()
 }
 
 pub(crate) enum Revalidation {

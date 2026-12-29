@@ -188,8 +188,8 @@ impl Daemons {
                 self.list.change(|list| {
                     for listing in &listings {
                         let Some(machine) = self.machines.named(&listing.machine) else { continue };
-                        if list.remember(machine, listing) {
-                            self.remember_projects(machine, listing);
+                        if let Some(places) = list.remember(machine, listing) {
+                            self.remember_projects(machine, &places);
                         }
                     }
                     list.reporting(&listings, &self.machines);

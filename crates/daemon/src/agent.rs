@@ -919,6 +919,6 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn items(thread: &Thread) -> Vec<(ItemKind, String)> {
-        thread.subscribe().unwrap().0.items.into_iter().map(|item| (item.kind, item.text)).collect()
+        thread.subscribe().unwrap().0.items.into_iter().map(|item| (item.kind, item.text.clone())).collect()
     }
 }

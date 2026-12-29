@@ -6,9 +6,11 @@ use crate::agent::{self, CANNOT_REWIND, GoesOn, NotRewound, Turn, TurnFailed, Tu
 use crate::checkpoint::Checkpoints;
 use crate::goal;
 use crate::machines::Standing;
+use crate::search::{self, Message};
 use crate::store::{Activity, RecordFailure, Store, StoredThread};
 use crate::subagents::Natives;
 use crate::usage::Reporting;
+use lithium_protocol::runs::ListedThread;
 use lithium_protocol::{
     ARCHIVING_WHILE_RUNNING, Action, Answer, At, Attachment, CommandList, DelegatedFrom, Head, ItemId, Joined,
     OrganizeAction, Project, ProjectId, RememberedChoice, Reply, RuntimeMode, SETTLING_WHILE_RUNNING, Selection,
@@ -41,7 +43,7 @@ use branch::{Branch, BranchState};
 use commands::{Commands, CommandsState};
 pub(crate) use fork::{ForkAt, ForkPoint, Forks};
 use fork::{ForkSource, InheritedItems};
-pub(crate) use links::{Issues, PullRequests};
+pub(crate) use links::{Issues, PullRequests, command_of};
 use log::{Log, Shown};
 use seats::{Attendance, Heard, Seats};
 pub(crate) use seats::{Seated, Seating};
@@ -511,6 +513,30 @@ impl Thread {
         Some(read(state.log.live()?))
     }
 
+    /// Gives `read` the thread and what a search reads of its messages, newest first, under the thread's lock, so it
+    /// should be quick. A conversation set aside is read back only for a thread unarchived since, which keeps its
+    /// messages from then on. Nothing once the thread is deleted.
+    pub(crate) fn search(&self, read: impl FnOnce(&Snapshot, &mut dyn Iterator<Item = Message<&str>>)) {
+        let mut state = self.record.peek();
+        let lacks = state.log.rested().is_some_and(|rested| rested.messages.is_none());
+        if lacks && search::searches(state.log.thread()) {
+            drop(state);
+            state = self.record.lock();
+        }
+        let Some(thread) = state.log.live() else { return };
+        match state.log.rested().and_then(|rested| rested.messages.as_ref()) {
+            Some(kept) => read(thread, &mut kept.iter().rev()),
+            None => read(thread, &mut search::messages(thread).rev()),
+        }
+    }
+
+    /// `None` once the thread is deleted, or while it is archived.
+    pub(crate) fn listed(&self) -> Option<ListedThread> {
+        let state = self.record.peek();
+        state.log.live().filter(|thread| thread.place.archived.is_none())?;
+        Some(state.log.listed())
+    }
+
     /// Nothing, once the thread is deleted.
     pub(crate) fn add_usage(&self, reporting: &mut Reporting) {
         self.record.peek().log.add_usage(reporting);
@@ -521,8 +547,9 @@ impl Thread {
     }
 
     /// `watcher` is told each change from now on, under the thread's lock, so it must be quick and ask the thread
-    /// nothing. It is dropped once the thread is deleted.
-    pub(crate) fn watch(&self, watcher: impl Fn(&ThreadEvent) + Send + 'static) {
+    /// nothing. The thread it is given is as the change left it, its conversation whole where the change is to an item
+    /// and perhaps set aside, as [`Snapshot::rest`] says, where it is not. It is dropped once the thread is deleted.
+    pub(crate) fn watch(&self, watcher: impl Fn(&Snapshot, &ThreadEvent) + Send + 'static) {
         self.record.peek().log.watch(watcher);
     }
 
@@ -1942,7 +1969,7 @@ mod tests {
         turn_ends(&mut events).await;
 
         assert_eq!(*given.lock().unwrap(), ["First", "Second, edited"]);
-        let texts: Vec<_> = thread.subscribe().unwrap().0.items.into_iter().map(|item| item.text).collect();
+        let texts: Vec<_> = thread.subscribe().unwrap().0.items.into_iter().map(|item| item.text.clone()).collect();
         assert!(
             texts.contains(&"First".to_owned()) && !texts.iter().any(|text| text.starts_with("Third")),
             "{texts:?}"
@@ -2480,7 +2507,7 @@ mod tests {
     }
 
     fn shown(thread: &Thread) -> Vec<(ItemKind, String)> {
-        thread.subscribe().unwrap().0.items.into_iter().map(|item| (item.kind, item.text)).collect()
+        thread.subscribe().unwrap().0.items.into_iter().map(|item| (item.kind, item.text.clone())).collect()
     }
 
     #[tokio::test]

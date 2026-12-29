@@ -12,6 +12,7 @@ use crate::thread_list::ThreadList;
 use lithium_protocol::{Action, OrganizeAction, ThreadPlace, ThreadState};
 use lithium_protocol::{Project, RemovableWorktree, SendId, ThreadSummary, UncommittedCounts};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// What the archive says with nothing in it: a line, and a muted line under it.
 pub const NO_ARCHIVED: [&str; 2] = ["No archived threads", "Archived threads will appear here."];
@@ -148,7 +149,8 @@ impl Listing {
                 Self::Archive => thread.place.archived.is_some() && family.parent(at).is_none(),
                 Self::Projects { .. } => family.lists(at, thread),
             };
-            (member && list.projects.contains_key(&ProjectAt::new(at.machine, thread.project))).then_some((at, thread))
+            (member && list.projects.contains_key(&ProjectAt::new(at.machine, thread.project)))
+                .then_some((at, &**thread))
         })
     }
 
@@ -318,7 +320,7 @@ pub fn after(rows: &[Spot], row: Option<ThreadAt>) -> Vec<ThreadAt> {
 /// The first of `among` that is neither settled nor archived.
 pub fn first_open(list: &ThreadList, among: &[ThreadAt]) -> Option<ThreadAt> {
     let open = |thread: &ThreadSummary| thread.place.settled.is_none() && thread.place.archived.is_none();
-    among.iter().copied().find(|at| list.threads.get(at).is_some_and(open))
+    among.iter().copied().find(|at| list.threads.get(at).is_some_and(|thread| open(thread)))
 }
 
 /// The next of `len` after `current`, or before it, round from the other end; none where there is nowhere to go.
@@ -430,7 +432,7 @@ pub fn project_starts(list: &ThreadList, family: &Family, group: &Group, at: Thr
     if thread.place.settled.is_some() || !family.lists(at, thread) {
         return None;
     }
-    let of_group = |(at, thread): (&ThreadAt, &ThreadSummary)| {
+    let of_group = |(at, thread): (&ThreadAt, &Arc<ThreadSummary>)| {
         let project = ProjectAt::new(at.machine, thread.project);
         group.members().any(|(member, _)| member == project).then_some(thread.started_by).flatten()
     };
@@ -592,7 +594,7 @@ pub fn deleted_with(list: &ThreadList, id: ThreadAt) -> usize {
     let mut found = vec![id.id];
     let mut next = 0;
     while let Some(&at) = found.get(next) {
-        let under = |(child, summary): (&ThreadAt, &ThreadSummary)| {
+        let under = |(child, summary): (&ThreadAt, &Arc<ThreadSummary>)| {
             (child.machine == id.machine && summary.parent == Some(at) && !found.contains(&child.id))
                 .then_some(child.id)
         };

@@ -440,7 +440,7 @@ pub(super) mod tests {
                 handed: None,
                 activity: Activity::default(),
                 usage: Usage::default(),
-                rested: false,
+                rested: None,
                 file,
             }),
             synced,

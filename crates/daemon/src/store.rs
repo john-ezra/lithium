@@ -8,9 +8,11 @@ mod journal;
 
 pub(crate) use journal::{Journal, RecordFailure, WholeLines};
 
+use crate::search::{self, KeptMessages};
 use crate::usage::{self, Reporting, Usage, Used};
 use content::{Content, sync_directory};
 use journal::{OnDisk, ThreadFile};
+use lithium_protocol::runs::ListedItems;
 use lithium_protocol::{
     Attachment, Bytes, ContentHash, DelegatedFrom, ForkedFrom, Home, Item, ItemId, NotLoadedReason, ProjectId,
     Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadNotLoaded, Upload, decode, encode, make_private,
@@ -94,7 +96,7 @@ pub(crate) struct LoadedThread {
     pub activity: Activity,
     pub usage: Usage,
     /// As [`StoredThread::rested`] says.
-    pub rested: bool,
+    pub rested: Option<Rested>,
     file: ThreadFile,
 }
 
@@ -115,8 +117,22 @@ pub(crate) struct StoredThread {
     pub activity: Activity,
     pub usage: Usage,
     /// Its conversation was set aside, as [`Thread::rest`] does, and [`Store::conversation`] reads it back.
-    pub rested: bool,
+    pub rested: Option<Rested>,
     pub journal: Journal,
+}
+
+/// What stays in memory of a conversation set aside, so that listing and searching the thread read nothing back.
+pub(crate) struct Rested {
+    pub listed: ListedItems,
+    /// `None` for a thread no search looks at, as its conversation was set aside or since.
+    pub messages: Option<KeptMessages>,
+}
+
+impl Rested {
+    pub(crate) fn of(whole: &Thread) -> Self {
+        let messages = search::searches(whole).then(|| KeptMessages::of(whole));
+        Self { listed: whole.listed_items(), messages }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -424,7 +440,7 @@ impl Store {
                 Err(error) => Err(LoadError { path, refusal: error.to_string().into() }),
             };
             let loaded = loaded.map(|mut loaded| {
-                loaded.rested = loaded.thread.rest();
+                loaded.rested = loaded.thread.rest(Rested::of);
                 loaded
             });
             Some((id, mentions, loaded))
@@ -603,7 +619,7 @@ impl Store {
             handed: None,
             activity,
             usage: Usage::default(),
-            rested: false,
+            rested: None,
             journal: self.journal(open, file),
         })
     }
@@ -632,7 +648,7 @@ impl Store {
             replay(id, &contents).map_err(refuse)?;
         let (length, whole) = (contents.len() as u64, whole as u64);
         let file = ThreadFile { path, target: Arc::new(OnDisk), length, whole };
-        Ok(LoadedThread { thread, next_item, kept, origin, handed, activity, usage, rested: false, file })
+        Ok(LoadedThread { thread, next_item, kept, origin, handed, activity, usage, rested: None, file })
     }
 
     /// The items of a thread whose conversation was set aside, read back from its file. The error, which holds
@@ -941,7 +957,7 @@ fn thread_ids(threads: &Path) -> io::Result<Vec<ThreadId>> {
 pub(crate) mod tests {
     pub(crate) use super::journal::tests::{Fault, Faults, failing_thread};
     use super::*;
-    use lithium_protocol::{Item, ItemId, ItemKind, ItemState, TurnEnd};
+    use lithium_protocol::{ItemData, ItemId, ItemKind, ItemState, TurnEnd};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
@@ -1028,7 +1044,7 @@ pub(crate) mod tests {
             watch_wakes: Vec::new(),
             question_wakes: Vec::new(),
             items: vec![
-                Item {
+                ItemData {
                     switch: None,
                     id: ItemId(0),
                     kind: ItemKind::UserMessage,
@@ -1043,8 +1059,9 @@ pub(crate) mod tests {
                     scheduled_task: None,
                     started: Some(1764547200000),
                     ended: Some(1764547200000),
-                },
-                Item {
+                }
+                .into(),
+                ItemData {
                     switch: None,
                     id: ItemId(1),
                     kind: ItemKind::AssistantText,
@@ -1059,7 +1076,8 @@ pub(crate) mod tests {
                     scheduled_task: None,
                     started: Some(1764547201500),
                     ended: Some(1764547204000),
-                },
+                }
+                .into(),
             ],
             waiting: Vec::new(),
             running_turn: None,

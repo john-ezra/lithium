@@ -3,8 +3,10 @@
 //! written goes through [`Shown`], which no change the file keeps can be made into.
 
 use super::{ListChange, ListSender, Proxied};
-use crate::store::{Activity, Journal, RecordFailure, Store, StoredThread, WholeLines};
+use crate::search::searches;
+use crate::store::{Activity, Journal, RecordFailure, Rested, Store, StoredThread, WholeLines};
 use crate::usage::{Count, Reporting, Usage, Used};
+use lithium_protocol::runs::ListedThread;
 use lithium_protocol::{
     At, BackgroundCommand, ContextUsage, Head, Item, ItemId, Limits, ModelUsage, PoolRecovery, SendId, Source,
     TerminalActivity, TerminalNumber, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary,
@@ -18,8 +20,8 @@ const EVENT_BACKLOG: usize = 1024;
 
 pub(super) struct Log {
     thread: Snapshot,
-    /// The thread's items are set aside, as [`Snapshot::rest`] says, and its file holds them all.
-    resting: bool,
+    /// Of a thread whose items are set aside, as [`Snapshot::rest`] says, and whose file holds them all.
+    rested: Option<Rested>,
     /// How many times they have been set aside, so that a conversation read back outside the lock is known to be the
     /// one still set aside.
     rests: u64,
@@ -102,15 +104,15 @@ struct Followers {
     watchers: Vec<Watcher>,
 }
 
-type Watcher = Box<dyn Fn(&ThreadEvent) + Send>;
+type Watcher = Box<dyn Fn(&Snapshot, &ThreadEvent) + Send>;
 
 /// Made as the first follows and dropped as the last goes: a channel allocates its whole backlog at once, some quarter
 /// of a megabyte, which a thread nobody follows would hold for nothing.
 type Channel = Option<broadcast::Sender<ThreadEvent>>;
 
 impl Followers {
-    fn tell(&self, event: ThreadEvent) {
-        self.watchers.iter().for_each(|watcher| watcher(&event));
+    fn tell(&self, thread: &Snapshot, event: ThreadEvent) {
+        self.watchers.iter().for_each(|watcher| watcher(thread, &event));
         if let Some(channel) = &self.channel {
             // No followers is not a failure: the log still holds the change.
             let _ = channel.send(event);
@@ -127,7 +129,7 @@ impl Log {
         let (rests, count) = (0, 0);
         Self {
             thread,
-            resting: rested,
+            rested,
             rests,
             next_item,
             journal,
@@ -151,6 +153,18 @@ impl Log {
     /// The thread, unless it has been deleted.
     pub(super) fn live(&self) -> Option<&Snapshot> {
         self.followers.as_ref().map(|_| &self.thread)
+    }
+
+    /// Reads nothing back from the file.
+    pub(super) fn listed(&self) -> ListedThread {
+        match &self.rested {
+            Some(rested) => self.thread.listed_with(&rested.listed),
+            None => self.thread.listed(),
+        }
+    }
+
+    pub(super) fn rested(&self) -> Option<&Rested> {
+        self.rested.as_ref()
     }
 
     pub(super) fn summary(&self) -> &ThreadSummary {
@@ -259,7 +273,7 @@ impl Log {
             self.listed = self.list.send(ListChange::Listed(self.summary.clone()));
         }
         if let Some(followers) = &self.followers {
-            followers.tell(event);
+            followers.tell(&self.thread, event);
         }
     }
 
@@ -368,7 +382,7 @@ impl Log {
     }
 
     /// Nothing once the thread is deleted.
-    pub(super) fn watch(&mut self, watcher: impl Fn(&ThreadEvent) + Send + 'static) {
+    pub(super) fn watch(&mut self, watcher: impl Fn(&Snapshot, &ThreadEvent) + Send + 'static) {
         if let Some(followers) = &mut self.followers {
             followers.watchers.push(Box::new(watcher));
         }
@@ -378,25 +392,31 @@ impl Log {
     /// only whole copy. From then on the file has every item, since each change to one is made with the conversation
     /// read back.
     pub(super) fn rest(&mut self) {
-        if !self.resting && self.journal.caught_up() && self.thread.rest() {
-            (self.resting, self.rests) = (true, self.rests + 1);
+        if let Some(rested) = &mut self.rested {
+            // It may have been archived since.
+            if !searches(&self.thread) {
+                rested.messages = None;
+            }
+        } else if self.journal.caught_up() {
+            self.rested = self.thread.rest(Rested::of);
+            self.rests += u64::from(self.rested.is_some());
         }
     }
 
     /// `None` unless the conversation is set aside and the thread not deleted, whose file is gone.
     pub(super) fn aside(&self) -> Option<SetAside> {
-        let aside = self.resting && self.followers.is_some();
+        let aside = self.rested.is_some() && self.followers.is_some();
         aside.then(|| SetAside { id: self.thread.id, rests: self.rests, lines: self.journal.whole_lines() })
     }
 
     /// Puts back what `aside` read, unless the conversation was read back meanwhile, perhaps to change and be set aside
     /// again since. The error is the read's, where it still counts.
     pub(super) fn bring_back(&mut self, aside: &SetAside, read: Result<Vec<Item>, String>) -> Result<(), String> {
-        if !self.resting || self.followers.is_none() || self.rests != aside.rests {
+        if self.rested.is_none() || self.followers.is_none() || self.rests != aside.rests {
             return Ok(());
         }
         self.thread.items = read?;
-        self.resting = false;
+        self.rested = None;
         Ok(())
     }
 

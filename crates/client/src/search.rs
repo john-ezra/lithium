@@ -549,21 +549,21 @@ impl Palette {
         })
     }
 
-    /// What the chosen command acts on, for the dialog's bar.
-    pub fn target(&self, list: &dyn Listing) -> Option<String> {
-        match self.selected(list)? {
-            Choice::Command(at) => self.offered()[at].target.clone(),
+    /// What the command chosen acts on, for the dialog's bar. `chosen` is the row [`Self::selected`] finds, which
+    /// whoever draws the rows already has.
+    pub fn target_of(&self, chosen: Option<&Choice>) -> Option<&str> {
+        match chosen? {
+            Choice::Command(at) => self.offered()[*at].target.as_deref(),
             _ => None,
         }
     }
 
-    /// The keys it names: enter goes unnamed while the chosen command cannot run.
-    pub fn hints(&self, list: &dyn Listing) -> &'static [Hint] {
+    /// The keys it names: enter goes unnamed while the command chosen, as [`Self::target_of`] is given it, cannot run.
+    pub fn hints_of(&self, chosen: Option<&Choice>) -> &'static [Hint] {
         if self.is_keys() {
             return KEYS_VIEW_HINTS;
         }
-        let blocked =
-            matches!(self.selected(list), Some(Choice::Command(at)) if self.offered()[at].unavailable.is_some());
+        let blocked = matches!(chosen, Some(Choice::Command(at)) if self.offered()[*at].unavailable.is_some());
         if blocked { &HINTS[1..] } else { HINTS }
     }
 

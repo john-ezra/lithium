@@ -19,7 +19,7 @@ impl Rereads {
     ) -> Self {
         let (asking, asked) = mpsc::unbounded_channel();
         let changed = asking.clone();
-        thread.watch(move |event| {
+        thread.watch(move |_, event| {
             if after(event) {
                 // The reader ends only with the thread.
                 let _ = changed.send(());

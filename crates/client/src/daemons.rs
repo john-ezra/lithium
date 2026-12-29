@@ -21,12 +21,12 @@ use crate::response::{self, Response};
 use crate::revision::Revision;
 use crate::schedules::Schedules;
 use crate::settings::adding;
-use crate::thread_list::ListCopy;
+use crate::thread_list::{ListCopy, Places};
 use crate::unsent::{Draft, DraftOf, Edit, EditEnd, EditTakenUp, Parked, Start, StartChoice, Unsent, above};
 use lithium_protocol::machines::{MachineKind, MachinesRequest, ReachableBy};
 use lithium_protocol::{
-    Account, BranchList, CachedListing, Call, ClientLine, ClientMessage, CommandList, DaemonLine, Defaults, Failure,
-    Favorites, GitStanding, ItemId, ModelList, Project, ProjectId, ProjectRepository, ProxyConnection, ProxyRouting,
+    Account, BranchList, Call, ClientLine, ClientMessage, CommandList, DaemonLine, Defaults, Failure, Favorites,
+    GitStanding, ItemId, ModelList, Project, ProjectId, ProjectRepository, ProxyConnection, ProxyRouting,
     RememberedChoice, Replied, RequestId, RuntimeMode, ScheduledTask, Selection, SendId, Thread, ThreadEvent, ThreadId,
     Upload, Writer, request,
 };
@@ -1116,9 +1116,9 @@ impl Daemons {
         self.list.change(|list| list.unlist_project(machine, project));
     }
 
-    fn remember_projects(&self, machine: Machine, listing: &CachedListing) {
-        self.grouping.remember(machine, &listing.repositories);
-        self.offers.change(machine, |offered| offered.scratch.clone_from(&listing.scratch));
+    fn remember_projects(&self, machine: Machine, places: &Places) {
+        self.grouping.remember(machine, &places.repositories);
+        self.offers.change(machine, |offered| offered.scratch.clone_from(&places.scratch));
     }
 
     fn went(&mut self, machine: Machine, name: &str) -> Gone {
@@ -1136,8 +1136,8 @@ impl Daemons {
         let models = self.models.clone();
         let asked = self.asked.get_mut().remove(&machine).unwrap_or_default();
         let streams = self.streams.get_mut().remove(&machine).unwrap_or_default();
-        if let Some(listing) = self.list.change(|list| list.dropped(machine)) {
-            self.remember_projects(machine, &listing);
+        if let Some(places) = self.list.change(|list| list.dropped(machine)) {
+            self.remember_projects(machine, &places);
         }
         let daemon = self.daemon(machine);
         let ends = disconnected.outage.ends();
@@ -1408,7 +1408,7 @@ impl Daemons {
     }
 
     pub fn project(&self, at: ProjectAt) -> Option<Project> {
-        self.list.read().projects.get(&at).cloned()
+        self.list.read().projects.get(&at).map(|project| Project::clone(project))
     }
 
     /// Include alternate checkouts even if the preferred machine is no longer in view.
@@ -1469,7 +1469,7 @@ impl Daemons {
         let key = self.grouping.key_of(at, folder);
         let mut members: Vec<(ProjectAt, &Project)> = (list.projects.iter())
             .filter(|(at, project)| self.grouping.key_of(**at, &project.folder) == key)
-            .map(|(at, project)| (*at, project))
+            .map(|(at, project)| (*at, &**project))
             .collect();
         members.sort_unstable_by_key(|(at, project)| (project.checkout, *at));
         let mut folders: Vec<FolderAt> = Vec::new();
@@ -2113,9 +2113,16 @@ impl Daemons {
     }
 
     /// Asks the machine's daemon which repository each of its projects is of, which [`Self::grouping`] then follows.
+    /// The daemon reads every project's folder to answer, so while it has yet to, it is asked only once more, after it
+    /// does.
     fn ask_repositories(&self, machine: Machine) {
+        if self.grouping.ask_after(machine, |asked| self.awaits(asked)) {
+            return;
+        }
         let listed = move |daemons: &mut Daemons, ticket, listed: Result<Vec<ProjectRepository>, Failure>| {
-            daemons.grouping.answered(machine, ticket, &listed.unwrap_or_default());
+            if daemons.grouping.answered(machine, ticket, &listed.unwrap_or_default()) {
+                daemons.ask_repositories(machine);
+            }
         };
         self.grouping.asking(machine, self.call_quietly(machine, request::Repositories {}, listed).ok());
     }
