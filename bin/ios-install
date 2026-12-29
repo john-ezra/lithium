@@ -89,12 +89,19 @@ unlocked() {
     xcrun devicectl device info lockState --device "$id" --timeout 20 --json-output "$work/lock" > /dev/null 2>&1 || return 0
     [ "$(plutil -extract result.passcodeRequired raw "$work/lock" 2> /dev/null)" != true ]
 }
-locked="$phone is locked. Unlock it, keep it unlocked until this is done, and run this again."
-unlocked || stop "$locked"
+unlocked || stop "$phone is locked. Unlock it, keep it unlocked until this is done, and run this again."
 # A phone left alone locks itself long before the app is built.
 await_unlocked() {
-    unlocked || echo "bin/ios-install: $phone has locked itself. Unlock it, and this goes on."
-    until unlocked; do sleep 2; done
+    asked=
+    until unlocked; do
+        [ -n "$asked" ] || echo "bin/ios-install: $phone has locked itself. Unlock it, and this goes on."
+        asked=yes
+        sleep 2
+    done
+}
+# Said after what went wrong, which the lock may or may not have caused.
+if_locked() {
+    unlocked || echo " $phone is locked now too, so unlock it before you run this again."
 }
 
 echo "bin/ios-install: building Lithium for $phone, which takes a few minutes the first time"
@@ -103,22 +110,20 @@ await_unlocked
 echo "bin/ios-install: signing for team $team. On its Apple Account, this registers $phone with Apple and makes the" \
     "development certificate and profile it needs, where there are none"
 xcodebuild -quiet -project Lithium.xcodeproj -scheme Lithium -configuration Release -derivedDataPath target/xcode \
-    -destination "id=$id" -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
+    -destination "platform=iOS,id=$id" -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
     DEVELOPMENT_TEAM="$team" build > "$work/build" 2>&1 || {
     if grep -Eq 'error: No Accounts?( for Team|:)' "$work/build"; then
         stop "Xcode on this Mac is signed in to no Apple Account of team $team. Open Xcode, choose Xcode > Settings," \
             "click Accounts, add your Apple Account, and run this again."
     fi
-    unlocked || stop "$locked"
     grep 'error:' "$work/build" >&2 || cat "$work/build" >&2
-    stop "Xcode could not build or sign the app, as it says above."
+    stop "Xcode could not build or sign the app, as it says above.$(if_locked)"
 }
 app=target/xcode/Build/Products/Release-iphoneos/Lithium.app
 await_unlocked
 xcrun devicectl device install app --device "$id" "$app" > "$work/install" 2>&1 || {
-    unlocked || stop "$locked"
     cat "$work/install" >&2
-    stop "$phone did not take the app, as said above."
+    stop "$phone did not take the app, as said above.$(if_locked)"
 }
 version=$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist")
 # A development profile runs out, a week from now on a free account and a year on a paid one, and the app with it.
