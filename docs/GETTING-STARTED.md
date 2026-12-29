@@ -10,13 +10,21 @@ On a new machine, choose **Start working on this machine**, **Form a group with 
 
 To sign in to Claude Code or Codex, choose **This machine** or a machine under **Remote machines** in Settings, then open **Accounts**. Use **Add or edit accounts** for another login. If a conversation needs you to sign in again, press `Leader a s` there. Your draft stays in place.
 
-Both apps share three columns. **Projects** on the left lists each project's threads by title and status, newest activity first. **Settings**, **Usage**, and **Shortcuts** sit at the foot. The center **workspace** holds your conversation and any panes beside it, and remembers each thread's layout. **Details** on the right shows the selected thread's model, permissions, context size and live limits. Below those are its tasks, agents, running commands, linked PRs and issues, and loaded skills, with buttons for panes at the foot. Everything works from the keyboard, and clicks, drags, and right-clicks work everywhere too.
+Both apps share three columns. **Projects** on the left lists each project's threads by title and status, newest activity first. **Settings**, **Usage**, and **Help** sit at the foot. The center **workspace** holds your conversation and any panes beside it, and remembers each thread's layout. **Details** on the right shows the selected thread's model, permissions, context size and live limits. Below those are its tasks, agents, running commands, linked PRs and issues, and loaded skills, with buttons for panes at the foot. Everything works from the keyboard, and clicks, drags, and right-clicks work everywhere too.
 
 In the desktop app, click outside a dialog to close it. If a confirmation is open, the click cancels just that confirmation.
 
+## Help
+
+Click **Help** at the foot of Projects. On **Getting started**, choose **Explore shortcuts** to browse actions, **Search everything** to find a project, thread, message, or command, or **Run a command** if you already know the action you want. Each row shows your shortcut and opens over the view you came from.
+
+Browse the topics or type to search their contents. Try [searching for `worktree`](HELP-TERMINAL.png) to learn how to keep one thread’s edits separate from another’s. Press `Enter` to open the matching passage. On small screens the list and the page take turns. Press `Esc` to return to the list, clear a search, or go back to work.
+
+![Help in the desktop app, with the three main shortcuts alongside the list of topics](HELP.png)
+
 ## The leader key and shortcuts
 
-Press and release **`Ctrl+Space`** on Linux and Windows or **`Ctrl+X`** on macOS. Pause to see the [shortcut menu](SHORTCUTS-TERMINAL.png). This first key is the *leader*. Click **Shortcuts** at the foot of Projects to open the same menu immediately. If Projects is hidden, right-click a pane header and choose **Show shortcuts**.
+Press and release **`Ctrl+Space`** on Linux and Windows or **`Ctrl+X`** on macOS. Pause to see the [shortcut menu](SHORTCUTS-TERMINAL.png). This first key is the *leader*. Press `Leader s h` to open Help from the keyboard. You can also right-click a pane header and choose **Show shortcuts** to open the shortcut menu.
 
 Choose **Keyboard shortcuts** with `k` to search by key or action. The [keys for the current view](KEYBOARD-SHORTCUTS.png) come first. For example, open the guide from Changes to find out how to comment on a line. Press `Esc` to return to your work, including an edit in an open dialog.
 
@@ -41,7 +49,7 @@ Unavailable actions are dimmed, and pressing one says why. No timer runs while a
 | `w` | Pane | Split, move, resize, swap, zoom, focus, hide terminals, close |
 | `g` | Git | Git actions, changes, pull request, branches, worktrees |
 | `f` | Find | Universal search, commands, find in thread or file |
-| `s` | Settings | Settings, key guide, updates, pairing, quit |
+| `s` | Settings | Settings, Help, key guide, updates, pairing, quit |
 
 Shared actions reuse the same letters: `n` new, `r` rename, `d` delete, `j` next, and `k` previous. No step after the leader uses Shift or symbols. Commands act on the open thread, its project, or the focused pane. Focus the Projects column with `Leader v l` or `Alt+Left` to act on the highlighted row instead.
 
@@ -97,8 +105,9 @@ New members default to **Worker**. Choose a hub that usually stays online. It de
 Press `Leader s s` to open Settings. Type to search, including for an option inside a closed menu. Open a menu to see the saved value marked with a check. Press `Enter` to apply a choice or `Esc` to cancel.
 
 - **This machine** holds the interface and keyboard shortcuts, plus the settings for the computer in front of you.
-- **Remote machines** lets you choose a computer, then manage its providers, accounts, proxies, thread defaults, installed skills, updates and connections. Use the machine name at the top or press `M` to switch machines without leaving the topic.
-- **Group** holds membership and roles, group updates, shared interface defaults, the skills library, account status and Linear.
+- **Remote machines** lets you choose a computer, then manage its providers, accounts, proxies, thread defaults, installed skills and connections. Use the machine name at the top or press `M` to switch machines without leaving the topic.
+- **Group** holds membership and roles, shared interface defaults, the skills library, account status and Linear.
+- **Updates** shows installed versions and release channels. Choose **Check for updates**, then **Update all** for every ready machine or **Update** beside just the one you want.
 - **Workspace** holds Projects, Scheduled tasks and Archive.
 
 Lithium checks for updates in the background when you open either app. Choose **Review** (`Leader s u`) to see what’s available or **Dismiss** (`Leader s d`) to hide the notice until you close the app. You can still [review updates in Settings](TECHNICAL.md#upgrading) at any time. Nothing installs until you confirm.

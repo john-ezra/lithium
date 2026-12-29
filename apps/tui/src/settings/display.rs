@@ -146,7 +146,7 @@ impl Settings {
         };
         let switcher = (self.switchable() && self.open.is_none()).then(|| Hint::own("m", "switch machine"));
         let hints = enter.into_iter().chain([escape, movement]).chain(switcher);
-        let footer = if self.page.is_none() && !navigation::wide(app) { self.navigation.footer() } else { &self.keys };
+        let footer = if self.page.is_none() && !sidebar::wide(app) { self.navigation.footer() } else { &self.keys };
         footer.set_text(match &self.asking {
             Some(asking) => asking.choice.draw(app, &self.named, width, height),
             None if let Some(hints) = self.logins.hints() => self.named.row(app, hints, width),
@@ -176,7 +176,7 @@ impl Settings {
         let (width, height) = (usize::from(width), usize::from(height));
         let inside = width.saturating_sub(2);
         let preview = self.page.is_none();
-        let wide = navigation::wide(app);
+        let wide = sidebar::wide(app);
         let input = &self.navigation.input;
         if !preview && input.is_focused() {
             app.blur();
@@ -327,7 +327,7 @@ impl Settings {
                     start = drawn.len();
                 }
                 Line::Status { name, .. } | Line::Select { name, .. } if self.in_archive() => {
-                    let mark = line.stop().and_then(|stop| settings::first(&[stop]));
+                    let mark = line.stop().map(|stop| stop.at);
                     let room = layout.inside.saturating_sub(2);
                     let label = match line {
                         Line::Status { said, .. } => Some(said.as_str()),
@@ -352,7 +352,7 @@ impl Settings {
                     layout.push(app, &mut drawn, item, said);
                 }
                 Line::Select { name, source, .. } | Line::Switch { name, source, .. } => {
-                    let mark = line.stop().and_then(|stop| settings::first(&[stop]));
+                    let mark = line.stop().map(|stop| stop.at);
                     let value = match line {
                         Line::Select { .. } => {
                             let label = line.selected().unwrap_or_default();
@@ -381,7 +381,33 @@ impl Settings {
                     }
                     start = drawn.len();
                 }
-                Line::Chart { columns, rows } => layout.chart(app, &mut drawn, columns, rows),
+                Line::Release { machine, versions, status, action } => {
+                    let mark = action.as_ref().map(|(stop, _)| stop.at);
+                    let button = action.as_ref().map(|(_, label)| format!("[{label}]"));
+                    let room = layout.inside.saturating_sub(2);
+                    let width = room.saturating_sub(button.as_ref().map_or(0, |label| columns(app, label) + 2));
+                    let beside = columns(app, machine) + 3 + columns(app, status) <= width;
+                    let name = cut_end(app, machine, width);
+                    drawn.push(Row::Release {
+                        mark,
+                        name,
+                        status: if beside { status.clone() } else { String::new() },
+                        button,
+                    });
+                    for detail in std::iter::once(versions).chain((!beside).then_some(status)) {
+                        if !detail.is_empty() {
+                            for text in wrapped(app, detail, room) {
+                                drawn.push(Row::Release { mark, name: String::new(), status: text, button: None });
+                            }
+                        }
+                    }
+                    if let Some(mark) = mark {
+                        if Some(mark) == marked {
+                            selected = Some((mark, start..drawn.len()));
+                        }
+                        start = drawn.len();
+                    }
+                }
             }
         }
         // Read-only pages can have a Back row. It must not pin the window to the bottom.
@@ -405,12 +431,23 @@ impl Settings {
                     row.add(&Text::new(app, " ".repeat(layout.indent)));
                     row.add(&Text::new(app, cut_end(app, text, room)).fg(theme.muted).wrap(WrapMode::None));
                 }
-                Row::Charted { cells, said, head } => {
-                    let color = if *head { theme.muted } else { theme.foreground };
-                    let left = layout.inside.saturating_sub(columns(app, cells));
-                    row.add(&Text::new(app, cut_end(app, cells, layout.inside)).fg(color).wrap(WrapMode::None));
-                    if !said.is_empty() {
-                        row.add(&Text::new(app, cut_end(app, said, left)).fg(theme.muted).wrap(WrapMode::None));
+                Row::Release { mark, name, status, button } => {
+                    let on = mark.is_some() && *mark == marked && focused;
+                    if on {
+                        row.bg(theme.highlight_bg);
+                    }
+                    let arrow = if on && button.is_some() { "› " } else { "  " };
+                    row.add(&Text::new(app, arrow).fg(theme.accent).shrink(0.0));
+                    if !name.is_empty() {
+                        row.add(&Text::new(app, name.clone()).wrap(WrapMode::None));
+                        row.add(&Text::new(app, "   "));
+                    }
+                    row.add(&Text::new(app, status.clone()).fg(theme.muted).grow(1.0).wrap(WrapMode::None));
+                    if let Some(label) = button {
+                        row.add(&Text::new(app, label.clone()).fg(theme.accent).shrink(0.0));
+                    }
+                    if let Some(mark) = mark {
+                        self.window.row(&row, *mark);
                     }
                 }
                 Row::Thread { mark, title, first, label } => {
@@ -450,18 +487,8 @@ enum Row<'a> {
     Heading(&'a str),
     Note(&'a str),
     Under(&'a str),
-    /// A row of a chart: its cells, set in and aligned, with what is said after them, or its headings.
-    Charted {
-        cells: String,
-        said: String,
-        head: bool,
-    },
-    Thread {
-        mark: Option<Mark>,
-        title: String,
-        first: bool,
-        label: Option<&'a str>,
-    },
+    Release { mark: Option<Mark>, name: String, status: String, button: Option<String> },
+    Thread { mark: Option<Mark>, title: String, first: bool, label: Option<&'a str> },
     Value(Item<'a>, String),
 }
 
@@ -510,54 +537,6 @@ impl Columns {
         for part in parts {
             let rest = Item { mark, name: "", chosen: false, source: None };
             rows.push(Row::Value(rest, part));
-        }
-    }
-
-    /// The chart under the names of the rows around it: its cells under their headings, with what a row says after
-    /// them beside them where there is room, and else under them. Where the columns do not fit beside each other,
-    /// each row's cells come under its name, every one after its heading.
-    fn chart(&self, app: &App, drawn: &mut Vec<Row<'_>>, heads: &[String], rows: &[ChartRow]) {
-        const GAP: usize = 3;
-        let room = self.inside.saturating_sub(self.indent);
-        let width = |at: usize| {
-            let cells = rows.iter().filter_map(|row| row.cells.get(at)).chain(heads.get(at));
-            cells.map(|cell| columns(app, cell)).max().unwrap_or(0)
-        };
-        let widths: Vec<usize> = (0..heads.len()).map(width).collect();
-        let indent = |by: usize| " ".repeat(self.indent + by);
-        if widths.iter().sum::<usize>() + GAP * widths.len().saturating_sub(1) > room {
-            for row in rows {
-                let Some((name, cells)) = row.cells.split_first() else { continue };
-                drawn.push(Row::Charted { cells: format!("{}{name}", indent(0)), said: String::new(), head: false });
-                let headed = cells.iter().zip(&heads[1..]).filter(|(cell, _)| *cell != "-");
-                let headed = headed.map(|(cell, head)| format!("{head} {cell}"));
-                let said = headed.chain((!row.said.is_empty()).then(|| row.said.clone())).collect::<Vec<_>>();
-                let parts = wrapped(app, &said.join(" · "), room.saturating_sub(2));
-                drawn.extend(parts.into_iter().map(|said| Row::Charted { cells: indent(2), said, head: false }));
-            }
-            return;
-        }
-        let gap = " ".repeat(GAP);
-        let aligned = |cells: &[String]| {
-            let padded = cells
-                .iter()
-                .zip(&widths)
-                .map(|(cell, width)| format!("{cell}{}", " ".repeat(width.saturating_sub(columns(app, cell)))));
-            padded.collect::<Vec<_>>().join(&gap)
-        };
-        let heads = format!("{}{}", indent(0), aligned(heads).trim_end());
-        drawn.push(Row::Charted { cells: heads, said: String::new(), head: true });
-        for row in rows {
-            let cells = aligned(&row.cells);
-            let beside = columns(app, &cells) + GAP + columns(app, &row.said) <= room;
-            let said = |by: String| format!("{by}{}", row.said);
-            let (beside, under) = match () {
-                () if row.said.is_empty() => (String::new(), None),
-                () if beside => (said(gap.clone()), None),
-                () => (String::new(), Some(said(indent(widths[0] + GAP)))),
-            };
-            drawn.push(Row::Charted { cells: format!("{}{cells}", indent(0)), said: beside, head: false });
-            drawn.extend(under.map(|said| Row::Charted { cells: String::new(), said, head: false }));
         }
     }
 

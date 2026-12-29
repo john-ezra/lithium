@@ -495,7 +495,7 @@ fn unmatched(paired: Option<&str>, on: Option<&str>, theirs: u32, ours: u32) -> 
         true => {
             let upgrade = match (on, paired) {
                 (on, Some(paired)) => format!("update Lithium on {}", on.unwrap_or(paired)),
-                (Some(on), None) => format!("open Settings > Remote machines > {on} > Updates"),
+                (Some(on), None) => format!("open Settings > Updates and update {on}"),
                 (None, None) => "finish active work, then run lithium update or restart the updated daemon".to_owned(),
             };
             (Outage::Older, format!("{daemon} runs an older Lithium ({versions}): {upgrade}"))

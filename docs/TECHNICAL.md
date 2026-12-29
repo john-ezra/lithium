@@ -97,7 +97,7 @@ Extract the full archive, keep the hidden `.install` directory beside **Install 
 
 ![The Dev desktop download offers to start the server at login and installs the desktop app](INSTALL-DESKTOP.png)
 
-If Lithium is already installed, use a download for the channel shown in **Settings > This machine > Updates**. Existing installations keep their running daemon, startup setting, and package owner. Where [mise](#packages-held-by-mise) holds the packages, setup downloads the desktop package through mise from the same release.
+If Lithium is already installed, use a download for the channel shown in **Settings > Updates**. Existing installations keep their running daemon, startup setting, and package owner. Where [mise](#packages-held-by-mise) holds the packages, setup downloads the desktop package through mise from the same release.
 
 ### The install script
 
@@ -184,7 +184,7 @@ Stable uses `version_prefix = "stable-"` and `prerelease = false`. The `versions
 
 To set up another machine from the same config, run `mise install`, then `lithium service install`, and `lithium-gui launcher install` if you use the desktop app.
 
-Lithium recognizes mise ownership from each binary's location beside its `latest` symlink under `<mise data>/installs/<tool>/`. Changing the channel in **Settings > This machine > Updates** updates `version_prefix` and `prerelease` for Lithium's tools in your global mise config. After a channel switch under mise, each package waits for a release that is newer in both version and release date.
+Lithium recognizes mise ownership from each binary's location beside its `latest` symlink under `<mise data>/installs/<tool>/`. Changing the channel in **Settings > Updates** updates `version_prefix` and `prerelease` for Lithium's tools in your global mise config. After a channel switch under mise, each package waits for a release that is newer in both version and release date.
 
 To move an existing installation between the install script and mise without disturbing conversations, settings, pairings, or service configuration, rerun the install script with `--mise` or `--no-mise`. Add `--migrate` when running unattended.
 
@@ -236,11 +236,11 @@ Doctor suggests a repair for each problem. It leaves files and services alone, r
 
 ### Upgrading
 
-Use **Settings > This machine > Updates** or select a computer under **Remote machines** and open **Updates** to check its versions, install an update or change its release channel between Stable and Dev.
+Open **Settings > Updates** to see installed versions and choose Stable or Dev for one machine. Under **Release channel**, **Group** sets the channel for all reachable machines. **Check for updates** checks this machine and the group. `Leader s u` opens the same page and checks for updates unless there’s already a startup notice to review.
+
+Choose **Update** on one machine’s row or **Update all** to update every machine that was ready when you opened the confirmation. Review the machines, packages and restarts before confirming. Machines that finish checking later need a separate confirmation.
 
 Both apps check once per launch, except when reopening after an update. Under **Check for updates on startup**, choose **This machine** (the default) or **All machines**. The choice applies to both apps on this computer. An upgrade keeps **All machines** if you selected it and changes **Off** to **This machine**.
-
-**Settings > Group > Group updates** shows all versions together. Check all machines, update the ones that are ready or change the channel for the reachable machines. `Leader s u` opens group updates when you belong to a group and local updates otherwise.
 
 The terminal command updates this machine.
 
@@ -368,8 +368,9 @@ Open Settings with `Leader s s`. Type to search pages, machines, settings and me
 | Destination | Settings |
 | --- | --- |
 | This machine | Interface, Keybindings and the machine settings below |
-| Remote machines | Select a machine for Providers, Accounts, Proxies, Thread defaults, Installed skills, Updates and Connection & startup. Use the machine menu or `M` to switch machines. |
-| Group | Members & roles, Group updates, Interface defaults, Skills library, Account overview and Linear |
+| Remote machines | Select a machine for Providers, Accounts, Proxies, Thread defaults, Installed skills and Connection & startup. Use the machine menu or `M` to switch machines. |
+| Group | Members & roles, Interface defaults, Skills library, Account overview and Linear |
+| Updates | Installed versions, updates, release channels and startup checks |
 | Workspace | Projects, Scheduled tasks and Archive |
 
 ![The Interface section shows the current value of each preference and whether it comes from the group, a preset or a machine override](SETTINGS.svg)
@@ -490,7 +491,7 @@ An input method that claims `Ctrl+Space` for itself, as fcitx5 does unless told 
 | `w` | Pane | Splitting, moving, resizing, swapping, zooming, closing and focusing panes |
 | `g` | Git | Git actions, changes, the pull request, branch and worktree |
 | `f` | Find | Universal search, commands, and find in the thread or file |
-| `s` | Settings | Settings, keys, updates, pairing and quitting |
+| `s` | Settings | Settings, Help, keys, updates, pairing and quitting |
 
 Pause after the leader to list the things, or after a thing's letter to list its actions under a heading that names the project, thread or pane they act on. An action that does nothing where you are is dimmed, and pressing it says why. `Esc` steps back one list and then cancels, and `Tab` pages a list too long for the screen. Click a single shortcut to run it, the page count to turn the page, or outside the menu to cancel. Shared actions use the same letter in each category, including `n` for new, `r` for rename, `d` for delete, `j` for next and `k` for previous. `Leader w r` starts resizing. The arrows move the pane's edge one step, or five with `Shift`. `Enter` keeps the size and `Esc` restores it.
 
@@ -613,6 +614,7 @@ The table gives the commands in the order of the leader's lists, and ends with w
 | Search commands | `commandPalette.commands` | `Leader f c` | `Ctrl+K` | Anywhere (direct shortcut outside embedded terminals) |
 | Find in current thread or file | `chat.find` | `Leader f t` | None | Page, agent or side chat pane, file viewer, list |
 | Open settings | `settings.open` | `Leader s s` | None | Workspace |
+| Open help | `help.open` | `Leader s h` | None | Workspace |
 | Keyboard shortcuts | `keybindings.toggle` | `Leader k` or `Leader s k` | None | Anywhere |
 | Check for updates | `settings.updates` | `Leader s u` | None | Workspace |
 | Dismiss update notice | `settings.dismissUpdate` | `Leader s d` | None | While the update notice is visible |
@@ -754,7 +756,7 @@ Listening addresses:
 - **Local network.** Off by default. Enable with `lithium pair --lan on` or when creating a LAN link in the app. Lithium never scans or broadcasts on the LAN.
 - **Explicit override.** Set `LITHIUM_LISTEN` to a space- or comma-separated list of `<ip>:<port>`, `tailscale[:<port>]`, or `lan[:<port>]`, defaulting to port `7300`. An empty `LITHIUM_LISTEN` also disables Tailscale discovery.
 
-If pairing fails, check four things: `lithiumd` is running on both machines, firewalls allow TCP port `7300` or the address under **This machine > Connection & startup**, the hub is reachable, and both machines run compatible versions on the same channel under **Settings > Group > Group updates**.
+If pairing fails, check four things: `lithiumd` is running on both machines, firewalls allow TCP port `7300` or the address under **This machine > Connection & startup**, the hub is reachable, and both machines run compatible versions on the same channel under **Settings > Updates**.
 
 ### Pairing a phone
 

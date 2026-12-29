@@ -37,10 +37,6 @@ impl Releases for Releasing<'_> {
         ticket
     }
 
-    fn stop_hearing(&mut self, ticket: Ticket) {
-        self.0.stop_hearing(ticket);
-    }
-
     fn reopen(&mut self) {
         self.0.queue(Ask::Reopen);
     }
@@ -211,7 +207,7 @@ mod tests {
     }
 
     fn in_updates(app: &TestApp) {
-        in_settings(app, &["Group", "Group updates"]);
+        in_settings(app, &["Updates"]);
         let members = vec![other()];
         reply(
             app,
@@ -229,7 +225,7 @@ mod tests {
     }
 
     fn check_all(app: &TestApp) {
-        mark(app, "Check all machines");
+        mark(app, "Check for updates");
         app.press("enter");
     }
 
@@ -288,7 +284,7 @@ mod tests {
     #[test]
     fn enter_at_another_channel_of_a_machine_switches_that_machine_alone() {
         let (app, _) = screen_of_height(36);
-        in_settings(&app, &["This machine", "Updates"]);
+        in_settings(&app, &["Updates"]);
         release(&app, None, ReleaseAction::Status, running("1.0.0"));
         choose_value(&app, "Release channel", "Dev");
         let switched: Vec<_> = machine_requests()
@@ -309,12 +305,16 @@ mod tests {
         in_updates(&app);
         check_all(&app);
         release(&app, None, ReleaseAction::Check, offered(1));
-        mark(&app, "Update all ready machines");
+        mark(&app, "Update all");
         app.press("enter");
         release(&app, Some("Other"), ReleaseAction::Check, offered(2));
         app.press("right");
         app.press("enter");
-        let installs: Vec<_> = machine_requests()
+        assert_eq!(installs(), [(None, 1)]);
+    }
+
+    fn installs() -> Vec<(Option<String>, u64)> {
+        machine_requests()
             .into_iter()
             .filter_map(|(_, request)| match request {
                 MachinesRequest::Release { machine, action: ReleaseAction::Install { offer, .. } } => {
@@ -322,8 +322,23 @@ mod tests {
                 }
                 _ => None,
             })
-            .collect();
-        assert_eq!(installs, [(None, 1)]);
+            .collect()
+    }
+
+    #[test]
+    fn updating_one_machine_leaves_the_other_ready_machine_alone() {
+        let (app, _) = screen_of_height(36);
+        in_updates(&app);
+        check_all(&app);
+        release(&app, None, ReleaseAction::Check, offered(1));
+        release(&app, Some("Other"), ReleaseAction::Check, offered(2));
+        mark(&app, "Other");
+        app.press("enter");
+        app.press("right");
+        app.press("enter");
+        release(&app, Some("Other"), offered(2).update.unwrap().install(), running("1.1.0"));
+
+        assert_eq!(installs(), [(Some("Other".into()), 2)]);
     }
 
     #[test]
@@ -334,9 +349,10 @@ mod tests {
         release(&app, None, ReleaseAction::Check, running("1.0.0"));
         release(&app, Some("Other"), ReleaseAction::Check, running("1.0.0"));
         assert!(!settled(&app).contains("1.1.0"));
-        (0..3).for_each(|_| app.press("esc"));
+        app.press("esc");
+        app.press("esc");
 
-        in_settings(&app, &["Group", "Group updates"]);
+        in_settings(&app, &["Updates"]);
         release(&app, Some("Other"), ReleaseAction::Status, running("1.1.0"));
 
         let shown = settled(&app);
@@ -357,7 +373,7 @@ mod tests {
         in_updates(&app);
         check_all(&app);
         release(&app, None, ReleaseAction::Check, offered(1));
-        mark(&app, "Update all ready machines");
+        mark(&app, "Update all");
         app.press("enter");
         app.press("right");
         app.press("enter");

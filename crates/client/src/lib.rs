@@ -48,6 +48,7 @@ pub mod goal;
 pub mod gone;
 pub mod group;
 pub mod handoff;
+pub mod help;
 pub mod history;
 pub mod home;
 pub mod inbox;

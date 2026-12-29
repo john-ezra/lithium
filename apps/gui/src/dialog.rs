@@ -4,6 +4,8 @@
 //! The surface is rounded and clips nothing, so what is drawn on it stands clear of its edge: a row a little in from
 //! it, and everything else at the dialog's margin.
 
+pub mod sections;
+
 use crate::look::{
     self, CHOICE, EMPHASIS, FINDING, GIVES_WAY, HAIRLINE, ICON, LINE, Look, MARGIN, ROW, SMALL, SMALL_LINE, UNIT,
 };

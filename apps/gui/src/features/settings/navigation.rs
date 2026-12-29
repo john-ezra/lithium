@@ -5,7 +5,7 @@ use super::{
     SigningIn, settings,
 };
 use gpui::{App, Context, Focusable, Window};
-use lithium_client::settings::{Apart, UpdateTarget};
+use lithium_client::settings::Apart;
 
 impl Settings {
     pub(super) fn searching(&self, cx: &App) -> bool {
@@ -68,12 +68,17 @@ impl Settings {
     }
 
     fn reveal(&self, lines: &[Line], mark: Mark, leading: bool, cx: &App) {
-        let Some(mut row) = lines.iter().position(|line| line.holds(mark)) else { return };
-        while leading && row > 0 && lines[row - 1].stop().is_none() {
-            row -= 1;
-        }
         let scroll = if self.page.is_none() && !self.searching(cx) { &self.sidebar } else { &self.scroll };
-        scroll.scroll_to_item(row);
+        let mut first = 0;
+        for (row, group) in super::layout::rows(lines).enumerate() {
+            if group.iter().any(|line| line.holds(mark)) {
+                scroll.scroll_to_item(if leading { first } else { row });
+                return;
+            }
+            if group[0].stop().is_some() {
+                first = row + 1;
+            }
+        }
     }
 
     pub(super) fn step(&mut self, lines: &[Line], down: isize, cx: &App) {
@@ -139,14 +144,7 @@ impl Settings {
             Section::Projects => self.projects.entered(cx),
             Section::Configuration => self.configuration.open(ConfigAction::OpenOn(machine), cx),
             Section::Library => self.configuration.open(ConfigAction::Open, cx),
-            Section::GroupUpdates | Section::Updates => {
-                let target = if section == Section::GroupUpdates {
-                    UpdateTarget::Group
-                } else {
-                    name.map_or(UpdateTarget::Local, UpdateTarget::Remote)
-                };
-                self.cursor = self.updates.open(target, false, cx).map(Act::from);
-            }
+            Section::Updates => self.cursor = self.updates.open(false, cx).map(Act::from),
             _ => {}
         }
         if let Some(apart) = section.apart() {

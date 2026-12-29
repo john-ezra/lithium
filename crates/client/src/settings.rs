@@ -28,7 +28,7 @@ pub use pages::{
 };
 pub use sign_ins::{Reveal, Revealed, SignIns};
 pub use updates::{
-    Manage, Releases, STARTUP_CHECK_AFTER, Scope, UPDATE_ACTIONS, UpdateReview, UpdateTarget, Updates, availability,
+    Manage, Releases, STARTUP_CHECK_AFTER, Scope, UPDATE_ACTIONS, UpdateReview, Updates, availability,
     package_versions, update_notice,
 };
 
@@ -46,7 +46,6 @@ pub enum Section {
     Defaults,
     AllAccounts,
     Connection,
-    GroupUpdates,
     Library,
     General,
     Updates,
@@ -64,14 +63,14 @@ pub enum Section {
 
 /// Only the destinations in the sidebar. Search also reaches the pages within each.
 pub const GROUPS: [(&str, &[Section]); 2] = [
-    ("", &[Section::Local, Section::Remote, Section::Group]),
+    ("", &[Section::Local, Section::Remote, Section::Group, Section::Updates]),
     ("Workspace", &[Section::Projects, Section::ScheduledTasks, Section::Archive]),
 ];
 
 const INTERFACE: &[Section] = &[Section::General, Section::Keybindings];
 const AGENTS: &[Section] = &[Section::Providers, Section::Accounts, Section::Threads];
-const SYSTEM: &[Section] = &[Section::Updates, Section::Connection];
-const MEMBERSHIP: &[Section] = &[Section::Environments, Section::GroupUpdates];
+const SYSTEM: &[Section] = &[Section::Connection];
+const MEMBERSHIP: &[Section] = &[Section::Environments];
 const SHARED: &[Section] = &[Section::Defaults, Section::Library, Section::AllAccounts, Section::SourceControl];
 
 /// A section that is a view of its own, which Settings shows in its place.
@@ -117,10 +116,6 @@ impl Section {
         matches!(self, Self::Accounts | Self::AllAccounts)
     }
 
-    pub fn is_updates(self) -> bool {
-        matches!(self, Self::Updates | Self::GroupUpdates)
-    }
-
     /// Every page as search lists it, by its name and its words, numbered in the order of [`Section::all`].
     pub fn searched() -> Vec<SettingsPage> {
         Self::all().map(|section| SettingsPage { name: section.name(), words: section.words() }).collect()
@@ -139,7 +134,6 @@ impl Section {
             Section::Defaults => "Interface defaults",
             Section::AllAccounts => "Account overview",
             Section::Library => "Skills library",
-            Section::GroupUpdates => "Group updates",
             Section::Connection => "Connection & startup",
             Section::General => "Interface",
             Section::Updates => "Updates",
@@ -164,10 +158,9 @@ impl Section {
             Section::Defaults => "Preferences shared by the group",
             Section::AllAccounts => "Compare sign-ins across machines",
             Section::Connection => "Connections and starting the server at login",
-            Section::GroupUpdates => "Versions, channel and updates across the group",
             Section::Library => "Share skills and instructions",
             Section::General => "Theme, alerts, tool calls, skills, thread width, and project list",
-            Section::Updates => "Installed versions and release channel",
+            Section::Updates => "Installed versions, release channels and updates for all machines",
             Section::Keybindings => "Search commands and their shortcuts",
             Section::Configuration => "Skills and instructions on this machine",
             Section::Providers => "Launch options and text generation",
@@ -190,7 +183,6 @@ impl Section {
             Section::Defaults => &["group defaults", "shared preferences", "inherit"],
             Section::AllAccounts => &["group accounts", "account status"],
             Section::Library => &["group library", "distribution", "share", "skills and instructions"],
-            Section::GroupUpdates => &["update all", "all machines", "check for updates", "release channel"],
             Section::Connection => &[
                 "start at login",
                 "start server at login",
@@ -227,9 +219,18 @@ impl Section {
                 "empty",
                 "sidebar",
             ],
-            Section::Updates => {
-                &["check for updates", "check for updates on startup", "update channel", "stable", "dev", "version"]
-            }
+            Section::Updates => &[
+                "check for updates",
+                "check for updates on startup",
+                "update all",
+                "all machines",
+                "group updates",
+                "release channel",
+                "update channel",
+                "stable",
+                "dev",
+                "version",
+            ],
             Section::Keybindings => &["keys", "keybindings", "shortcuts", "help"],
             Section::Configuration => &[
                 "agent configuration",
@@ -362,19 +363,13 @@ pub enum Line<A> {
         on: bool,
         source: Option<String>,
     },
-    /// A chart that takes no key: what heads each column, then its rows.
-    Chart {
-        columns: Vec<String>,
-        rows: Vec<ChartRow>,
+    /// An installed release and the action available for that machine.
+    Release {
+        machine: String,
+        versions: String,
+        status: String,
+        action: Option<(Stop<A>, &'static str)>,
     },
-}
-
-/// A row of a [`Line::Chart`]: a cell under each heading, or under the first ones alone where it has no more to
-/// show, and what is said after them, where anything is.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ChartRow {
-    pub cells: Vec<String>,
-    pub said: String,
 }
 
 impl<A> Line<A> {
@@ -391,7 +386,7 @@ impl<A> Line<A> {
 /// A row takes one step to cross, however many choices its menu offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stop<A> {
-    at: Mark<A>,
+    pub at: Mark<A>,
     others: Vec<Mark<A>>,
     select: bool,
 }
@@ -406,6 +401,7 @@ impl<A: Copy + Eq> Line<A> {
     pub fn stop(&self) -> Option<Stop<A>> {
         match self {
             Self::Choice { mark, .. } => Some(Stop { at: *mark, others: vec![], select: false }),
+            Self::Release { action: Some((stop, _)), .. } => Some(stop.clone()),
             Self::Switch { mark, other, .. } => Some(Stop { at: *mark, others: vec![*other], select: false }),
             Self::Select { options, in_force, .. } => {
                 let at = options.get(in_force.unwrap_or_default())?.0;
@@ -418,6 +414,7 @@ impl<A: Copy + Eq> Line<A> {
     pub fn holds(&self, mark: Mark<A>) -> bool {
         match self {
             Self::Choice { mark: m, .. } => *m == mark,
+            Self::Release { action: Some((stop, _)), .. } => stop.holds(mark),
             Self::Switch { mark: m, other, .. } => *m == mark || *other == mark,
             Self::Select { options, .. } => options.iter().any(|(m, _)| *m == mark),
             _ => false,

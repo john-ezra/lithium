@@ -27,6 +27,7 @@ use crate::keys::press;
 use crate::keys_line::KeysLine;
 use crate::list::{List, REMOVE_DROPPED};
 use crate::notify;
+use crate::sidebar::{self, Sidebar};
 use crate::theme;
 use crate::window::Window;
 pub use configuration::Configuring;
@@ -41,7 +42,7 @@ use lithium_client::response::agent::AgentResponse;
 use lithium_client::response::project::ProjectResponse;
 pub use lithium_client::settings::projects::ProjectHeld;
 use lithium_client::settings::projects::{self, ProjectRow};
-use lithium_client::settings::{self, ChartRow, Choice, Fit, General, Scope, Stop, UpdateTarget};
+use lithium_client::settings::{self, Choice, Fit, General, Scope, Stop};
 pub use lithium_client::settings::{Apart, Host, Section, in_force};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -197,7 +198,7 @@ pub struct Settings {
     pub view: View,
     title: Text,
     scope: MachinePicker,
-    pub navigation: navigation::Navigation,
+    pub navigation: Sidebar<Mark>,
     detail: Option<ProjectAt>,
     positions: Vec<(Act, usize)>,
     rows: View,
@@ -254,7 +255,7 @@ impl Settings {
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let scope = MachinePicker::new(app, clicks);
-        let navigation = navigation::Navigation::new(app, clicks, &named);
+        let navigation = Sidebar::new(app, clicks, &named, "Settings", settings::SEARCH_ASKS);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
         let notice = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
         let keys = Text::new(app, "").wrap(WrapMode::None);
@@ -399,7 +400,7 @@ impl Settings {
 
     /// Whether the updates are on screen, with nothing half done in them.
     pub fn shows_updates(&self) -> bool {
-        self.page.is_some_and(Section::is_updates) && self.asking.is_none()
+        self.page == Some(Section::Updates) && self.asking.is_none()
     }
 
     pub fn in_archive(&self) -> bool {
@@ -671,7 +672,7 @@ impl Settings {
                     lines.extend(wrapped(app, &format!("{}▏", input.path), inside).into_iter().map(Line::Said));
                 }
             }
-            Section::Updates | Section::GroupUpdates => {
+            Section::Updates => {
                 lines = self.updates.lines(&fit, (held.startup_check, Act::StartupCheck));
             }
             Section::Accounts | Section::Threads
@@ -977,14 +978,6 @@ impl Settings {
     }
 }
 
-pub(crate) fn updates_section(model: &Model) -> Section {
-    if model.machines_listed().is_some_and(|group| !lithium_client::home::joining(group)) {
-        Section::GroupUpdates
-    } else {
-        Section::Updates
-    }
-}
-
 /// Settings opens over the page, and over the projects list where that has the keys, which it gives back on closing.
 impl Feature for Settings {
     fn available(&self, _: &App, command: Command, model: &Model) -> bool {
@@ -1007,7 +1000,7 @@ impl Feature for Settings {
         if self.environment_lost(cx) {
             self.tell("Connection lost. Reopen this checkout after reconnecting.");
         }
-        let showing_updates = cx.model().has_keys() && self.page.is_some_and(Section::is_updates);
+        let showing_updates = cx.model().has_keys() && self.page == Some(Section::Updates);
         self.updates.follow_group(&mut Releasing(cx), showing_updates);
         if !cx.model().has_keys() {
             return false;
@@ -1104,9 +1097,8 @@ impl Feature for Settings {
             (Command::DismissUpdate, _) => self.updates.dismiss_notice(),
             (Command::Updates, _) => {
                 let reviewing = self.updates.unseen() > 0;
-                let page = updates_section(&cx.model());
-                self.open(page, listed.is_some());
-                self.enter(page);
+                self.open(Section::Updates, listed.is_some());
+                self.enter(Section::Updates);
                 cx.cover(DialogKind::Settings);
                 if reviewing {
                     self.updates.run(Manage::Enter, &mut Releasing(cx));

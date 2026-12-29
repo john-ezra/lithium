@@ -560,7 +560,7 @@ impl Shell {
 
     /// The three searches share a view. Switching between them always uses the original context.
     fn show_palette(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.dialog, Some(DialogKind::Search | DialogKind::Keys)) {
+        if matches!(self.dialog, Some(DialogKind::Search | DialogKind::Keys | DialogKind::Help)) {
             self.put_away_dialog(window, cx);
         }
         let offered = if command == Command::Keys { Vec::new() } else { self.offered(window, cx) };
@@ -814,7 +814,7 @@ impl Shell {
             let drawn = match command {
                 Command::Settings => Some(Icon::Settings),
                 Command::Usage => Some(Icon::Usage),
-                Command::Leader => Some(Icon::Keybindings),
+                Command::Help => Some(Icon::Help),
                 _ => None,
             };
             let (lit, ink) = match open == Some(command) {
