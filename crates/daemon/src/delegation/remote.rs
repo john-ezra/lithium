@@ -630,6 +630,8 @@ pub(crate) async fn delegate(
         Refusal::new("invalid_request", format!("{machine} did not start the task's thread: {reason}"))
     })?;
     let id = child.thread.id;
+    // Its conversation stays there. What it comes to is asked for as it is followed.
+    far.send(request::LeaveStream { stream: child.stream }).await.map_err(dropped)?;
     // Named as the task is, so that the thread shows there by what it is for.
     let renaming = request::Organize { thread: id, change: OrganizeAction::Rename(title.clone()) };
     let _ = far.call(renaming, None).await.map_err(dropped)?;
