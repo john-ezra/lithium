@@ -8,6 +8,7 @@ mod journal;
 
 pub(crate) use journal::{Journal, RecordFailure, WholeLines};
 
+use crate::search::{self, KeptMessages};
 use crate::usage::{self, Reporting, Usage, Used};
 use content::{Content, sync_directory};
 use journal::{OnDisk, ThreadFile};
@@ -91,7 +92,7 @@ pub(crate) struct LoadedThread {
     pub activity: Activity,
     pub usage: Usage,
     /// As [`StoredThread::rested`] says.
-    pub rested: Option<ListedItems>,
+    pub rested: Option<Rested>,
     file: ThreadFile,
 }
 
@@ -112,8 +113,22 @@ pub(crate) struct StoredThread {
     pub activity: Activity,
     pub usage: Usage,
     /// Its conversation was set aside, as [`Thread::rest`] does, and [`Store::conversation`] reads it back.
-    pub rested: Option<ListedItems>,
+    pub rested: Option<Rested>,
     pub journal: Journal,
+}
+
+/// What stays in memory of a conversation set aside, so that listing and searching the thread read nothing back.
+pub(crate) struct Rested {
+    pub listed: ListedItems,
+    /// `None` for a thread no search looks at, as its conversation was set aside or since.
+    pub messages: Option<KeptMessages>,
+}
+
+impl Rested {
+    pub(crate) fn of(whole: &Thread) -> Self {
+        let messages = search::searches(whole).then(|| KeptMessages::of(whole));
+        Self { listed: whole.listed_items(), messages }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -420,7 +435,7 @@ impl Store {
                 Err(error) => Err(LoadError { path, refusal: error.to_string().into() }),
             };
             each(loaded.map(|mut loaded| {
-                loaded.rested = loaded.thread.rest(Thread::listed_items);
+                loaded.rested = loaded.thread.rest(Rested::of);
                 loaded
             }));
         }

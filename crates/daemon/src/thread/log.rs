@@ -3,9 +3,10 @@
 //! written goes through [`Shown`], which no change the file keeps can be made into.
 
 use super::{ListChange, ListSender, Proxied};
-use crate::store::{Activity, Journal, RecordFailure, Store, StoredThread, WholeLines};
+use crate::search::searches;
+use crate::store::{Activity, Journal, RecordFailure, Rested, Store, StoredThread, WholeLines};
 use crate::usage::{Count, Reporting, Usage, Used};
-use lithium_protocol::runs::{ListedItems, ListedThread};
+use lithium_protocol::runs::ListedThread;
 use lithium_protocol::{
     At, BackgroundCommand, ContextUsage, Head, Item, ItemId, Limits, ModelUsage, PoolRecovery, SendId, Source,
     TerminalActivity, TerminalNumber, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary,
@@ -20,7 +21,7 @@ const EVENT_BACKLOG: usize = 1024;
 pub(super) struct Log {
     thread: Snapshot,
     /// Of a thread whose items are set aside, as [`Snapshot::rest`] says, and whose file holds them all.
-    rested: Option<ListedItems>,
+    rested: Option<Rested>,
     /// How many times they have been set aside, so that a conversation read back outside the lock is known to be the
     /// one still set aside.
     rests: u64,
@@ -157,9 +158,13 @@ impl Log {
     /// Reads nothing back from the file.
     pub(super) fn listed(&self) -> ListedThread {
         match &self.rested {
-            Some(items) => self.thread.listed_with(items),
+            Some(rested) => self.thread.listed_with(&rested.listed),
             None => self.thread.listed(),
         }
+    }
+
+    pub(super) fn rested(&self) -> Option<&Rested> {
+        self.rested.as_ref()
     }
 
     pub(super) fn summary(&self) -> &ThreadSummary {
@@ -387,8 +392,13 @@ impl Log {
     /// only whole copy. From then on the file has every item, since each change to one is made with the conversation
     /// read back.
     pub(super) fn rest(&mut self) {
-        if self.rested.is_none() && self.journal.caught_up() {
-            self.rested = self.thread.rest(Snapshot::listed_items);
+        if let Some(rested) = &mut self.rested {
+            // It may have been archived since.
+            if !searches(&self.thread) {
+                rested.messages = None;
+            }
+        } else if self.journal.caught_up() {
+            self.rested = self.thread.rest(Rested::of);
             self.rests += u64::from(self.rested.is_some());
         }
     }
