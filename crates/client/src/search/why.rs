@@ -114,6 +114,7 @@ fn lacks(command: Command, standing: &Standing) -> &'static str {
         Command::SignIn if standing.reachable => "This agent has no account to sign in to",
         Command::SignIn => RECONNECT,
         Command::PreviousAgents => on_thread("No previous agents in the details column"),
+        Command::DismissUpdate => "No update notice to dismiss",
         Command::Review => on_reached("No approval or question waiting"),
         Command::Stop => on_reached("No running turn"),
         Command::Rewind | Command::Fork => on_reached("Needs a previous turn"),

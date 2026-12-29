@@ -424,8 +424,12 @@ impl View for Settings {
     const OWNERS: &[Owner] = &[Owner::Dialog(DialogKind::Settings)];
 
     fn available(&self, command: Command, cx: &App) -> bool {
-        matches!(command, Command::Settings | Command::Updates)
-            || command == Command::SignIn && logins::agent(cx).is_some()
+        match command {
+            Command::Settings | Command::Updates => true,
+            Command::DismissUpdate => self.updates.has_notice(),
+            Command::SignIn => logins::agent(cx).is_some(),
+            _ => false,
+        }
     }
 
     fn run(&mut self, command: Command, _window: &mut Window, cx: &mut Context<Self>) {
@@ -437,6 +441,7 @@ impl View for Settings {
             }
             Command::Settings => cx.emit(Ask::PutUp(Opening::Settings(Section::Local))),
             Command::Updates => cx.emit(Ask::PutUp(Opening::CheckUpdates)),
+            Command::DismissUpdate => self.updates.dismiss_notice(cx),
             _ => {}
         }
     }
@@ -770,9 +775,7 @@ impl View for Settings {
             }
             _ => {}
         }
-        if let Some(found) = self.updates.found_moved() {
-            cx.emit(Ask::Say(Word::UpdatesFound(found)));
-        }
+        self.updates.tell_page(cx);
     }
 }
 
@@ -791,7 +794,7 @@ impl Feature for Settings {
             }
         });
         // An app that takes the place of one an update replaced has just been updated, as the terminal interface's has.
-        if preferences::startup_check(cx).is_some() && !crate::reopen::resumes(cx) {
+        if !crate::reopen::resumes(cx) {
             cx.spawn(async move |settings, cx| {
                 cx.background_executor().timer(STARTUP_CHECK_AFTER).await;
                 _ = settings.update(cx, |settings, cx| settings.updates.check_on_startup(cx));

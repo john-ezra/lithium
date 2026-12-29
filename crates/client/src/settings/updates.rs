@@ -11,6 +11,7 @@ use super::pages::Fit;
 use super::{ChartRow, Line, Mark};
 use crate::daemons::MachinesListed;
 use crate::data::{Availability, Channel, Member, PackageVersion, ReleaseAction, ReleaseStatus, UpdateOffer};
+use crate::keys::Command;
 use crate::response::Response;
 use crate::response::machines::MachinesResponse;
 use crate::revision::Revision;
@@ -67,7 +68,7 @@ pub fn availability(member: &Member) -> Result<Availability, &'static str> {
     if member.off { Err("Switched off here") } else { Ok(member.availability()) }
 }
 
-/// Which machines this interface checks on startup, when enabled.
+/// Which machines this interface checks on startup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Scope {
@@ -132,8 +133,8 @@ impl UpdateTarget {
 pub struct Updates<T> {
     target: UpdateTarget,
     listing: Option<T>,
-    group_check: bool,
-    startup: Startup,
+    /// What to ask of members still being listed.
+    group_check: Option<Check>,
     /// The telling of the group the rows follow, and the machines then [`apart`].
     listed: (Revision, Vec<String>),
     rows: Vec<Row<T>>,
@@ -142,12 +143,10 @@ pub struct Updates<T> {
     waiting: Vec<usize>,
 }
 
-#[derive(Default, PartialEq)]
-enum Startup {
-    #[default]
-    Waiting,
-    Checking,
-    Done,
+#[derive(Clone, Copy, PartialEq)]
+enum Check {
+    Notify,
+    Quiet,
 }
 
 #[derive(PartialEq)]
@@ -177,6 +176,7 @@ struct Row<T> {
     pending: Option<(T, ReleaseAction)>,
     /// Asks whether what the row shows is still so. The row goes on showing it until the answer.
     rereading: Option<T>,
+    asked: Option<Check>,
     check_after: Option<CheckAfter>,
     selected: bool,
     /// Why an update left it as it was, until it is updated or found to have nothing newer.
@@ -192,6 +192,7 @@ impl<T: Copy + Eq> Row<T> {
             machine: member.map(|m| m.name.clone()),
             pending: None,
             rereading: None,
+            asked: None,
             check_after: None,
             selected: false,
             behind: None,
@@ -238,9 +239,12 @@ impl<T: Copy + Eq> Row<T> {
         }
     }
 
-    /// A check the user asks for reads first the versions that could not be read, once: the answer goes on to
-    /// [`Row::check`], which leaves a machine that still cannot be read as it is.
-    fn check_asked(&mut self, cx: &mut dyn Releases<Ticket = T>) {
+    fn check_asked(&mut self, check: Check, cx: &mut dyn Releases<Ticket = T>) {
+        // An early manual check covers just this machine. Leave its result or pending request alone.
+        if check == Check::Notify && self.asked.is_some() {
+            return;
+        }
+        self.asked = Some(check);
         let unread = self.status.is_none() && self.pending.is_none();
         if unread && matches!(self.availability, Ok(Availability::Online | Availability::Unknown)) {
             self.check_after = Some(CheckAfter::Status);
@@ -261,6 +265,10 @@ impl<T: Copy + Eq> Row<T> {
 
     fn ready(&self) -> bool {
         self.status.as_ref().is_some_and(|s| s.update.is_some())
+    }
+
+    fn unseen(&self) -> bool {
+        self.asked == Some(Check::Notify) && self.ready()
     }
 
     fn name(&self) -> &str {
@@ -407,8 +415,7 @@ impl<T> Default for Updates<T> {
         Self {
             target: UpdateTarget::Local,
             listing: None,
-            group_check: false,
-            startup: Startup::default(),
+            group_check: None,
             listed: Default::default(),
             rows: Vec::new(),
             error: None,
@@ -417,16 +424,16 @@ impl<T> Default for Updates<T> {
     }
 }
 
-/// How long after an interface opens it checks the group for updates, where the user chose that it does.
+/// How long after an interface opens it checks for updates.
 pub const STARTUP_CHECK_AFTER: Duration = Duration::from_secs(15);
 
-/// The result of the startup check and the path to Updates, in full and in short.
-pub fn found(machines: usize, path: &str) -> (String, String) {
-    let full = match machines {
-        1 => format!("Update available for 1 machine · {path}"),
-        n => format!("Updates available for {n} machines · {path}"),
-    };
-    (full, format!("Updates ({machines}) · {path}"))
+pub const UPDATE_ACTIONS: [(&str, Command); 2] = [("Review", Command::Updates), ("Dismiss", Command::DismissUpdate)];
+
+pub fn update_notice(machines: usize) -> String {
+    match machines {
+        1 => "Update available for 1 machine".to_owned(),
+        n => format!("Updates available for {n} machines"),
+    }
 }
 
 impl<T: Copy + Eq> Updates<T> {
@@ -435,37 +442,43 @@ impl<T: Copy + Eq> Updates<T> {
     }
 
     pub fn check_on_startup(&mut self, scope: Scope, cx: &mut dyn Releases<Ticket = T>) {
-        if self.startup != Startup::Waiting {
+        if self.group_check.is_some() {
             return;
         }
-        self.startup = Startup::Checking;
         match scope {
             Scope::Group => {
                 self.enter(&UpdateTarget::Group, cx);
-                self.check_group(cx);
+                self.check_group(Check::Notify, cx);
             }
             Scope::Machine => {
                 self.ensure_local();
-                self.rows[0].check_asked(cx);
+                self.rows[0].check_asked(Check::Notify, cx);
             }
         }
     }
 
     pub fn unseen(&self) -> usize {
-        if self.startup == Startup::Checking { self.rows.iter().filter(|row| row.ready()).count() } else { 0 }
+        self.rows.iter().filter(|row| row.unseen()).count()
+    }
+
+    /// Late replies still belong in Settings, but the notice stays hidden for the rest of this launch.
+    pub fn dismiss_notice(&mut self) {
+        self.group_check = self.group_check.map(|_| Check::Quiet);
+        for row in &mut self.rows {
+            row.asked = row.asked.map(|_| Check::Quiet);
+        }
     }
 
     /// The install to mark when opening the page to review an update found at startup.
     pub fn review(&mut self, target: UpdateTarget) -> Option<Manage> {
         self.target = target;
-        self.startup_offer()
+        let offer = self.startup_offer()?;
+        self.dismiss_notice();
+        Some(offer)
     }
 
     fn startup_offer(&self) -> Option<Manage> {
-        if self.startup != Startup::Checking {
-            return None;
-        }
-        let i = self.rows.iter().position(|row| self.target.includes(row.machine.as_deref()) && row.ready())?;
+        let i = self.rows.iter().position(|row| self.target.includes(row.machine.as_deref()) && row.unseen())?;
         Some(Manage::Install((self.target != UpdateTarget::Group).then_some(i)))
     }
 
@@ -493,27 +506,26 @@ impl<T: Copy + Eq> Updates<T> {
     }
 
     pub fn look(&mut self, cx: &mut dyn Releases<Ticket = T>) {
-        self.startup = Startup::Done;
         self.enter(&self.target.clone(), cx);
         if self.installing() {
             return;
         }
         if self.target == UpdateTarget::Group {
-            self.check_group(cx);
+            self.check_group(Check::Quiet, cx);
         } else if let Some(row) = self.rows.iter_mut().find(|row| self.target.includes(row.machine.as_deref())) {
-            row.check_asked(cx);
+            row.check_asked(Check::Quiet, cx);
         }
     }
 
-    fn check_group(&mut self, cx: &mut dyn Releases<Ticket = T>) {
-        self.group_check = true;
+    fn check_group(&mut self, check: Check, cx: &mut dyn Releases<Ticket = T>) {
+        self.group_check = Some(check);
         for row in &mut self.rows {
-            row.check_asked(cx);
+            row.check_asked(check, cx);
         }
     }
 
     fn refresh(&mut self, cx: &mut dyn Releases<Ticket = T>) {
-        self.group_check = false;
+        self.group_check = None;
         self.listed = (cx.group_told(), cx.apart());
         self.error = None;
         for row in &mut self.rows {
@@ -533,9 +545,9 @@ impl<T: Copy + Eq> Updates<T> {
 
     pub fn follow_group(&mut self, cx: &mut dyn Releases<Ticket = T>, showing: bool) {
         if showing && self.startup_offer().is_some() {
-            self.startup = Startup::Done;
+            self.dismiss_notice();
         }
-        if showing || self.startup == Startup::Checking {
+        if showing || self.group_check == Some(Check::Notify) {
             let visible = showing.then(|| self.target.clone());
             self.sync_group(cx, visible.as_ref(), false);
         }
@@ -624,10 +636,6 @@ impl<T: Copy + Eq> Updates<T> {
         if !self.in_scope(action) || self.installing() && action != Manage::Enter {
             return;
         }
-        // Reading versions leaves a scheduled check alone. A manual action takes over.
-        if !matches!(action, Manage::Enter | Manage::Refresh) {
-            self.startup = Startup::Done;
-        }
         match action {
             Manage::Retry(i) => {
                 if let Some(row) = self.rows.get_mut(i)
@@ -635,7 +643,7 @@ impl<T: Copy + Eq> Updates<T> {
                     && row.availability.is_ok()
                     && row.pending.is_none()
                 {
-                    row.check_after = self.group_check.then_some(CheckAfter::Status);
+                    row.check_after = self.group_check.map(|_| CheckAfter::Status);
                     row.send(ReleaseAction::Status, cx);
                 }
             }
@@ -657,10 +665,10 @@ impl<T: Copy + Eq> Updates<T> {
             Manage::Reopen => cx.reopen(),
             Manage::Check(Some(i)) => {
                 if let Some(row) = self.rows.get_mut(i) {
-                    row.check_asked(cx);
+                    row.check_asked(Check::Quiet, cx);
                 }
             }
-            Manage::Check(None) => self.check_group(cx),
+            Manage::Check(None) => self.check_group(Check::Quiet, cx),
             Manage::Install(only) => {
                 if only.is_none() {
                     for row in self.rows.iter_mut().filter(|row| !row.selected) {
@@ -698,8 +706,8 @@ impl<T: Copy + Eq> Updates<T> {
                 for member in members {
                     let mut row = Row::new(Some(member), &cx.apart());
                     row.reread(cx);
-                    if self.group_check {
-                        row.check(cx);
+                    if let Some(check) = self.group_check {
+                        row.check_asked(check, cx);
                     }
                     self.rows.push(row);
                 }
@@ -762,13 +770,8 @@ impl<T: Copy + Eq> Updates<T> {
         true
     }
 
-    /// The check as an interface opens is the interface's own to keep: `startup` is what it is set to, none where it
-    /// is off, with what choosing each of its values does.
-    pub fn lines<A: From<Manage>>(
-        &self,
-        fit: &dyn Fit,
-        startup: (Option<Scope>, impl Fn(Option<Scope>) -> A),
-    ) -> Vec<Line<A>> {
+    /// The startup check belongs to the machine running the interface.
+    pub fn lines<A: From<Manage>>(&self, fit: &dyn Fit, startup: (Scope, impl Fn(Scope) -> A)) -> Vec<Line<A>> {
         match &self.target {
             UpdateTarget::Group => self.group_lines(fit),
             UpdateTarget::Local => {
@@ -778,9 +781,8 @@ impl<T: Copy + Eq> Updates<T> {
                     self.machine(0, fit)
                 };
                 let (startup, set_startup) = startup;
-                let scopes = [None, Some(Scope::Machine), Some(Scope::Group)];
-                let value =
-                    |scope: Option<Scope>| (Mark::Act(set_startup(scope)), scope.map_or("Off", Scope::name).to_owned());
+                let scopes = [Scope::Machine, Scope::Group];
+                let value = |scope: Scope| (Mark::Act(set_startup(scope)), scope.name().to_owned());
                 lines.push(Line::values(
                     "Check for updates on startup",
                     scopes.map(value).into(),

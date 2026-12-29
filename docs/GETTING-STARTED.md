@@ -99,6 +99,8 @@ Press `Leader s s` to open Settings. Type to search, including for an option ins
 - **Group** holds membership and roles, group updates, shared interface defaults, the skills library, account status and Linear.
 - **Workspace** holds Projects, Scheduled tasks and Archive.
 
+Lithium checks for updates in the background when you open either app. Choose **Review** (`Leader s u`) to see what’s available or **Dismiss** (`Leader s d`) to hide the notice until you close the app. You can still [review updates in Settings](TECHNICAL.md#upgrading) at any time. Nothing installs until you confirm.
+
 Press `Leader a u` or `/usage` for live provider limits plus group token and estimated API cost totals.
 
 For CLI commands, `keybindings.json`, login services, and pairing options, see the [technical manual](TECHNICAL.md). For what Lithium stores and sends, see the [privacy policy](../PRIVACY.md).

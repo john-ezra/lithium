@@ -105,7 +105,8 @@ pub struct Adapter {
 /// than its output holds while it is not reading.
 struct Input {
     pipe: Box<dyn AsyncWrite + Send + Unpin>,
-    unsent: Vec<u8>,
+    /// Written from the front a part at a time, which may be tens of megabytes in all.
+    unsent: VecDeque<u8>,
     unflushed: bool,
     /// Once writing fails, as when the adapter has stopped reading, nothing more is written.
     broken: bool,
@@ -115,7 +116,7 @@ struct Input {
 
 impl Input {
     fn new(pipe: impl AsyncWrite + Send + Unpin + 'static) -> Self {
-        Self { pipe: Box::new(pipe), unsent: Vec::new(), unflushed: false, broken: false, written: 0 }
+        Self { pipe: Box::new(pipe), unsent: VecDeque::new(), unflushed: false, broken: false, written: 0 }
     }
 
     /// With nothing to do, never returns. Dropped before it returns, it has written nothing.
@@ -126,7 +127,7 @@ impl Input {
         let written = if self.unsent.is_empty() {
             self.pipe.flush().await.map(|()| self.unflushed = false)
         } else {
-            match self.pipe.write(&self.unsent).await {
+            match self.pipe.write(self.unsent.as_slices().0).await {
                 Ok(0) => Err(io::ErrorKind::WriteZero.into()),
                 Ok(written) => {
                     self.unsent.drain(..written);
@@ -294,7 +295,7 @@ impl Adapter {
 
     pub(crate) fn send(&mut self, message: &Value) {
         self.input.unsent.extend(message.to_string().into_bytes());
-        self.input.unsent.push(b'\n');
+        self.input.unsent.push_back(b'\n');
     }
 
     /// Fails if the adapter stops reading, closes its output, or exits first. Lines read meanwhile are still returned

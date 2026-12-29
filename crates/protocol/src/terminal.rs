@@ -202,39 +202,62 @@ impl From<&[u8]> for Bytes {
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-fn encode(bytes: &[u8]) -> String {
-    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let group = chunk.iter().enumerate().fold(0u32, |group, (at, &byte)| group | u32::from(byte) << (16 - 8 * at));
-        for at in 0..4 {
-            let digit = if at <= chunk.len() { ALPHABET[(group >> (18 - 6 * at) & 0x3f) as usize] } else { b'=' };
-            text.push(char::from(digit));
-        }
+/// Marks a byte that is not a digit: no digit's value has its top bit.
+const NO_DIGIT: u8 = 0xff;
+
+const VALUES: [u8; 256] = {
+    let mut values = [NO_DIGIT; 256];
+    let mut value = 0;
+    while value < ALPHABET.len() {
+        values[ALPHABET[value] as usize] = value as u8;
+        value += 1;
     }
-    text
+    values
+};
+
+fn quad([a, b, c]: [u8; 3]) -> [u8; 4] {
+    [a >> 2, a << 4 | b >> 4, b << 2 | c >> 6, c].map(|value| ALPHABET[usize::from(value & 0x3f)])
+}
+
+fn encode(bytes: &[u8]) -> String {
+    let (groups, rest) = bytes.as_chunks();
+    let mut text = vec![b'='; bytes.len().div_ceil(3) * 4];
+    let (quads, _) = text.as_chunks_mut();
+    for (written, &group) in quads.iter_mut().zip(groups) {
+        *written = quad(group);
+    }
+    if !rest.is_empty() {
+        let mut group = [0; 3];
+        group[..rest.len()].copy_from_slice(rest);
+        let digits = rest.len() + 1;
+        quads[groups.len()][..digits].copy_from_slice(&quad(group)[..digits]);
+    }
+    String::from_utf8(text).expect("every digit is ASCII")
 }
 
 fn decode(text: &str) -> Option<Vec<u8>> {
-    let text = text.as_bytes();
-    if !text.len().is_multiple_of(4) {
-        return None;
+    let (quads, []) = text.as_bytes().as_chunks() else { return None };
+    let Some((&last, whole)) = quads.split_last() else { return Some(Vec::new()) };
+    // Padding ends the last group alone, and takes its last digit, or its last two.
+    let (last, padding) = match last {
+        [a, b, b'=', b'='] => ([a, b, b'A', b'A'], 2),
+        [a, b, c, b'='] => ([a, b, c, b'A'], 1),
+        _ => (last, 0),
+    };
+    let mut bytes = vec![0; quads.len() * 3];
+    let (groups, _) = bytes.as_chunks_mut();
+    let mut seen = 0;
+    let mut group = |quad: [u8; 4]| {
+        let [a, b, c, d] = quad.map(|digit| VALUES[usize::from(digit)]);
+        seen |= a | b | c | d;
+        [a << 2 | b >> 4, b << 4 | c >> 2, c << 6 | d]
+    };
+    for (read, &quad) in groups.iter_mut().zip(whole) {
+        *read = group(quad);
     }
-    let mut bytes = Vec::with_capacity(text.len() / 4 * 3);
-    let groups = text.len() / 4;
-    for (index, quad) in text.chunks(4).enumerate() {
-        // Padding ends the last group alone, and takes its last digit, or its last two.
-        let padding = quad.iter().rev().take_while(|&&digit| digit == b'=').count();
-        if padding > 2 || padding > 0 && index + 1 < groups {
-            return None;
-        }
-        let mut group = 0u32;
-        for (at, &digit) in quad[..4 - padding].iter().enumerate() {
-            let value = ALPHABET.iter().position(|&letter| letter == digit)? as u32;
-            group |= value << (18 - 6 * at);
-        }
-        bytes.extend_from_slice(&group.to_be_bytes()[1..4 - padding]);
-    }
-    Some(bytes)
+    groups[whole.len()] = group(last);
+    bytes.truncate(bytes.len() - padding);
+    (seen & 0x80 == 0).then_some(bytes)
 }
 
 impl Serialize for Bytes {

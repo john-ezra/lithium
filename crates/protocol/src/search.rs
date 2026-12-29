@@ -16,6 +16,9 @@ pub struct Found {
 /// straight, as a keyboard that types curly ones has them typed. A character that folds to more than one stays as it
 /// is, so that a text and its fold have the same characters.
 pub fn folded(character: char) -> char {
+    if character.is_ascii() {
+        return character.to_ascii_lowercase();
+    }
     match character {
         'ς' => 'σ',
         '\u{2018}' | '\u{2019}' => '\'',

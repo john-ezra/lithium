@@ -1,7 +1,7 @@
 //! Only [`Git::push`] and [`Git::pull`] reach a remote; every other `git` here reaches none. A draft is staged in an
 //! index and object store of the daemon's own, so that reading it changes nothing of the repository.
 
-use super::{CommandOutput, Git, PRINTED, Purpose, STATUS_PRINTED};
+use super::{CommandOutput, Git, PRINTED, Purpose, STATUS_PRINTED, checkpoint::INDEX_SETTINGS};
 use crate::child::group::{CapturedOutput, OutputLimits, RunningGroup};
 use lithium_protocol::{ChangedFile, GitStatus, ThreadId};
 use std::ffi::OsStr;
@@ -19,7 +19,7 @@ const PROGRAM_PRINTED: usize = 1024 * 1024;
 /// pushed, never cloned.
 pub(crate) const DEFAULT_BRANCHES: [&str; 2] = ["main", "master"];
 
-/// `patch` is empty unless asked for.
+/// `summary` and `patch` are empty unless drafted for a message.
 pub(crate) struct StagedChanges {
     pub(crate) files: Vec<ChangedFile>,
     pub(crate) summary: String,
@@ -48,8 +48,9 @@ pub(crate) struct PullOutcome {
 
 impl Git {
     pub(crate) async fn action_status(&self, folder: &Path) -> Result<GitStatus, String> {
-        let mut read = self.branch_state(folder).await?;
-        read.files = self.draft(folder, None, false).await?.map(|staged| staged.files).unwrap_or_default();
+        let (read, drafted) = tokio::join!(self.branch_state(folder), self.draft(folder, None, false));
+        let mut read = read?;
+        read.files = drafted?.map(|staged| staged.files).unwrap_or_default();
         Ok(read)
     }
 
@@ -121,7 +122,7 @@ impl Git {
         &self,
         folder: &Path,
         files: Option<&[String]>,
-        patch: bool,
+        for_message: bool,
     ) -> Result<Option<StagedChanges>, String> {
         let objects = ["rev-parse", "--path-format=absolute", "--git-path", "objects"];
         let objects = self.run(folder, Purpose::Read, PRINTED, objects).await?;
@@ -137,11 +138,8 @@ impl Git {
             ("GIT_OBJECT_DIRECTORY", own.as_os_str()),
             ("GIT_ALTERNATE_OBJECT_DIRECTORIES", OsStr::new(&objects)),
         ];
-        let has_head = self.run(folder, Purpose::Read, PRINTED, ["rev-parse", "--verify", "--quiet", "HEAD"]).await?;
-        let from = if has_head.code == Some(0) { vec!["read-tree", "HEAD"] } else { vec!["read-tree", "--empty"] };
-        ran(self.output_given(folder, Purpose::Draft, PRINTED, from, &given).await?)
-            .succeeded("Git cannot read the commit the folder is at")?;
-        let mut adding = vec!["add", "-A", "--"];
+        self.read_head(folder, || Purpose::Draft, &index).await?;
+        let mut adding: Vec<&str> = INDEX_SETTINGS.into_iter().chain(["add", "-A", "--"]).collect();
         let specs = files.map(pathspecs).unwrap_or_default();
         match files {
             Some(_) => adding.extend(specs.iter().map(String::as_str)),
@@ -156,11 +154,12 @@ impl Git {
         if files.is_empty() {
             return Ok(None);
         }
-        let summary = vec!["-c", "diff.relative=false", "diff", "--cached", "--name-status"];
-        let summary = ran(self.output_given(folder, Purpose::Draft, STATUS_PRINTED, summary, &given).await?)
-            .succeeded("Git cannot list the changes")?;
-        let mut staged = StagedChanges { files, summary: summary.value().to_owned(), patch: String::new() };
-        if patch {
+        let mut staged = StagedChanges { files, summary: String::new(), patch: String::new() };
+        if for_message {
+            let summary = vec!["-c", "diff.relative=false", "diff", "--cached", "--name-status"];
+            let summary = ran(self.output_given(folder, Purpose::Draft, STATUS_PRINTED, summary, &given).await?)
+                .succeeded("Git cannot list the changes")?;
+            staged.summary = summary.value().to_owned();
             let args = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--cached", "--patch", "--minimal"];
             let args: Vec<&str> = ["-c", "diff.relative=false"].into_iter().chain(args).collect();
             staged.patch = cut(self.output_given(folder, Purpose::Draft, PATCH_PRINTED, args, &given).await?)?;
@@ -706,5 +705,28 @@ mod tests {
         let status = Git::with_settings("/dev/null").branch_state(&folder).await.unwrap();
 
         assert_eq!((status.default_branch, status.ahead, status.ahead_of_default), (false, 0, Some(1)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_draft_holds_an_edit_made_in_the_second_its_file_was_staged_in() {
+        let directory = TestDirectory::new();
+        let folder = directory.beside("drafted");
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder = lithium_protocol::canonical(folder).unwrap();
+        git(&folder, &["init", "--quiet", "--initial-branch=main"]);
+        git(&folder, &["config", "user.name", "Test"]);
+        git(&folder, &["config", "user.email", "test@example.com"]);
+        std::fs::write(folder.join("notes.txt"), "first\n").unwrap();
+        git(&folder, &["add", "notes.txt"]);
+        git(&folder, &["commit", "--quiet", "-m", "First"]);
+        // Of the same length, so that only the file's time could tell Git of it.
+        std::fs::write(folder.join("notes.txt"), "later\n").unwrap();
+        // Past the second, so that an index the draft writes now is newer than the edit.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+
+        let staged = Git::with_settings("/dev/null").draft(&folder, None, false).await.unwrap();
+
+        let files: Vec<String> = staged.into_iter().flat_map(|staged| staged.files).map(|file| file.path).collect();
+        assert_eq!(files, ["notes.txt"]);
     }
 }
