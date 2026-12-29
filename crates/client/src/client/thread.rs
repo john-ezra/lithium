@@ -124,8 +124,8 @@ impl Snapshot {
         self.threads.get(&at).cloned()
     }
 
-    /// Whether something sent to a thread, or to start one, has yet to show its daemon took it. It is held in memory alone until then, so
-    /// an app its system is about to hold still asks for time to finish.
+    /// Whether something sent to a thread, or to start one, has yet to show its daemon took it. It is held in memory alone
+    /// until then, so an app its system is about to hold still asks for time to finish.
     pub fn sending(&self) -> bool {
         self.new_thread.starting || self.threads.values().any(|of| of.unsettled())
     }
