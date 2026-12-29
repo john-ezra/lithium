@@ -2,17 +2,15 @@
 
 use super::machine_page::{Prompt, Typed};
 use super::{Act, Ask, Choice, Daemons, Line, Mark, Menus, Section, Settings, View, hosts, settings, switched};
-use crate::dialog;
-use crate::look::{
-    self, CHOICE, EMPHASIS, HAIRLINE, HEAD, LINE, Look, MARGIN, READING, SMALL, SMALL_LINE, TEXT, UNIT, tabular,
-};
-use crate::parts::{self, Edge, Icon, Lit};
+use crate::dialog::{self, sections};
+use crate::look::{self, CHOICE, HAIRLINE, LINE, Look, MARGIN, SMALL, SMALL_LINE, UNIT, tabular};
+use crate::parts::{self, Icon, Lit};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, Context, Div, InteractiveElement, IntoElement, Keystroke, ParentElement, Render, Stateful,
-    StatefulInteractiveElement, Styled, Window, div, px, relative,
+    StatefulInteractiveElement, Styled, Window, div, relative,
 };
-use gpui_component::input::Input;
+use sections::{bar, title};
 
 const NAMED: f32 = 0.5;
 
@@ -33,14 +31,6 @@ fn icon(section: Section) -> Icon {
         Section::SourceControl => Icon::Issue,
         Section::Archive => Icon::Archive,
     }
-}
-
-fn title(text: impl IntoElement) -> Div {
-    div().min_w_0().truncate().font_weight(EMPHASIS).text_size(READING).child(text)
-}
-
-fn bar() -> Div {
-    div().flex_none().h(HEAD + UNIT * 2.).px(MARGIN).flex().items_center().gap(UNIT * 2.)
 }
 
 /// A name and what is said of it, which takes no key: set in as the names of rows are, and as high as a row.
@@ -123,37 +113,26 @@ impl Settings {
     }
 
     fn navigation(&self, wide: bool, cx: &mut Context<Self>) -> Div {
-        let tones = Look::global(cx).tones;
         let head = bar().child(title("Settings").flex_1()).when(!wide, |head| head.child(self.close(cx)));
         let enabled = !self.editing(cx);
-        let input = Input::new(&self.search).appearance(false).disabled(!enabled).px_0().text_size(TEXT);
-        let search = dialog::line(Edge::Rest, cx)
-            .id("settings-search")
-            .flex_none()
-            .mx(UNIT * 3.)
-            .mb(UNIT * 2.)
-            .gap(UNIT * 2.)
-            .child(parts::small_icon(Icon::Search, Look::global(cx).colors.muted))
-            .child(div().flex_1().min_w_0().child(input))
-            .when(enabled && self.page.is_some(), |field| {
+        let search = sections::search("settings-search", &self.search, enabled, cx).when(
+            enabled && self.page.is_some(),
+            |field| {
                 field.on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(|settings, _, window, cx| {
                         settings.sidebar(window, cx);
                     }),
                 )
-            });
+            },
+        );
         let rows = settings::sections()
             .into_iter()
             .enumerate()
             .map(|(at, line)| self.nav_row(at, line, enabled, cx))
             .collect::<Vec<_>>();
         let list = dialog::list("settings-sections", &self.sidebar).max_h_full().flex_1().children(rows);
-        div()
-            .flex()
-            .flex_col()
-            .min_h_0()
-            .when(wide, |nav| nav.w(px(216.)).flex_none().border_r(HAIRLINE).border_color(tones.line))
+        sections::sidebar(wide, cx)
             .when(!wide && !self.searching(cx), |nav| nav.flex_1().min_w_0())
             .when(!wide && self.searching(cx), |nav| nav.flex_none())
             .child(head)
@@ -427,8 +406,7 @@ fn said_alone(line: &Line, cx: &App) -> AnyElement {
 
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let size = window.viewport_size();
-        let wide = size.width >= px(720.);
+        let (panel, wide) = sections::panel(window, &self.focus);
         let nav = (wide || self.page.is_none()).then(|| self.navigation(wide, cx));
         let show = wide || self.page.is_some();
         let header = show.then(|| self.heading(window, cx));
@@ -438,17 +416,6 @@ impl Render for Settings {
         } else {
             None
         };
-        div()
-            .w(px(840.))
-            .max_w_full()
-            .h((size.height * 0.7).min(px(576.)))
-            .min_h_0()
-            .self_start()
-            .flex()
-            .when(!wide, |dialog| dialog.flex_col())
-            .track_focus(&self.focus)
-            .text_size(TEXT)
-            .children(nav)
-            .children(content)
+        panel.children(nav).children(content)
     }
 }

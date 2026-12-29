@@ -14,6 +14,8 @@ pub(super) fn listen(screen: &Rc<RefCell<Screen>>) {
     dialogs.borrow().chooser.on_typed(redrawn(screen, |dialogs| dialogs.chooser.typed()));
     dialogs.borrow().projects.on_typed(redrawn(screen, |dialogs| dialogs.projects.typed()));
     dialogs.borrow().settings.on_typed(redrawn(screen, |dialogs| dialogs.settings.typed()));
+    let keys = screen.borrow().keys.clone();
+    dialogs.borrow().help.on_typed(redrawn(screen, move |dialogs| dialogs.help.typed(&keys.borrow())));
 }
 
 /// What is typed in a dialog's filter is taken, and what shows drawn again.
@@ -110,6 +112,9 @@ impl Screen {
 
     /// The dialog shows over what showed, the column with the keys staying beneath it.
     pub(super) fn cover(&mut self, app: &App, kind: DialogKind) {
+        if kind == DialogKind::Help {
+            return self.over_selection(app, kind);
+        }
         match self.stack().keys() {
             Layer::Dialog(shown) => {
                 self.cover.take_dialog();
@@ -136,14 +141,14 @@ impl Screen {
         self.lend(app, kind, |dialogs, around| dialogs.get_mut(kind).shown(app, around));
     }
 
-    /// The palette and the keys view hide what they went over as they go.
+    /// A guide or palette dismissed with the selection beneath it lets that selection go, too.
     pub(super) fn hide(&mut self, app: &App, kind: DialogKind) {
         self.lend(app, kind, |dialogs, around| {
             let dialog = dialogs.get_mut(kind);
             dialog.hide();
             dialog.hidden(app, around);
         });
-        if matches!(kind, DialogKind::Search | DialogKind::Keys)
+        if matches!(kind, DialogKind::Search | DialogKind::Keys | DialogKind::Help)
             && let Some((Some(from), _)) = self.cover.take_searched_from()
         {
             self.hide(app, from);

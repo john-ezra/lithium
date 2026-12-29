@@ -154,6 +154,7 @@ fn lacks(command: Command, standing: &Standing) -> &'static str {
         | Command::ThreadsColumn
         | Command::DetailsColumn
         | Command::Settings
+        | Command::Help
         | Command::Updates
         | Command::Leader
         | Command::Commands
@@ -167,6 +168,6 @@ fn lacks(command: Command, standing: &Standing) -> &'static str {
 /// command that works anywhere acts on no thread, and the usage and pairing dialogs on none either.
 pub fn acts_on_page(command: Command) -> bool {
     entry_of(command).place != CommandPlace::Anywhere
-        && command != Command::Usage
+        && !matches!(command, Command::Usage | Command::Help)
         && entry_of(command).owner != Owner::Dialog(crate::keys::DialogKind::Machines)
 }

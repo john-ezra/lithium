@@ -69,11 +69,11 @@ impl Shell {
     }
 
     pub(super) fn begin_leader(&mut self, leader: Key, at_once: bool, window: &mut Window, cx: &mut Context<Self>) {
-        // The list of commands leaves the leader to what it was shown over.
+        // Help and the command palette both show shortcuts for the view they covered.
         let commands = super::DialogKind::Search;
         let seen = Seen { shell: self, window, cx };
         let from_commands = self.dialog == Some(commands) && seen.opened_by(commands) == Some(Command::Commands);
-        if from_commands {
+        if from_commands || self.dialog == Some(super::DialogKind::Help) {
             self.put_away_dialog(window, cx);
             self.give_keys(window, cx);
         }
