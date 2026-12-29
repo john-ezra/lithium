@@ -2,7 +2,7 @@ import SwiftUI
 
 /// The projects of the machine the phone is paired with and their threads, as the desktop app's projects column lists
 /// them, under a head that names the machine and says how the link to it stands. Every row, word and mark is the
-/// library's; the page draws them. A thread's row opens nothing yet, so nothing about it looks as if it would.
+/// library's; the page draws them. A thread's row opens its conversation.
 struct Projects: View {
     @Environment(\.look) private var look
     @Environment(Phone.self) private var phone
@@ -12,7 +12,7 @@ struct Projects: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             head
-            Standing(connection: page.connection, forget: forget)
+            LinkStanding(connection: page.connection, forget: forget)
             switch page.connection {
             case .linking(let linking):
                 Note(lines: [linking], working: true)
@@ -73,7 +73,7 @@ struct Projects: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(page.rows.enumerated()), id: \.element.id) { at, row in
-                    Line(row: row, settled: phone.showSettled)
+                    Listed(row: row, settled: phone.showSettled, open: phone.open)
                         .padding(.top, parted(row, at) ? Size.unit * 4 : 0)
                 }
             }
@@ -104,10 +104,11 @@ struct Projects: View {
 
 /// How the link to the machine stands, where it is down: the library's word and why, and a way out. Where nothing but
 /// pairing again brings the machine back, the way out pairs again; elsewhere it forgets the machine.
-private struct Standing: View {
+struct LinkStanding: View {
     @Environment(\.look) private var look
     let connection: Connection
-    let forget: () -> Void
+    /// None where the page offers no way out, as a conversation leaves that to the list.
+    var forget: (() -> Void)?
 
     var body: some View {
         if case .down(let word, let why, _, let leave) = connection {
@@ -118,15 +119,17 @@ private struct Standing: View {
                     .foregroundStyle(Color(look.palette.muted))
                     .lineSpacing(Size.unit / 2)
                     .fixedSize(horizontal: false, vertical: true)
-                Button(action: forget) {
-                    Text(leave)
-                        .frame(minHeight: Size.row, alignment: .leading)
-                        .contentShape(.rect)
+                if let forget {
+                    Button(action: forget) {
+                        Text(leave)
+                            .frame(minHeight: Size.row, alignment: .leading)
+                            .contentShape(.rect)
+                    }
+                    .font(.sans(Size.small, relativeTo: .footnote))
+                    .fontWeight(.emphasis)
+                    .tint(Color(look.palette.accent))
+                    .padding(.vertical, -Size.unit * 3)
                 }
-                .font(.sans(Size.small, relativeTo: .footnote))
-                .fontWeight(.emphasis)
-                .tint(Color(look.palette.accent))
-                .padding(.vertical, -Size.unit * 3)
             }
             .padding(Size.unit * 4)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -142,7 +145,7 @@ private struct Standing: View {
 }
 
 /// What the list says in place of its rows: a line in a row's own ink, and under it what follows from it, as a note.
-private struct Note: View {
+struct Note: View {
     @Environment(\.look) private var look
     let lines: [String]
     let working: Bool
@@ -178,10 +181,11 @@ private struct FlowingTags: View {
 }
 
 /// A row of the list.
-private struct Line: View {
+private struct Listed: View {
     @Environment(\.look) private var look
     let row: ListRow
     let settled: (Bool) -> Void
+    let open: (ThreadAt) -> Void
 
     var body: some View {
         switch row {
@@ -201,25 +205,31 @@ private struct Line: View {
             .padding(.horizontal, Size.unit * 2)
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isHeader)
-        case .thread(_, let title, let titled, let unseen, let project, let mark, let markInk, let word):
-            HStack(spacing: Size.unit * 2) {
-                ThreadMark(mark: mark, ink: markInk)
-                Text(title)
-                    .font(.sans(Size.text, relativeTo: .body))
-                    .foregroundStyle(ink(titled: titled, unseen: unseen))
-                    .lineLimit(1)
-                    .layoutPriority(1)
-                if let project {
-                    aside(project)
+        case .thread(_, let title, let titled, let unseen, let project, let at, let mark, let markInk, let word):
+            Button {
+                open(at)
+            } label: {
+                HStack(spacing: Size.unit * 2) {
+                    ThreadMark(mark: mark, ink: markInk)
+                    Text(title)
+                        .font(.sans(Size.text, relativeTo: .body))
+                        .foregroundStyle(ink(titled: titled, unseen: unseen))
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                    if let project {
+                        aside(project)
+                    }
+                    Spacer(minLength: 0)
+                    if let word {
+                        Tag(said: word)
+                    }
                 }
-                Spacer(minLength: 0)
-                if let word {
-                    Tag(said: word)
-                }
+                .frame(minHeight: Size.row)
+                .padding(.horizontal, Size.unit * 2)
+                .contentShape(.rect)
+                .accessibilityElement(children: .combine)
             }
-            .frame(minHeight: Size.row)
-            .padding(.horizontal, Size.unit * 2)
-            .accessibilityElement(children: .combine)
+            .buttonStyle(.plain)
         case .settled(_, let title, let count, let open):
             Button {
                 settled(!open)
@@ -270,7 +280,7 @@ private struct Line: View {
 extension ListRow {
     var id: String {
         switch self {
-        case .project(let id, _, _, _), .thread(let id, _, _, _, _, _, _, _), .settled(let id, _, _, _): id
+        case .project(let id, _, _, _), .thread(let id, _, _, _, _, _, _, _, _), .settled(let id, _, _, _): id
         }
     }
 }

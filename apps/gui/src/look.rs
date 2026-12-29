@@ -371,10 +371,7 @@ pub fn note(text: impl Into<SharedString>, cx: &App) -> Div {
     div().text_color(Look::global(cx).colors.muted).line_height(LINE).child(text.into())
 }
 
-/// Text from outside on one line, its runs of white space each a space, as a row shows it.
-pub fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
+pub use lithium_client::conversation::words::one_line;
 
 /// The palette's color for what the client library says is drawn in that tone.
 pub fn tone(tone: Tone, cx: &App) -> Hsla {

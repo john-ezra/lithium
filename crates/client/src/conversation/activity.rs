@@ -2,7 +2,7 @@
 //! conversation" asks: thinking while a turn runs and nothing of it shows yet, compacting context while that runs, and
 //! between turns what the thread waits on, with how long the turn has run.
 
-use super::words::left_running;
+use super::words::{elapsed, left_running};
 use super::{Visibility, steps};
 use crate::data::{Item, ItemId, ItemKind, ItemState, Thread, ThreadState, WaitingMessage};
 use crate::standing::{ThreadStanding, waiting, watch_holds_for};
@@ -19,6 +19,17 @@ pub struct Activity {
     pub since: Option<u64>,
     /// One line of what the agent last thought or said, which Zen shows in place of the work it hides.
     pub preview: Option<String>,
+}
+
+/// How long the turn has run, as the line says it, of one that started at `since`, both in milliseconds since the Unix
+/// epoch.
+pub fn time(since: u64, now: u64) -> String {
+    elapsed(now.saturating_sub(since))
+}
+
+/// How many milliseconds until that says the next second. Nothing started counts from now.
+pub fn until_next_second(since: Option<u64>, now: u64) -> u64 {
+    1000 - since.map_or(0, |since| now.saturating_sub(since) % 1000)
 }
 
 /// What a conversation of `thread` knows beside it: whether its daemon is reached, whether a compaction the user asked

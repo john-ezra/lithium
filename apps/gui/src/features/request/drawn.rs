@@ -16,7 +16,7 @@ use gpui_component::input::Input;
 use lithium_client::data::{Item, Question, Thread};
 use lithium_client::review::question::{self, Row, reply_words};
 use lithium_client::review::{
-    Answering, Approval, Call, Decision, NOT_ANSWERED, OWN_ANSWER, Open, PRIVATE_REQUEST, Review, SUBMIT, unanswered,
+    Answering, Approval, Call, Decision, NOT_ANSWERED, OWN_ANSWER, Open, Review, SUBMIT, unanswered,
 };
 
 pub(super) fn request(request: &Request, cx: &mut Context<Request>) -> Div {
@@ -48,11 +48,7 @@ fn mark(cx: &Context<Request>) -> Div {
 /// The line that says what waits to be reviewed, and how: a click on it reviews it, as its key does.
 fn waiting(request: &Request, review: &Review, thread: &Thread, cx: &mut Context<Request>) -> Option<Div> {
     let hover = Look::global(cx).tones.hover;
-    let said = match (review.asking(), review.private(thread)) {
-        (Some(asking), _) => review.summary(asking, one_line),
-        (None, Some((_, _, title))) => format!("{PRIVATE_REQUEST} · {}", one_line(title)),
-        (None, None) => return None,
-    };
+    let said = review.waits(review.asking(), thread, one_line)?;
     let action = parts::aside(if request.reachable(cx) { "Review" } else { "offline" }, cx);
     // It fills the surface, so its ground under the pointer is rounded to lie inside the surface's edge.
     let line = div()

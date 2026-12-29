@@ -1,5 +1,5 @@
-use crate::agent::{Agent, FromUser, GoesOn, Lister, RewindFuture, Turn, TurnFuture, TurnStart};
-use lithium_protocol::{ItemId, ItemKind, Model, ModelList, ModelOption, OptionValue};
+use crate::agent::{Agent, FromUser, GoesOn, ItemInput, Lister, RewindFuture, Turn, TurnFuture, TurnStart};
+use lithium_protocol::{ItemId, ItemKind, Model, ModelList, ModelOption, OptionValue, Todo, TodoState};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,6 +8,24 @@ pub const REPLY: &str = "Hello from the **built-in test agent**. I answer every 
 streamed in pieces, so Lithium runs and can be tested without a provider.\n\n\
 - The daemon sends each piece as a change to this item.\n\
 - The interface appends each piece as it arrives.\n";
+
+/// A message that opens with this has the agent pretend to work before it answers, so that what a conversation shows of
+/// an agent's steps can be seen and tested without a provider. Nothing is run or changed.
+const PRETEND: &str = "Pretend to work";
+
+/// What it answers once it has pretended to work.
+const WORKED: &str = "I pretended to work: **nothing was run or changed**.\n\n\
+## What each step stood for\n\n\
+| Step | Stands for | Seconds |\n\
+| :--- | :--- | ---: |\n\
+| `cargo test` | a command | 1 |\n\
+| `src/lib.rs` | a file changed | 2 |\n\n\
+The change would read:\n\n\
+```rust\n\
+pub fn greet(name: &str) -> String {\n    format!(\"Hello, {name}. This line is longer than a phone is wide.\")\n}\n\
+```\n\n\
+1. A list keeps its numbers.\n\
+2. A [link](https://lithium.space) leads out of the app.\n";
 
 /// Its models and its choice of effort change nothing; they let choosing be tried without a provider.
 pub struct TestAgent {
@@ -43,6 +61,47 @@ impl TestAgent {
     }
 }
 
+impl TestAgent {
+    /// A step of each kind, one after another. False where the user interrupted it.
+    async fn pretend(&self, turn: &mut Turn) -> bool {
+        let todo = |text: &str, state| Todo { text: text.to_owned(), state };
+        let thought = turn.start_item(ItemKind::Thinking, "**Planning the change**\n\nThe tests come first.");
+        if !self.works(turn).await {
+            return false;
+        }
+        turn.complete(thought);
+        turn.todos(vec![todo("Run the tests", TodoState::InProgress), todo("Change the file", TodoState::Pending)]);
+        let steps = [
+            ("cargo test", ItemInput::Command("cargo test".to_owned()), "test result: ok. 12 passed; 0 failed"),
+            ("Read src/lib.rs", ItemInput::Tool(r#"{"path":"src/lib.rs"}"#.to_owned()), "pub fn greet() {}"),
+            ("Edit src/lib.rs", ItemInput::Edit(vec!["src/lib.rs".to_owned()]), "Changed 1 line"),
+        ];
+        for (text, given, gave) in steps {
+            let call = turn.start_item(ItemKind::ToolCall, text);
+            turn.give_input(&call, given).await;
+            if !self.works(turn).await {
+                return false;
+            }
+            _ = turn.attach(&call, "text/plain", gave.as_bytes().to_vec()).await;
+            turn.complete(call);
+        }
+        turn.todos(vec![todo("Run the tests", TodoState::Done), todo("Change the file", TodoState::Done)]);
+        true
+    }
+
+    /// As long as a step takes. False where the user interrupted it.
+    async fn works(&self, turn: &mut Turn) -> bool {
+        let step = tokio::time::sleep(self.piece_delay * 15);
+        tokio::pin!(step);
+        loop {
+            tokio::select! {
+                () = &mut step => return true,
+                action = turn.from_user() => if let FromUser::Interrupt = action { return false },
+            }
+        }
+    }
+}
+
 impl Default for TestAgent {
     fn default() -> Self {
         Self::new(Duration::from_millis(40))
@@ -50,11 +109,15 @@ impl Default for TestAgent {
 }
 
 impl Agent for TestAgent {
-    fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             turn.handing_over()?;
+            let pretends = matches!(start, TurnStart::Message(message) if message.starts_with(PRETEND));
+            if pretends && !self.pretend(turn).await {
+                return Ok(());
+            }
             let mut reply = turn.start_item(ItemKind::AssistantText, "");
-            let mut pieces = REPLY.split_inclusive(' ');
+            let mut pieces = if pretends { WORKED } else { REPLY }.split_inclusive(' ');
             let mut piece = pieces.next();
             while let Some(next) = piece {
                 tokio::select! {

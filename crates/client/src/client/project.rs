@@ -94,6 +94,13 @@ impl Snapshot {
         group::groups(&list.projects, |at, _| self.key_of(at))
     }
 
+    /// The title of the project the listed one is one with others in, as its home has it; none where the daemons have yet
+    /// to say which it is one with.
+    pub fn project_title(&self, at: ProjectAt) -> Option<String> {
+        let projects = &self.list.told.list.projects;
+        Some(group::group(projects, |at, _| self.key_of(at), self.group_of(at)?)?.title().to_owned())
+    }
+
     /// Whether any machine has a project to choose.
     pub fn any_project(&self) -> bool {
         self.list.told.any_project

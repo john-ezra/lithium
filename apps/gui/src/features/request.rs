@@ -120,11 +120,7 @@ impl Request {
         let Some((at, review)) = &mut self.review else { return cx.notify() };
         let snapshot = Daemons::global(cx).snapshot();
         if let Some(of) = snapshot.thread(*at) {
-            let children = snapshot.delegated(*at).into_iter().filter_map(|id| {
-                let child = snapshot.thread(ThreadAt::new(at.machine, id))?;
-                child.follows().then(|| child.thread())
-            });
-            let (delegated, private) = review::delegated(children);
+            let (delegated, private) = snapshot.asks_under(*at);
             review.set_delegated(delegated, private);
             if review.follow(&of.thread(), &written).renewed {
                 self.details.reset();

@@ -20,6 +20,7 @@ use crate::{attach, page};
 use lithium_client::change::ThreadChange;
 use lithium_client::comments;
 use lithium_client::conversation::commands::{self, ReadChange};
+use lithium_client::conversation::lines::OpenRequests;
 use lithium_client::conversation::words;
 use lithium_client::conversation::{Visibility, activity, steps, waiting};
 use lithium_client::daemons::{Since, ThreadCopy, Ticket};
@@ -54,10 +55,10 @@ mod review;
 
 use cards::Cards;
 use folding::{Folding, Placement};
-use items::{Items, OpenRequests};
+use items::Items;
 use replies::Replies;
 use review::Review;
-pub(crate) use review::{Answers, ReviewTarget, answer_owners, asking};
+pub(crate) use review::{Answers, ReviewTarget, answer_owners};
 
 /// What a key or a click did, carried out through the context at the conversation's edge.
 #[derive(Debug, PartialEq, Eq)]
@@ -1401,7 +1402,7 @@ impl Activity {
 
     fn tick(&self, now: u64) {
         if let Some(start) = self.started {
-            self.time.set_text(words::elapsed(now.saturating_sub(start)));
+            self.time.set_text(activity::time(start, now));
         }
     }
 }

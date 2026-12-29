@@ -8,7 +8,6 @@ use super::cards;
 use super::choosing::Mark;
 use super::code;
 use super::finding::Find;
-use super::folding::Folding;
 use super::gallery;
 use crate::find_line::marked;
 use crate::look::{
@@ -26,11 +25,12 @@ use gpui::{
 use gpui_base::{SelectableText, text::CodeBlock};
 use gpui_component::text::{TextView, TextViewState, TextViewStyle};
 use lithium_client::comments;
-use lithium_client::conversation::steps::{self, Fold, Run};
+use lithium_client::conversation::folding::Folding;
+use lithium_client::conversation::lines::{self, Leads, held, open_request_about, shows};
+use lithium_client::conversation::steps::{Fold, Run};
 use lithium_client::conversation::waiting::Waiting;
-use lithium_client::conversation::words::{self, size_in_words};
-use lithium_client::conversation::{input, todos};
-use lithium_client::data::{Attachment, Input, Item, ItemId, ItemKind, ItemState, Thread, ThreadState, TodoState};
+use lithium_client::conversation::{input, todos, words};
+use lithium_client::data::{Attachment, Item, ItemId, ItemKind, ItemState, Thread, ThreadState, TodoState};
 use lithium_client::machine::ThreadAt;
 use lithium_client::review::{self, RowSaid, question};
 use lithium_client::standing::ThreadStanding;
@@ -209,25 +209,6 @@ fn markdown(text: &str, cx: &mut Context<Conversation>) -> (Entity<TextViewState
     (cx.new(|cx| TextViewState::markdown(&held, cx).hit_testable(true)), text.len())
 }
 
-/// Whether the item draws anything: a reply only once it says something, a message, a thought or a list only once it
-/// holds something, and an approval about a call never, since it shows in the call's place.
-pub(super) fn shows(item: &Item, thread: &Thread) -> bool {
-    match item.kind {
-        ItemKind::PermissionRequest
-            if item.request.as_ref().and_then(|request| request.call).is_some_and(|call| {
-                thread.items.iter().any(|item| item.id == call && item.kind == ItemKind::ToolCall)
-            }) =>
-        {
-            false
-        }
-        ItemKind::Todos => !item.todos.is_empty(),
-        ItemKind::UserMessage if !thread.is_wake(item.id) && !item.requests_compaction() => {
-            !comments::shown(&item.text).is_empty() || !item.attachments.is_empty()
-        }
-        _ => steps::shows(item),
-    }
-}
-
 /// `joined` is whether the item is a step that follows another of its run, which a rail joins it to.
 fn body(
     item: &Item,
@@ -270,9 +251,10 @@ fn body(
             .into_any_element(),
         ItemKind::Thinking => {
             let opened = drawing.folding.opened(item.id);
-            let line = Line::new(drawing.lit(Mark::Step(item.id)), opened, joined, cx);
-            let row = line.row(Icon::Thought, cx).child(line.said(&steps::opening(&item.text)));
-            let row = row.children(opened.then(|| line.opened()));
+            let thought = lines::StepLine::thought(item, opened);
+            let line = Line::new(drawing.lit(Mark::Step(item.id)), thought.bright, joined, cx);
+            let row = line.row(leads(thought.leads), cx).child(line.said(&thought.said));
+            let row = row.children(thought.opened.then(|| line.opened()));
             let whole = said.filter(|_| opened).map(|said| {
                 // The view takes its words' tone itself: given a style, it follows none its container sets.
                 let thought = read(markdown_view(said, gallery::Images::none()), Lit::No, cx)
@@ -376,14 +358,6 @@ fn prompt(id: ItemId, text: String, drawing: &Drawing, cx: &App) -> Option<Div> 
     let marks = found.into_iter().map(|(range, stepped)| (range, marked(stepped, cx)));
     let text = SelectableText::new(("prompt", id.0), text).in_paint_order().highlights(marks);
     Some(div().cursor_text().child(text))
-}
-
-/// The oldest request still open about the call, which shows in the call's place.
-fn open_request_about(thread: &Thread, call: ItemId) -> Option<&Item> {
-    let after = thread.items.iter().rposition(|item| item.id == call)?;
-    thread.items[after + 1..].iter().find(|item| {
-        item.state == ItemState::Open && item.request.as_ref().is_some_and(|request| request.call == Some(call))
-    })
 }
 
 /// Whether the item is the request that asks now, of those the thread holds open.
@@ -501,20 +475,6 @@ fn attachments(item: &Item, color: Hsla) -> Vec<Div> {
         .collect()
 }
 
-/// What an attachment holds, where it is held here, and else what says what it is.
-pub(crate) fn held(attachment: &Attachment) -> Result<String, String> {
-    match attachment {
-        Attachment::Inline { text, .. } => Ok(text.clone()),
-        Attachment::Stored { media_type, size, preview, .. } => {
-            let label = format!("{media_type} · {}", size_in_words(*size));
-            Err(preview.as_ref().map_or_else(|| label.clone(), |preview| format!("{preview}\n… {label}")))
-        }
-        Attachment::File { name, media_type, size, .. } => {
-            Err(format!("{} · {media_type} · {}", one_line(name), size_in_words(*size)))
-        }
-    }
-}
-
 /// A line among the agent's steps, which is a row of a list: quiet at rest, a step brighter while it is open or at
 /// work, and lit while the keys are on it. The line of a step that follows another of its run is joined to that one
 /// by a rail between their icons.
@@ -577,10 +537,18 @@ impl Line {
     pub(super) fn opened(&self) -> gpui::Svg {
         parts::small_icon(Icon::Unfolded, self.aside)
     }
+}
 
-    /// The icon that leads a line which opens to more: folded shut, or open.
-    pub(super) fn fold(opened: bool) -> Icon {
-        if opened { Icon::Unfolded } else { Icon::Folded }
+/// The icon that leads a line.
+pub(super) fn leads(leads: Leads) -> Icon {
+    match leads {
+        Leads::Folded => Icon::Folded,
+        Leads::Unfolded => Icon::Unfolded,
+        Leads::Thought => Icon::Thought,
+        Leads::Command => Icon::Command,
+        Leads::Edit => Icon::Edit,
+        Leads::Tool => Icon::Tool,
+        Leads::Tasks => Icon::List,
     }
 }
 
@@ -611,34 +579,14 @@ fn printed(cx: &App) -> Div {
     well.font_family(look.mono.clone()).text_size(CODE).line_height(SMALL_LINE).text_color(look.colors.muted)
 }
 
-/// The icon of a call, by what the thread holds of what it was given: a command, a change to files, or a tool.
-fn call_icon(call: &Item) -> Icon {
-    match call.input {
-        Some(Input::Command { .. }) => Icon::Command,
-        Some(Input::Edit { .. }) => Icon::Edit,
-        Some(Input::Tool { .. }) | None => Icon::Tool,
-    }
-}
-
-/// A call's line in two: the tool's name, which is the first word of it, and what the tool was given. A command's
-/// line is all what it was given, whatever word leads it.
-fn worded(call: &Item) -> (&str, &str) {
-    let text = call.text.trim();
-    match call.input {
-        Some(Input::Command { .. }) => ("", text),
-        _ => text.split_once(char::is_whitespace).unwrap_or((text, "")),
-    }
-}
-
 /// A call's row: its icon, its name and what it acted on, and after them how it stands where that is not done.
-fn call_row(call: &Item, line: &Line, opened: bool, cx: &App) -> Div {
-    let (name, on) = worded(call);
-    line.row(call_icon(call), cx)
-        .children((!name.is_empty()).then(|| div().min_w_0().truncate().child(name.to_owned())))
-        .children((!on.is_empty()).then(|| line.acted_on(on, !name.is_empty(), cx)))
-        .children(opened.then(|| line.opened()))
-        .children((call.state == ItemState::Open).then(|| at_work(cx)))
-        .children((call.state == ItemState::Failed).then(|| failed(cx)))
+fn call_row(said: &lines::StepLine, line: &Line, cx: &App) -> Div {
+    line.row(leads(said.leads), cx)
+        .children((!said.said.is_empty()).then(|| div().min_w_0().truncate().child(said.said.clone())))
+        .children((!said.on.is_empty()).then(|| line.acted_on(&said.on, !said.said.is_empty(), cx)))
+        .children(said.opened.then(|| line.opened()))
+        .children(said.at_work.then(|| at_work(cx)))
+        .children(said.failed.then(|| failed(cx)))
 }
 
 /// A finished run says in a line what its steps did; a live one shows the step at hand, and under it the opening of
@@ -646,23 +594,11 @@ fn call_row(call: &Item, line: &Line, opened: bool, cx: &App) -> Div {
 fn run_line(run: &Run, opened: bool, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyElement {
     let steps: Vec<&Item> = run.steps.iter().filter_map(|step| item(drawing.thread, *step)).collect();
     let head = run.head();
-    let lit = drawing.lit(Mark::Run(head));
-    let (row, under) = if !run.live {
-        let last_call = steps.iter().rfind(|step| step.kind == ItemKind::ToolCall);
-        let failed_last = last_call.is_some_and(|call| call.state == ItemState::Failed);
-        let line = Line::new(lit, opened, false, cx);
-        let row = line.row(Line::fold(opened), cx).child(line.said(&steps::summary(&steps)));
-        (row.children(failed_last.then(|| failed(cx))), None)
-    } else {
-        let Some(now) = steps::now(&steps) else { return div().into_any_element() };
-        let line = Line::new(lit, true, false, cx);
-        let thought = steps::last_thought(&steps).filter(|_| !opened).map(steps::preview);
-        match now.kind {
-            ItemKind::Thinking => {
-                (line.row(Icon::Thought, cx).child(line.said(thought.as_deref().unwrap_or("Thought"))), None)
-            }
-            _ => (call_row(now, &line, false, cx), thought),
-        }
+    let Some((said, under)) = lines::run(run, &steps, opened) else { return div().into_any_element() };
+    let line = Line::new(drawing.lit(Mark::Run(head)), said.bright, false, cx);
+    let row = match said.leads {
+        Leads::Command | Leads::Edit | Leads::Tool => call_row(&said, &line, cx),
+        led => line.row(leads(led), cx).child(line.said(&said.said)).children(said.failed.then(|| failed(cx))),
     };
     let muted = Look::global(cx).colors.muted;
     let under = under.map(|under| {
@@ -684,10 +620,11 @@ const THOUGHT_ROWS: usize = 2;
 
 fn fold_line(fold: &Fold, opened: bool, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyElement {
     let under = fold.under;
-    let line = Line::new(drawing.lit(Mark::Fold(under)), opened, false, cx);
+    let said = lines::StepLine::fold(fold, opened);
+    let line = Line::new(drawing.lit(Mark::Fold(under)), said.bright, false, cx);
     div()
         .px(steps_side())
-        .child(line.row(Line::fold(opened), cx).child(line.said(&fold.label())))
+        .child(line.row(leads(said.leads), cx).child(line.said(&said.said)))
         .id(("fold", under.0))
         .cursor_pointer()
         .on_click(cx.listener(move |conversation, _, _, cx| conversation.toggle_fold(under, cx)))
@@ -698,32 +635,21 @@ fn fold_line(fold: &Fold, opened: bool, drawing: &Drawing, cx: &mut Context<Conv
 fn call(item: &Item, joined: bool, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyElement {
     let colors = Look::global(cx).colors;
     let opened = drawing.folding.opened(item.id);
-    let line = Line::new(drawing.lit(Mark::Step(item.id)), opened || item.state == ItemState::Open, joined, cx);
-    let row = toggles_step(call_row(item, &line, opened, cx), item.id, cx);
+    let said = lines::StepLine::call(item, opened);
+    let line = Line::new(drawing.lit(Mark::Step(item.id)), said.bright, joined, cx);
+    let row = toggles_step(call_row(&said, &line, cx), item.id, cx);
     if !opened {
         return row;
     }
-    let given = item.input.as_ref().map(|given| input::lines(given, &drawing.thread.folder, held));
-    let given: Vec<Div> = given
-        .into_iter()
-        .flatten()
-        .map(|input::Line { muted, rest }| {
-            // One run of text in two tones, so that a line longer than the well wraps as one.
-            let quiet = HighlightStyle { color: Some(colors.muted), ..HighlightStyle::default() };
-            let named = (!muted.is_empty()).then_some((0..muted.len(), quiet));
-            div().text_color(colors.foreground).child(StyledText::new(muted + &rest).with_highlights(named))
-        })
-        .collect();
-    // With nothing held of what it was given, its line whole is all there is to say of that.
-    let said = given.is_empty().then(|| div().text_color(colors.foreground).child(item.text.clone()));
-    let mut output: Vec<String> =
-        item.attachments.iter().map(|attachment| held(attachment).unwrap_or_else(|e| e)).collect();
-    if output.is_empty() {
-        output.push("No output.".to_owned());
-    }
-    let output_color = if item.state == ItemState::Failed { colors.error } else { colors.muted };
-    let whole =
-        printed(cx).children(said).children(given).child(div().text_color(output_color).child(output.join("\n")));
+    let lines::Whole { given, gave } = lines::whole(item, &drawing.thread.folder);
+    let given = given.into_iter().map(|input::Given { muted, rest }| {
+        // One run of text in two tones, so that a line longer than the well wraps as one.
+        let quiet = HighlightStyle { color: Some(colors.muted), ..HighlightStyle::default() };
+        let named = (!muted.is_empty()).then_some((0..muted.len(), quiet));
+        div().text_color(colors.foreground).child(StyledText::new(muted + &rest).with_highlights(named))
+    });
+    let gave_color = if item.state == ItemState::Failed { colors.error } else { colors.muted };
+    let whole = printed(cx).children(given).child(div().text_color(gave_color).child(gave));
     div().child(row).child(whole).into_any_element()
 }
 
@@ -740,14 +666,12 @@ fn todo_icon(state: TodoState) -> Icon {
 fn todo_list(item: &Item, joined: bool, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyElement {
     let list = &item.todos;
     let opened = drawing.folding.opened(item.id);
-    let line = Line::new(drawing.lit(Mark::Step(item.id)), opened, joined, cx);
-    let counted = format!("{} {}/{}", todos::HEADING, todos::done(list), list.len());
-    let current = todos::current(list).map(|current| {
-        let at_hand = format!("· {}", one_line(&current.text));
-        div().min_w_0().truncate().text_size(SMALL).text_color(line.aside).child(at_hand)
-    });
-    let row = line.row(Icon::List, cx).child(div().flex_none().child(counted)).children(current);
-    let row = toggles_step(row.children(opened.then(|| line.opened())), item.id, cx);
+    let said = lines::StepLine::tasks(item, opened);
+    let line = Line::new(drawing.lit(Mark::Step(item.id)), said.bright, joined, cx);
+    let current = (!said.aside.is_empty())
+        .then(|| div().min_w_0().truncate().text_size(SMALL).text_color(line.aside).child(said.aside));
+    let row = line.row(leads(said.leads), cx).child(div().flex_none().child(said.said)).children(current);
+    let row = toggles_step(row.children(said.opened.then(|| line.opened())), item.id, cx);
     let every = opened.then(|| {
         div().pl(ROW_WORDS).pt(UNIT).pb(UNIT * 2.).text_size(TEXT).line_height(LINE).children(list.iter().map(|todo| {
             let (_, mark_tone) = todos::mark(todo.state);
@@ -766,53 +690,18 @@ fn todo_list(item: &Item, joined: bool, drawing: &Drawing, cx: &mut Context<Conv
 /// it shows the command and all it printed.
 fn setup(item: &Item, joined: bool, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyElement {
     let colors = Look::global(cx).colors;
-    let command = match &item.input {
-        Some(Input::Command { command: Attachment::Inline { text, .. } }) => text.trim(),
-        _ => "",
-    };
-    // A running one has nothing kept to show whole yet, so it shows what it prints as it runs.
-    let whole = drawing.folding.opened(item.id) && item.state != ItemState::Open;
-    let mut said = if command.is_empty() || whole { item.text.clone() } else { format!("{} · {command}", item.text) };
-    let failed_tone = if item.state == ItemState::Failed { colors.error } else { colors.muted };
-    let (under, color): (Vec<String>, Hsla) = match item.state {
-        _ if whole => {
-            (item.attachments.iter().map(|attachment| held(attachment).unwrap_or_else(|e| e)).collect(), failed_tone)
-        }
-        ItemState::Open => {
-            said = format!("{said} · running");
-            let printed = drawing.thread.setup_printed.iter().filter(|printed| !printed.trim().is_empty());
-            (printed.cloned().collect(), colors.muted)
-        }
-        // The end of what a failed setup printed. Where that was kept apart, the daemon gives its end with why it
-        // failed.
-        ItemState::Failed => {
-            // The last says why, in full.
-            let why = item.attachments.len().saturating_sub(1);
-            let ended = item.attachments.iter().enumerate().flat_map(|(at, attachment)| match attachment {
-                Attachment::Inline { text, .. } => {
-                    let printed: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
-                    let from = if at == why { 0 } else { printed.len().saturating_sub(SETUP_LINES) };
-                    printed[from..].iter().map(|line| (*line).to_owned()).collect()
-                }
-                Attachment::Stored { size, .. } => vec![format!("… {}", size_in_words(*size))],
-                Attachment::File { .. } => Vec::new(),
-            });
-            (ended.collect(), colors.error)
-        }
-        ItemState::Complete => (Vec::new(), colors.muted),
-    };
-    let line = Line::new(drawing.lit(Mark::Step(item.id)), item.state != ItemState::Complete, joined, cx);
+    let (said, under) = lines::setup(item, drawing.thread, drawing.folding.opened(item.id));
+    let color = if item.state == ItemState::Failed { colors.error } else { colors.muted };
+    let line = Line::new(drawing.lit(Mark::Step(item.id)), said.bright, joined, cx);
     let row = line
-        .row(Icon::Command, cx)
-        .child(line.said(&said))
-        .children(whole.then(|| line.opened()))
-        .children((item.state == ItemState::Open).then(|| at_work(cx)))
-        .children((item.state == ItemState::Failed).then(|| failed(cx)));
+        .row(leads(said.leads), cx)
+        .child(line.said(&said.said))
+        .children(said.opened.then(|| line.opened()))
+        .children(said.at_work.then(|| at_work(cx)))
+        .children(said.failed.then(|| failed(cx)));
     let under = (!under.is_empty()).then(|| printed(cx).text_color(color).child(under.join("\n")));
     div().child(toggles_step(row, item.id, cx)).children(under).into_any_element()
 }
-
-const SETUP_LINES: usize = 4;
 
 pub(super) fn item(thread: &Thread, id: ItemId) -> Option<&Item> {
     // Searched from the end: almost always one of the newest.

@@ -3,11 +3,18 @@
 //! keeps what a view needs to name what changed.
 
 use super::{Client, Snapshot, Ticket};
-use crate::agents::{Lineage, Locates};
+use crate::agents::{Lineage, Locates, listed_title};
 use crate::chooser::Part;
+use crate::conversation::activity::{self, Activity, Seen};
+use crate::conversation::rows::{Around, Edit, Rows};
+use crate::conversation::words::one_line;
+use crate::conversation::{Visibility, steps};
 use crate::daemons::{self, NextMessage, Since, ThreadSnapshot};
-use crate::machine::{Machine, ThreadAt};
+use crate::machine::{Machine, ProjectAt, ThreadAt};
+use crate::page_bar;
+use crate::review::{self, DelegatedPrivate, DelegatedRequest};
 use crate::revision::Revision;
+use crate::standing::ThreadStanding;
 use lithium_protocol::{Answer, ItemId, OrganizeAction, Reply, SecretValue, Selection, SendId, Task, Thread, ThreadId};
 use std::sync::Arc;
 
@@ -134,6 +141,61 @@ impl Snapshot {
         let children = Children { snapshot: self, on: at.machine };
         Some(Lineage::for_thread(&thread, at.machine, &self.list(), &children, now))
     }
+
+    /// What asks in the threads under the thread, of those the current connection follows, as [`review::delegated`] says.
+    pub fn asks_under(&self, at: ThreadAt) -> (Vec<DelegatedRequest>, Option<DelegatedPrivate>) {
+        let under = self.delegated(at).into_iter().filter_map(|child| self.thread(ThreadAt::new(at.machine, child)));
+        review::delegated(under.filter(|child| child.follows()).map(|child| child.thread()))
+    }
+
+    /// What the head of the thread's page says of it.
+    pub fn page_head(&self, at: ThreadAt) -> PageHead {
+        let (list, family) = (self.list(), self.family());
+        let listed = list.threads.get(&at);
+        // Not yet held, as while the app catches up: the list still names it.
+        let Some(of) = self.thread(at) else {
+            let title = listed.map(|thread| listed_title(thread)).unwrap_or_default();
+            return PageHead { title: title.to_owned(), catching_up: true, ..PageHead::default() };
+        };
+        let thread = of.thread();
+        let activity = match of.rewinding() {
+            true => page_bar::Activity::Rewinding,
+            false => page_bar::activity(&thread, at.machine, &family, &list, &self.roster(), || self.delegated(at)),
+        };
+        // As its row in the list of threads tells it, by what its family is doing.
+        let stands = listed.map(|thread| {
+            ThreadStanding::listed(thread, &family.activity(&list, at), list.activity_current(at.machine), false)
+        });
+        PageHead {
+            title: one_line(&list.titled(at.machine, &thread)),
+            project: self.project_title(ProjectAt::new(at.machine, thread.project)).unwrap_or_default(),
+            activity,
+            stands,
+            catching_up: !of.follows(),
+        }
+    }
+
+    /// What brings a view given `rows` so far up to the thread as its copy stands, where one is held. `now` is in
+    /// milliseconds since the Unix epoch.
+    pub fn follow_rows(&self, at: ThreadAt, rows: &mut Rows, now: u64) -> Option<Vec<Edit>> {
+        let of = self.thread(at)?;
+        let children = Children { snapshot: self, on: at.machine };
+        let around = Around { locates: &children, reachable: of.follows(), now };
+        Some(rows.follow(&of.thread(), &around))
+    }
+}
+
+/// What the head of a thread's page says of it.
+#[derive(Default)]
+pub struct PageHead {
+    /// On one line, and empty where the thread has none.
+    pub title: String,
+    pub project: String,
+    pub activity: page_bar::Activity,
+    /// As its row in the list of threads stands, which [`page_bar::marked`] marks the page by.
+    pub stands: Option<ThreadStanding>,
+    /// The thread is not held, or not followed by the current connection.
+    pub catching_up: bool,
 }
 
 /// Where the tasks of a thread on `on` delegated to, as the snapshot knows the group.
@@ -227,6 +289,14 @@ impl OfThread {
 
     pub fn runs_next(&self) -> &NextMessage {
         &self.standing.next
+    }
+
+    /// What the line of what its agent is doing says, where `visibility` is in force.
+    pub fn activity(&self, visibility: Visibility) -> Option<Activity> {
+        let thread = self.thread();
+        let left_out = steps::left_out_by(&thread, visibility);
+        let (reachable, submitting_compaction) = (self.follows(), self.submitting_compaction());
+        activity::now(&thread, &Seen { reachable, submitting_compaction, visibility, left_out: &left_out })
     }
 
     /// Whether the current connection follows it, and so whether anything can be done to it.

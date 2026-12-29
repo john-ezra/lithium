@@ -1,14 +1,14 @@
 //! Where each item shows, as the library's [`steps`] lays the agent's work out: under a fold's line, gathered under a
-//! run's line, left out by the "Tool calls in chat" preference, or alone. The list draws a row for each item, so where
-//! an item goes is said of its row: what shows of it, and the lines and cards that show with it.
+//! run's line, left out by the "Tool calls in chat" preference, or alone. It is said of each item, by its place in the
+//! thread: what shows of it, and the lines and cards that show with it.
 
-use lithium_client::conversation::Visibility;
-use lithium_client::conversation::steps::{self, Fold, Layout, Run};
-use lithium_client::data::{ItemId, Thread};
+use super::Visibility;
+use super::steps::{self, Fold, Layout, Run};
+use crate::data::{ItemId, Thread};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
-pub(super) struct Folding {
+pub struct Folding {
     opened_folds: HashSet<ItemId>,
     opened_runs: HashSet<ItemId>,
     /// Card groups, by their first task.
@@ -23,9 +23,9 @@ pub(super) struct Folding {
     gathered: HashMap<ItemId, ItemId>,
 }
 
-/// What a row shows, apart from the item's own text: the list measures each row again only when this changes.
+/// What shows at an item, apart from its own text: a view measures it again only when this changes.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct Place {
+pub struct Place {
     /// Nothing of the item shows; any lines and cards with it still do.
     pub hidden: bool,
     /// Shown as a step of an open run, under the run's line.
@@ -41,57 +41,57 @@ pub(super) struct Place {
 }
 
 impl Folding {
-    pub(super) fn new(visibility: Visibility) -> Self {
+    pub fn new(visibility: Visibility) -> Self {
         Self { visibility, ..Self::default() }
     }
 
-    pub(super) fn place(&self, row: usize) -> Option<&Place> {
+    pub fn place(&self, row: usize) -> Option<&Place> {
         self.places.get(row)
     }
 
-    pub(super) fn opened(&self, step: ItemId) -> bool {
+    pub fn opened(&self, step: ItemId) -> bool {
         self.opened_steps.contains(&step)
     }
 
     /// The step leading the run that gathers the step, whose line says what the step does.
-    pub(super) fn head(&self, step: ItemId) -> Option<ItemId> {
+    pub fn head(&self, step: ItemId) -> Option<ItemId> {
         self.gathered.get(&step).copied()
     }
 
     /// The row that shows a task's card.
-    pub(super) fn card_row(&self, task: u32) -> Option<usize> {
+    pub fn card_row(&self, task: u32) -> Option<usize> {
         self.cards_at.get(&task).copied()
     }
 
     /// The item under whose closed fold the item is hidden, if one is.
-    pub(super) fn hiding_fold(&self, id: ItemId) -> Option<ItemId> {
+    pub fn hiding_fold(&self, id: ItemId) -> Option<ItemId> {
         let folds = self.places.iter().filter_map(|place| place.fold.as_ref());
         folds.filter(|(_, opened)| !opened).find(|(fold, _)| fold.hides.contains(&id)).map(|(fold, _)| fold.under)
     }
 
-    pub(super) fn set_visibility(&mut self, visibility: Visibility) -> bool {
+    pub fn set_visibility(&mut self, visibility: Visibility) -> bool {
         std::mem::replace(&mut self.visibility, visibility) != visibility
     }
 
-    pub(super) fn toggle_fold(&mut self, under: ItemId) {
+    pub fn toggle_fold(&mut self, under: ItemId) {
         toggle(&mut self.opened_folds, under);
     }
 
-    pub(super) fn toggle_run(&mut self, head: ItemId) {
+    pub fn toggle_run(&mut self, head: ItemId) {
         toggle(&mut self.opened_runs, head);
     }
 
-    pub(super) fn toggle_group(&mut self, lead: u32) {
+    pub fn toggle_group(&mut self, lead: u32) {
         toggle(&mut self.opened_groups, lead);
     }
 
-    pub(super) fn toggle_step(&mut self, step: ItemId) {
+    pub fn toggle_step(&mut self, step: ItemId) {
         toggle(&mut self.opened_steps, step);
     }
 
     /// Lays the thread out again, and returns the rows whose place changed. A thread may hold thousands of items, of
     /// which a change touches a few, so only those rows are measured again.
-    pub(super) fn lay_out(&mut self, thread: &Thread) -> Vec<usize> {
+    pub fn lay_out(&mut self, thread: &Thread) -> Vec<usize> {
         let Layout { folds, runs, delegations, left_out } = steps::layout(thread, &self.opened_folds, self.visibility);
         let at: HashMap<ItemId, usize> = thread.items.iter().enumerate().map(|(at, item)| (item.id, at)).collect();
         let mut places = vec![Place::default(); thread.items.len()];

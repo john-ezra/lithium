@@ -9,7 +9,7 @@ use lithium_client::daemons::Daemons;
 use lithium_client::review::{
     self as asked, Answering, Approval, Decision, LOADING, Open, PREVIEW_ONLY, Reviewed, load_failed, paging_hints,
 };
-pub(crate) use lithium_client::review::{Answers, DelegatedPrivate, DelegatedRequest, ReviewTarget, asking};
+pub(crate) use lithium_client::review::{Answers, DelegatedPrivate, DelegatedRequest, ReviewTarget};
 use opentui::input::KeyEventKind;
 use panel::Panel;
 

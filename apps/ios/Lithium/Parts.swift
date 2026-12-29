@@ -7,6 +7,13 @@ extension Look {
     }
 }
 
+extension Look {
+    /// The color the library tells something in by its tone.
+    func color(_ tone: Tone) -> Color {
+        color(ink(tone: tone))
+    }
+}
+
 /// How much of its color a tag's ground is, as on the desktop.
 private let tagGround = 0.13
 
@@ -30,11 +37,34 @@ struct Tag: View {
     }
 }
 
+/// A block set in what is read: a message, a card, a piece of code, on a ground of its own in a hairline.
+struct InBlock: ViewModifier {
+    @Environment(\.look) private var look
+    let ground: Rgba
+    var edge: Color?
+
+    func body(content: Content) -> some View {
+        content
+            .background(Color(ground), in: .rect(cornerRadius: Round.block))
+            .overlay {
+                RoundedRectangle(cornerRadius: Round.block)
+                    .strokeBorder(edge ?? Color(look.tones.line), lineWidth: Size.hairline)
+            }
+            .clipShape(.rect(cornerRadius: Round.block))
+    }
+}
+
 /// One of the app's icons, in `color`, as large as the words beside it.
 struct Icon: View {
-    @ScaledMetric(relativeTo: .body) private var side = Size.icon
+    @ScaledMetric private var side: CGFloat
     let name: String
     let color: Color
+
+    init(name: String, color: Color, side: CGFloat = Size.icon) {
+        _side = ScaledMetric(wrappedValue: side, relativeTo: .body)
+        self.name = name
+        self.color = color
+    }
 
     var body: some View {
         Image(name)

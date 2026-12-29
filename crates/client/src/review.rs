@@ -524,6 +524,16 @@ impl Review {
         format!("{who}{} · {}", waiting(&asking.answering), one_line(detail))
     }
 
+    /// What the line that says something waits says: of `asking`, the request that asks, or where none does of a private
+    /// request.
+    pub fn waits(&self, asking: Option<&Open>, thread: &Thread, one_line: impl Fn(&str) -> String) -> Option<String> {
+        match (asking, self.private(thread)) {
+            (Some(asking), _) => Some(self.summary(asking, one_line)),
+            (None, Some((_, _, title))) => Some(format!("{PRIVATE_REQUEST} · {}", one_line(title))),
+            (None, None) => None,
+        }
+    }
+
     /// The keys of the request as it stands.
     pub fn hints(&self, thread: &Thread) -> Vec<Hint> {
         let Some((asking, item)) = self.current(thread) else { return Vec::new() };

@@ -38,6 +38,10 @@ enum Size {
     /// What the user types elsewhere, in monospace, a step under the words, since monospace reads the larger at one
     /// size.
     static let code: CGFloat = 15
+    /// A line among the agent's steps, a step under what is read.
+    static let step: CGFloat = 15
+    /// Code, output and what a step acted on, where a conversation is read.
+    static let written: CGFloat = 13
     /// The one large line of a page.
     static let headline: CGFloat = 24
     /// A tag's word, a step under a note.
@@ -46,10 +50,14 @@ enum Size {
     static let icon: CGFloat = 18
     /// The least height of a row, which a finger finds.
     static let row: CGFloat = 44
+    /// The least height of a step among others of its run, closer than a row that stands alone.
+    static let joined: CGFloat = 36
     /// The unit every space is counted in.
     static let unit: CGFloat = 4
     /// The page's margin at each side.
     static let margin: CGFloat = 24
+    /// The margin where a conversation is read, which needs the width.
+    static let reading: CGFloat = 16
     /// A hairline: the edge of a block, a rule between two things.
     static let hairline: CGFloat = 1
 }
@@ -77,6 +85,18 @@ extension Font {
     /// Menlo, the monospace face the desktop app sets code in on a Mac, which every iPhone has.
     static func mono(_ size: CGFloat, relativeTo style: TextStyle) -> Font {
         .custom("Menlo", size: size, relativeTo: style)
+    }
+}
+
+extension Size {
+    /// A heading in what is read, by its level, from the largest: a step over the words, as on the desktop.
+    static func heading(_ level: UInt8) -> CGFloat {
+        switch level {
+        case 1: 21
+        case 2: 19
+        case 3: 17
+        default: text
+        }
     }
 }
 

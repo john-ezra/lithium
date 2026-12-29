@@ -3,11 +3,18 @@
 //! data: the library's own types where they are plain already, named to UniFFI as they are, and nothing worked out
 //! here that the library could work out for every app.
 
+use lithium_client::conversation::input::Given;
+use lithium_client::conversation::lines::{Leads, StepLine};
+use lithium_client::conversation::markdown::{Block, Cell, Cells, Marker, Side, Span, Written};
+use lithium_client::conversation::rows::{Card, Edit, ListedTask, Row, RowId, Shows, Stands, Tells};
+use lithium_client::data::{ItemId, ThreadId, TodoState};
+use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::palette::{Hues, Mode, Palette, Rgb, Tone};
 use lithium_client::panel::{Rgba, Tones};
 use lithium_client::phone::{self, said};
-use lithium_client::standing::{FADE, FAINT, TURN};
+use lithium_client::standing::{FADE, FAINT, Mark, TURN};
 
+mod conversation;
 mod session;
 
 uniffi::setup_scaffolding!();
@@ -61,6 +68,11 @@ pub fn words() -> Words {
         replace_asked: said::REPLACE_ASKED.to_owned(),
         replace_confirm: said::REPLACE_CONFIRM.to_owned(),
         version: said::version(lithium_client::VERSION),
+        back: said::BACK.to_owned(),
+        to_end: said::TO_END.to_owned(),
+        copy: said::COPY.to_owned(),
+        copied: said::COPIED.to_owned(),
+        failed: said::FAILED.to_owned(),
     }
 }
 
@@ -79,6 +91,11 @@ pub struct Words {
     pub replace_asked: String,
     pub replace_confirm: String,
     pub version: String,
+    pub back: String,
+    pub to_end: String,
+    pub copy: String,
+    pub copied: String,
+    pub failed: String,
 }
 
 /// A color the library tells something in, in light and in dark, so that what is drawn follows the system's appearance
@@ -89,7 +106,9 @@ pub struct Ink {
     pub dark: Rgb,
 }
 
-pub(crate) fn ink(tone: Tone) -> Ink {
+/// What the library tells in `tone` is drawn in.
+#[uniffi::export]
+pub fn ink(tone: Tone) -> Ink {
     Ink { light: Palette::own(Mode::Light).tone(tone), dark: Palette::own(Mode::Dark).tone(tone) }
 }
 
@@ -201,4 +220,209 @@ pub struct Tones {
     pub scrim: Rgba,
     pub wide_shadow: Rgba,
     pub close_shadow: Rgba,
+}
+
+#[uniffi::remote(Enum)]
+pub enum Tone {
+    Foreground,
+    Muted,
+    Accent,
+    Fill,
+    Border,
+    Track,
+    Success,
+    Warning,
+    Error,
+    Shade(u8),
+}
+
+uniffi::custom_type!(Machine, u32, {
+    remote,
+    lower: |machine| machine.number(),
+    try_lift: |number| Ok(Machine::numbered(number)),
+});
+uniffi::custom_type!(ThreadId, u64, { remote, lower: |id| id.0, try_lift: |id| Ok(ThreadId(id)) });
+uniffi::custom_type!(ItemId, u64, { remote, lower: |id| id.0, try_lift: |id| Ok(ItemId(id)) });
+
+#[uniffi::remote(Record)]
+pub struct ThreadAt {
+    pub machine: Machine,
+    pub id: ThreadId,
+}
+
+#[uniffi::remote(Enum)]
+pub enum Mark {
+    Idle,
+    Working,
+    Waiting,
+    Unread,
+    Asking,
+    Failed,
+    Unknown,
+    Blocked,
+    Terminal,
+    Deleting,
+}
+
+#[uniffi::remote(Enum)]
+pub enum Edit {
+    Replace { at: u32, gone: u32, rows: Vec<Row> },
+    Redraw { at: u32, row: Row },
+}
+
+#[uniffi::remote(Record)]
+pub struct Row {
+    pub id: RowId,
+    pub stands: Stands,
+    pub shows: Shows,
+}
+
+#[uniffi::remote(Enum)]
+pub enum RowId {
+    Item { item: ItemId },
+    Block { item: ItemId, at: u32 },
+    Whole { item: ItemId },
+    Carried { item: ItemId, at: u32 },
+    Run { item: ItemId },
+    Fold { item: ItemId },
+    Group { task: u32 },
+    Card { task: u32 },
+}
+
+#[uniffi::remote(Enum)]
+pub enum Stands {
+    Apart,
+    Next,
+    Close,
+    Under,
+    Step { joined: bool },
+}
+
+#[uniffi::remote(Enum)]
+pub enum Shows {
+    Message { sent_by: Option<String>, text: String, carried: Vec<String>, waits: bool, word: String },
+    Block { block: Block, quiet: bool, copies: bool },
+    Carried { said: String },
+    Line { line: StepLine, under: Option<String>, opens: bool },
+    Whole { given: Vec<Given>, gave: String, failed: bool },
+    Tasks { tasks: Vec<ListedTask> },
+    Note { said: String, tells: Tells },
+    Asked { mark: String, text: String, after: String, asks: bool, held: Vec<String> },
+    Card { card: Card },
+}
+
+#[uniffi::remote(Record)]
+pub struct StepLine {
+    pub leads: Leads,
+    pub said: String,
+    pub on: String,
+    pub aside: String,
+    pub bright: bool,
+    pub opened: bool,
+    pub at_work: bool,
+    pub failed: bool,
+    pub counts_failed: bool,
+}
+
+#[uniffi::remote(Enum)]
+pub enum Leads {
+    Folded,
+    Unfolded,
+    Thought,
+    Command,
+    Edit,
+    Tool,
+    Tasks,
+}
+
+#[uniffi::remote(Record)]
+pub struct Given {
+    pub muted: String,
+    pub rest: String,
+}
+
+#[uniffi::remote(Record)]
+pub struct ListedTask {
+    pub state: TodoState,
+    pub mark: Tone,
+    pub words: Tone,
+    pub text: String,
+}
+
+#[uniffi::remote(Enum)]
+pub enum TodoState {
+    Pending,
+    InProgress,
+    Done,
+}
+
+#[uniffi::remote(Enum)]
+pub enum Tells {
+    Quiet,
+    Quieter,
+    Warning,
+    Failure,
+}
+
+#[uniffi::remote(Record)]
+pub struct Card {
+    pub name: String,
+    pub standing: String,
+    pub mark: Mark,
+    pub mark_tone: Tone,
+    pub runs_on: String,
+    pub detail: String,
+    pub opens: Option<ThreadAt>,
+}
+
+#[uniffi::remote(Record)]
+pub struct Block {
+    pub depth: u8,
+    pub quoted: u8,
+    pub marker: Option<Marker>,
+    pub close: bool,
+    pub shows: Written,
+}
+
+#[uniffi::remote(Enum)]
+pub enum Marker {
+    Bullet,
+    Number(String),
+    Task { done: bool },
+}
+
+#[uniffi::remote(Enum)]
+pub enum Written {
+    Text { spans: Vec<Span> },
+    Heading { level: u8, spans: Vec<Span> },
+    Code { language: String, code: String },
+    Table { columns: Vec<Side>, head: Vec<Cell>, rows: Vec<Cells> },
+    Rule,
+}
+
+#[uniffi::remote(Record)]
+pub struct Cells {
+    pub cells: Vec<Cell>,
+}
+
+#[uniffi::remote(Record)]
+pub struct Cell {
+    pub spans: Vec<Span>,
+}
+
+#[uniffi::remote(Enum)]
+pub enum Side {
+    Leading,
+    Middle,
+    Trailing,
+}
+
+#[uniffi::remote(Record)]
+pub struct Span {
+    pub text: String,
+    pub strong: bool,
+    pub slanted: bool,
+    pub struck: bool,
+    pub code: bool,
+    pub link: Option<String>,
 }

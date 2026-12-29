@@ -50,7 +50,7 @@ use std::thread::JoinHandle;
 pub use machines::MachineState;
 pub use new_thread::NewThreadState;
 pub use snapshot::Snapshot;
-pub use thread::OfThread;
+pub use thread::{OfThread, PageHead};
 
 /// Told on the library's own thread, holding nothing of the library's, so it may call anything of [`Client`]'s. It must
 /// return soon: the library tells nothing more, and takes nothing more the daemons say, until it does. An app that draws

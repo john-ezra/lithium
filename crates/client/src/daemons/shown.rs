@@ -4,6 +4,7 @@
 
 use super::Daemons;
 use crate::machine::{ChildLocator, Machine, ThreadAt};
+use crate::review::{self, DelegatedPrivate, DelegatedRequest};
 use lithium_protocol::{Task, Thread, ThreadId};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -89,6 +90,12 @@ impl Daemons {
     /// child on another machine asks on that machine's page.
     pub fn delegated(&self, id: ThreadAt) -> Vec<ThreadId> {
         delegated(id, |id| self.thread(id))
+    }
+
+    /// What asks in the threads under the thread, of those the current connection follows, as [`review::delegated`] says.
+    pub fn asks_under(&self, id: ThreadAt) -> (Vec<DelegatedRequest>, Option<DelegatedPrivate>) {
+        let under = self.delegated(id).into_iter().map(|child| ThreadAt::new(id.machine, child));
+        review::delegated(under.filter(|child| self.follows(*child)).filter_map(|child| self.thread(child)))
     }
 
     /// The threads shown that take messages: the page's, and each side chat's beside it.

@@ -9,9 +9,7 @@ use crate::look::{self, EMPHASIS, Look, SMALL, UNIT};
 use crate::measure::Shaped;
 use crate::parts::{self, Icon};
 use gpui::{App, Div, ParentElement, Pixels, Styled, Window, div, px};
-use lithium_client::agents::listed_title;
 use lithium_client::daemons::Page;
-use lithium_client::data::ThreadState;
 use lithium_client::machine::ProjectAt;
 use lithium_client::measure::Measure;
 use lithium_client::page_bar::{self, Parts, Status};
@@ -45,33 +43,22 @@ fn said(page: Page, cx: &App) -> Said {
     let named = |agent: &str| offer.as_ref().map_or_else(|| agent.to_owned(), |offer| offer.name_of(agent));
     match page {
         Page::Thread(at) => {
-            // Not yet held, as while the app catches up: the list still names it.
-            let Some(of) = snapshot.thread(at) else {
-                let title = list.threads.get(&at).map(|thread| listed_title(thread)).unwrap_or_default().to_owned();
-                return Said { title, catching_up: true, ..Said::default() };
+            let head = snapshot.page_head(at);
+            let said = Said {
+                title: head.title,
+                project: head.project,
+                activity: head.activity,
+                stands: head.stands,
+                catching_up: head.catching_up,
+                ..Said::default()
             };
+            let Some(of) = snapshot.thread(at) else { return said };
             let thread = of.thread();
-            let activity = if of.rewinding() {
-                page_bar::Activity::Rewinding
-            } else {
-                page_bar::activity(&thread, machine, listed.family(), list, &snapshot.roster(), || {
-                    snapshot.delegated(at)
-                })
-            };
-            // As its row in the list of threads tells it, by what its family is doing, so that the two marks agree.
-            let stands = list.threads.get(&at).map(|summary| {
-                let family = listed.family().activity(list, at);
-                ThreadStanding::listed(summary, &family, list.activity_current(at.machine), false)
-            });
             Said {
-                title: look::one_line(&list.titled(at.machine, &thread)),
-                project: listed.project_title(ProjectAt::new(at.machine, thread.project)).unwrap_or_default(),
                 branch: page_bar::branch(branch_named(thread.head.as_ref(), thread.worktree), &thread.issues),
                 agent: named(&thread.agent),
-                activity,
-                stands,
                 commands: thread.commands_running(),
-                catching_up: !of.follows(),
+                ..said
             }
         }
         Page::New(_) => {
@@ -122,13 +109,7 @@ pub fn bar(page: Page, side_chat: bool, wide: Pixels, window: &Window, cx: &App)
     let snapshot = daemons.snapshot();
     let name = snapshot.several_machines().then(|| look::one_line(&snapshot.roster().name(machine)));
     let status = Status { down, catching_up, activity: &activity, commands, machine: name.as_deref() };
-    // None while its daemon is away, when none is known, and none for a thread at rest; a request it passes on is
-    // marked as its words tell it.
-    let stands = match &activity {
-        _ if down.is_some() || catching_up => None,
-        page_bar::Activity::NeedsInput { .. } => Some(ThreadStanding::In(ThreadState::Asking)),
-        _ => stands.filter(|stands| *stands != ThreadStanding::In(ThreadState::Idle)),
-    };
+    let stands = page_bar::marked(&activity, stands, down.is_none() && !catching_up);
     // All of it at the title's size and weight, which nothing on the head is drawn larger or heavier than, so what is
     // fitted is never wider than its room.
     let measure = Shaped::new(EMPHASIS, window, cx);

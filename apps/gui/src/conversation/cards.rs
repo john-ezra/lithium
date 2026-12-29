@@ -4,7 +4,7 @@
 
 use super::Conversation;
 use super::choosing::Mark;
-use super::rows::{Drawing, Line, steps_side};
+use super::rows::{Drawing, Line, leads, steps_side};
 use crate::daemons::Daemons;
 use crate::feature::Ask;
 use crate::look::{EMPHASIS, LINE, Look, SMALL, SMALL_LINE, TEXT, UNIT, one_line};
@@ -15,8 +15,8 @@ use gpui::{
     div, px,
 };
 use lithium_client::agents::task_name;
-use lithium_client::conversation::words;
-use lithium_client::data::{Task, TaskStatus, ThreadState};
+use lithium_client::conversation::{lines, words};
+use lithium_client::data::Task;
 use lithium_client::standing::ThreadStanding;
 
 pub(super) fn group(tasks: &[u32], opened: bool, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyElement {
@@ -25,36 +25,22 @@ pub(super) fn group(tasks: &[u32], opened: bool, drawing: &Drawing, cx: &mut Con
     if held.len() < 2 {
         return div().children(cards.into_iter().flatten()).into_any_element();
     }
-    let active = held.iter().any(|task| task.ended.is_none());
-    let any_failed =
-        held.iter().any(|task| task.ended.as_ref().is_some_and(|ended| ended.status == TaskStatus::Failed));
-    let ran = words::ran_together(&held, drawing.now).map(words::elapsed);
-    let heading = [Some(words::group_heading(&held)), ran].into_iter().flatten().collect::<Vec<_>>().join(" · ");
     let lead = tasks[0];
     let error = Look::global(cx).colors.error;
-    let line = Line::new(drawing.lit(Mark::Group(lead)), opened || active, false, cx);
+    let said = lines::StepLine::group(&held, opened, drawing.now);
+    let line = Line::new(drawing.lit(Mark::Group(lead)), said.bright, false, cx);
     let head = line
-        .row(Line::fold(opened), cx)
-        .child(line.said(&heading))
-        .child(line.aside(format!("· {}", words::group_standing(&held))))
+        .row(leads(said.leads), cx)
+        .child(line.said(&said.said))
+        .child(line.aside(said.aside))
         // The line's own words count what failed; the icon draws the eye to them.
-        .children((any_failed && !active).then(|| parts::small_icon(Icon::Failed, error)))
+        .children(said.failed.then(|| parts::small_icon(Icon::Failed, error)))
         .id(("cards", lead))
         .cursor_pointer()
         .on_click(cx.listener(move |conversation, _, _, cx| conversation.toggle_group(lead, cx)));
     let members = cards.map(|cards| div().flex().flex_col().gap(UNIT * 2.).children(cards));
     let head = div().px(steps_side()).child(head);
     div().flex().flex_col().gap(UNIT * 2.).child(head).children(members).into_any_element()
-}
-
-/// How a task stands, with the mark the list of agents gives one that stands so.
-fn stands(task: &Task) -> ThreadStanding {
-    match task.ended.as_ref().map(|ended| ended.status) {
-        None => ThreadStanding::In(ThreadState::Working),
-        Some(TaskStatus::Failed) => ThreadStanding::In(ThreadState::Failed),
-        Some(TaskStatus::Completed) => ThreadStanding::Done,
-        Some(TaskStatus::Cancelled | TaskStatus::Interrupted) => ThreadStanding::In(ThreadState::Idle),
-    }
 }
 
 /// The least of a task's name that shows, however long what says how it stands: about eight letters.
@@ -79,7 +65,7 @@ fn card(task: &Task, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyEl
     let quiet = if lit == Lit::Marked { colors.foreground } else { colors.muted };
     let opens = child.map(|_| parts::small_icon(Icon::Folded, note));
     let head = parts::card_head(cx)
-        .child(parts::mark(stands(task), cx))
+        .child(parts::mark(ThreadStanding::of_task(task), cx))
         .child(
             div()
                 .flex_1()
