@@ -347,7 +347,7 @@ impl MessageBox {
         cx.queue(Ask::ClearNotes);
         match typed {
             Typed::Sent => {}
-            Typed::Refused(name) => cx.remark(format!("Lithium has no /{name} command").into()),
+            Typed::Refused(name) => cx.remark(slash::refused(name).into()),
             Typed::Unavailable(why) => cx.remark(why.to_owned().into()),
             Typed::Carried(Command::Rename, title) if !title.is_empty() => {
                 let Some(thread) = cx.model().shown() else { return true };

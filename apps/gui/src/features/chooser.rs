@@ -19,18 +19,16 @@ use gpui::{
 };
 use gpui_component::input::{InputEvent, InputState};
 use lithium_client::chooser::{self, Facts, Models, Part, Row, Subject, Taken};
-use lithium_client::client::{Notice, Outcome, Part as Moved, Snapshot, Ticket};
-use lithium_client::daemons::DaemonOffer;
-use lithium_client::data::{BranchList, GitStanding, RuntimeMode, Selection, Thread};
+use lithium_client::client::{Notice, Outcome, PageFacts, Part as Moved, Snapshot, Ticket};
+use lithium_client::daemons;
+use lithium_client::data::RuntimeMode;
 use lithium_client::link::DROPPED;
 use lithium_client::listing;
-use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
-use lithium_client::new_thread::NewThread;
+use lithium_client::machine::{FolderAt, ProjectAt, ThreadAt};
 use lithium_client::palette::Tone;
 use lithium_client::response::Response;
 use lithium_client::response::agent::AgentResponse;
 use lithium_client::revision::Revision;
-use std::sync::Arc;
 
 pub struct Chooser {
     focus: FocusHandle,
@@ -54,115 +52,13 @@ pub struct Chooser {
 
 /// Whether the command chooses for the thread now, as a side chat's pane asks of its own.
 pub fn chooses(thread: ThreadAt, command: Command, cx: &App) -> bool {
-    chooser::can_choose(&Page::of(Some(thread), cx), command)
+    chooser::can_choose(&page(Some(thread), cx), command)
 }
 
 /// What the chooser reads of the page: the thread named, or else the page's thread or new thread.
-pub(crate) struct Page<'a> {
-    snapshot: &'a Snapshot,
-    on: Machine,
-    shown: Option<ThreadAt>,
-}
-
-impl<'a> Page<'a> {
-    pub(crate) fn of(thread: Option<ThreadAt>, cx: &'a App) -> Self {
-        let showing = Showing::global(cx);
-        let shown = thread.or(showing.page().thread());
-        let on = shown.map_or(showing.machine(), |at| at.machine);
-        Self { snapshot: Daemons::global(cx).snapshot(), on, shown }
-    }
-
-    fn up(&self, machine: Machine) -> bool {
-        self.snapshot
-            .machines()
-            .into_iter()
-            .find(|state| state.machine == machine)
-            .is_none_or(|state| state.down.is_none())
-    }
-}
-
-impl Facts for Page<'_> {
-    fn on(&self) -> Machine {
-        self.on
-    }
-
-    fn shown(&self) -> Option<ThreadAt> {
-        self.shown
-    }
-
-    fn reachable(&self) -> bool {
-        self.up(self.on) && self.shown.is_none_or(|at| self.snapshot.thread(at).is_some_and(|of| of.follows()))
-    }
-
-    fn starting(&self) -> bool {
-        self.snapshot.new_thread().starting
-    }
-
-    fn agent(&self) -> Option<String> {
-        match self.shown {
-            Some(at) => self.snapshot.thread(at)?.agent(),
-            None => self.snapshot.new_thread().agent,
-        }
-    }
-
-    fn selection(&self) -> Option<Selection> {
-        match self.shown {
-            Some(at) => self.snapshot.thread(at)?.selection(),
-            None => self.snapshot.new_thread().selection,
-        }
-    }
-
-    fn offered(&self, machine: Machine) -> Option<DaemonOffer> {
-        self.snapshot.offer(machine)
-    }
-
-    fn new_thread(&self) -> Arc<NewThread> {
-        Arc::new(self.snapshot.new_thread().choices)
-    }
-
-    fn thread_shown(&self) -> Option<Arc<Thread>> {
-        Some(self.snapshot.thread(self.shown?)?.thread())
-    }
-
-    fn run_on(&self) -> Vec<FolderAt> {
-        if self.shown.is_some() {
-            return Vec::new();
-        }
-        self.snapshot.new_thread().run_on
-    }
-
-    fn addable(&self) -> Option<ProjectAt> {
-        if self.shown.is_some() { None } else { self.snapshot.new_thread().addable }
-    }
-
-    fn offers_worktree(&self) -> bool {
-        self.shown.is_none() && self.snapshot.new_thread().offers_worktree
-    }
-
-    fn avoided(&self) -> Vec<Machine> {
-        self.snapshot.avoided()
-    }
-
-    fn head(&self, at: &FolderAt) -> Option<GitStanding> {
-        self.snapshot.head(at.clone())
-    }
-
-    fn machine_name(&self, machine: Machine) -> String {
-        let machines = self.snapshot.machines();
-        machines.into_iter().find(|state| state.machine == machine).map(|state| state.name).unwrap_or_default()
-    }
-
-    fn branches(&self, folder: &str) -> Option<BranchList> {
-        self.snapshot.branches(FolderAt { machine: self.on, folder: folder.to_owned() })
-    }
-
-    fn switching(&self, folder: &str) -> Option<String> {
-        self.snapshot.switching(FolderAt { machine: self.on, folder: folder.to_owned() })
-    }
-
-    fn new_base(&self) -> Option<String> {
-        self.snapshot.new_thread().base
-    }
+pub(crate) fn page(thread: Option<ThreadAt>, cx: &App) -> PageFacts<'_> {
+    let page = thread.map_or_else(|| Showing::global(cx).page(), daemons::Page::Thread);
+    Daemons::global(cx).snapshot().facts(page)
 }
 
 impl Chooser {
@@ -209,7 +105,7 @@ impl Chooser {
             }
             Taken::Machine(machine) => {
                 cx.emit(Ask::Close);
-                let run_on = Page::of(None, cx).run_on();
+                let run_on = page(None, cx).run_on();
                 if let Some(FolderAt { machine, folder }) = run_on.into_iter().find(|at| at.machine == machine) {
                     cx.emit(Ask::MoveNew { machine, folder });
                 }
@@ -217,7 +113,7 @@ impl Chooser {
             Taken::Add(project) => cx.emit(Ask::PutUp(Opening::AddProject(project))),
             Taken::Worktree(worktree) => {
                 cx.emit(Ask::Close);
-                let page = Page::of(None, cx);
+                let page = page(None, cx);
                 if chooser::wants_worktree(&page) != worktree && chooser::available(&page, Command::Worktree) {
                     Self::want_worktree(worktree, cx);
                 }
@@ -273,22 +169,22 @@ impl View for Chooser {
     const OWNERS: &[Owner] = &[Owner::Dialog(DialogKind::Chooser)];
 
     fn available(&self, command: Command, cx: &App) -> bool {
-        chooser::available(&Page::of(None, cx), command)
+        chooser::available(&page(None, cx), command)
     }
 
     fn title(&self, command: Command, cx: &App) -> &'static str {
-        chooser::title(&Page::of(None, cx), command)
+        chooser::title(&page(None, cx), command)
     }
 
     fn run(&mut self, command: Command, _window: &mut Window, cx: &mut Context<Self>) {
-        let page = Page::of(None, cx);
+        let page = page(None, cx);
         match command {
             Command::Model if chooser::needs_provider(&page) => {
                 cx.emit(Ask::PutUp(Opening::Welcome { on: page.on(), first: false }));
             }
             Command::Worktree => Self::want_worktree(!chooser::wants_worktree(&page), cx),
             Command::Host | Command::Model | Command::Effort | Command::Mode => {
-                cx.emit(Ask::PutUp(Opening::Chooser(command, page.shown)));
+                cx.emit(Ask::PutUp(Opening::Chooser(command, page.shown())));
             }
             _ => {}
         }
@@ -342,7 +238,7 @@ impl View for Chooser {
         let Heard::Notice(notice) = heard else { return };
         match notice {
             Notice::Changed(Moved::Git | Moved::Machines) if self.choosing.runs_on() => {
-                if self.choosing.checkouts_moved(chooser::checkouts(&Page::of(None, cx))) {
+                if self.choosing.checkouts_moved(chooser::checkouts(&page(None, cx))) {
                     cx.notify();
                 }
             }
@@ -400,7 +296,7 @@ impl View for Chooser {
             return self.open_defaults(*project, cx);
         }
         let Opening::Chooser(command, thread) = opening else { return };
-        let page = Page::of(*thread, cx);
+        let page = page(*thread, cx);
         let models = Self::models(cx);
         if !self.choosing.open(&page, models, *command, *thread) {
             cx.emit(Ask::Close);
@@ -409,7 +305,7 @@ impl View for Chooser {
         self.drawn = models.revision();
         (self.scroll, self.follow) = (ScrollHandle::new(), true);
         let Some(client) = Daemons::global(cx).client() else { return };
-        if *command == Command::Mode && page.shown.is_none() && preferences::permissions_due(cx) {
+        if *command == Command::Mode && page.shown().is_none() && preferences::permissions_due(cx) {
             self.choosing.first_permissions(&one_line(&page.machine_name(page.on())));
             client.choose_new_mode(RuntimeMode::ApprovalRequired);
         }
@@ -422,7 +318,7 @@ impl View for Chooser {
             client.refresh_models(self.choosing.on(), agent.clone());
         }
         if self.choosing.is_first_permissions() {
-            preferences::await_permissions(page.on(), page.snapshot.new_thread().choices.folder, cx);
+            preferences::await_permissions(page.on(), page.new_thread().folder.clone(), cx);
         }
         cx.notify();
     }

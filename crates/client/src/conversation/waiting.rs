@@ -55,6 +55,14 @@ pub fn shown<'a>(
         .collect()
 }
 
+/// The word under a message sent whose daemon has yet to show it took it.
+pub fn on_its_way(reachable: bool) -> &'static str {
+    match reachable {
+        true => "sending",
+        false => "waiting for the connection",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

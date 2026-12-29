@@ -4,7 +4,7 @@
 //! the new thread is in another folder, and every two seconds while nothing is being asked, so that a branch changed
 //! outside Lithium shows.
 
-use super::{ChooserPage, MessageBox, inset};
+use super::{MessageBox, chooser_page, inset};
 use crate::daemons::Daemons;
 use crate::feature::Ask;
 use crate::keys::Command;
@@ -23,7 +23,7 @@ const HEADS_EVERY: Duration = Duration::from_secs(2);
 /// only with `again` while nothing is being asked. Its branches are asked once Git says it is in a repository.
 pub(super) fn look(asked: &mut Option<FolderAt>, again: bool, cx: &App) {
     let daemons = Daemons::global(cx);
-    let now = placement::folder(&ChooserPage::of(None, cx));
+    let now = placement::folder(&chooser_page(None, cx));
     let moved = now != *asked;
     asked.clone_from(&now);
     let (Some(at), Some(client)) = (now, daemons.client()) else { return };
@@ -53,7 +53,7 @@ pub(super) fn watch(cx: &mut Context<MessageBox>) -> Task<()> {
 /// what it says, as its key would.
 pub(super) fn row(runs: Option<&RunSettings>, cx: &mut Context<MessageBox>) -> Option<Div> {
     let mode = runs.map(|runs| runs.mode.as_str());
-    let row = placement::row(&ChooserPage::of(None, cx), mode)?;
+    let row = placement::row(&chooser_page(None, cx), mode)?;
     let tones = Look::global(cx).tones;
     let side = |said: Vec<Part>, id: &'static str| {
         let mut drawn = div().flex().items_center().gap(UNIT / 2.).min_w_0().overflow_hidden().whitespace_nowrap();

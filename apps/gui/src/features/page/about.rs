@@ -3,7 +3,7 @@
 //! catching up with it, that a provider is to be chosen, or which threads a daemon keeps and does not list.
 //! A side chat's page says only what is of its own daemon.
 
-use super::super::chooser::Page as ChooserPage;
+use super::super::chooser_page;
 use crate::daemons::Daemons;
 use crate::reopen;
 use crate::shown::Showing;
@@ -45,7 +45,7 @@ pub fn about(side_chat: Option<ThreadAt>, cx: &App) -> Vec<(String, Tone)> {
             Some((CATCHING_UP.to_owned(), Tone::Error))
         }
         None if daemons.client().is_some() => {
-            down::provider_notice(&ChooserPage::of(side_chat, cx)).map(|said| (said, Tone::Muted))
+            down::provider_notice(&chooser_page(side_chat, cx)).map(|said| (said, Tone::Muted))
         }
         None => None,
     };

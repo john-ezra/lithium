@@ -15,6 +15,7 @@ use crate::inbox::Inbox;
 use crate::link::{Disconnected, Heard, MachinesReply, Outage, Transport, next_request};
 use crate::listing::DraftId;
 use crate::machine::{FolderAt, Machine, Machines, ProjectAt, ThreadAt};
+use crate::message_box::attach::upload_label;
 use crate::models::Catalog;
 use crate::new_thread::{self, NewThread};
 use crate::response::{self, Response};
@@ -22,7 +23,7 @@ use crate::revision::Revision;
 use crate::schedules::Schedules;
 use crate::settings::adding;
 use crate::thread_list::{ListCopy, Places};
-use crate::unsent::{Draft, DraftOf, Edit, EditEnd, EditTakenUp, Parked, Start, StartChoice, Unsent, above};
+use crate::unsent::{self, Draft, DraftOf, Edit, EditEnd, EditTakenUp, Parked, Start, StartChoice, Unsent, above};
 use lithium_protocol::machines::{MachineKind, MachinesRequest, ReachableBy};
 use lithium_protocol::{
     Account, BranchList, Call, ClientLine, ClientMessage, CommandList, DaemonLine, Defaults, Failure, Favorites,
@@ -488,6 +489,17 @@ pub(crate) struct SubmittedMessage {
     /// To the current connection.
     #[serde(skip)]
     pub handed: bool,
+}
+
+/// A message sent that the daemon has yet to show it took, as a conversation shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnItsWay {
+    pub send_id: SendId,
+    pub text: String,
+    /// What goes with it, a line each.
+    pub carried: Vec<String>,
+    /// It asks for a compaction, which the activity line speaks for.
+    pub compacts: bool,
 }
 
 impl SubmittedMessage {
@@ -1733,6 +1745,18 @@ impl Daemons {
         self.each.get(&id.machine).and_then(|daemon| daemon.submitted.get(&id.id)).is_some_and(|sent| !sent.is_empty())
     }
 
+    /// What was sent to the thread and awaits the daemon showing it took it, in the order it was sent.
+    pub(crate) fn on_their_way(&self, id: ThreadAt) -> Vec<OnItsWay> {
+        let sent = self.each.get(&id.machine).and_then(|daemon| daemon.submitted.get(&id.id));
+        let on_its_way = |sent: &SubmittedMessage| OnItsWay {
+            send_id: sent.send_id,
+            text: comments::shown(&comments::sent(&sent.text, &sent.contexts)),
+            carried: sent.files.iter().map(upload_label).collect(),
+            compacts: lithium_protocol::is_compact_command(&sent.text, &sent.files),
+        };
+        sent.into_iter().flatten().map(on_its_way).collect()
+    }
+
     /// From submitting the command until the thread shows it or the daemon refuses it.
     pub fn submitting_compaction(&self, id: ThreadAt) -> bool {
         let sent = self.each.get(&id.machine).and_then(|daemon| daemon.submitted.get(&id.id));
@@ -1756,6 +1780,11 @@ impl Daemons {
     /// Of each change to the text of a box on screen: the draft holds it as typed.
     pub fn type_into(&mut self, of: DraftOf, text: String) {
         self.unsent.type_in(of, &text);
+    }
+
+    /// As [`Self::type_into`], of a field that may be ahead of what it was last told.
+    pub(crate) fn type_ahead(&mut self, of: DraftOf, typed: unsent::Typed) {
+        self.unsent.type_ahead(of, typed);
     }
 
     /// Send `text` with what the box carries, as [`Self::send_draft`] does. The box empties.

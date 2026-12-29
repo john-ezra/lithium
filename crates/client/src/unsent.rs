@@ -148,6 +148,27 @@ pub struct Unsent {
     new_thread: Arc<NewThread>,
     aside: Arc<Aside>,
     pub(crate) starting: Option<Start>,
+    reached: Reached,
+    /// What was put above each box's words that its field has yet to say it shows, each by its number, oldest first.
+    put: HashMap<DraftOf, Vec<(u64, String)>>,
+}
+
+/// How far what a box's field and the library tell each other has come, by which [`crate::message_box::typing::Typing`]
+/// keeps the two in step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Reached {
+    /// The number of the last edit the library took from a field.
+    pub(crate) typed: u64,
+    /// The number of the last words the library put above those of a box.
+    pub(crate) put: u64,
+}
+
+/// What a field holds as its user typed it, numbered after every edit told before it.
+pub(crate) struct Typed {
+    pub(crate) text: String,
+    pub(crate) number: u64,
+    /// The last words put above its own that the field shows.
+    pub(crate) shows: u64,
 }
 
 impl Unsent {
@@ -187,8 +208,30 @@ impl Unsent {
         change(Arc::make_mut(draft))
     }
 
-    /// Of each change to the text of a box on screen.
+    pub(crate) fn reached(&self) -> Reached {
+        self.reached
+    }
+
+    /// Of each change to the text of a box whose field may be ahead of what the library tells it. Words put above the
+    /// box's own that the field did not show when its user typed stay above what it holds now.
+    pub(crate) fn type_ahead(&mut self, of: DraftOf, Typed { mut text, number, shows }: Typed) {
+        self.reached.typed = self.reached.typed.max(number);
+        if self.draft(of).edit.is_none()
+            && let Some(put) = self.put.get_mut(&of)
+        {
+            put.retain(|(at, _)| *at > shows);
+            text = above(put.iter().rev().map(|(_, put)| put.clone()).collect(), &text);
+        }
+        self.hold_text(of, &text);
+    }
+
+    /// Of each change to the text of a box on screen, whose field shows what the library holds.
     pub(crate) fn type_in(&mut self, of: DraftOf, text: &str) {
+        self.put.remove(&of);
+        self.hold_text(of, text);
+    }
+
+    fn hold_text(&mut self, of: DraftOf, text: &str) {
         let same = self.drafts_shown(of).is_some_and(|shown| shown == text);
         if same {
             return;
@@ -252,6 +295,9 @@ impl Unsent {
 
     /// What was in the box stays, after what is put in.
     pub(crate) fn put(&mut self, of: DraftOf, texts: Vec<String>, files: Vec<Upload>, contexts: Vec<MessageContext>) {
+        self.reached.put += 1;
+        let words = above(texts.clone(), "");
+        self.put.entry(of).or_default().push((self.reached.put, words));
         self.change(of, |draft| draft.put(texts, files, contexts));
     }
 
@@ -262,6 +308,7 @@ impl Unsent {
 
     /// The box's words, files, and contexts, as they are sent; an edit under way stays.
     pub(crate) fn take(&mut self, of: DraftOf) -> Draft {
+        self.put.remove(&of);
         self.change(of, |draft| Draft {
             text: std::mem::take(&mut draft.text),
             files: std::mem::take(&mut draft.files),
@@ -280,6 +327,7 @@ impl Unsent {
 
     pub(crate) fn remove(&mut self, id: ThreadAt) {
         self.drafts.remove(&id);
+        self.put.remove(&DraftOf::Thread(id));
     }
 
     /// The choices as they stand, which no later change alters.
@@ -331,13 +379,14 @@ impl Unsent {
     /// What was typed and attached for the new thread while it started is the started thread's, and the new thread's
     /// box is empty for the next.
     pub(crate) fn carry_new(&mut self, id: ThreadAt) {
-        let Draft { text, files, contexts, .. } = Arc::unwrap_or_clone(std::mem::take(&mut self.new));
+        let Draft { text, files, contexts, .. } = Arc::unwrap_or_clone(self.replace_new(Arc::default()));
         if !text.is_empty() || !files.is_empty() || !contexts.is_empty() {
             self.put(DraftOf::Thread(id), vec![text], files, contexts);
         }
     }
 
     pub(crate) fn replace_new(&mut self, draft: Arc<Draft>) -> Arc<Draft> {
+        self.put.remove(&DraftOf::New);
         std::mem::replace(&mut self.new, draft)
     }
 
@@ -369,12 +418,14 @@ impl Unsent {
     /// The new thread put aside becomes the page's own, with what its box held; the machine it would start on.
     pub(crate) fn take_up(&mut self, id: DraftId) -> Option<Machine> {
         let Parked { machine, new, input } = self.take_parked(id)?;
-        (self.new_thread, self.new) = (new, input);
+        self.new_thread = new;
+        self.replace_new(input);
         Some(machine)
     }
 
     pub(crate) fn forget_machine(&mut self, machine: Machine) {
         self.drafts.retain(|id, _| id.machine != machine);
+        self.put.retain(|of, _| !matches!(of, DraftOf::Thread(id) if id.machine == machine));
         if self.aside.parked.iter().any(|(_, parked)| parked.machine == machine) {
             Arc::make_mut(&mut self.aside).forget(machine);
         }
