@@ -262,8 +262,8 @@ impl Settings {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let on = dialog::lit(marked.is_some_and(|mark| line.holds(mark)));
-        let mark = settings::first(&Line::stops(std::slice::from_ref(line)));
+        let mark = line.stop().map(|stop| stop.at);
+        let on = if mark.is_none() { Lit::Off } else { dialog::lit(marked.is_some_and(|mark| line.holds(mark))) };
         let archived = matches!(mark, Some(Mark::Act(Act::Chose(Choice::Archived(..)))));
         let (label, source, control) = match line {
             Line::Select { name, source, placeholder, .. } if archived => {
@@ -283,6 +283,7 @@ impl Settings {
                 (name, source, self.value(line, false, window, cx).max_w(relative(0.55)))
             }
             Line::Switch { name, source, on, .. } => (name, source, parts::switch(*on, cx)),
+            Line::Status { name, said } => (name, &None, div().h(ROW).flex().items_center().child(said.clone())),
             _ => unreachable!(),
         };
         let field = matches!(mark, Some(Mark::Act(Act::Proxy(_))));

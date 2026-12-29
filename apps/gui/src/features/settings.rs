@@ -243,7 +243,7 @@ impl Settings {
                 };
                 settings::providers(&page, &DesktopFit)
             }
-            Section::Updates | Section::GroupUpdates => self.updates.lines(cx),
+            Section::Updates => self.updates.lines(cx),
             Section::Configuration | Section::Library => self.configuration.lines(&hosts(cx)),
             Section::Projects => projects::page(cx),
             Section::Archive => {
@@ -394,10 +394,6 @@ fn switched(name: Div, on: bool, cx: &App) -> Div {
     div().flex().items_center().gap(look::UNIT * 4.).child(name.flex_1().min_w_0()).child(parts::switch(on, cx))
 }
 
-pub(super) fn group_updates(cx: &App) -> bool {
-    Daemons::global(cx).snapshot().machines_listed().as_ref().is_some_and(|group| !lithium_client::home::joining(group))
-}
-
 /// Only opening a page which needs agent data starts a dormant work connection. Search and machine lists read the snapshot.
 pub(super) fn load_agent_settings(on: Machine, cx: &App) {
     let daemons = Daemons::global(cx);
@@ -501,13 +497,8 @@ impl View for Settings {
         self.at = None;
         self.sidebar.scroll_to_item(0);
         if *opening == Opening::CheckUpdates {
-            let (section, target) = if group_updates(cx) {
-                (Section::GroupUpdates, settings::UpdateTarget::Group)
-            } else {
-                (Section::Updates, settings::UpdateTarget::Local)
-            };
-            self.page = Some(section);
-            self.cursor = self.updates.open(target, true, cx).map(Act::from);
+            self.page = Some(Section::Updates);
+            self.cursor = self.updates.open(true, cx).map(Act::from);
         }
         if let Opening::Settings(section) = opening
             && *section != Section::Local
@@ -733,7 +724,7 @@ impl View for Settings {
     }
 
     fn lets_reopen(&self, _cx: &App) -> bool {
-        self.page.is_some_and(Section::is_updates)
+        self.page == Some(Section::Updates)
     }
 
     fn left_notes(&self, _cx: &App) -> Vec<String> {
@@ -776,7 +767,7 @@ impl View for Settings {
             Heard::Notice(Notice::Changed(Part::Group | Part::Offers | Part::Machines | Part::Models | Part::List))
             | Heard::Link
             | Heard::Word(Word::Preferences) => {
-                self.updates.followed(self.visible && self.page.is_some_and(Section::is_updates), cx);
+                self.updates.followed(self.visible && self.page == Some(Section::Updates), cx);
                 self.follow_logins(cx);
                 if self.visible
                     && matches!(self.page, Some(Section::Providers | Section::Accounts | Section::AllAccounts))

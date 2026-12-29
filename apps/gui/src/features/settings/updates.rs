@@ -12,7 +12,7 @@ use lithium_client::daemons::MachinesListed;
 use lithium_client::data::ReleaseAction;
 use lithium_client::link::Outage;
 use lithium_client::revision::Revision;
-use lithium_client::settings::{Manage, Releases, Scope, UpdateTarget};
+use lithium_client::settings::{Manage, Releases, Scope};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
@@ -63,10 +63,6 @@ impl Releases for Releasing<'_> {
 
     fn list_machines(&mut self) -> Ticket {
         self.client.list_machines()
-    }
-
-    fn stop_hearing(&mut self, ticket: Ticket) {
-        self.client.stop_hearing(ticket);
     }
 
     fn reopen(&mut self) {
@@ -139,8 +135,8 @@ impl Updates {
     }
 
     /// The shortcut runs a fresh check unless there is already an update to review.
-    pub fn open(&mut self, target: UpdateTarget, check: bool, cx: &mut Context<Settings>) -> Option<Manage> {
-        let marked = self.model.review(target);
+    pub fn open(&mut self, check: bool, cx: &mut Context<Settings>) -> Option<Manage> {
+        let marked = self.model.review();
         self.with(cx, |model, releasing| {
             if check && marked.is_none() {
                 model.look(releasing);

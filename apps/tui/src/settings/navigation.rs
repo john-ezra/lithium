@@ -121,7 +121,7 @@ impl Navigation {
                     }
                 }
                 Line::Said(text) => rows.push(Row::Note(None, text.clone())),
-                Line::Switch { .. } | Line::Status { .. } | Line::Select { .. } | Line::Chart { .. } => {
+                Line::Switch { .. } | Line::Status { .. } | Line::Select { .. } | Line::Release { .. } => {
                     unreachable!()
                 }
             }
