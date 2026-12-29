@@ -7,9 +7,9 @@ import XCTest
 /// new link pasted. The link comes in `LITHIUM_LINK`, and `LITHIUM_STARTED` names the thread bin/check-ios starts once
 /// the phone has paired.
 /// `LITHIUM_READ` names a seeded thread with a reply not yet read, whose agent worked before it answered: it opens, and
-/// its work unfolds, which the run tells bin/check-ios by making the file `LITHIUM_UNFOLDED` names. Once the daemon has
-/// the thread read too, bin/check-ios sends it `LITHIUM_SENT` from another interface, which appears with its answer.
-/// Back on the list the thread is no longer marked. The run then writes there itself: it sends a
+/// its work unfolds, which the run says by making the file `LITHIUM_UNFOLDED` names. Once that is there, and the daemon
+/// has the thread read, bin/check-ios sends it `LITHIUM_SENT` from another interface, which
+/// appears with its answer. Back on the list the thread is no longer marked. The run then writes there itself: it sends a
 /// message and sees the reply, joins a turn that goes on until it is told something, stops another, and finds the words it
 /// left in the box when it comes back to them.
 /// The new link is in the file `LITHIUM_ANEW` names, which bin/check-ios writes only once the machine lists the phone no
@@ -21,8 +21,8 @@ final class PairsAndLists: XCTestCase {
         let link = try XCTUnwrap(asked["LITHIUM_LINK"].flatMap(URL.init(string:)), "LITHIUM_LINK names no link")
         let started = try XCTUnwrap(asked["LITHIUM_STARTED"], "LITHIUM_STARTED names no thread")
         let read = try XCTUnwrap(asked["LITHIUM_READ"], "LITHIUM_READ names no thread")
-        let sent = try XCTUnwrap(asked["LITHIUM_SENT"], "LITHIUM_SENT says nothing")
         let unfolded = try XCTUnwrap(asked["LITHIUM_UNFOLDED"], "LITHIUM_UNFOLDED names no file")
+        let sent = try XCTUnwrap(asked["LITHIUM_SENT"], "LITHIUM_SENT says nothing")
         let anew = try XCTUnwrap(asked["LITHIUM_ANEW"], "LITHIUM_ANEW names no file")
         let app = XCUIApplication()
         app.launch()

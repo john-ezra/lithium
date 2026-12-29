@@ -132,9 +132,9 @@ read="Pretend to work on the greeting"
 sent="Said from elsewhere"
 link=$(fixture link)
 # Not quiet, so that a run that fails leaves an account of what it did and when.
-TEST_RUNNER_LITHIUM_LINK=$link TEST_RUNNER_LITHIUM_STARTED=$started \
+TEST_RUNNER_LITHIUM_UNFOLDED=$scratch/unfolded \
+    TEST_RUNNER_LITHIUM_LINK=$link TEST_RUNNER_LITHIUM_STARTED=$started \
     TEST_RUNNER_LITHIUM_READ=$read TEST_RUNNER_LITHIUM_SENT=$sent TEST_RUNNER_LITHIUM_ANEW=$scratch/anew \
-    TEST_RUNNER_LITHIUM_UNFOLDED=$scratch/unfolded \
     xcodebuild -project Lithium.xcodeproj -scheme Lithium -derivedDataPath target/xcode \
     -destination "id=$device" test-without-building &
 checks=$!
