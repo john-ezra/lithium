@@ -24,7 +24,11 @@ final class Phone {
     /// A pairing link opened while the machine this phone is paired with still has it, waiting for its user to say
     /// whether to pair with the machine that made it instead.
     var replacing: String?
+    /// The conversations open, each opened from the one before it, of which the last shows.
+    var open: [Showing] = []
     private var session: Session?
+    /// The app is in front, and what it shows is seen.
+    private var front = false
     /// Counts what the user did last of pairing and forgetting, so that a pairing still under way when they did
     /// something else is dropped when it ends: the latest act wins.
     private var acted = 0
@@ -110,8 +114,21 @@ final class Phone {
 
     /// The app is in front again: what it shows is brought up to date at once.
     func woke() {
+        front = true
         session?.woke()
         changed()
+    }
+
+    /// The app went to the background, where nothing it shows is seen.
+    func left() {
+        front = false
+        session?.left()
+    }
+
+    /// Opens the conversation of a thread the list or a card names.
+    func open(_ thread: ThreadAt) {
+        guard let session else { return }
+        open.append(Showing(thread, in: session))
     }
 
     func showSettled(_ open: Bool) {
@@ -146,10 +163,14 @@ final class Phone {
 
     private func begin(_ kept: String) {
         session = Session(kept: kept, listener: Relay { [weak self] in Task { @MainActor in self?.changed() } })
+        if front {
+            session?.woke()
+        }
         page = session?.page()
     }
 
     private func end() {
+        open = []
         session = nil
         page = nil
     }
@@ -160,12 +181,16 @@ final class Phone {
         Task {
             asking = false
             page = session?.page()
+            // Nothing the machine said shows once the pairing is over.
+            if page != nil, !paired() {
+                open = []
+            }
         }
     }
 }
 
-/// Hears from the library, on a thread of its own, that the page has changed.
-private final class Relay: Listener {
+/// Hears from the library, on a thread of its own, that what it gives has changed.
+final class Relay: Listener {
     private let told: @Sendable () -> Void
 
     init(_ told: @escaping @Sendable () -> Void) {

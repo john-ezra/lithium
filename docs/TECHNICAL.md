@@ -934,8 +934,8 @@ rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 | --- | --- |
 | `apps/ios/Lithium.xcodeproj` | The Xcode project, written by hand and kept small: it builds every file in `apps/ios/Lithium` and in the generated Swift folder without listing them. Bundle identifier `null.lithium.ios`, iPhone only, iOS 26.0 or newer. |
 | `apps/ios/Lithium` | The app's Swift and its asset catalog. The mark is the desktop app's `lithium.svg`, linked into the catalog. The pairing is kept in the Keychain as `lithium-client` writes it, under the service `null.lithium.ios`. |
-| `apps/ios/Checks` | `LithiumChecks`, the one run of the app that `bin/check-ios` makes against a daemon of its own: pairing from a link, the threads listed, one started from elsewhere appearing, forgetting the machine, which then lists the phone no more, and pairing again from a link pasted. |
-| `apps/ios/fixture` | `lithium-ios-fixture`, which seeds a scratch daemon with threads of the test agent, starts one, makes a phone's pairing link, lists the phones paired, and removes one, for that run and for seeing the app by hand. |
+| `apps/ios/Checks` | `LithiumChecks`, the one run of the app that `bin/check-ios` makes against a daemon of its own: pairing from a link, the threads listed, one started from elsewhere appearing, a conversation read with its work unfolded and what is said in it from elsewhere, forgetting the machine, which then lists the phone no more, and pairing again from a link pasted. |
+| `apps/ios/fixture` | `lithium-ios-fixture`, which seeds a scratch daemon with threads of the test agent, starts one, sends a message to one, lists those with a reply not yet read, makes a phone's pairing link, lists the phones paired, and removes one, for that run and for seeing the app by hand. |
 | `apps/ios/bridge` | `lithium-bridge`, what the app reaches of `lithium-client`. Swift draws and takes input, and everything else is the library's. |
 | `apps/ios/bindgen` | UniFFI's generator, which writes the Swift side of the bridge from the built library. |
 | `apps/ios/target/bridge` | What `bin/ios-bridge` builds and the project takes in: `LithiumBridge.xcframework`, the generated Swift, `Icons.xcassets` and `Notices`. The icons are Lucide's, from the `gpui-kit-assets` crate at the version and checksum `apps/gui/Cargo.lock` pins, downloaded from crates.io and read without being built, since that crate builds only with GPUI. The thread marks Lithium draws itself are the desktop app's files in `apps/gui/src/parts/own`. |
@@ -947,6 +947,8 @@ bin/ios-simulator                  # print the id of Lithium's own simulated iPh
 ```
 
 Run `bin/ios-bridge` before building the app in Xcode or with `xcodebuild`, and again after changing the bridge or the crates it is built from. The last step of `bin/check-ios` builds `lithiumd` from the checkout, starts it with a home, socket and port of its own and an empty environment, seeds it with `lithium-ios-fixture`, clears the simulator's Keychain, and runs `LithiumChecks` on Lithium's own simulated iPhone, ending the daemon by its process id. It builds for the iOS version the project names in `IPHONEOS_DEPLOYMENT_TARGET`. CI runs `bin/check-ios` in `.github/workflows/check-ios.yml` when the app or what it is built from changes.
+
+The daemon's built-in `test` agent answers every message with one short reply. To a message that begins `Pretend to work`, it first goes through a step of each kind, a thought, its list of tasks, a command, a read and an edit, and answers with a table, code and a list. Nothing is run or changed.
 
 To run the app without Simulator's window, on Lithium's own simulated iPhone, after `bin/check-ios` or a build to the same folder:
 

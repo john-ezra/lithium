@@ -23,10 +23,15 @@ private struct Root: View {
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
+        @Bindable var phone = phone
         Group {
             if let page = phone.page {
-                Projects(page: page)
-                    .overlay(alignment: .bottom) { Replacing(pairing: phone.pairing, untold: phone.untold) }
+                NavigationStack(path: $phone.open) {
+                    Projects(page: page)
+                        .toolbarVisibility(.hidden, for: .navigationBar)
+                        .navigationDestination(for: Showing.self) { Talk(showing: $0) }
+                }
+                .overlay(alignment: .bottom) { Replacing(pairing: phone.pairing, untold: phone.untold) }
             } else {
                 Pairing()
             }
@@ -39,16 +44,40 @@ private struct Root: View {
         } message: { _ in
             Text(phone.page?.replaceSays ?? "")
         }
+        .overlay {
+            if phase == .background, phone.page != nil {
+                Cover()
+            }
+        }
         .onOpenURL { phone.opened($0) }
         .onChange(of: phase) { _, now in
-            if now == .active {
-                phone.woke()
+            switch now {
+            case .active: phone.woke()
+            case .background: phone.left()
+            default: break
             }
         }
     }
 
     private var replacing: Binding<Bool> {
         Binding(get: { phone.replacing != nil }, set: { if !$0 { phone.replacing = nil } })
+    }
+}
+
+/// Over what the app shows from the moment it goes to the background, which iOS says is before it takes the picture of
+/// the app's screen that it keeps on the phone for the app switcher. So that picture holds nothing a machine said.
+private struct Cover: View {
+    @Environment(\.look) private var look
+
+    var body: some View {
+        Image("Mark")
+            .resizable()
+            .frame(width: 52, height: 52)
+            .foregroundStyle(Color(look.palette.foreground))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(look.tones.base))
+            .ignoresSafeArea()
+            .accessibilityHidden(true)
     }
 }
 

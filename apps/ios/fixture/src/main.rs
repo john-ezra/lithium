@@ -5,11 +5,13 @@
 //!
 //! lithium-ios-fixture <socket> seed <folder>     threads in projects made in new folders under <folder>
 //! lithium-ios-fixture <socket> start <folder> <first message>
+//! lithium-ios-fixture <socket> send <title> <message>   a message to the thread of that title
+//! lithium-ios-fixture <socket> unread            the titles of the threads with a reply not yet read, a line each
 //! lithium-ios-fixture <socket> link              a link that pairs a phone, as `lithium pair --phone` prints
 //! lithium-ios-fixture <socket> phones            the names of the phones paired now, a line each
 //! lithium-ios-fixture <socket> forget <name>     removes the phone, as `lithium pair --forget-phone` does
 
-use lithium_client::client::{Client, Notice, Observer, Snapshot};
+use lithium_client::client::{Client, Notice, Observer, Outcome, Snapshot};
 use lithium_client::daemons::{Page, Shown};
 use lithium_client::data::OrganizeAction;
 use lithium_client::link::Link;
@@ -57,6 +59,7 @@ fn main() {
             let seeded = [
                 ("atlas", "Draw the first page", Left::Read),
                 ("atlas", "Write the release notes", Left::Unread),
+                ("atlas", "Pretend to work on the greeting", Left::Unread),
                 ("beacon", "Check the build", Left::Pinned),
                 ("beacon", "Tidy the old branch", Left::Settled),
                 ("comet", "Plan the next slice", Left::Unread),
@@ -71,6 +74,8 @@ fn main() {
         [socket, "start", folder, first] => {
             fixture(socket).begin(folder, first);
         }
+        [socket, "send", title, message] => fixture(socket).send(title, message),
+        [socket, "unread"] => fixture(socket).unread(),
         [socket, "link"] => match on_the_machine(socket, async |link| link.make_phone_code(None).await) {
             MachinesResponse::Code { code, listening, .. } => println!("{}", code.phone_link(&listening)),
             other => fail(&format!("the daemon made no code: {other:?}")),
@@ -87,7 +92,8 @@ fn main() {
             }
         }
         _ => fail(
-            "lithium-ios-fixture <socket> seed <folder> | start <folder> <message> | link | phones | forget <name>",
+            "lithium-ios-fixture <socket> seed <folder> | start <folder> <message> | send <title> <message> | unread | link | \
+             phones | forget <name>",
         ),
     }
 }
@@ -129,6 +135,11 @@ impl Fixture {
         }
     }
 
+    /// As [`Self::until`], of what may be so already.
+    fn once<T>(&self, found: impl Fn(&Snapshot) -> Option<T>) -> T {
+        found(&self.client.snapshot()).unwrap_or_else(|| self.until(|_, snapshot| found(snapshot)))
+    }
+
     /// A thread with the test agent in `folder`, which is made a project where it is none, begun with `first`, which
     /// the daemon has taken: until it has, ending this program would leave the thread without it.
     fn begin(&self, folder: &str, first: &str) -> ThreadAt {
@@ -140,11 +151,32 @@ impl Fixture {
             Notice::NotStarted { reason } => fail(reason),
             _ => None,
         });
-        let taken = |snapshot: &Snapshot| snapshot.thread(at).filter(|thread| !thread.unsettled()).map(|_| ());
-        if taken(&self.client.snapshot()).is_none() {
-            self.until(|_, snapshot| taken(snapshot));
-        }
+        self.taken(at);
         at
+    }
+
+    /// Waits until the daemon has taken everything sent to the thread.
+    fn taken(&self, at: ThreadAt) {
+        self.once(|snapshot| snapshot.thread(at).filter(|thread| !thread.unsettled()).map(|_| ()));
+    }
+
+    /// Once the daemon has listed its threads, which it does as one, as it keeps what they are seen to.
+    fn unread(&self) {
+        let list = self.once(|snapshot| Some(snapshot.list()).filter(|list| !list.threads.is_empty()));
+        list.threads.values().filter(|thread| thread.unseen).for_each(|thread| println!("{}", thread.title));
+    }
+
+    /// `message` to the thread titled `title`, as from another interface.
+    fn send(&self, title: &str, message: &str) {
+        let at = self.once(|snapshot| {
+            snapshot.list().threads.iter().find(|(_, thread)| thread.title == title).map(|(at, _)| *at)
+        });
+        self.client.open(at);
+        self.once(|snapshot| snapshot.thread(at).map(|_| ()));
+        self.client.send(at, message.to_owned(), None);
+        // Only once the library has taken the message does the thread stand unsettled.
+        self.until(|notice, _| matches!(notice, Notice::Answered { outcome: Outcome::Taken, .. }).then_some(()));
+        self.taken(at);
     }
 
     /// Waits for the agent's reply, and leaves the thread as `left` says.
@@ -166,7 +198,7 @@ impl Fixture {
                 self.client.organize_thread(at, OrganizeAction::Settle);
             }
         }
-        let placed = |snapshot: &Snapshot| {
+        self.once(|snapshot| {
             let listed = snapshot.list();
             let thread = listed.threads.get(&at)?;
             let done = match left {
@@ -176,10 +208,7 @@ impl Fixture {
                 Left::Settled => thread.place.settled.is_some(),
             };
             done.then_some(())
-        };
-        if placed(&self.client.snapshot()).is_none() {
-            self.until(|_, snapshot| placed(snapshot));
-        }
+        });
         self.client.show(Shown::default());
     }
 }

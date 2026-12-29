@@ -2,9 +2,10 @@
 //! again while the machine cannot be reached, as the desktop app tries its own daemon, and read by Swift as one page,
 //! ready to draw, each time it is told something changed.
 
+use crate::conversation::{Conversation, Held};
 use crate::{Ink, ink};
 use lithium_client::client::{Client, Notice, Observer, Snapshot, StartFailed};
-use lithium_client::data::ThreadState;
+use lithium_client::daemons::{self, Shown};
 use lithium_client::down;
 use lithium_client::family::Family;
 use lithium_client::link::{Disconnected, Outage};
@@ -15,7 +16,7 @@ use lithium_client::machine::{Machine, Roster, ThreadAt};
 use lithium_client::palette::Tone;
 use lithium_client::phone::{PairedDaemon, said, sentence};
 use lithium_client::reopen::Typed;
-use lithium_client::standing::ThreadStanding;
+use lithium_client::standing::{Mark, ThreadStanding};
 use lithium_client::thread_list::ThreadList;
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::Duration;
@@ -34,9 +35,9 @@ pub struct Session {
     shared: Arc<Shared>,
 }
 
-struct Shared {
+pub(crate) struct Shared {
     /// The machine's name, as it gave it when the phone paired.
-    name: String,
+    pub(crate) name: String,
     state: Mutex<State>,
     /// Ends a wait between tries, where the app woke or let the session go.
     tried: Condvar,
@@ -53,6 +54,10 @@ struct State {
     ended: bool,
     /// The app came back to the front since the last try.
     woke: bool,
+    /// The app is in front, so what it shows is seen.
+    front: bool,
+    /// The conversations open, each opened from the one before it, of which the last is the one that shows.
+    open: Vec<Arc<Held>>,
 }
 
 #[uniffi::export]
@@ -62,7 +67,15 @@ impl Session {
     pub fn new(kept: String, listener: Arc<dyn Listener>) -> Arc<Self> {
         let paired = PairedDaemon::from_kept(&kept);
         let name = paired.as_ref().map_or_else(|_| String::new(), |paired| paired.name.clone());
-        let state = State { client: None, failed: None, settled: false, ended: false, woke: false };
+        let state = State {
+            client: None,
+            failed: None,
+            settled: false,
+            ended: false,
+            woke: false,
+            front: false,
+            open: Vec::new(),
+        };
         let shared = Arc::new(Shared { name, state: Mutex::new(state), tried: Condvar::new(), listener });
         match paired {
             Ok(paired) => {
@@ -77,15 +90,28 @@ impl Session {
         Arc::new(Self { shared })
     }
 
-    /// The app is back in front after the system held it still: what the page shows is brought up to date within
-    /// moments, and a machine that could not be reached is tried at once.
+    /// The app is in front, maybe after the system held it still: what the page shows is brought up to date within
+    /// moments, a machine that could not be reached is tried at once, and a conversation that shows is seen.
     pub fn woke(&self) {
         let mut state = self.shared.state();
-        state.woke = true;
+        (state.woke, state.front) = (true, true);
         if let Some(client) = &state.client {
             client.woke();
         }
         self.shared.tried.notify_all();
+        drop(state);
+        self.shared.visit();
+    }
+
+    /// The app is no longer in front, so a turn that ends has not been seen.
+    pub fn left(&self) {
+        self.shared.state().front = false;
+    }
+
+    /// Opens the conversation of a thread the list, or a card of another conversation, names, telling `listener` of
+    /// every change. It is followed until the app lets go of what this gives.
+    pub fn open(&self, thread: ThreadAt, listener: Arc<dyn Listener>) -> Arc<Conversation> {
+        Conversation::open(self.shared.clone(), thread, listener)
     }
 
     /// Opens or shuts the Settled shelf.
@@ -169,29 +195,71 @@ impl Shared {
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    pub(crate) fn client(&self) -> Option<Arc<Client>> {
+        self.state().client.clone()
+    }
+
+    /// `held` shows from now on, over what showed before it.
+    pub(crate) fn opened(&self, held: Arc<Held>) {
+        let mut state = self.state();
+        state.open.push(held);
+        state.show();
+    }
+
+    /// `held` shows no more, and its thread is let go of unless another conversation open is of it too.
+    pub(crate) fn closed(&self, held: &Arc<Held>) {
+        let mut state = self.state();
+        state.open.retain(|open| !Arc::ptr_eq(open, held));
+        state.show();
+        if let Some(client) = &state.client
+            && !state.open.iter().any(|open| open.at == held.at)
+        {
+            client.release(held.at);
+        }
+    }
+
+    /// The user sees the conversation that shows, where the app is in front.
+    pub(crate) fn visit(&self) {
+        let state = self.state();
+        let (Some(client), Some(shown), true) = (state.client.clone(), state.open.last().cloned(), state.front) else {
+            return;
+        };
+        drop(state);
+        shown.visit(&client);
+    }
+}
+
+impl State {
+    /// The library follows the conversations open.
+    fn show(&self) {
+        let Some(client) = &self.client else { return };
+        let mut open = self.open.iter().map(|held| held.at);
+        let page = open.next_back().map_or(Shown::default().page, daemons::Page::Thread);
+        client.show(Shown { page, panes: open.collect(), answering: Vec::new() });
+    }
 }
 
 /// Tries to start until it does, or until nothing but pairing again can bring the machine back, or the app lets the
 /// session go.
-fn start(shared: &Weak<Shared>, paired: &PairedDaemon) {
+fn start(starting: &Weak<Shared>, paired: &PairedDaemon) {
     loop {
-        let Some(listener) = shared.upgrade().map(|shared| shared.listener.clone()) else { return };
-        let told = Box::new(Told(listener.clone()));
+        let told = Box::new(Told(starting.clone()));
         let started = Client::start_paired(paired.clone(), None, told, Typed::default());
-        let Some(shared) = shared.upgrade() else { return };
+        let Some(shared) = starting.upgrade() else { return };
         let mut state = shared.state();
         match started {
             Ok(client) => {
                 state.client = Some(Arc::new(client));
                 state.failed = None;
                 drop(state);
-                listener.changed();
+                shared.listener.changed();
                 return;
             }
             Err(StartFailed { reason, outage }) => {
                 state.failed = Some(Disconnected { reason, outage });
                 drop(state);
-                listener.changed();
+                shared.listener.changed();
                 if matches!(outage, Outage::Newer | Outage::Refused | Outage::Removed) {
                     return;
                 }
@@ -209,13 +277,25 @@ fn start(shared: &Weak<Shared>, paired: &PairedDaemon) {
     }
 }
 
-/// Tells the app of anything that changes what the page shows.
-struct Told(Arc<dyn Listener>);
+/// Tells the app of what it shows: the list of anything that changes it, and each conversation open of what may change
+/// that. Holds the session weakly, as the session holds the library that tells it.
+struct Told(Weak<Shared>);
 
 impl Observer for Told {
     fn notice(&self, notice: Notice) {
+        let Some(shared) = self.0.upgrade() else { return };
         if !matches!(notice, Notice::Thread(_) | Notice::Answered { .. }) {
-            self.0.changed();
+            shared.listener.changed();
+        }
+        let (client, open) = {
+            let state = shared.state();
+            (state.client.clone(), state.open.clone())
+        };
+        if let Some(client) = client
+            && !open.is_empty()
+        {
+            open.iter().for_each(|held| held.heard(&notice, &client));
+            shared.visit();
         }
     }
 }
@@ -261,7 +341,7 @@ pub enum Connection {
 }
 
 impl Connection {
-    fn down(down: &Disconnected, updating: bool) -> Self {
+    pub(crate) fn down(down: &Disconnected, updating: bool) -> Self {
         let (word, tone) = down::word(Machine::HERE, down.outage, updating, false);
         let over = !down.outage.ends();
         Self::Down {
@@ -294,6 +374,8 @@ pub enum ListRow {
         titled: bool,
         unseen: bool,
         project: Option<String>,
+        /// What [`Session::open`] opens.
+        at: ThreadAt,
         mark: Mark,
         mark_ink: Ink,
         word: Option<Said>,
@@ -334,47 +416,12 @@ impl ListRow {
                     titled,
                     unseen: thread.unseen,
                     project: project.map(str::to_owned),
-                    mark: Mark::of(mark),
+                    at: ThreadAt::new(*machine, thread.id),
+                    mark: mark.icon(),
                     mark_ink: ink(mark.tone()),
                     word,
                 }
             }
-        }
-    }
-}
-
-/// The mark of how a thread stands, each drawn as the desktop app draws it.
-#[derive(uniffi::Enum)]
-pub enum Mark {
-    /// Nothing to tell: the mark's room is left empty.
-    Idle,
-    /// A ring with an arc that turns on it.
-    Working,
-    /// An ellipsis that fades and comes back.
-    Waiting,
-    /// A dot.
-    Unread,
-    Asking,
-    Failed,
-    Unknown,
-    Blocked,
-    Terminal,
-    Deleting,
-}
-
-impl Mark {
-    fn of(stands: ThreadStanding) -> Self {
-        match stands {
-            ThreadStanding::In(ThreadState::Idle) => Self::Idle,
-            ThreadStanding::In(ThreadState::Working) => Self::Working,
-            ThreadStanding::Running | ThreadStanding::In(ThreadState::Waiting) => Self::Waiting,
-            ThreadStanding::Done => Self::Unread,
-            ThreadStanding::In(ThreadState::Asking) => Self::Asking,
-            ThreadStanding::In(ThreadState::Failed) => Self::Failed,
-            ThreadStanding::Unconfirmed => Self::Unknown,
-            ThreadStanding::TerminalBlocked => Self::Blocked,
-            ThreadStanding::TerminalOpen => Self::Terminal,
-            ThreadStanding::Deleting => Self::Deleting,
         }
     }
 }
