@@ -779,10 +779,18 @@ impl Shell {
         let view =
             self.features.at(place).map(|feature| feature.view.clone().cached(StyleRefinement::default().size_full()));
         let threads = column == Column::Threads;
-        let logo = threads.then(|| {
+        let wordmark = threads.then(|| {
             // Twice the mark's 15-unit grid keeps the dotted frame on whole pixels.
             let mark = parts::icon(Icon::Lithium, Look::global(cx).colors.foreground).size(px(30.));
-            div().flex_none().h(look::HEAD).pl(UNIT * 2.).flex().items_center().child(mark)
+            div()
+                .flex_none()
+                .h(look::HEAD)
+                .pl(UNIT * 2.)
+                .flex()
+                .items_center()
+                .gap(UNIT * 2.5)
+                .child(mark)
+                .child(look::heading("Lithium").text_size(look::HEADLINE).line_height(look::HEADLINE_LINE))
         });
         let buttons = threads.then(|| self.column_buttons(cx));
         div()
@@ -792,7 +800,7 @@ impl Shell {
             .when(threads, |column| column.p(px(EDGE)))
             .flex()
             .flex_col()
-            .children(logo)
+            .children(wordmark)
             .child(div().flex_1().min_h_0().children(view))
             .children(buttons)
     }
