@@ -112,9 +112,24 @@ final class PairsAndLists: XCTestCase {
         UIPasteboard.general.string = try String(contentsOfFile: anew, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         app.buttons["Paste"].tap()
+        allowPaste(until: row(app, "Draw the first page"))
         XCTAssert(
             shown(app, "Draw the first page", within: 30), "pairing again from a pasted link did not list: \(says(app))"
         )
+    }
+
+    /// Waits until the paste has been taken, which `taken` shows, or iOS asks leave for it, which is given. iOS pastes on
+    /// a tap on its own button without asking, but only where it judges that the button was plain to see as it was
+    /// tapped. Its judgment is of what was drawn, which nothing the run can read tells, and no app hears that it asks.
+    @MainActor
+    private func allowPaste(until taken: XCUIElement) {
+        let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow Paste"]
+        let either = NSPredicate { _, _ in MainActor.assumeIsolated { allow.exists || taken.exists } }
+        _ = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: either, object: nil)], timeout: 30)
+        if allow.exists {
+            print("PairsAndLists: iOS asked before it pasted, and was given leave")
+            allow.tap()
+        }
     }
 
     /// What the app says where it did not pair, which is where the page says why.
@@ -170,7 +185,12 @@ final class PairsAndLists: XCTestCase {
     /// Whether something the app shows says `words` within so many seconds, as a row whose parts read as one does.
     @MainActor
     private func shown(_ app: XCUIApplication, _ words: String, within seconds: TimeInterval) -> Bool {
+        row(app, words).waitForExistence(timeout: seconds)
+    }
+
+    /// The first of what the app shows that says `words`.
+    @MainActor
+    private func row(_ app: XCUIApplication, _ words: String) -> XCUIElement {
         app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", words)).firstMatch
-            .waitForExistence(timeout: seconds)
     }
 }
