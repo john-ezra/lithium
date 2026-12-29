@@ -32,7 +32,7 @@ extension Color {
 /// given beside does.
 enum Size {
     /// The app's words: what a page says, a row, a button.
-    static let text: CGFloat = SansFace.regular.rawValue == "TheFuture-Regular" ? 17 : 16
+    static let text: CGFloat = SansFace.future ? 17 : 16
     /// A note: what is said under or beside the words, such as the version.
     static let small = text - 2
     /// What the user types elsewhere, in monospace, a step under the words, since monospace reads the larger at one
@@ -74,6 +74,16 @@ enum Round {
     static let pane: CGFloat = 10
     /// What floats over the page: a menu, a list, a confirmation.
     static let float: CGFloat = 12
+}
+
+extension SansFace {
+    static let future = regular.rawValue == "TheFuture-Regular"
+    static let title: SansFace = future ? .heading : .emphasis
+
+    var slanted: SansFace {
+        if self == .strong { return .strongItalic }
+        return self == .heading ? .headingItalic : .italic
+    }
 }
 
 extension Font {
