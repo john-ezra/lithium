@@ -40,7 +40,7 @@ fn thread_reader(
 ) -> impl FnMut(&mut Daemons, Ticket, Streamed<ThreadUpdate, ()>) -> Option<Response> + 'static {
     move |daemons, ticket, streamed| {
         let (machine, stream) = (ticket.machine, RequestId(ticket.request));
-        // Only the first item leaves anything out, and a copy kept longer would have each event after copy the thread.
+        // Only the first item leaves anything out.
         let held = held.take();
         let snapshot = match streamed {
             Streamed::Item(ThreadUpdate::Event { event }) => {
@@ -53,6 +53,8 @@ fn thread_reader(
             }
             Streamed::End(end) => Err(end),
         };
+        // Let go of before the thread is opened, which would copy it, while it is held here too, only to write over it.
+        drop(held);
         match (snapshot, unopened.take()) {
             (Ok(snapshot), opening) => {
                 thread = Some(snapshot.id);

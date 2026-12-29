@@ -99,7 +99,8 @@ pub enum StreamLine {
         number: u64,
         value: Box<RawValue>,
     },
-    /// The whole of what the stream follows, as it stands at `number`, which is never short of the item before it.
+    /// What the stream follows, as it stands at `number`, which is never short of the item before it. It is whole but
+    /// for what the reader said it holds.
     Whole {
         number: u64,
         value: Box<RawValue>,
