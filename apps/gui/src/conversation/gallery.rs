@@ -8,7 +8,6 @@
 
 use super::Conversation;
 use super::choosing::Mark;
-use super::folding::Folding;
 use super::rows::{self, Drawing};
 use crate::feature::{Ask, Enlarged, Opening};
 use crate::look::{LINE, UNIT, one_line};
@@ -19,6 +18,8 @@ use gpui::{
 };
 use gpui_component::text::markdown_ast::Node;
 use gpui_component::text::{InlineElement, InlineRenderContext, MarkdownNode, MarkdownParseContext, MarkdownPlugin};
+use lithium_client::conversation::folding::Folding;
+use lithium_client::conversation::lines::shows;
 use lithium_client::conversation::words::size_in_words;
 use lithium_client::data::{Attachment, Item, ItemId, ItemKind, Thread};
 use lithium_client::message_box::attach;
@@ -96,7 +97,7 @@ pub(super) fn returned_at(row: usize, thread: &Thread, folding: &Folding) -> Opt
         Some((_, true)) => return None,
         None if place.last_in_run => folding.head(item.id)?,
         None if place.in_run || folding.head(item.id).is_some() => return None,
-        None if place.hidden || !step(item) || !rows::shows(item, thread) => return None,
+        None if place.hidden || !step(item) || !shows(item, thread) => return None,
         None => item.id,
     };
     of(Hangs::Under(hangs), thread, folding)
@@ -105,7 +106,7 @@ pub(super) fn returned_at(row: usize, thread: &Thread, folding: &Folding) -> Opt
 /// Every set of pictures hung at the row, in the order they read.
 pub(super) fn at(row: usize, thread: &Thread, folding: &Folding) -> Vec<Hanging> {
     let Some((item, place)) = thread.items.get(row).zip(folding.place(row)) else { return Vec::new() };
-    if step(item) || place.hidden || !rows::shows(item, thread) {
+    if step(item) || place.hidden || !shows(item, thread) {
         return returned_at(row, thread, folding).into_iter().collect();
     }
     let said = match item.kind {

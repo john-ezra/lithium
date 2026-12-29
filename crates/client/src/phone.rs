@@ -40,6 +40,24 @@ pub mod said {
     /// The button that pairs with the machine a link opened while paired came from.
     pub const REPLACE_CONFIRM: &str = "Pair";
 
+    /// While the thread a conversation is of has yet to come from its machine.
+    pub const OPENING: &str = "Opening the conversation";
+    /// A conversation in which nothing has been said.
+    pub const NOTHING_SAID: &str = "Nothing has been said here yet.";
+    /// In a conversation's place once the machine no longer has it.
+    pub const DELETED: &str = "This conversation was deleted.";
+    pub const NO_LONGER_HAS: &str = "The machine no longer has this conversation.";
+    /// The button that goes back to the list, and the one that goes to the end of the conversation, as a screen reader
+    /// names them.
+    pub const BACK: &str = "Back";
+    pub const TO_END: &str = "Go to the end";
+    pub const COPY: &str = "Copy";
+    pub const COPIED: &str = "Copied";
+    /// After a step's line, where the step failed.
+    pub const FAILED: &str = "failed";
+    /// Under what an agent asks, which the app cannot answer.
+    pub const ANSWER_ELSEWHERE: &str = "Answer it at a machine.";
+
     pub fn version(version: &str) -> String {
         format!("Version {version}")
     }

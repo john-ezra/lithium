@@ -3,13 +3,14 @@ use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::Value;
 use std::fmt;
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct Line {
+/// A line of what a call was given: what is muted, as a field's name, and the rest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Given {
     pub muted: String,
     pub rest: String,
 }
 
-impl Line {
+impl Given {
     fn muted(text: impl Into<String>) -> Self {
         Self { muted: text.into(), rest: String::new() }
     }
@@ -20,41 +21,41 @@ impl Line {
 }
 
 /// `text` gives the whole of a content the input refers to, or else what shows in its place, which shows muted.
-pub fn lines(input: &Input, folder: &str, text: impl Fn(&Attachment) -> Result<String, String>) -> Vec<Line> {
+pub fn lines(input: &Input, folder: &str, text: impl Fn(&Attachment) -> Result<String, String>) -> Vec<Given> {
     match input {
         Input::Command { command } => match text(command) {
-            Ok(command) => command.trim().lines().map(Line::plain).collect(),
-            Err(instead) => instead.lines().map(Line::muted).collect(),
+            Ok(command) => command.trim().lines().map(Given::plain).collect(),
+            Err(instead) => instead.lines().map(Given::muted).collect(),
         },
-        Input::Edit { paths } => paths.iter().map(|path| Line::muted(as_shown(path.trim(), folder))).collect(),
+        Input::Edit { paths } => paths.iter().map(|path| Given::muted(as_shown(path.trim(), folder))).collect(),
         Input::Tool { input } => match text(input) {
             Ok(input) => match serde_json::from_str::<Fields>(&input) {
                 Ok(Fields(fields)) => fields.into_iter().flat_map(|(name, value)| field(name, value)).collect(),
                 Err(_) => match serde_json::from_str::<Value>(&input) {
                     Ok(value) => other(value),
-                    Err(_) => input.lines().map(Line::plain).collect(),
+                    Err(_) => input.lines().map(Given::plain).collect(),
                 },
             },
-            Err(instead) => instead.lines().map(Line::muted).collect(),
+            Err(instead) => instead.lines().map(Given::muted).collect(),
         },
     }
 }
 
-fn field(name: String, value: Value) -> Vec<Line> {
+fn field(name: String, value: Value) -> Vec<Given> {
     let value = match value {
         Value::String(text) if !text.is_empty() => text,
         value => value.to_string(),
     };
     let mut lines = value.lines();
-    let first = Line { muted: name, rest: format!(" {}", lines.next().unwrap_or_default()) };
-    std::iter::once(first).chain(lines.map(Line::plain)).collect()
+    let first = Given { muted: name, rest: format!(" {}", lines.next().unwrap_or_default()) };
+    std::iter::once(first).chain(lines.map(Given::plain)).collect()
 }
 
-fn other(value: Value) -> Vec<Line> {
+fn other(value: Value) -> Vec<Given> {
     match value {
         Value::Null => Vec::new(),
-        Value::String(text) => text.trim().lines().map(Line::plain).collect(),
-        value => serde_json::to_string_pretty(&value).unwrap_or_default().lines().map(Line::plain).collect(),
+        Value::String(text) => text.trim().lines().map(Given::plain).collect(),
+        value => serde_json::to_string_pretty(&value).unwrap_or_default().lines().map(Given::plain).collect(),
     }
 }
 

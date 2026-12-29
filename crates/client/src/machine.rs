@@ -20,6 +20,16 @@ pub struct Machine(u32);
 
 impl Machine {
     pub const HERE: Self = Self(0);
+
+    /// The number it is known by, for a binding to another language to carry, and [`Machine::numbered`] to give back.
+    pub fn number(self) -> u32 {
+        self.0
+    }
+
+    /// The machine whose [`Machine::number`] this is.
+    pub fn numbered(number: u32) -> Self {
+        Self(number)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

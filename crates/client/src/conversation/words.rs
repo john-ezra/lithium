@@ -8,6 +8,11 @@ use crate::models::provider_name;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use std::ops::Range;
 
+/// Text from outside on one line, its runs of white space each a space, as an app that shapes its own text shows it.
+pub fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// How long something has run, as `7s`, `3m 04s` or `2h 05m`.
 pub fn elapsed(ms: u64) -> String {
     let seconds = ms / 1000;
@@ -212,7 +217,7 @@ pub fn group_standing(tasks: &[&Task]) -> String {
 }
 
 /// Replies are written as CommonMark with GitHub's tables, strikethrough and task lists.
-const WRITTEN_AS: Options =
+pub(super) const WRITTEN_AS: Options =
     Options::ENABLE_TABLES.union(Options::ENABLE_STRIKETHROUGH).union(Options::ENABLE_TASKLISTS);
 
 /// Plain text for previews, keeping the contents of code spans and links.

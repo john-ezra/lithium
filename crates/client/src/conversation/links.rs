@@ -2,9 +2,10 @@
 //! path. A file's path is spelled whole, from the folder of the thread whose reply it is, so that nothing after pairs a
 //! path with a folder, which could be another thread's.
 
+use super::words::WRITTEN_AS;
 use crate::addresses;
 use crate::data::PullRequestAddress;
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -39,10 +40,6 @@ pub struct Found {
     pub written: Range<usize>,
     pub target: Target,
 }
-
-/// Replies are written as CommonMark with GitHub's tables, strikethrough and task lists.
-const WRITTEN_AS: Options =
-    Options::ENABLE_TABLES.union(Options::ENABLE_STRIKETHROUGH).union(Options::ENABLE_TASKLISTS);
 
 /// Each file and address a reply names, in the order they read, a file by its path spelled whole from `folder`. A code
 /// span inside a link is the link's.

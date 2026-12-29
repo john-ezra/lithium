@@ -12,12 +12,12 @@ mod choosing;
 mod code;
 mod commands;
 mod finding;
-mod folding;
 mod gallery;
 mod linking;
 mod rows;
 
-pub(crate) use rows::{held, note};
+pub(crate) use lithium_client::conversation::lines::held;
+pub(crate) use rows::note;
 
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Heard, KeyState, View};
@@ -28,7 +28,6 @@ use crate::preferences;
 use crate::shown::Showing;
 use choosing::Mark;
 use finding::Find;
-use folding::Folding;
 use gpui::{
     App, Context, EventEmitter, FocusHandle, FollowMode, IntoElement, Keystroke, ListAlignment, ListOffset, ListState,
     ParentElement, Render, Styled, Task, Window, div, list, px,
@@ -37,6 +36,7 @@ use lithium_client::change::ThreadChange;
 use lithium_client::client::{Notice, Part};
 use lithium_client::conversation::Visibility;
 use lithium_client::conversation::commands::{title, toggles_read};
+use lithium_client::conversation::folding::Folding;
 use lithium_client::conversation::waiting::{self, Waiting};
 use lithium_client::daemons::Since;
 use lithium_client::data::{ItemId, ItemKind, ItemState, Thread};

@@ -10,6 +10,7 @@ use crate::feature::Ask;
 use crate::keys::{Command, Hint};
 use gpui::{App, ClipboardItem, Context, Keystroke, ListOffset, px};
 use lithium_client::comments;
+use lithium_client::conversation::lines::shows;
 use lithium_client::conversation::words;
 use lithium_client::data::{Item, ItemId, ItemKind, ItemState, Thread};
 use lithium_client::machine::ThreadAt;
@@ -37,7 +38,7 @@ impl Conversation {
         let mut marks = Vec::new();
         for (row, item) in thread.items.iter().enumerate() {
             let Some(place) = self.folding.place(row) else { continue };
-            let shown = !place.hidden && super::rows::shows(item, thread);
+            let shown = !place.hidden && shows(item, thread);
             if let Some((run, opened)) = &place.run {
                 marks.push((Mark::Run(run.head()), row));
                 if *opened && shown {

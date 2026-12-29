@@ -5,6 +5,7 @@
 use super::{Client, Snapshot, Ticket};
 use crate::agents::{Lineage, Locates};
 use crate::chooser::Part;
+use crate::conversation::rows::{Around, Edit, Rows};
 use crate::daemons::{self, NextMessage, Since, ThreadSnapshot};
 use crate::machine::{Machine, ThreadAt};
 use crate::revision::Revision;
@@ -133,6 +134,15 @@ impl Snapshot {
         let thread = self.thread(at)?.thread();
         let children = Children { snapshot: self, on: at.machine };
         Some(Lineage::for_thread(&thread, at.machine, &self.list(), &children, now))
+    }
+
+    /// What brings a view given `rows` so far up to the thread as its copy stands, where one is held. `now` is in
+    /// milliseconds since the Unix epoch.
+    pub fn follow_rows(&self, at: ThreadAt, rows: &mut Rows, now: u64) -> Option<Vec<Edit>> {
+        let of = self.thread(at)?;
+        let children = Children { snapshot: self, on: at.machine };
+        let around = Around { locates: &children, reachable: of.follows(), now };
+        Some(rows.follow(&of.thread(), &around))
     }
 }
 

@@ -3,7 +3,7 @@
 //! the word and the color each standing shows, the mark turning for work under way, and the word for its pull requests.
 
 use crate::agents::task_name;
-use crate::data::{PullRequestStanding, Task, Thread, ThreadState, ThreadSummary};
+use crate::data::{PullRequestStanding, Task, TaskStatus, Thread, ThreadState, ThreadSummary};
 use crate::family::{Activity, ActivityKind};
 use crate::palette::Tone;
 use std::time::Duration;
@@ -130,6 +130,53 @@ impl ThreadStanding {
             None => Self::In(ThreadState::Idle),
         }
     }
+}
+
+impl ThreadStanding {
+    /// How a task stands to the thread that delegated it, as the list of agents marks one that stands so.
+    pub fn of_task(task: &Task) -> Self {
+        match task.ended.as_ref().map(|ended| ended.status) {
+            None => Self::In(ThreadState::Working),
+            Some(TaskStatus::Failed) => Self::In(ThreadState::Failed),
+            Some(TaskStatus::Completed) => Self::Done,
+            Some(TaskStatus::Cancelled | TaskStatus::Interrupted) => Self::In(ThreadState::Idle),
+        }
+    }
+
+    /// The mark an app that draws icons gives it, which [`Self::tone`] colors.
+    pub fn icon(self) -> Mark {
+        match self {
+            Self::In(ThreadState::Idle) => Mark::Idle,
+            Self::In(ThreadState::Working) => Mark::Working,
+            Self::Running | Self::In(ThreadState::Waiting) => Mark::Waiting,
+            Self::Done => Mark::Unread,
+            Self::In(ThreadState::Asking) => Mark::Asking,
+            Self::In(ThreadState::Failed) => Mark::Failed,
+            Self::Unconfirmed => Mark::Unknown,
+            Self::TerminalBlocked => Mark::Blocked,
+            Self::TerminalOpen => Mark::Terminal,
+            Self::Deleting => Mark::Deleting,
+        }
+    }
+}
+
+/// The mark of how a thread stands, as an app that draws icons draws it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    /// Nothing to tell: the mark's room is left empty.
+    Idle,
+    /// A ring with an arc that turns on it.
+    Working,
+    /// An ellipsis that fades and comes back.
+    Waiting,
+    /// A dot.
+    Unread,
+    Asking,
+    Failed,
+    Unknown,
+    Blocked,
+    Terminal,
+    Deleting,
 }
 
 /// The working mark turns, so that it reads as work under way and not as something asking to be looked at.

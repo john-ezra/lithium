@@ -4,6 +4,7 @@ use super::*;
 use crate::fit::pre_wrapped;
 use crate::todos;
 use lithium_client::conversation::input;
+use lithium_client::conversation::lines::{OpenRequests, SETUP_LINES};
 use lithium_client::data::Todo;
 use lithium_client::pictures::Named;
 use lithium_client::review as asked;
@@ -659,39 +660,6 @@ struct Drawing<'a, 't> {
     theme: &'a Theme,
 }
 
-/// The requests still open in a thread, looked for once however many items are drawn, and only if one drawn may show
-/// one.
-pub(super) struct OpenRequests<'a> {
-    thread: &'a Thread,
-    open: OnceCell<HashMap<ItemId, &'a Item>>,
-    asking: OnceCell<Option<ItemId>>,
-}
-
-impl<'a> OpenRequests<'a> {
-    pub(super) fn of(thread: &'a Thread) -> Self {
-        Self { thread, open: OnceCell::new(), asking: OnceCell::new() }
-    }
-
-    /// The oldest still open about the call.
-    fn about(&self, call: ItemId) -> Option<&'a Item> {
-        let open = self.open.get_or_init(|| {
-            let mut open = HashMap::new();
-            for item in self.thread.items.iter().filter(|item| item.state == ItemState::Open) {
-                if let Some(call) = item.request.as_ref().and_then(|request| request.call) {
-                    open.entry(call).or_insert(item);
-                }
-            }
-            open
-        });
-        open.get(&call).copied()
-    }
-
-    /// Whether this is the request the thread asks now.
-    fn asks(&self, request: ItemId) -> bool {
-        *self.asking.get_or_init(|| asking(self.thread).map(|request| request.id)) == Some(request)
-    }
-}
-
 fn draw_rows(body: &Body, app: &App, item: &Item, drawing: &Drawing) {
     let Drawing { room, requests, theme, .. } = *drawing;
     match body {
@@ -795,8 +763,6 @@ fn draw_setup(lines: &Lines, app: &App, room: usize, item: &Item, opened: bool, 
     lines.under.set_text(under.join("\n").fg(color)).visible(!under.is_empty());
 }
 
-const SETUP_LINES: usize = 4;
-
 const TODOS: &str = "≡";
 
 impl Lines {
@@ -830,7 +796,7 @@ impl Lines {
             .input
             .as_ref()
             .map(|given| input::lines(given, &drawing.requests.thread.folder, |held_in| held("input", held_in)));
-        for input::Line { muted, rest } in given.into_iter().flatten() {
+        for input::Given { muted, rest } in given.into_iter().flatten() {
             let (muted, rest) = (printable(&muted), printable(&rest));
             for (row, broken) in broken(app, &format!("{muted}{rest}"), room).into_iter().enumerate() {
                 let shown_muted = if row == 0 { broken.get(..muted.len().min(broken.len())).unwrap_or("") } else { "" };
