@@ -3,7 +3,7 @@
 //! snapshot is never behind the notice that announced it.
 
 use super::snapshot::{Read, Snapshot};
-use super::thread::{OfThread, Standing};
+use super::thread::{OfThread, Outlined, Standing};
 use super::{Notice, Observer, Outcome, StartFailed, Ticket};
 use crate::daemons::{self, Daemons, ThreadCopy};
 use crate::inbox::{Inbox, Waker};
@@ -403,6 +403,9 @@ impl Owner {
         let threads = self.threads(&before);
         moved.extend(threads.moved.into_iter().map(Notice::Thread));
         after.threads = Arc::new(threads.held);
+        let outlines = self.outlines(&before);
+        moved.extend(outlines.moved.into_iter().map(Notice::Thread));
+        after.outlines = Arc::new(outlines.held);
 
         if moved.is_empty() {
             return;
@@ -415,9 +418,20 @@ impl Owner {
         }
     }
 
+    /// Each thread at work under one shown, and those that moved, as [`Self::threads`] says.
+    fn outlines(&self, before: &Snapshot) -> Held<Outlined> {
+        let held = self.daemons.outlines();
+        let held = held.map(|(at, outline, follows)| (at, Outlined { outline: outline.clone(), follows }));
+        let held: HashMap<ThreadAt, Outlined> = held.collect();
+        let changed = held.iter().filter(|(at, now)| before.outlines.get(at) != Some(now)).map(|(at, _)| *at);
+        let gone = before.outlines.keys().filter(|at| !held.contains_key(at)).copied();
+        let moved = changed.chain(gone).collect();
+        Held { held, moved }
+    }
+
     /// Each thread a copy is held of, and those that moved: changed, newly held, or let go.
-    fn threads(&mut self, before: &Snapshot) -> Threads {
-        let mut threads = Threads { held: HashMap::new(), moved: Vec::new() };
+    fn threads(&mut self, before: &Snapshot) -> Held<Arc<OfThread>> {
+        let mut threads = Held { held: HashMap::new(), moved: Vec::new() };
         for at in self.daemons.followed() {
             let Some(copy) = self.daemons.copy(at) else { continue };
             let kept = self.copies.entry(at).or_default();
@@ -447,8 +461,8 @@ impl Owner {
     }
 }
 
-struct Threads {
-    held: HashMap<ThreadAt, Arc<OfThread>>,
+struct Held<T> {
+    held: HashMap<ThreadAt, T>,
     moved: Vec<ThreadAt>,
 }
 

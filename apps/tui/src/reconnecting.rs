@@ -496,7 +496,8 @@ impl Client {
     async fn join(places: &Places) -> Self {
         let (reader, mut writer) = split(connect(&places.socket()).await.unwrap());
         let mut lines = BufReader::new(reader).lines();
-        writer.write_all(&encode(&Hello::current())).await.unwrap();
+        // Offering nothing, so that every line comes whole.
+        writer.write_all(&encode(&Hello { capabilities: Vec::new(), ..Hello::current() })).await.unwrap();
         lines.next_line().await.unwrap().unwrap();
         Self { lines, writer, asked: 0, threads: HashMap::new() }
     }
@@ -904,7 +905,7 @@ fn showing_a_terminal(places: &Places, socket: PathBuf) -> Interface {
 fn runs_a_terminal(daemon: &Daemon, places: &Places, thread: ThreadId) -> bool {
     daemon.runtime.block_on(async {
         let mut client = Client::join(places).await;
-        let opened = client.opened(request::Open { thread }).await;
+        let opened = client.opened(request::Open { thread, held: None }).await;
         !opened.unwrap_or_else(|refused| panic!("the daemon did not open the thread: {refused:?}")).terminals.is_empty()
     })
 }

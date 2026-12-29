@@ -32,14 +32,14 @@ extension Color {
 /// given beside does.
 enum Size {
     /// The app's words: what a page says, a row, a button.
-    static let text: CGFloat = 16
+    static let text: CGFloat = SansFace.future ? 17 : 16
     /// A note: what is said under or beside the words, such as the version.
-    static let small: CGFloat = 14
+    static let small = text - 2
     /// What the user types elsewhere, in monospace, a step under the words, since monospace reads the larger at one
     /// size.
     static let code: CGFloat = 15
     /// A line among the agent's steps, a step under what is read.
-    static let step: CGFloat = 15
+    static let step = text - 1
     /// Code, output and what a step acted on, where a conversation is read.
     static let written: CGFloat = 13
     /// The one large line of a page.
@@ -76,10 +76,20 @@ enum Round {
     static let float: CGFloat = 12
 }
 
+extension SansFace {
+    static let future = regular.rawValue == "TheFuture-Regular"
+    static let interface: SansFace = future ? .emphasis : .regular
+    static let title: SansFace = future ? .strong : .emphasis
+
+    var slanted: SansFace {
+        self == .strong ? .strongItalic : .italic
+    }
+}
+
 extension Font {
-    /// Inter, which the app carries as the desktop app does, so that every phone draws the same look.
-    static func sans(_ size: CGFloat, relativeTo style: TextStyle) -> Font {
-        .custom("Inter", size: size, relativeTo: style)
+    /// Name each static face directly so that iOS never has to synthesize a weight or slant.
+    static func sans(_ size: CGFloat, relativeTo style: TextStyle, face: SansFace = .interface) -> Font {
+        .custom(face.rawValue, size: size, relativeTo: style)
     }
 
     /// Menlo, the monospace face the desktop app sets code in on a Mac, which every iPhone has.
@@ -98,12 +108,4 @@ extension Size {
         default: text
         }
     }
-}
-
-extension Font.Weight {
-    /// What sets words apart from those around them: a title, a heading, the chosen row. The face carried has no
-    /// heavier weight than ``strong``, so nothing is set bolder than that.
-    static let emphasis = Font.Weight.medium
-    /// Words on a fill, which have to carry against it: a button's label.
-    static let strong = Font.Weight.semibold
 }

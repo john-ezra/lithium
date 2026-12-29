@@ -13,10 +13,16 @@ use lithium_protocol::{
 };
 use std::collections::HashMap;
 use std::io;
+use std::time::Duration;
 use tokio::sync::broadcast;
+use tokio::time::Instant;
 
 /// A follower further behind than this is sent a fresh snapshot instead.
 const EVENT_BACKLOG: usize = 1024;
+
+/// A provider sends a reply as many small pieces, and a change for each would send many times more framing than text.
+/// Text is told at most this often, which still reads as steady writing.
+const TELL_TEXT_EVERY: Duration = Duration::from_millis(50);
 
 pub(super) struct Log {
     thread: Snapshot,
@@ -29,6 +35,10 @@ pub(super) struct Log {
     journal: Journal,
     /// `None` once the thread is deleted, which ends the events of each follower.
     followers: Option<Followers>,
+    /// Text the file has that is yet to be told, and the item it goes on with. Any other change tells it first.
+    untold: Option<(ItemId, String)>,
+    /// When text may next be told on its own.
+    text_due: Instant,
     /// Of the changes told while the daemon runs, so that each has the same number on every connection's stream of the
     /// thread, known as it is made.
     count: u64,
@@ -134,6 +144,8 @@ impl Log {
             next_item,
             journal,
             followers,
+            untold: None,
+            text_due: Instant::now(),
             count,
             summary,
             list,
@@ -206,7 +218,7 @@ impl Log {
         self.commit(event, Journal::record_whole)
     }
 
-    /// The one place a change is written and then told.
+    /// The one place a change is written and then told, but for text, which [`Self::append`] may tell later.
     fn commit(
         &mut self,
         event: ThreadEvent,
@@ -227,10 +239,51 @@ impl Log {
         self.tell(shown.into());
     }
 
+    /// More of the text an open item streams. The file has it now. It is told now too, unless text was told less than
+    /// [`TELL_TEXT_EVERY`] ago: then it waits, with what follows it, and the caller is to call [`Self::tell_text`] at
+    /// the moment returned. Grouped here, before it is counted, it is one change with one number for every follower.
+    pub(super) fn append(&mut self, item: ItemId, text: &str) -> Option<Instant> {
+        if !self.journal.record(&ThreadEvent::TextAppended { item, text: text.to_owned() }) {
+            return None;
+        }
+        if let Some((_, untold)) = self.untold.as_mut().filter(|(streaming, _)| *streaming == item) {
+            untold.push_str(text);
+            return None;
+        }
+        self.tell_untold();
+        self.untold = Some((item, text.to_owned()));
+        self.tell_text();
+        self.untold.as_ref().map(|_| self.text_due)
+    }
+
+    /// Tells the text that waits, unless it is to wait longer.
+    pub(super) fn tell_text(&mut self) {
+        if Instant::now() >= self.text_due {
+            self.tell_untold();
+        }
+    }
+
+    fn tell_untold(&mut self) {
+        if let Some((item, text)) = self.untold.take() {
+            self.tell_followers(ThreadEvent::TextAppended { item, text });
+        }
+    }
+
+    /// The text that waits goes first, so that followers hear each change in the order it was made.
     fn tell(&mut self, event: ThreadEvent) {
+        self.tell_untold();
+        self.tell_followers(event);
+    }
+
+    fn tell_followers(&mut self, event: ThreadEvent) {
         // A thread deleted has told its followers and the list its last.
         if self.followers.is_none() {
             return;
+        }
+        if let ThreadEvent::ItemStarted { text, .. } | ThreadEvent::TextAppended { text, .. } = &event
+            && !text.is_empty()
+        {
+            self.text_due = Instant::now() + TELL_TEXT_EVERY;
         }
         self.count += 1;
         self.thread.apply(&event);

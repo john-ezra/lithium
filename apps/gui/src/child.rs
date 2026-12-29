@@ -94,8 +94,8 @@ impl ChildPane {
         pane
     }
 
-    /// The library follows the thread while the pane shows it, but opens it only where asked: a subagent's still
-    /// running is held already, and one that ended is asked for here.
+    /// The library follows the thread while the pane shows it. It opens one itself only of a subagent at work under the
+    /// page's thread, so any other is asked for here.
     fn open(&mut self, cx: &mut Context<Self>) {
         if self.held(cx) || self.opening.is_some() {
             return;

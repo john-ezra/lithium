@@ -931,6 +931,7 @@ impl Render for Shell {
             .bg(base)
             .text_color(colors.foreground)
             .font_family(sans)
+            .font_weight(look::INTERFACE)
             .text_size(TEXT)
             .line_height(LINE)
             .when(self.frame.dragging.is_some(), |shell| shell.cursor(CursorStyle::ResizeLeftRight))

@@ -236,7 +236,7 @@ impl Request {
 pub fn answering(cx: &App) -> Vec<ThreadAt> {
     let Some(begun) = cx.try_global::<Begun>() else { return Vec::new() };
     let snapshot = Daemons::global(cx).snapshot();
-    begun.0.owners(|at| snapshot.thread(at).map(|of| of.thread()))
+    begun.0.owners(|at, item| snapshot.asked(at, item))
 }
 
 impl View for Request {

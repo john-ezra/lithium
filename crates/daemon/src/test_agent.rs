@@ -6,7 +6,7 @@ use std::time::Duration;
 
 pub const REPLY: &str = "Hello from the **built-in test agent**. I answer every message with this same reply, \
 streamed in pieces, so Lithium runs and can be tested without a provider.\n\n\
-- The daemon sends each piece as a change to this item.\n\
+- The daemon sends the pieces, a few at a time, as changes to this item.\n\
 - The interface appends each piece as it arrives.\n";
 
 /// A message that opens with this has the agent pretend to work before it answers, so that what a conversation shows of

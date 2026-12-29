@@ -174,7 +174,7 @@ impl Thread {
     }
 
     pub fn pending_requests(&self) -> usize {
-        self.items.iter().filter(|item| item.kind.asks_the_user() && item.state == ItemState::Open).count()
+        self.asks().count()
     }
 
     /// Held messages wait for the user, so they leave a thread settled.

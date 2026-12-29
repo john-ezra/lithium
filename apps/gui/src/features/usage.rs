@@ -9,7 +9,7 @@ use crate::keys::{Command, DialogKind, Hint, Owner};
 use crate::limits::Columns;
 use crate::look::{
     self, DETAIL, EMPHASIS, HAIRLINE, HEADLINE, HEADLINE_LINE, LINE, Look, MARGIN, SMALL, SMALL_LINE, STROKE, TEXT,
-    UNIT, tabular,
+    TITLE_WEIGHT, UNIT, tabular,
 };
 use crate::parts;
 use crate::shown::Showing;
@@ -153,7 +153,7 @@ impl Usage {
                         div()
                             .text_size(HEADLINE)
                             .line_height(HEADLINE_LINE)
-                            .font_weight(EMPHASIS)
+                            .font_weight(TITLE_WEIGHT)
                             .child(spent.total.first.clone()),
                     )
                     .child(div().text_color(tones.note).child(spent.total.beside)),

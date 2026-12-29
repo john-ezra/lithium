@@ -42,7 +42,7 @@ struct Writing: View {
         )
         .focused($keyed)
         .lineLimit(1...(typeSize.isAccessibilitySize ? 3 : 8))
-        .font(.sans(Size.text, relativeTo: .body))
+        .font(.sans(Size.text, relativeTo: .body, face: .regular))
         .foregroundStyle(Color(look.palette.foreground))
         .tint(Color(look.palette.accent))
     }
@@ -107,6 +107,11 @@ struct Press: View {
         (self.word, self.icon, self.tint, self.stands, self.does) = (word, icon, tint, look, does)
     }
 
+    private var face: SansFace {
+        if SansFace.future { return .interface }
+        return stands == .filled ? .strong : .regular
+    }
+
     var body: some View {
         Button(action: does) {
             HStack(spacing: Size.unit) {
@@ -114,8 +119,7 @@ struct Press: View {
                     Icon(name: icon, color: tint ?? ink, side: Size.small)
                 }
                 Text(word)
-                    .font(.sans(Size.small, relativeTo: .footnote))
-                    .fontWeight(stands == .filled ? .strong : nil)
+                    .font(.sans(Size.small, relativeTo: .footnote, face: face))
                     .foregroundStyle(ink)
                     .lineLimit(1)
                     .fixedSize()

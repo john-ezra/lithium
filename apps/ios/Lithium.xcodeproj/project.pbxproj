@@ -9,12 +9,8 @@
 /* Begin PBXBuildFile section */
 		A10000000000000000000009 /* LithiumBridge.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = A10000000000000000000008 /* LithiumBridge.xcframework */; };
 		A1000000000000000000000B /* Notices in Resources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000000A /* Notices */; };
+		A10000000000000000000020 /* Fonts in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000010 /* Fonts */; };
 		A10000000000000000000016 /* Icons.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000015 /* Icons.xcassets */; };
-		A10000000000000000000020 /* Inter-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000010 /* Inter-Regular.ttf */; };
-		A10000000000000000000021 /* Inter-Medium.ttf in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000011 /* Inter-Medium.ttf */; };
-		A10000000000000000000022 /* Inter-SemiBold.ttf in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000012 /* Inter-SemiBold.ttf */; };
-		A10000000000000000000023 /* Inter-Italic.ttf in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000013 /* Inter-Italic.ttf */; };
-		A10000000000000000000024 /* Inter-SemiBoldItalic.ttf in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000014 /* Inter-SemiBoldItalic.ttf */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -32,13 +28,9 @@
 		A10000000000000000000004 /* Lithium.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Lithium.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000000000000000000008 /* LithiumBridge.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = LithiumBridge.xcframework; sourceTree = "<group>"; };
 		A1000000000000000000000A /* Notices */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Notices; sourceTree = "<group>"; };
+		A10000000000000000000010 /* Fonts */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Fonts; sourceTree = "<group>"; };
 		A10000000000000000000015 /* Icons.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Icons.xcassets; sourceTree = "<group>"; };
 		A1000000000000000000000D /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
-		A10000000000000000000010 /* Inter-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Inter-Regular.ttf"; sourceTree = "<group>"; };
-		A10000000000000000000011 /* Inter-Medium.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Inter-Medium.ttf"; sourceTree = "<group>"; };
-		A10000000000000000000012 /* Inter-SemiBold.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Inter-SemiBold.ttf"; sourceTree = "<group>"; };
-		A10000000000000000000013 /* Inter-Italic.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Inter-Italic.ttf"; sourceTree = "<group>"; };
-		A10000000000000000000014 /* Inter-SemiBoldItalic.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Inter-SemiBoldItalic.ttf"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -72,7 +64,6 @@
 				A10000000000000000000006 /* Lithium */,
 				A10000000000000000000051 /* Checks */,
 				A1000000000000000000000E /* Bridge */,
-				A1000000000000000000000C /* Inter */,
 				A1000000000000000000000D /* Info.plist */,
 				A10000000000000000000003 /* Products */,
 			);
@@ -87,24 +78,12 @@
 			name = Products;
 			sourceTree = "<group>";
 		};
-		A1000000000000000000000C /* Inter */ = {
-			isa = PBXGroup;
-			children = (
-				A10000000000000000000010 /* Inter-Regular.ttf */,
-				A10000000000000000000011 /* Inter-Medium.ttf */,
-				A10000000000000000000012 /* Inter-SemiBold.ttf */,
-				A10000000000000000000013 /* Inter-Italic.ttf */,
-				A10000000000000000000014 /* Inter-SemiBoldItalic.ttf */,
-			);
-			name = Inter;
-			path = ../gui/fonts/inter;
-			sourceTree = "<group>";
-		};
 		A1000000000000000000000E /* Bridge */ = {
 			isa = PBXGroup;
 			children = (
 				A10000000000000000000008 /* LithiumBridge.xcframework */,
 				A10000000000000000000007 /* Swift */,
+				A10000000000000000000010 /* Fonts */,
 				A10000000000000000000015 /* Icons.xcassets */,
 				A1000000000000000000000A /* Notices */,
 			);
@@ -192,11 +171,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				A10000000000000000000020 /* Inter-Regular.ttf in Resources */,
-				A10000000000000000000021 /* Inter-Medium.ttf in Resources */,
-				A10000000000000000000022 /* Inter-SemiBold.ttf in Resources */,
-				A10000000000000000000023 /* Inter-Italic.ttf in Resources */,
-				A10000000000000000000024 /* Inter-SemiBoldItalic.ttf in Resources */,
+				A10000000000000000000020 /* Fonts in Resources */,
 				A10000000000000000000016 /* Icons.xcassets in Resources */,
 				A1000000000000000000000B /* Notices in Resources */,
 			);
@@ -286,7 +261,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_FILE = Info.plist;
+				INFOPLIST_FILE = target/bridge/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Lithium;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait;
@@ -312,7 +287,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_FILE = Info.plist;
+				INFOPLIST_FILE = target/bridge/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Lithium;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait;

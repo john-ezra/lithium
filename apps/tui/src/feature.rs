@@ -13,10 +13,11 @@ use crate::confirm::Confirm;
 use crate::dialogs::DialogOpen;
 use crate::links::Target;
 use crate::page::Note;
+use lithium_client::changes::Mutations;
 use lithium_client::daemons::{DaemonOffer, Daemons, MachinesListed, NextMessage, Ticket};
 use lithium_client::data::{
-    BranchList, CommandList, GitStanding, ItemId, ModelList, OrganizeAction, Project, Selection, SendId, Thread,
-    ThreadId,
+    BranchList, CommandList, GitStanding, ItemId, ModelList, OrganizeAction, PrivateRequest, Project, Selection,
+    SendId, Thread,
 };
 use lithium_client::down;
 use lithium_client::group::GroupKey;
@@ -193,9 +194,14 @@ impl<'a> Model<'a> {
         self.daemons.thread(id)
     }
 
-    /// The threads of the unended tasks under the thread, on its machine.
-    pub fn delegated(&self, id: ThreadAt) -> Vec<ThreadId> {
-        self.daemons.delegated(id)
+    /// As [`Daemons::mutations`].
+    pub fn mutations(&self, id: ThreadAt) -> Option<Mutations> {
+        self.daemons.mutations(id)
+    }
+
+    /// As [`Daemons::private_request`].
+    pub fn private_request(&self, id: ThreadAt) -> Option<Box<PrivateRequest>> {
+        self.daemons.private_request(id)
     }
 
     /// Whether the thread is being rewound, asked from here.

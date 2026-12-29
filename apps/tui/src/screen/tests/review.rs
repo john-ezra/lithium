@@ -30,7 +30,7 @@ fn ctrl_t_chooses_the_thread_that_asks_and_enter_opens_it_once_the_daemon_has() 
     app.press("right");
     app.press("enter");
 
-    assert_eq!(sent_asking, [ClientMessage::Open(request::Open { thread: ThreadId(5) })]);
+    assert_eq!(sent_asking, [ClientMessage::Open(request::Open { thread: ThreadId(5), held: None })]);
     assert!(lists(&asked), "the list went before the thread was opened:\n{asked}");
     assert_eq!(rows(&opened)[0], "Write the notes · test asking", "{opened}");
     assert!(opened.contains("? Write notes.txt · asking"), "{opened}");
@@ -216,7 +216,7 @@ fn a_childs_partial_answer_survives_a_parent_approval() {
     let (app, sent) = showing(90, 30, parent);
     app.proxy().send(list).unwrap();
     settled(&app);
-    app.proxy().send(thread_given(child)).unwrap();
+    app.proxy().send(OutlineSaid(child)).unwrap();
     settled(&app);
     for key in ["tab", "up", "enter"] {
         app.press(key);

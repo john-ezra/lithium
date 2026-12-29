@@ -1,10 +1,11 @@
 use crate::client::{Client, SocketPath, start_daemon, temp_folder};
 use lithium_protocol::environment::CheckoutId;
 use lithium_protocol::{
-    AccountChange, Answer, Bytes, ClientMessage, ContentHash, DaemonLine, GitAct, ItemId, LinearAsk, MemberId,
-    MergeMethod, OrganizeAction, ProjectId, ProxyChange, PullRequestAct, Reply, RequestId, RuntimeMode, ScheduleAct,
-    ScheduleId, SendId, TerminalId, TerminalNumber, TerminalSize, ThreadId, request,
+    AccountChange, Answer, Bytes, ClientMessage, ContentHash, DaemonLine, GitAct, Incoming, ItemId, LinearAsk,
+    MemberId, MergeMethod, OrganizeAction, ProjectId, ProxyChange, PullRequestAct, Reply, RequestId, RuntimeMode,
+    ScheduleAct, ScheduleId, SendId, TerminalId, TerminalNumber, TerminalSize, ThreadId, decode, request,
 };
+use lithium_testing::TestFolder;
 use lithiumd::{Agents, TestAgent};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -94,10 +95,12 @@ fn kind(asked: &ClientMessage) -> usize {
         M::ListThreads(_) => 74,
         M::ChangeProxy(_) => 78,
         M::PooledAccounts(_) => 79,
+        M::Outline(_) => 80,
+        M::FollowTask(_) => 81,
     }
 }
 
-const KINDS: usize = 80;
+const KINDS: usize = 82;
 
 /// Each asks of a thread, a project, or a task the daemon does not have, or of what is harmless to ask here, so that
 /// none reaches beyond the test's folder.
@@ -126,7 +129,9 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
             send_id: send_id(),
         })
         .into(),
-        request::Open { thread }.into(),
+        request::Open { thread, held: None }.into(),
+        request::Outline { thread }.into(),
+        request::FollowTask { thread, message: Some(send_id()) }.into(),
         request::Fork { thread, reply: item, send_id: send_id() }.into(),
         request::SideChat { agent: None, selection: None, thread, send_id: send_id() }.into(),
         request::Handoff { selection: None, agent: None, thread, send_id: send_id() }.into(),
@@ -249,7 +254,7 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::OpenTerminal { thread, number, size }.into(),
         request::FollowTerminal { thread, number, terminal: TerminalId(4242), size }.into(),
         request::Workspace::default().into(),
-        request::Group {}.into(),
+        request::Group::default().into(),
     ]
 }
 
@@ -272,8 +277,8 @@ async fn every_request_is_replied_to_exactly_once() {
         lines.extend(line);
     }
     client.write(&lines).await;
-    // Asked last, and replied to before the next line is read, so that a second reply to any asked before has had
-    // the same time to come as the first.
+    // Asked last, and replied to at once, so that a second reply to any asked before has had the same time to come as
+    // the first.
     let mut replied: HashMap<_, usize> = HashMap::new();
     let mut last = None;
     while !unreplied.is_empty() || last.is_none_or(|last| !replied.contains_key(&last)) {
@@ -293,4 +298,32 @@ async fn every_request_is_replied_to_exactly_once() {
 
     let twice: Vec<_> = replied.into_iter().filter(|(_, replies)| *replies > 1).collect();
     assert!(twice.is_empty(), "replied to more than once: {twice:?}");
+}
+
+/// Over a slow link, all the user does while one comes would wait for the rest of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_reply_on_its_way_holds_up_no_other_and_comes_whole() {
+    let path = SocketPath::new();
+    start_daemon(&path, Agents::new().register("test", |_, _| Box::new(TestAgent::new(Duration::ZERO))));
+    let folder = TestFolder::new("lithium-large-reply", 0);
+    // More than the socket holds unread.
+    let picture: Vec<u8> = (0..1_000_000_u32).flat_map(u32::to_le_bytes).collect();
+    std::fs::write(folder.path().join("large.png"), &picture).unwrap();
+    let (mut client, thread) = Client::with_thread(&path.0, "test", folder.path().to_str().unwrap()).await;
+
+    let large = client.send(request::Picture { thread: thread.id, path: "large.png".to_owned() }).await;
+    let mut parts = Incoming::default();
+    let mut replied = Vec::new();
+    assert!(parts.take(client.line().await.unwrap()).is_none(), "the reply did not come in parts");
+    let small = client.send(request::LeaveStream { stream: RequestId(4242) }).await;
+    while replied.len() < 2 {
+        let Some(line) = parts.take(client.line().await.unwrap()) else { continue };
+        if let DaemonLine::Reply(reply) = decode(&line).unwrap() {
+            replied.push(reply);
+        }
+    }
+
+    assert_eq!(replied.iter().map(|reply| reply.request).collect::<Vec<_>>(), [small, large]);
+    let sent = replied.pop().unwrap().read::<Bytes>().unwrap();
+    assert!(sent.0 == picture, "the picture came otherwise than it was");
 }
