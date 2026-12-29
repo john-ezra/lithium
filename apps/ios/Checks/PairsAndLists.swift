@@ -6,8 +6,9 @@ import XCTest
 /// a refresh, a conversation read and written in, forgetting the machine, which takes the app back to pairing, and pairing again from a
 /// new link pasted. The link comes in `LITHIUM_LINK`, and `LITHIUM_STARTED` names the thread bin/check-ios starts once
 /// the phone has paired.
-/// `LITHIUM_READ` names a seeded thread with a reply not yet read, whose agent worked before it answered: it opens, its
-/// work unfolds, and once the daemon has it read, bin/check-ios sends it `LITHIUM_SENT` from another interface, which
+/// `LITHIUM_READ` names a seeded thread with a reply not yet read, whose agent worked before it answered: it opens, and
+/// its work unfolds, which the run says by making the file `LITHIUM_UNFOLDED` names. Once that is there, and the daemon
+/// has the thread read, bin/check-ios sends it `LITHIUM_SENT` from another interface, which
 /// appears with its answer. Back on the list the thread is no longer marked. The run then writes there itself: it sends a
 /// message and sees the reply, joins a turn that goes on until it is told something, stops another, and finds the words it
 /// left in the box when it comes back to them.
@@ -20,6 +21,7 @@ final class PairsAndLists: XCTestCase {
         let link = try XCTUnwrap(asked["LITHIUM_LINK"].flatMap(URL.init(string:)), "LITHIUM_LINK names no link")
         let started = try XCTUnwrap(asked["LITHIUM_STARTED"], "LITHIUM_STARTED names no thread")
         let read = try XCTUnwrap(asked["LITHIUM_READ"], "LITHIUM_READ names no thread")
+        let unfolded = try XCTUnwrap(asked["LITHIUM_UNFOLDED"], "LITHIUM_UNFOLDED names no file")
         let sent = try XCTUnwrap(asked["LITHIUM_SENT"], "LITHIUM_SENT says nothing")
         let anew = try XCTUnwrap(asked["LITHIUM_ANEW"], "LITHIUM_ANEW names no file")
         let app = XCUIApplication()
@@ -32,7 +34,7 @@ final class PairsAndLists: XCTestCase {
         if open.waitForExistence(timeout: 5) {
             open.tap()
         }
-        XCTAssert(shown(app, "Draw the first page", within: 30), "the seeded threads were not listed")
+        XCTAssert(shown(app, "Draw the first page", within: 30), "the seeded threads were not listed: \(says(app))")
         XCTAssert(shown(app, "Plan the next slice", within: 1), "a seeded project was not listed")
         XCTAssert(shown(app, started, within: 60), "the thread started elsewhere did not appear")
 
@@ -46,6 +48,7 @@ final class PairsAndLists: XCTestCase {
         XCTAssert(shown(app, "Ran 1 command", within: 10), "the turn's work did not unfold")
         button(app, "Ran 1 command").tap()
         XCTAssert(shown(app, "cargo test", within: 10), "the run did not open to its steps")
+        try Data().write(to: URL(fileURLWithPath: unfolded))
         // What comes while its reader is away from the end is under what they see.
         if app.buttons["Go to the end"].exists {
             app.buttons["Go to the end"].tap()
@@ -88,7 +91,15 @@ final class PairsAndLists: XCTestCase {
         UIPasteboard.general.string = try String(contentsOfFile: anew, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         app.buttons["Paste"].tap()
-        XCTAssert(shown(app, "Draw the first page", within: 30), "pairing again from a pasted link did not list")
+        XCTAssert(
+            shown(app, "Draw the first page", within: 30), "pairing again from a pasted link did not list: \(says(app))"
+        )
+    }
+
+    /// What the app says where it did not pair, which is where the page says why.
+    @MainActor
+    private func says(_ app: XCUIApplication) -> [String] {
+        app.staticTexts.allElementsBoundByIndex.map(\.label)
     }
 
     /// The message box's field.
