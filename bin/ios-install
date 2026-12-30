@@ -1,9 +1,10 @@
 #!/bin/sh
-# Installs the iPhone app on an iPhone plugged in to this Mac: checks that the phone can take it, builds the bridge and
-# the app for it, signed for development under the Apple team LITHIUM_IOS_TEAM names, and installs it. It opens no
-# window. Xcode has to be signed in to an Apple Account of that team, under Settings > Accounts. Signing acts on that
-# account: it registers the phone with Apple and makes the certificate and the profile a development install needs.
-# Where more than one iPhone is plugged in, name the one to install on, by its name or its identifier.
+# Installs the iPhone app on an iPhone this Mac is paired with, over the network they share or a cable: checks that the
+# phone can take it, builds the bridge and the app for it, signed for development under the Apple team LITHIUM_IOS_TEAM
+# names, and installs it. A phone new to this Mac is plugged in once, to be paired. It opens no window. Xcode has to be
+# signed in to an Apple Account of that team, under Settings > Accounts. Signing acts on that account: it registers the
+# phone with Apple and makes the certificate and the profile a development install needs. Where more than one iPhone is
+# in reach, name the one to install on, by its name or its identifier.
 # LITHIUM_IOS_TEAM=ABCDE12345 bin/ios-install [<iPhone>]
 set -eu
 cd "$(dirname "$0")/.."
@@ -37,41 +38,57 @@ told() {
 typed() {
     printf '%s\n' "$1" | sed "s/’/'/g"
 }
-# Finds the iPhones plugged in, among every one this Mac knows, which devicectl lists with its simulators.
-look() {
-    plugged=0 known='' phone='' id='' names='' at=0
+# Whether this Mac can use the phone it was last told of. One it is paired with is in reach unless devicectl says its
+# connection is unavailable: "disconnected" is a phone in reach that nothing is using. Pairing takes a cable.
+in_reach() {
+    if [ "$pairing" != paired ]; then
+        [ "$(told $this connection.transportType connectionProperties.transportType)" = wired ]
+        return
+    fi
+    case $(told $this connection.state connectionProperties.tunnelState) in
+    connected | connecting | disconnected) ;;
+    *) return 1 ;;
+    esac
+}
+# Finds the one iPhone to install on, among every device this Mac knows, in reach or not, and its simulators.
+find_phone() {
+    count=0 away='' new='' names='' at=0
     xcrun devicectl list devices --json-output "$work/devices" > "$work/listing" 2>&1 || {
         cat "$work/listing" >&2
         stop "Xcode's devicectl could not list the devices, as it says above."
     }
-    count=$(plutil -extract result.devices raw "$work/devices")
-    while [ "$at" -lt "$count" ]; do
+    listed=$(plutil -extract result.devices raw "$work/devices")
+    while [ "$at" -lt "$listed" ]; do
         this=$at at=$((at + 1))
         [ "$(told $this hardware.productFamily hardwareProperties.deviceType)" = iPhone ] || continue
         [ "$(told $this hardware.fidelity hardwareProperties.reality)" = physical ] || continue
         name=$(told $this state.name deviceProperties.name)
         udid=$(told $this hardware.udid hardwareProperties.udid)
         case $wanted in '' | "$udid") ;; *) [ "$(typed "$wanted")" = "$(typed "$name")" ] || continue ;; esac
-        known=$name
-        [ "$(told $this connection.transportType connectionProperties.transportType)" = wired ] || continue
-        plugged=$((plugged + 1)) phone=$name id=$udid
-        paired=$(told $this connection.pairingState connectionProperties.pairingState)
+        pairing=$(told $this connection.pairingState connectionProperties.pairingState)
+        if ! in_reach; then
+            if [ "$pairing" = paired ]; then away="$away${away:+ or }$name"; else new=$name; fi
+            continue
+        fi
+        # One phone, however many ways it is reached.
+        case $names in *"  $udid"*) continue ;; esac
+        count=$((count + 1)) phone=$name id=$udid paired=$pairing
         developer=$(told $this state.developerModeStatus deviceProperties.developerModeStatus)
         names="$names
   $name  $udid"
     done
+    [ "$count" -le 1 ] ||
+        stop "more than one iPhone is in reach, so run this again with the name or the identifier of one:$names"
+    [ "$count" = 0 ] || return 0
+    [ -z "$away" ] || stop "this Mac cannot reach $away now: unlock the phone on the same network as this Mac, or plug" \
+        "it in with a cable, and run this again."
+    once="with a cable this once, unlock it, and run this again."
+    [ -z "$new" ] || stop "$new is not paired with this Mac yet: plug it in $once"
+    [ -z "$wanted" ] || stop "this Mac knows no iPhone called '$wanted': check the name, or if the phone is new to this" \
+        "Mac, plug it in $once"
+    stop "this Mac is not paired with an iPhone yet: plug yours in $once"
 }
-look
-again="Plug it in to this Mac with a cable, unlock it, and run this again."
-case $plugged in
-0)
-    [ -z "$known" ] || stop "$known is not plugged in. $again"
-    [ -z "$wanted" ] || stop "no iPhone called '$wanted' is plugged in. $again"
-    stop "no iPhone is plugged in. $again"
-    ;;
-1) ;;
-*) stop "more than one iPhone is plugged in. Run this again with the name or the identifier of one:$names" ;;
-esac
+find_phone
 
 # iOS lists Developer Mode in its Settings only once a Mac has asked to pair with the phone, as this does.
 if [ "$paired" != paired ]; then
@@ -81,7 +98,7 @@ if [ "$paired" != paired ]; then
         stop "$phone did not pair with this Mac, as said above. Unlock it, tap Trust when it asks, and run this again."
     }
     wanted=$id
-    look
+    find_phone
 fi
 [ "$developer" = enabled ] || stop "Developer Mode is off on $phone. On the phone, turn it on in Settings >" \
     "Privacy & Security > Developer Mode, let it restart, unlock it, tap Enable, and run this again."
