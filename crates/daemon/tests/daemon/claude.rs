@@ -11,7 +11,7 @@ use lithium_protocol::{
     Setting, Settings, Streamed, TaskStatus, Thread, ThreadEvent, ThreadId, ThreadUpdate, Todo, TodoState, Upload,
     UsedPercent, Window,
 };
-use lithiumd::{Adapter, Agents, Claude, Commander, Lister, Provider, ProviderParts};
+use lithiumd::{Adapter, Agents, Claude, Commander, Lister, Provider, ProviderParts, TestAgent};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -3253,7 +3253,14 @@ async fn commands_claude_leaves_running_show_until_claude_code_says_they_ended()
     turn.push(tasks(json!([])));
     let path = SocketPath::new();
     // A turn yet to come keeps Claude Code open, so that only Claude Code's word ends the commands.
-    start_daemon(&path, scripted(vec![vec![turn, reply("Unsent")]], Arc::default()));
+    let claude = scripted(vec![vec![turn, reply("Unsent")]], Arc::default());
+    // The models are asked for as the watcher follows, which Claude's own lister would start the one Claude Code for.
+    let agents = Agents::new().register_choosing(
+        "claude",
+        move |folder, kept| Box::new(claude.agent(folder, kept)),
+        TestAgent::lister(),
+    );
+    crate::client::start_daemon(&path, agents);
     let mut watcher = Client::join(&path.0).await;
     watcher.list().await;
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;

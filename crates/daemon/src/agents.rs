@@ -3,14 +3,16 @@
 
 use crate::accounts::{LaunchSetup, Provider, ProviderParts, StandardSpeed};
 use crate::agent::{Agent, Asker, Commander, Constructor, Conversation, Lister, SignInCheck};
+use crate::daemon::Daemon;
 use crate::thread::{ListChange, ListSender, WeakListSender};
 use crate::tools::Tools;
 use crate::writer::{WriteFn, Writer};
 use lithium_protocol::{Account, CommandList, ModelList, SignIn};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
+use tokio::task::JoinSet;
 
 const NOT_CHOSEN: &str = "Lithium cannot change the model or the permission mode of this agent yet.";
 
@@ -22,9 +24,21 @@ pub struct Agents {
     tools: Tools,
     /// None means [`linear::ENDPOINT`](crate::linear::ENDPOINT).
     linear: Option<String>,
+    models: Arc<Mutex<Models>>,
+    /// Told as there may be models to ask for ahead: a client begins to follow the list, or some are forgotten.
+    looking: Notify,
+}
+
+/// What the daemon knows of each agent's models, by the agent's name.
+#[derive(Default)]
+struct Models {
     /// Those listed before are held while the daemon runs, but for an agent whose provider learns them as it goes,
     /// which lists them anew each time.
-    models: Arc<Mutex<HashMap<String, ModelList>>>,
+    held: HashMap<String, ModelList>,
+    /// Held while an agent is asked, so that every list waiting on the ask is answered with the one.
+    asking: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    /// The agents asked since theirs were last forgotten, whatever they listed.
+    asked: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -293,15 +307,28 @@ impl Agents {
         held_or_listed(agent, lister, live, launching, Arc::clone(&self.models))
     }
 
+    /// Has [`list_ahead`] look for models to ask for.
+    pub(crate) fn look(&self) {
+        self.looking.notify_one();
+    }
+
+    /// Those that take the user's choice and were not asked for their models since they were last forgotten. Takes
+    /// those it returns as asked now.
+    fn unasked(&self) -> Vec<String> {
+        let choosing = self.choosing();
+        let mut models = self.models.lock().expect("the models are consistent");
+        choosing.into_iter().filter(|agent| models.asked.insert(agent.clone())).collect()
+    }
+
     pub(crate) fn held_models(&self, agent: &str) -> Option<ModelList> {
-        self.models.lock().expect("the models are consistent").get(agent).cloned()
+        self.models.lock().expect("the models are consistent").held.get(agent).cloned()
     }
 
     /// A provider may report a dated id for an alias, as Claude does for `haiku`. The model listed under the alias is
     /// meant, but never the default, which names no model of its own.
     pub(crate) fn reported_model(&self, agent: &str, id: String) -> String {
         let models = self.models.lock().expect("the models are consistent");
-        models.get(agent).and_then(|listed| listed.model(&id)).map_or(id, |model| model.id.clone())
+        models.held.get(agent).and_then(|listed| listed.model(&id)).map_or(id, |model| model.id.clone())
     }
 
     /// A different launch configuration can change which models are available.
@@ -311,7 +338,9 @@ impl Agents {
         if let Some(setup) = setup {
             setup.invalidate();
         }
-        models.remove(agent);
+        models.held.remove(agent);
+        models.asked.remove(agent);
+        self.look();
     }
 
     pub(crate) fn commands(&self, agent: &str, folder: &str) -> impl Future<Output = CommandList> + Send + 'static {
@@ -380,15 +409,22 @@ async fn held_or_listed(
     lister: Option<Lister>,
     live: bool,
     launching: Option<LaunchSetup>,
-    models: Arc<Mutex<HashMap<String, ModelList>>>,
+    models: Arc<Mutex<Models>>,
 ) -> ModelList {
+    let Some(lister) = lister else { return ModelList::Unavailable { reason: NOT_CHOSEN.to_owned() } };
+    // A picker opened while the agent is asked ahead waits for that ask, and starts no program of its own.
+    let asking = Arc::clone(models.lock().expect("the models are consistent").asking.entry(agent.clone()).or_default());
+    let _asking = asking.lock_owned().await;
     // A delegation can hold this future until the child reports its model much later.
     let since = launching.as_ref().map(LaunchSetup::generation);
     if launching.is_some_and(|setup| !setup.enabled()) {
         return ModelList::Unavailable { reason: "The provider is no longer available.".to_owned() };
     }
-    let Some(lister) = lister else { return ModelList::Unavailable { reason: NOT_CHOSEN.to_owned() } };
-    let held = models.lock().expect("the models are consistent").get(&agent).cloned().filter(|_| !live);
+    let held = {
+        let mut models = models.lock().expect("the models are consistent");
+        models.asked.insert(agent.clone());
+        models.held.get(&agent).cloned().filter(|_| !live)
+    };
     if let Some(held) = held {
         return held;
     }
@@ -396,14 +432,32 @@ async fn held_or_listed(
     let mut models = models.lock().expect("the models are consistent");
     // A listing started under the old login can finish after the refresh.
     if since.is_some_and(|since| !since.current()) {
-        return models.get(&agent).cloned().unwrap_or_else(|| ModelList::Unavailable {
+        return models.held.get(&agent).cloned().unwrap_or_else(|| ModelList::Unavailable {
             reason: "The provider changed. Ask for models again.".to_owned(),
         });
     }
     if let ModelList::Listed { .. } = &listed {
-        models.insert(agent, listed.clone());
+        models.held.insert(agent, listed.clone());
     }
     listed
+}
+
+/// Asks each agent for its models ahead of any picker, which shows an agent's models only once they are listed, and
+/// would otherwise open to wait on a program started to list them. Only while a client follows the daemon's list, and
+/// once for each time an agent's are forgotten: one that then lists none is asked again as a picker opens.
+pub(crate) async fn list_ahead(daemon: Arc<Daemon>) {
+    // Dropped with the future, which stops what is being asked.
+    let mut asking = JoinSet::new();
+    loop {
+        let looking = daemon.agents().looking.notified();
+        while asking.try_join_next().is_some() {}
+        if daemon.followed() {
+            for agent in daemon.agents().unasked() {
+                asking.spawn(daemon.agents().models(agent));
+            }
+        }
+        looking.await;
+    }
 }
 
 /// Ends once the daemon has gone. A folder whose path is not UTF-8 has no client to tell.
