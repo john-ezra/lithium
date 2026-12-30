@@ -137,7 +137,8 @@ fn a_message_for_another_provider_waits_for_the_running_turn_to_end() {
         assert_eq!((thread.running_turn, given.lock().unwrap().len()), (Some(turn), 1));
         client.call(request::Interrupt { thread: thread.id, turn }).await.unwrap();
         client.call(request::Resume { thread: thread.id }).await.unwrap();
-        client.follow_until(&mut thread, |thread| thread.agent == "two" && thread.running_turn.is_none()).await;
+        client.settle(&mut thread).await;
+        assert_eq!(thread.agent, "two");
     });
     run.stop();
 
