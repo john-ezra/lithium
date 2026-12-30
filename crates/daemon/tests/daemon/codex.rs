@@ -8,7 +8,7 @@ use lithium_protocol::{
     Request, RuntimeMode, Selection, SendId, Setting, Settings, TaskStatus, Thread, ThreadId, Todo, TodoState,
     UsedPercent, Window, WorkspaceUpdate,
 };
-use lithiumd::{Adapter, Agents, Codex};
+use lithiumd::{Adapter, Agents, Codex, TestAgent};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -867,7 +867,14 @@ async fn commands_codex_leaves_running_show_until_codex_says_they_ended() {
         exchange(json!({"id": 5, "method": "turn/start"}), []),
     ]);
     let (path, given) = (SocketPath::new(), Arc::new(Mutex::new(Vec::new())));
-    start_daemon(&path, scripted(vec![exchanges], given.clone()));
+    let codex = scripted(vec![exchanges], given.clone());
+    // The models are asked for as the watcher follows, which Codex's own lister would start the one app-server for.
+    let agents = Agents::new().register_choosing(
+        "codex",
+        move |folder, kept| Box::new(codex.agent(folder, kept)),
+        TestAgent::lister(),
+    );
+    crate::client::start_daemon(&path, agents);
     let mut watcher = Client::join(&path.0).await;
     watcher.list().await;
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
