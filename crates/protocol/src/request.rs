@@ -648,10 +648,16 @@ pub struct SetDefaultMode {
 }
 
 /// Holds for every thread an agent on this machine starts from then on, wherever it runs. Told on the workspace's
-/// stream with [`WorkspaceUpdate::AgentsStartFast`].
+/// stream with [`WorkspaceUpdate::AgentSettings`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LetAgentsStartFast {
     pub allowed: bool,
+}
+
+/// Applies to work on this machine, including work already in progress.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetKeepAwake {
+    pub enabled: bool,
 }
 
 /// Sent once the client shows the thread to the user. Takes effect only if `turn` opened the thread's last

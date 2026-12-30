@@ -210,6 +210,7 @@ impl Screen {
             startup_check: self.interface.startup_check(),
             mode: offered.as_ref().map(|offered| offered.default_mode).unwrap_or_default(),
             agents_start_fast: offered.as_ref().is_some_and(|offered| offered.agents_start_fast),
+            keep_awake: offered.as_ref().and_then(|offered| offered.keep_awake),
             writer: offered.and_then(|offered| offered.writer),
             providers,
             projects: self.list.in_settings(app, &|machine| self.up(machine)),
@@ -337,6 +338,7 @@ impl Screen {
             | Act::Chose(Choice::Open(_) | Choice::Remote(_) | Choice::On(..))
             | Act::Chose(Choice::FollowPreset(_))
             | Act::Chose(Choice::ResetPreference(_))
+            | Act::Chose(Choice::KeepAwake(_))
             | Act::Chose(Choice::Provider(..))
             | Act::Chose(Choice::ShowAccounts(..))
             | Act::Chose(Choice::RefreshProviders(_))

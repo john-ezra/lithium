@@ -96,6 +96,12 @@ impl Daemons {
         })
     }
 
+    pub fn set_keep_awake(&self, machine: Machine, enabled: bool) -> Result<Ticket, NotSent> {
+        self.call(machine, request::SetKeepAwake { enabled }, |_, _, changed| {
+            Some(response::read(changed, |_| Response::Agent(AgentResponse::KeepAwakeSet)))
+        })
+    }
+
     /// Only the daemon's confirmed choice in [`Daemons::offers`] should be shown as saved.
     pub fn set_writer(&self, machine: Machine, writer: Option<Writer>) -> Result<Ticket, NotSent> {
         self.call(machine, request::SetWriter { writer }, |_, _, changed| {

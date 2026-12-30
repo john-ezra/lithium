@@ -144,6 +144,7 @@ pub const ADD_CHECKOUT: &str = "add_checkout";
 pub const ASSIGN_CHECKOUT: &str = "assign_checkout";
 
 pub const ARCHIVE_SUBAGENTS: &str = "archive_subagents";
+pub const KEEP_AWAKE: &str = "keep_awake";
 
 pub const PROXIES: &str = "proxies";
 pub const PROXY_ROUTING: &str = "proxy_routing";
@@ -175,6 +176,8 @@ impl Hello {
                 ADD_CHECKOUT.into(),
                 ASSIGN_CHECKOUT.into(),
                 ARCHIVE_SUBAGENTS.into(),
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                KEEP_AWAKE.into(),
                 PROXIES.into(),
                 PROXY_ROUTING.into(),
                 PARTS.into(),
@@ -320,6 +323,7 @@ requests! {
         RemoveProject => (),
         SetDefaultMode => (),
         LetAgentsStartFast => (),
+        SetKeepAwake => (),
         SetWriter => (),
         MergeFavorites => (),
         ChangeAccount => (),
@@ -530,6 +534,9 @@ pub struct Workspace {
     /// Whether an agent may start others in fast mode, which uses up an account's limits sooner.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub agents_start_fast: bool,
+    /// Ask to postpone idle sleep while agents work here. Absent on daemons without this choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_awake: Option<bool>,
     /// The agent the user last sent a message on, if the daemon remembers one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_agent: Option<String>,
@@ -588,9 +595,13 @@ pub enum WorkspaceUpdate {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent: Option<String>,
     },
-    /// As [`Workspace::agents_start_fast`].
-    AgentsStartFast {
-        allowed: bool,
+    /// Keep the original wire names so older readers can follow every numbered change.
+    #[serde(rename = "agents_start_fast")]
+    AgentSettings {
+        #[serde(rename = "allowed")]
+        agents_start_fast: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_awake: Option<bool>,
     },
     Writer {
         writer: Option<Writer>,

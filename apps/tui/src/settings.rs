@@ -178,6 +178,7 @@ pub struct SettingsValues {
     pub writer: Option<WriterOffer>,
     pub mode: RuntimeMode,
     pub agents_start_fast: bool,
+    pub keep_awake: Option<bool>,
     pub projects: Vec<ProjectHeld>,
 }
 
@@ -684,7 +685,7 @@ impl Settings {
             Section::Accounts => lines = self.logins.lines(&held.providers, &self.sign_ins, &fit),
             Section::AllAccounts => lines = self.logins.overview(&held.providers, &fit),
             Section::Providers => lines = self.providers(held, &fit),
-            Section::Threads => lines = settings::threads(held.mode, held.agents_start_fast),
+            Section::Threads => lines = settings::threads(held.mode, held.agents_start_fast, held.keep_awake),
             Section::Projects if let Some(homing) = self.homing => {
                 if let Some(project) = projects::homing(&held.projects, homing) {
                     lines = projects::homes(project);
@@ -810,6 +811,18 @@ impl Dialog for Settings {
             return DialogOutcome::Took;
         }
         match choice {
+            Some(SettingsChoice::Act(Act::Chose(Choice::KeepAwake(enabled)))) => {
+                if self.preference_request.is_none() {
+                    match around.daemons().set_keep_awake(self.target(), enabled) {
+                        Ok(ticket) => {
+                            around.hear(ticket);
+                            self.preference_request = Some(ticket);
+                        }
+                        Err(_) => self.tell("Cannot reach this machine."),
+                    }
+                }
+                DialogOutcome::Took
+            }
             Some(SettingsChoice::Act(Act::Chose(Choice::Archived(at, command)))) => {
                 around.queue(Ask::Archived(at, command));
                 DialogOutcome::Took
@@ -1131,6 +1144,7 @@ impl Feature for Settings {
                 Answer::Response(Response::Machines(
                     lithium_client::response::machines::MachinesResponse::Preferences(_),
                 )) => {}
+                Answer::Response(Response::Agent(AgentResponse::KeepAwakeSet)) => {}
                 Answer::Response(Response::Refused(why)) => self.tell(&shown_reason(app, &why)),
                 _ => self.tell("Connection lost. Check the preference when the machine reconnects."),
             }
