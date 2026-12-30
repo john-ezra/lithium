@@ -13,6 +13,17 @@ cd "$(dirname "$0")/.."
 root=$PWD
 cd apps/ios
 
+# One run at a time on a Mac. The simulated iPhone is one phone, with one keychain and one copy of the app, and the run
+# that started it shuts it down, so two runs on it at once break each other. A run that finds another under way says so
+# and waits for it to end. What it waits on is a lock on a file of this user's, whose simulators they are, held through
+# descriptor 9 for as long as this shell lives: it ends with the run however the run ends, and leaves nothing to clear.
+hold=$(getconf DARWIN_USER_TEMP_DIR)lithium-check-ios
+exec 9>> "$hold"
+if ! lockf -s -t 0 9; then
+    echo "bin/check-ios: another run of the check has Lithium's simulated iPhone on this Mac, and this one waits for it to end"
+    lockf -s 9
+fi
+
 scratch=$(mktemp -d)
 socket=$scratch/lithium.sock
 daemon= checks= boots= booted=
@@ -71,11 +82,12 @@ build -destination "id=$device" build-for-testing
 
 # The daemon the app pairs with, built from this checkout, with a home, a socket and a port of its own, and nothing of
 # the environment the check runs in. It runs for as long as the check, and is ended by the process id it started with.
+# It is kept off descriptor 9, so that a daemon left behind by a check killed outright holds no later run off.
 (cd "$root" && cargo build --locked --quiet --bin lithiumd)
 cargo build --locked --quiet -p lithium-ios-fixture
 env -i HOME="$HOME" PATH=/usr/bin:/bin LITHIUM_HOME="$scratch/home" LITHIUM_SOCKET="$socket" \
     LITHIUM_LISTEN=127.0.0.1:0 LITHIUM_SERVICE=lithiumd-check-ios "$root/target/debug/lithiumd" serve \
-    > "$scratch/daemon.log" 2>&1 &
+    > "$scratch/daemon.log" 2>&1 9>&- &
 daemon=$!
 fixture() {
     target/debug/lithium-ios-fixture "$socket" "$@"

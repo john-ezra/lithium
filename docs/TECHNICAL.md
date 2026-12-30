@@ -705,23 +705,24 @@ bin/mac-disk-image                         # rebuild DMG layout after editing ap
 bin/ios-bridge                     # build bridge, generate Swift bindings, collect icons and notices
 bin/ios-install                    # build, sign for development, and install on an iPhone paired with this Mac
 bin/check-ios                      # format, lint, build, test, and run end-to-end check on simulator
-bin/ios-simulator                  # print UDID of Lithium's dedicated simulator
+bin/ios-simulator                  # print UDID of the simulator reserved for bin/check-ios
 ```
 
 Run `bin/ios-bridge` before building in Xcode and after changing Rust crates, the font set or `apps/ios/Info.plist`. With the built-in `test` agent, messages starting with `Pretend to work` emit sample steps and Markdown, `Pretend to keep working` holds a running command until steered or stopped, `Pretend to ask leave` asks to run a command, and `Pretend to ask a question` or `Pretend to ask questions` asks one question or two. Nothing is run.
 
 `LITHIUM_IOS_TEAM=<team identifier> bin/ios-install [<iPhone>]` needs an Apple Account of that team in Xcode under **Settings > Accounts**, and Developer Mode on the phone. The phone is reached over the network it shares with the Mac, or a cable; the first install needs the cable, to pair the two. Signing acts on that account: it registers the phone with Apple and makes the development certificate and profile where there are none. The app works only through a machine whose daemon speaks the same protocol, the first number after the version in `lithiumd --package-info`.
 
-Run headlessly on Lithium's simulator. Always pass the device ID, never `booted`:
+`bin/check-ios` runs one at a time on a Mac: a second run says that it waits, and starts when the first ends. The simulator named "Lithium iPhone" is the check's alone. To run the app by hand, make a simulator of your own and delete it afterwards. Run headlessly, and always pass the device ID, never `booted`:
 
 ```sh
-device=$(bin/ios-simulator)
+device=$(xcrun simctl create "Lithium by hand" "iPhone 17")    # on the newest installed iOS
 xcrun simctl boot "$device"
 xcrun simctl install "$device" apps/ios/target/xcode/Build/Products/Debug-iphonesimulator/Lithium.app
 xcrun simctl ui "$device" appearance dark          # or light
 xcrun simctl launch "$device" null.lithium.ios
 xcrun simctl io "$device" screenshot lithium.png
 xcrun simctl shutdown "$device"
+xcrun simctl delete "$device"
 ```
 
 ### Measuring, Codex schema, and prices

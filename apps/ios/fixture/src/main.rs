@@ -14,10 +14,10 @@
 //! lithium-ios-fixture <socket> forget <name>     removes the phone, as `lithium pair --forget-phone` does
 
 use lithium_client::chooser::mode_name;
-use lithium_client::client::{Client, Notice, Observer, Outcome, Snapshot};
+use lithium_client::client::{Client, Notice, Observer, Outcome, Snapshot, StartFailed};
 use lithium_client::daemons::{Page, Shown};
 use lithium_client::data::OrganizeAction;
-use lithium_client::link::Link;
+use lithium_client::link::{Link, Outage};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::new_thread::NewThread;
 use lithium_client::reopen::Typed;
@@ -27,7 +27,7 @@ use lithium_client::unsent::DraftOf;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Longer than the test agent takes to answer, by far.
 const WAIT: Duration = Duration::from_secs(30);
@@ -55,7 +55,7 @@ enum Left {
 
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let fixture = |socket: &str| Fixture::start(socket).unwrap_or_else(|reason| fail(&reason));
+    let fixture = |socket: &str| connect(|| Fixture::start(socket), |error| error.outage == Outage::Retrying);
     match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [socket, "seed", folder] => {
             let fixture = fixture(socket);
@@ -102,15 +102,28 @@ fn main() {
     }
 }
 
+/// A busy simulator can keep the daemon from answering the hello in time. Only the connection can be tried again:
+/// once a request has gone out, a missing answer does not mean the daemon did not take it.
+fn connect<T, E: std::fmt::Display>(open: impl Fn() -> Result<T, E>, retry: impl Fn(&E) -> bool) -> T {
+    let started = Instant::now();
+    loop {
+        match open() {
+            Ok(connected) => return connected,
+            Err(error) if retry(&error) && started.elapsed() < WAIT => std::thread::sleep(Duration::from_millis(250)),
+            Err(error) => fail(&error.to_string()),
+        }
+    }
+}
+
 /// What the machine itself answers, as `lithium pair` asks it.
 fn on_the_machine(socket: &str, ask: impl AsyncFnOnce(&mut Link) -> Response) -> MachinesResponse {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
     let runtime = runtime.unwrap_or_else(|error| fail(&error.to_string()));
-    let response = runtime.block_on(async {
-        let mut link = Link::connect_for_machines(socket).await.unwrap_or_else(|error| fail(&error.to_string()));
-        ask(&mut link).await
-    });
-    match response {
+    let mut link = connect(
+        || runtime.block_on(Link::connect_for_machines(socket)),
+        |error| error.kind() == std::io::ErrorKind::TimedOut,
+    );
+    match runtime.block_on(ask(&mut link)) {
         Response::Machines(response) => response,
         other => fail(&format!("the daemon answered otherwise: {other:?}")),
     }
@@ -122,11 +135,10 @@ fn fail(reason: &str) -> ! {
 }
 
 impl Fixture {
-    fn start(socket: &str) -> Result<Self, String> {
+    fn start(socket: &str) -> Result<Self, StartFailed> {
         let (sender, told) = channel();
         let observer = Box::new(Told(Mutex::new(sender)));
-        let client =
-            Client::start(socket.to_owned(), None, observer, Typed::default()).map_err(|failed| failed.reason)?;
+        let client = Client::start(socket.to_owned(), None, observer, Typed::default())?;
         Ok(Self { client, told })
     }
 
