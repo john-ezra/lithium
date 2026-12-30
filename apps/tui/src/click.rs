@@ -14,6 +14,8 @@ use std::rc::Rc;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Click {
     Key(KeyEvent),
+    /// Keys pressed one after another, as the one that puts the mark on a button and the one that chooses there.
+    Keys(Vec<KeyEvent>),
     Command(Command),
     Row(RowClick),
     /// Text, which the left button selects to copy, so that only the right button clicks it.

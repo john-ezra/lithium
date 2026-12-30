@@ -1,7 +1,7 @@
 //! How a choice among named buttons is made, in every app alike: a confirmation, and the responses an approval takes.
 //! A confirmation starts on its safe way out, the first of its choices. Moving the mark and acting on it use different
 //! keys, and a key held down, which repeats, never acts, so that no choice is made by holding a key or by a key the
-//! user meant for what was there before.
+//! user meant for what was there before. A click on a button chooses it, whichever is marked.
 
 use crate::keys::{Hint, KeyCode, Modifiers, Press};
 
@@ -78,18 +78,6 @@ impl Choosing {
         if let Some(at) = moved(press, Some(self.at), self.count) {
             self.at = at;
         }
-        None
-    }
-
-    /// A click on a button: on the one marked it chooses it, and on another it only moves the mark there.
-    pub fn click(&mut self, at: usize) -> Option<usize> {
-        if at >= self.count {
-            return None;
-        }
-        if at == self.at {
-            return Some(at);
-        }
-        self.at = at;
         None
     }
 }

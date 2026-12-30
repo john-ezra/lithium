@@ -130,15 +130,17 @@ impl Screen {
     }
 
     /// Clicks reach only the overlay. A click outside it acts as Escape.
-    pub(super) fn overlay_click(&mut self, event: &MouseEvent) -> Option<KeyEvent> {
+    pub(super) fn overlay_click(&mut self, event: &MouseEvent) -> Option<Vec<KeyEvent>> {
         let on = self.clicks.under(event);
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => self.pressed = Some((MouseButton::Left, on, (event.x, event.y))),
             MouseEventKind::Up(MouseButton::Left) => {
                 let (_, pressed, _) = self.pressed.take()?;
-                if let Some(Click::Key(key)) = on.filter(|on| pressed.as_ref() == Some(on)) {
-                    return Some(key);
-                }
+                return match on.filter(|on| pressed.as_ref() == Some(on))? {
+                    Click::Key(key) => Some(vec![key]),
+                    Click::Keys(keys) => Some(keys),
+                    _ => None,
+                };
             }
             _ => {}
         }

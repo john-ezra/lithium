@@ -1,7 +1,7 @@
 //! Choices drawn as buttons, the fill of the one Enter takes setting it apart from the rest. Which is marked, and what
-//! a key or a click chooses, is the client library's [`lithium_client::confirm`], as every app chooses: local choices
-//! start on the safe way out, and moving the mark and acting on it use different keys, including on terminals that
-//! send a held key as a series of ordinary presses.
+//! a key chooses, is the client library's [`lithium_client::confirm`], as every app chooses: local choices start on
+//! the safe way out, and moving the mark and acting on it use different keys, including on terminals that send a held
+//! key as a series of ordinary presses. A click on a button chooses it.
 
 use crate::click::Click;
 use crate::fit::columns;
@@ -133,16 +133,17 @@ impl Confirm {
         &self.labels[..if self.labels[2].is_empty() { 2 } else { 3 }]
     }
 
-    /// A click on the marked button takes it, and a click on another only moves the mark there.
-    fn click(&self, index: usize) -> KeyEvent {
-        let key = match index.cmp(&self.choosing.at()) {
-            std::cmp::Ordering::Equal => "enter",
-            std::cmp::Ordering::Less if index == 0 => "home",
-            std::cmp::Ordering::Greater if index == 2 => "end",
-            std::cmp::Ordering::Less => "left",
-            std::cmp::Ordering::Greater => "right",
+    /// A click on a button chooses it: it presses the key that puts the mark there, where it is elsewhere, and Enter.
+    fn click(&self, index: usize) -> Click {
+        let to = match index.cmp(&self.choosing.at()) {
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Less if index == 0 => Some("home"),
+            std::cmp::Ordering::Greater if index == 2 => Some("end"),
+            std::cmp::Ordering::Less => Some("left"),
+            std::cmp::Ordering::Greater => Some("right"),
         };
-        key_named(key).expect("the keys that move the mark are keys")
+        let keys = to.into_iter().chain(["enter"]);
+        Click::Keys(keys.map(|key| key_named(key).expect("the keys that move the mark and choose are keys")).collect())
     }
 
     fn button_rows(&self, app: &App, width: usize, apart: bool) -> Vec<Row> {
@@ -157,8 +158,7 @@ impl Confirm {
 
     fn drawn(&self, app: &App, line: &KeysLine, width: usize, rows: usize, apart: bool) -> Vec<Span<'static>> {
         self.visible(self.needs(app, width, apart).is_some_and(|needed| needed <= rows));
-        let above =
-            self.button_rows(app, width, apart).into_iter().map(|row| row.line(|index| Click::Key(self.click(index))));
+        let above = self.button_rows(app, width, apart).into_iter().map(|row| row.line(|index| self.click(index)));
         line.buttons(above.collect(), KEYS.to_vec())
     }
 
