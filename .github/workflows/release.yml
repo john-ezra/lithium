@@ -17,6 +17,7 @@ on:
       - Cargo.lock
       - apps/*/Cargo.*
       - apps/*/build.rs
+      - apps/gui/fonts/**
       - crates/*/Cargo.toml
       - bin/archive
       - bin/package*
@@ -39,6 +40,7 @@ concurrency:
 env:
   BRANCH: ${{ github.event.workflow_run.head_branch || 'dev' }}
   GH_REPO: ${{ github.repository }}
+  OFFICIAL: ${{ github.repository == 'john-ezra/lithium' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
 
 jobs:
   version:
@@ -56,6 +58,7 @@ jobs:
     outputs:
       plan: ${{ steps.next.outputs.plan }}
       sign: ${{ steps.next.outputs.sign }}
+      fonts: ${{ steps.next.outputs.fonts }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -78,9 +81,9 @@ jobs:
           case "$GITHUB_EVENT_NAME" in
             workflow_run)
               commit=$CHECKED_SHA
-              # The workflow reaches main ahead of the first Stable component build.
-              if ! git show "$commit:Cargo.toml" | grep -Fx '[workspace.metadata.release-lines]' >/dev/null; then
-                echo "Stable still uses the combined installer. No component release for this commit."
+              # The release workflow reaches main before the app that can use the private fonts.
+              if ! git cat-file -e "$commit:apps/gui/fonts/the-future.txt" 2>/dev/null; then
+                echo "This Stable source predates font selection. Waiting for the tested Dev build."
                 exit 0
               fi ;;
             workflow_dispatch)
@@ -137,6 +140,12 @@ jobs:
           sign=$(jq 'any(.packages[]; (.rows == null or .name == "lithium-gui") and
             (.platforms | index("macos-arm64") != null))' <<< "$plan")
           echo "sign=$sign" >> "$GITHUB_OUTPUT"
+          if [[ "$OFFICIAL" == true ]] &&
+             jq -e 'any(.packages[]; .name == "lithium-gui" and .rows == null)' <<< "$plan" >/dev/null; then
+            fonts=$(git show "$COMMIT:apps/gui/fonts/the-future.rev")
+            [[ "$fonts" =~ ^[0-9a-f]{40}$ ]] || { echo "Expected a pinned font commit."; exit 1; }
+            echo "fonts=$fonts" >> "$GITHUB_OUTPUT"
+          fi
 
   package:
     needs: version
@@ -151,6 +160,12 @@ jobs:
           - platform: macos-arm64
             runner: macos-15
     runs-on: ${{ matrix.runner }}
+    environment:
+      name: ${{ needs.version.outputs.fonts && 'release' || '' }}
+      deployment: false
+    defaults:
+      run:
+        working-directory: source
     env:
       PLAN: ${{ needs.version.outputs.plan }}
       PLATFORM: ${{ matrix.platform }}
@@ -159,7 +174,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ fromJSON(needs.version.outputs.plan).commit }}
+          path: source
           persist-credentials: false
+      - name: Fetch the pinned desktop fonts for an official build
+        if: needs.version.outputs.fonts != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository }}-fonts
+          ref: ${{ needs.version.outputs.fonts }}
+          ssh-key: ${{ secrets.LITHIUM_FONTS_KEY }}
+          persist-credentials: false
+          path: fonts
       - *node
 
       - name: Carry forward identical downloads
@@ -191,6 +216,9 @@ jobs:
             [[ "$action" == build ]] || continue
             if [[ "$name" == lithium-gui ]]; then
               rustup toolchain install 1.100.1 --profile minimal
+              if [[ "$OFFICIAL" == true ]]; then
+                export LITHIUM_THE_FUTURE_DIR="$GITHUB_WORKSPACE/fonts"
+              fi
               RUSTUP_TOOLCHAIN=1.100.1 bin/package-gui "$version"
             else
               rustup toolchain install 1.99.1 --profile minimal
@@ -206,7 +234,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ github.run_attempt }}-${{ matrix.platform }}
-          path: files/${{ env.TAG }}/
+          path: source/files/${{ env.TAG }}/
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
