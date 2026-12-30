@@ -166,11 +166,12 @@ impl Shell {
         self.shown_moved(window, cx);
     }
 
-    /// The library follows what the window shows, and every view hears that it moved.
+    /// The request view saves unfinished answers on `Shown`. Until then the library has no reason to keep
+    /// following a subagent whose parent just left the page.
     pub(super) fn shown_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.follow(cx);
         self.navigation.arrived(window, cx);
         self.tell_all(Heard::Shown, window, cx);
+        self.follow(cx);
         cx.notify();
     }
 
