@@ -4,9 +4,10 @@
 
 use super::exchange::{Answer, ExchangeFailure};
 use super::kind::DENIED;
+use super::phones::PhoneAction;
 use super::{Machines, NOT_A_MEMBER, PublicKey, Roster};
 use lithium_protocol::configuration::{Configuration, Configure, PersonalSkills};
-use lithium_protocol::machines::{ANSWERED_WITHIN, MachinesAnswer, ReleaseAction, ReleaseStatus};
+use lithium_protocol::machines::{ANSWERED_WITHIN, MachinesAnswer, PHONES_HELD, ReleaseAction, ReleaseStatus};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,6 +19,7 @@ pub(super) enum Management {
     Startup(Option<bool>),
     PersonalSkills,
     Configure(Configure),
+    Phones(PhoneAction),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -33,6 +35,8 @@ pub(super) enum Managed {
     },
     PersonalSkills(PersonalSkills),
     Configuration(Box<Configuration>),
+    /// As the machine would have answered an app of its own that asked about its phones.
+    Phones(Box<MachinesAnswer>),
     /// A restart may have cut the reply. The caller must check the result without repeating the instruction.
     Unreachable,
 }
@@ -46,6 +50,7 @@ impl Managed {
             }
             Managed::PersonalSkills(inventory) => MachinesAnswer::PersonalSkills { inventory },
             Managed::Configuration(status) => MachinesAnswer::Configuration { status },
+            Managed::Phones(answer) => *answer,
             Managed::Ready { .. } | Managed::Unreachable => MachinesAnswer::Unreachable {
                 reason: "No reply through the hub. Refresh to check this machine before trying again.".into(),
             },
@@ -58,6 +63,7 @@ impl Management {
         match self {
             Self::Release(action) => release_timeout(action),
             Self::PersonalSkills | Self::Configure(_) => Duration::from_secs(180),
+            Self::Phones(PhoneAction::Follow(_)) => PHONES_HELD + ANSWERED_WITHIN,
             _ => ANSWERED_WITHIN,
         }
     }
@@ -222,6 +228,7 @@ impl Machines {
             Management::Startup(enabled) => self.own_startup(enabled).await,
             Management::PersonalSkills => self.configuration.personal_skills().await.map(Managed::PersonalSkills),
             Management::Configure(action) => self.configure(action).await.map(Managed::Configuration),
+            Management::Phones(action) => self.phones_asked(action).await.map(Box::new).map(Managed::Phones),
         }
     }
 }

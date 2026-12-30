@@ -14,6 +14,7 @@ use crate::settings::{Section, TerminalFit};
 use crate::theme::toned;
 use crate::window::Window;
 use lithium_client::daemons::{Daemons, MachinesListed, Reachability, Ticket};
+use lithium_client::data::Phones;
 use lithium_client::home::pairing_title;
 use lithium_client::keys::{Command, DialogKind};
 use lithium_client::link::Disconnected;
@@ -65,9 +66,9 @@ impl Asking for Asks<'_> {
             Asked::SetLan(on) => daemons.set_lan(on),
             Asked::SetReachability(by) => daemons.set_reachability(by),
             Asked::SetKind { machine, kind } => daemons.set_kind(machine, kind),
-            Asked::Revoke(code) => daemons.revoke_pairing_code(code),
-            Asked::AllowPhone => daemons.make_phone_code(None),
-            Asked::ForgetPhone(name) => daemons.forget_phone(name),
+            Asked::Revoke(machine, code) => daemons.revoke_pairing_code(machine, code),
+            Asked::AllowPhone(machine) => daemons.make_phone_code(machine, None),
+            Asked::ForgetPhone(machine, name) => daemons.forget_phone(machine, name),
         };
         self.0.hear(ticket);
         ticket
@@ -85,6 +86,12 @@ impl Asking for Asks<'_> {
 
     fn startup(&mut self, machine: Option<String>, enabled: Option<bool>) -> Ticket {
         let ticket = self.0.daemons().startup(machine, enabled);
+        self.0.hear(ticket);
+        ticket
+    }
+
+    fn phones(&mut self, machine: String, known: Option<Phones>) -> Ticket {
+        let ticket = self.0.daemons().phones(Some(machine), known);
         self.0.hear(ticket);
         ticket
     }

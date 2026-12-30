@@ -24,7 +24,7 @@ use gpui::{
 };
 use lithium_client::client::{Client, Notice, Outcome, Part, Snapshot, Ticket};
 use lithium_client::daemons::{MachinesListed, Reachability};
-use lithium_client::data::ReleaseAction;
+use lithium_client::data::{Phones, ReleaseAction};
 use lithium_client::home::pairing_title;
 use lithium_client::keys::{Key, KeyCode, Modifiers, Press};
 use lithium_client::link::Disconnected;
@@ -80,9 +80,9 @@ impl Asking for Asks<'_> {
             Asked::SetLan(on) => client.set_lan(on),
             Asked::SetReachability(by) => client.set_reachability(by),
             Asked::SetKind { machine, kind } => client.set_kind(machine, kind),
-            Asked::Revoke(code) => client.revoke_pairing_code(code),
-            Asked::AllowPhone => client.make_phone_code(None),
-            Asked::ForgetPhone(name) => client.forget_phone(name),
+            Asked::Revoke(machine, code) => client.revoke_pairing_code(machine, code),
+            Asked::AllowPhone(machine) => client.make_phone_code(machine, None),
+            Asked::ForgetPhone(machine, name) => client.forget_phone(machine, name),
         }
     }
 
@@ -96,6 +96,10 @@ impl Asking for Asks<'_> {
 
     fn startup(&mut self, machine: Option<String>, enabled: Option<bool>) -> Ticket {
         self.client.startup(machine, enabled)
+    }
+
+    fn phones(&mut self, machine: String, known: Option<Phones>) -> Ticket {
+        self.client.phones(Some(machine), known)
     }
 
     fn group_told(&mut self) -> (Revision, Revision) {

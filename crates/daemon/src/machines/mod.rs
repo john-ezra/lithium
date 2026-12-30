@@ -51,6 +51,7 @@ use lithium_protocol::{Favorites, MachinesListed};
 use lithium_remote::{dial, noise, streams};
 use management::{Managed, Management};
 use noise::{PrivateKey, PublicKey, pre_shared_key, read_frame, read_handshake, remote, write_handshake};
+use phones::PhoneAction;
 use roster::{MemberName, Roster, TAKEN};
 use std::collections::HashMap;
 use std::io;
@@ -359,10 +360,11 @@ impl Machines {
                     Err(why) => Err(why),
                 }
             }
-            MachinesRequest::Revoke { code } => self.revoke(code),
-            MachinesRequest::AllowPhone { name } => self.allow_phone(name).await,
-            MachinesRequest::Phones => Ok(self.listed_phones()),
-            MachinesRequest::ForgetPhone { name } => self.forget_phone(&name),
+            MachinesRequest::Revoke { machine: None, code } => self.revoke(code),
+            MachinesRequest::Revoke { machine, code } => self.phones(machine, PhoneAction::Revoke(code)).await,
+            MachinesRequest::AllowPhone { machine, name } => self.phones(machine, PhoneAction::Allow(name)).await,
+            MachinesRequest::Phones { machine, known } => self.phones(machine, PhoneAction::Follow(known)).await,
+            MachinesRequest::ForgetPhone { machine, name } => self.phones(machine, PhoneAction::Forget(name)).await,
         };
         if setup
             && answer.is_ok()
@@ -373,6 +375,14 @@ impl Machines {
             });
         }
         MachinesReply::Said(answer.unwrap_or_else(|reason| MachinesAnswer::Refused { reason }))
+    }
+
+    /// Asked of this machine, or of the member named, which answers a full member alone.
+    async fn phones(self: &Arc<Self>, machine: Option<String>, action: PhoneAction) -> Result<MachinesAnswer, String> {
+        match machine {
+            None => self.phones_asked(action).await,
+            Some(name) => self.manage_member(name, Management::Phones(action)).await,
+        }
     }
 
     async fn own_startup(&self, enabled: Option<bool>) -> Result<Managed, String> {
