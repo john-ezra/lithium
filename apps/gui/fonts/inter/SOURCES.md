@@ -1,6 +1,6 @@
 # Sources
 
-The desktop and iPhone apps normally carry the five Inter files listed in [inter.txt](../inter.txt). For a private build with The Future, place the licensed files listed in [the-future.txt](../the-future.txt) in `apps/gui/fonts/the-future/`. Both apps require the entire set when this directory exists. Git ignores it.
+The desktop and iPhone apps built from a public checkout carry the five Inter files listed in [inter.txt](../inter.txt). Official builds point `LITHIUM_THE_FUTURE_DIR` at a private directory containing the five licensed files of The Future listed in [the-future.txt](../the-future.txt). Both apps require the entire set when that variable is set or the ignored directory `apps/gui/fonts/the-future/` exists.
 
 ## Inter
 
@@ -21,4 +21,4 @@ Inter uses weights 400, 500 and 600. Regular and semibold also have italic faces
 
 The release also carries Inter as one variable font for each of upright and italic. GPUI's text system on Linux loads a variable font at its regular weight alone, so every weight asked of it is drawn the same, which is why the app carries the static files instead.
 
-Inter's license asks that its notice travel with the font. For builds carrying Inter, `bin/package-gui` includes `LICENSE` in the desktop package under `licenses/Inter`, and `bin/ios-bridge` puts it in the iPhone bundle under `Notices/licenses/Inter`.
+Each package includes the notice for the family it carries. The desktop package keeps it in `licenses/` and the iPhone bundle in `Notices/licenses/`. Builds with Inter include its [license](LICENSE). Builds with The Future include [Klim Type Foundry’s notice](../THE-FUTURE-NOTICE) from the supplied files.

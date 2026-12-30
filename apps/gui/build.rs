@@ -7,7 +7,7 @@
 //! it. That folder is passed on as `LITHIUM_LUCIDE_DIR`, for `src/parts/icons.rs` to take the files it names from.
 
 use std::fmt::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn main() {
     fonts();
@@ -36,19 +36,30 @@ fn main() {
 // being added to a checkout or removed from it between builds.
 fn fonts() {
     println!("cargo:rerun-if-changed=fonts");
+    println!("cargo:rerun-if-env-changed=LITHIUM_THE_FUTURE_DIR");
     println!("cargo:rustc-check-cfg=cfg(the_future)");
-    let folder = if Path::new("fonts/the-future").is_dir() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fonts");
+    let mut private = std::env::var_os("LITHIUM_THE_FUTURE_DIR").map(PathBuf::from);
+    if private.is_none() && root.join("the-future").is_dir() {
+        private = Some(root.join("the-future"));
+    }
+    let (family, folder) = if let Some(path) = private {
+        assert!(path.is_absolute(), "LITHIUM_THE_FUTURE_DIR must be an absolute path");
         println!("cargo:rustc-cfg=the_future");
-        "fonts/the-future"
+        ("the-future", path)
     } else {
-        "fonts/inter"
+        ("inter", root.join("inter"))
     };
-    let manifest = std::fs::read_to_string(format!("{folder}.txt")).unwrap();
+    let manifest = std::fs::read_to_string(root.join(format!("{family}.txt"))).unwrap();
     let mut files = String::from("&[");
     for file in manifest.lines() {
-        let path = format!("{folder}/{file}");
-        assert!(Path::new(&path).is_file(), "Missing font {path}. Supply all files listed in {folder}.txt.");
-        writeln!(files, r#"include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/", {path:?})),"#).unwrap();
+        let path = folder.join(file);
+        assert!(
+            path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0),
+            "Missing or empty font {file}. Supply all files listed in fonts/{family}.txt."
+        );
+        println!("cargo:rerun-if-changed={}", path.display());
+        writeln!(files, "include_bytes!({path:?}),").unwrap();
     }
     files.push(']');
     let out = std::env::var_os("OUT_DIR").unwrap();
