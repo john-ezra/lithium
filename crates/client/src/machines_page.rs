@@ -1,7 +1,7 @@
-//! Group membership and pairing, and the connection and startup settings of one machine. What
-//! the page shows is what this machine's daemon last told, never what the page asked. What it asks goes through
-//! [`Asking`], which each app implements over what it sends with, and comes back to [`MachinesPage::heard`]; what it
-//! shows comes out as [`Line`]s, which each app draws.
+//! Group membership and pairing, and the connection and startup settings of one machine, with the phones paired with
+//! this one. What the page shows is what this machine's daemon last told, never what the page asked. What it asks goes
+//! through [`Asking`], which each app implements over what it sends with, and comes back to [`MachinesPage::heard`];
+//! what it shows comes out as [`Line`]s, which each app draws.
 //!
 //! A machine held as `Option<String>` is a member by the daemon's name for it, or this machine where `None`. Remove from
 //! the group removes the machine for every member, not for one device alone, since every member holds the one group.
@@ -15,8 +15,8 @@ mod trust;
 use self::group::{Flow, Stage};
 use crate::daemons::{MachinesListed, Reachability};
 use crate::data::{
-    Availability, HubAction, MachineKind, Member, PairingCode, PairingGoal, PairingPlan, PairingRequest, ReachableBy,
-    ReleaseStatus, UnusedCode,
+    Availability, HubAction, MachineKind, Member, PairingCode, PairingGoal, PairingPlan, PairingRequest, PhoneCode,
+    Phones, ReachableBy, ReleaseStatus, UnusedCode,
 };
 use crate::down;
 use crate::home::{joining, pairing_title};
@@ -30,6 +30,7 @@ use crate::response::Response;
 use crate::response::machines::MachinesResponse;
 use crate::revision::Revision;
 use crate::settings::Fit;
+pub use lithium_remote::qr::{Qr, Stretch};
 use std::net::SocketAddr;
 
 /// What an app asks of the daemons for the machines page, and what it reads of them. Each is asked of this machine's
@@ -67,6 +68,8 @@ pub enum Asked {
     SetLan(bool),
     SetKind { machine: Option<String>, kind: MachineKind },
     Revoke(u64),
+    AllowPhone,
+    ForgetPhone(String),
 }
 
 impl Asked {
@@ -76,6 +79,7 @@ impl Asked {
             Asked::Forget(name) => Some(pairing::forgot(&fit.one_line(name))),
             Asked::Approve(request, kind) => Some(request.approved_as(*kind)),
             Asked::Revoke(code) => Some(pairing::revoked(*code)),
+            Asked::ForgetPhone(name) => Some(pairing::forgot_phone(&fit.one_line(name))),
             _ => None,
         }
     }
@@ -108,6 +112,9 @@ pub enum Row {
     Kind,
     Reachable,
     Startup,
+    /// A phone paired with this machine, by the name it is kept under, which no other has.
+    Phone(String),
+    PairPhone,
     Code(u64),
     Request(u32),
     Switch(Switch),
@@ -194,6 +201,7 @@ enum Prompt {
     Startup(bool),
     Revoke(u64, String),
     Approve(PairingRequest, MachineKind),
+    RemovePhone(String),
 }
 
 impl Prompt {
@@ -211,6 +219,7 @@ impl Prompt {
                 | Self::Startup(_)
                 | Self::Approve(..)
                 | Self::Revoke(..)
+                | Self::RemovePhone(_)
         )
     }
 }
@@ -231,10 +240,13 @@ impl Confirming {
     }
 }
 
-/// The daemon keeps what the code is for and when it runs out; the page alone holds what it reads.
+/// The daemon keeps what the code is for and when it runs out; the page alone holds what it reads. A machine's code
+/// and a phone's are made on different views, so the page holds one at a time.
 struct Code {
     id: u64,
     code: PairingCode,
+    /// For a phone, which the daemon lists only after it has told that the code was used.
+    phone: bool,
 }
 
 enum Startup<T> {
@@ -246,8 +258,8 @@ enum Startup<T> {
 /// What the page shows, a line at a time, for the app to draw.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Line {
-    /// A machine of a list: its name, in a column as wide as the widest name among the lines about it, what is said
-    /// beside it, and its availability at the right. A device with no address to pair at has no mark.
+    /// A machine or a phone of a list: its name, in a column as wide as the widest name among the lines about it, what
+    /// is said beside it, and a machine's availability at the right. A device with no address to pair at has no mark.
     Machine {
         mark: Option<Mark>,
         chosen: bool,
@@ -299,6 +311,9 @@ pub enum Line {
         text: String,
         code: bool,
     },
+    /// The link under it as a QR code, for a phone's camera, and as secret as the link. The app draws its squares dark
+    /// on a light ground whatever the theme.
+    Qr(Qr),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -480,13 +495,20 @@ impl<T: Copy + Eq> MachinesPage<T> {
         (self.asking, self.apart, self.choosing, self.refused, self.invite_after_access) =
             (None, None, None, None, None);
         self.cancel_read();
-        self.waiting.take_if(|(_, asked)| matches!(asked, Asked::Allow(..)));
+        self.waiting.take_if(|(_, asked)| matches!(asked, Asked::Allow(..) | Asked::AllowPhone));
     }
 
     /// A question about a member goes once anything of it the view switches changes, so what is confirmed is always
     /// asked of the member as it shows.
     fn listed(&mut self, group: MachinesListed) {
-        self.code.take_if(|made| !group.codes.iter().any(|code| code.id == made.id));
+        // A phone's code that was used is held until its phone is listed, which then takes the cursor in the place of
+        // the code that brought it.
+        let used = |made: &Code| expiry(&group, made.id).is_none();
+        let before = self.phones().map_or(&[][..], |phones| &phones.paired[..]);
+        let paired = group.phones.iter().flat_map(|phones| &phones.paired).find(|phone| !before.contains(phone));
+        let paired = paired.filter(|_| self.code.as_ref().is_some_and(|made| made.phone && used(made)));
+        let paired = paired.map(|phone| Row::Phone(phone.name.clone()));
+        self.code.take_if(|made| used(made) && (!made.phone || paired.is_some()));
         let listed = |name: &str| group.members.iter().find(|member| member.name == name);
         let asked = self.asking.as_ref().map(|(prompt, _)| prompt).or(self.apart.as_ref());
         let changed = match asked {
@@ -536,6 +558,9 @@ impl<T: Copy + Eq> MachinesPage<T> {
             }
             (page.group, page.lost) = (Some(group), false);
         });
+        if let Some(row) = paired.filter(|row| self.rows_in_order().contains(row)) {
+            self.cursor = Some(row);
+        }
         (self.listed_since_asked, self.settling) = (true, false);
     }
 
@@ -709,14 +734,15 @@ impl<T: Copy + Eq> MachinesPage<T> {
             Asked::Hub(HubAction::Create) => "create a group",
             Asked::Hub(HubAction::Move { .. }) => "transfer the hub",
             Asked::Hub(_) => "change the hub",
-            Asked::Allow(..) => "create a link",
+            Asked::Allow(..) | Asked::AllowPhone => "create a link",
+            Asked::ForgetPhone(_) => "remove the phone",
             Asked::Approve(..) => "approve the request",
             Asked::Switch { on: true, .. } => "switch it on",
             Asked::Switch { on: false, .. } => "switch it off",
             Asked::Revoke(_) => "revoke the code",
             _ => "remove it from the group",
         };
-        let changed = !matches!(asked, Asked::Allow(..));
+        let changed = !matches!(asked, Asked::Allow(..) | Asked::AllowPhone);
         self.said = match (asked, answer) {
             (_, Err(reason)) => Some(failed(doing, &reason)),
             (Asked::Hub(_), Ok(MachinesResponse::Hub(summary))) => {
@@ -727,9 +753,14 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 Some((fit.one_line(&summary), false))
             }
             (Asked::Allow(..), Ok(MachinesResponse::Code { id, code, .. })) => {
-                self.code = Some(Code { id, code });
+                self.code = Some(Code { id, code, phone: false });
                 self.flow = Flow::default();
                 self.opened = Some(Destination::Here);
+                self.cursor = Some(Row::CopyLink);
+                None
+            }
+            (Asked::AllowPhone, Ok(MachinesResponse::Code { id, code, .. })) => {
+                self.code = Some(Code { id, code, phone: true });
                 self.cursor = Some(Row::CopyLink);
                 None
             }
@@ -749,16 +780,16 @@ impl<T: Copy + Eq> MachinesPage<T> {
     /// The time moves on, `now` in seconds since the Unix epoch: codes run out.
     pub fn at(&mut self, now: u64) {
         // A code can arrive before its listing. Keep the cursor on it until the listing catches up.
-        if self.unused().any(|code| code.expires <= now) || self.requests().any(|r| r.expires <= now) {
+        if self.good_codes().any(|(_, expires)| expires <= now) || self.requests().any(|r| r.expires <= now) {
             self.keeping_cursor(|page| page.now = now);
         } else {
             self.now = now;
         }
         if let Some(group) = &self.group {
-            self.code.take_if(|made| group.codes.iter().any(|code| code.id == made.id && code.expires <= now));
+            self.code.take_if(|made| expiry(group, made.id).is_some_and(|expires| expires <= now));
         }
         if let Some((Prompt::Revoke(id, _), _)) = &self.asking
-            && !self.unused().any(|code| code.id == *id)
+            && !self.good_codes().any(|(code, _)| code == *id)
         {
             self.asking = None;
         }
@@ -766,7 +797,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
 
     /// Whether a code made here is still good, which the page counts down.
     pub fn counts_down(&self) -> bool {
-        self.unused().next().is_some() || self.requests().next().is_some()
+        self.good_codes().next().is_some() || self.requests().next().is_some()
     }
 
     fn requests(&self) -> impl Iterator<Item = &PairingRequest> {
@@ -791,16 +822,52 @@ impl<T: Copy + Eq> MachinesPage<T> {
         Some((listed, &code.code))
     }
 
+    /// What the daemon tells of this machine's phones. One that does not tell them shows nothing of phones.
+    fn phones(&self) -> Option<&Phones> {
+        self.group.as_ref()?.phones.as_ref()
+    }
+
+    fn phone_codes(&self) -> impl Iterator<Item = &PhoneCode> {
+        let codes = self.phones().into_iter().flat_map(|phones| &phones.codes);
+        codes.filter(|code| !self.lost && code.expires > self.now)
+    }
+
+    /// The code made here for a phone, while the daemon lists it as still good.
+    fn phone_invitation(&self) -> Option<&PairingCode> {
+        let made = self.code.as_ref()?;
+        self.phone_codes().any(|listed| listed.id == made.id).then_some(&made.code)
+    }
+
+    /// Each code still good, a machine's or a phone's, by its number, with when it runs out.
+    fn good_codes(&self) -> impl Iterator<Item = (u64, u64)> {
+        let machines = self.unused().map(|code| (code.id, code.expires));
+        machines.chain(self.phone_codes().map(|code| (code.id, code.expires)))
+    }
+
+    /// Who a code still good is for, as the page names them.
+    fn code_for(&self, id: u64) -> Option<String> {
+        let machine = self.unused().find(|code| code.id == id).map(|code| code.name.clone());
+        machine.or_else(|| self.phone_codes().find(|code| code.id == id).map(phone_named))
+    }
+
+    /// The link of the code made here goes to the clipboard: a machine's, or on this machine's connection page a
+    /// phone's.
     pub fn copy_link(&mut self, copy: impl FnOnce(&str) -> bool) {
-        let Some((_, code)) = self.invitation() else { return };
         let Some(here) = &self.reachable else { return };
-        if here.listening.is_empty() {
-            self.said = Some(("No address to share. Check the network and refresh.".into(), true));
-        } else if copy(&pairing_link(&here.listening, code)) {
-            self.said = Some(("Pairing link copied. Paste it on your other machine.".into(), false));
+        let (link, next, otherwise) = match (self.invitation(), self.phone_invitation()) {
+            (Some((_, code)), _) => {
+                (pairing_link(&here.listening, code), MACHINE_LINK_NEXT, "Use the address and code")
+            }
+            (None, Some(code)) => (code.phone_link(&here.listening), PHONE_LINK_NEXT, "Scan the code"),
+            (None, None) => return,
+        };
+        self.said = Some(if here.listening.is_empty() {
+            ("No address to share. Check the network and refresh.".into(), true)
+        } else if copy(&link) {
+            (format!("Pairing link copied. {next}"), false)
         } else {
-            self.said = Some(("Clipboard unavailable. Use the address and code instead.".into(), true));
-        }
+            (format!("Clipboard unavailable. {otherwise} instead."), true)
+        });
     }
 
     fn busy(&self) -> bool {
@@ -911,11 +978,22 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 }
             }
             Some(Row::Code(id)) => {
-                let name = self.unused().find(|code| code.id == id).map(|code| code.name.clone());
-                if let Some(name) = name {
+                if let Some(name) = self.code_for(id) {
                     self.confirm(Prompt::Revoke(id, name));
                 }
             }
+            Some(Row::Phone(name)) => self.confirm(Prompt::RemovePhone(name)),
+            Some(Row::PairPhone) => match &self.reachable {
+                None => {
+                    let waiting = "Waiting for this machine's network settings. Try again in a moment.";
+                    self.said = Some((waiting.into(), true));
+                }
+                Some(here) if here.listening.is_empty() => {
+                    let none = "No address to share. Check this machine's network and try again.";
+                    self.said = Some((none.into(), true));
+                }
+                Some(_) => self.ask(Asked::AllowPhone, asking),
+            },
             Some(Row::Startup) => match self.startup {
                 Some(Startup::Known { enabled, uses_linger }) => {
                     // Older Linux daemons can still change startup for the whole account.
@@ -1121,6 +1199,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
             Prompt::Kind(..) => return,
             Prompt::Revoke(id, _) => Asked::Revoke(id),
             Prompt::Approve(request, kind) => Asked::Approve(request, kind),
+            Prompt::RemovePhone(name) => Asked::ForgetPhone(name),
             Prompt::Link | Prompt::Address | Prompt::Code(_) | Prompt::InviteName | Prompt::PeerName => return,
         };
         self.ask(confirmed, asking);
@@ -1185,10 +1264,18 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 }
             }
             Prompt::Kind(machine, kind) => return Some(trust::confirm_kind(fit, machine.as_deref(), *kind)),
-            Prompt::Revoke(id, name) => (
-                format!("Revoke code {id} for {}?", fit.one_line(name)),
-                "No machine can pair with it then.".to_owned(),
-                "Revoke",
+            Prompt::Revoke(id, name) => {
+                let pairs = if self.phone_codes().any(|code| code.id == *id) { "phone" } else { "machine" };
+                (
+                    format!("Revoke code {id} for {}?", fit.one_line(name)),
+                    format!("No {pairs} can pair with it then."),
+                    "Revoke",
+                )
+            }
+            Prompt::RemovePhone(name) => (
+                format!("Remove the phone {}?", fit.one_line(name)),
+                "Its connection ends at once, and it must be paired again to work here.".to_owned(),
+                "Remove",
             ),
             Prompt::TurnOff(switch, _) => {
                 let shown = self.shown_member();
@@ -1337,6 +1424,12 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 rows.push(Row::Lan);
             }
             rows.push(Row::Startup);
+            if let Some(phones) = self.phones() {
+                rows.extend(phones.paired.iter().map(|phone| Row::Phone(phone.name.clone())));
+                rows.extend(self.phone_invitation().map(|_| Row::CopyLink));
+                rows.extend(self.phone_codes().map(|code| Row::Code(code.id)));
+                rows.push(Row::PairPhone);
+            }
             return rows;
         }
         let Some(group) = &self.group else { return Vec::new() };
@@ -1392,7 +1485,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
             let action = match &self.cursor {
                 Some(Row::CreateGroup) => Some("create group"),
                 Some(Row::TransferHub) => Some("transfer hub"),
-                Some(Row::Switch(Switch::Remove)) => Some("remove"),
+                Some(Row::Switch(Switch::Remove) | Row::Phone(_)) => Some("remove"),
                 Some(Row::Switch(Switch::Kind) | Row::Kind) => self.can_set_kind().then_some("choose"),
                 Some(Row::Switch(Switch::On)) => {
                     Some(if self.shown_member().is_some_and(|member| member.off) { "switch on" } else { "switch off" })
@@ -1409,7 +1502,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                     self.reachable.as_ref().and_then(|here| here.lan).map(|on| if on { "turn off" } else { "enable" })
                 }
                 Some(Row::CopyLink) => Some("copy link"),
-                Some(Row::MakeLink) => Some("create link"),
+                Some(Row::MakeLink | Row::PairPhone) => Some("create link"),
                 Some(Row::Code(_)) => Some("revoke"),
                 Some(Row::Open(_)) => Some("open"),
                 _ => None,
@@ -1642,6 +1735,41 @@ impl<T: Copy + Eq> MachinesPage<T> {
             lines.drawn.push(Line::Detail { name: "Dialed by the group at".to_owned(), value });
         }
         self.startup_line(lines, Width::Label);
+        if let Some(phones) = self.phones() {
+            self.phone_lines(lines, phones);
+        }
+    }
+
+    /// The phones paired with this machine, the code made here with what a phone reads of it, and the codes still
+    /// good, in the order of the rows.
+    fn phone_lines(&self, lines: &mut Lines, phones: &Phones) {
+        let fit = lines.fit;
+        lines.drawn.push(Line::Gap);
+        let heading = vec![Cell::new("Phones", Tone::Foreground), Cell::new(PHONES_DO, Tone::Muted)];
+        lines.drawn.push(Line::Heading { cells: heading, right: None });
+        for phone in &phones.paired {
+            let paired = Cell::new(format!("Paired {}", crate::amounts::clock(phone.paired)), Tone::Muted);
+            lines.machine(Row::Phone(phone.name.clone()), fit.one_line(&phone.name), Some(paired), None);
+        }
+        if let Some(code) = self.phone_invitation() {
+            let address = self.reachable.as_ref().map_or(&[][..], |here| &here.listening[..]);
+            lines.action(Row::CopyLink, "Copy pairing link");
+            if address.is_empty() {
+                lines.said_in("No address to share. Check the network and refresh.", 4, Tone::Warning);
+            } else {
+                let link = code.phone_link(address);
+                lines.drawn.extend(Qr::of(&link).map(Line::Qr));
+                lines.drawn.push(Line::Secret { text: link, code: false });
+                lines.said("Scan the code with the phone's camera, or open the link on the phone.", 4);
+                lines.said("Keep it private. It works once.", 4);
+            }
+        }
+        for listed in self.phone_codes() {
+            let left = lasting(listed.expires - self.now);
+            let phone = fit.one_line(&phone_named(listed));
+            lines.action(Row::Code(listed.id), &format!("Revoke link for {phone} · expires in {left}"));
+        }
+        lines.action(Row::PairPhone, "Pair a phone");
     }
 
     fn choice_lines(&self, lines: &mut Lines, on: &Choosing) {
@@ -1920,6 +2048,24 @@ fn local_label(fit: &dyn Fit, group: &MachinesListed) -> String {
         Some(name) => format!("{} (this machine)", fit.one_line(name)),
         None => pairing::THIS_MACHINE.to_owned(),
     }
+}
+
+/// What a phone paired with a machine does, said beside the heading over its phones.
+const PHONES_DO: &str = "read and start threads here, and change no settings";
+
+const MACHINE_LINK_NEXT: &str = "Paste it on your other machine.";
+const PHONE_LINK_NEXT: &str = "Open it on the phone.";
+
+/// When the code runs out, where the daemon lists it as unused, for a machine or for a phone.
+fn expiry(group: &MachinesListed, id: u64) -> Option<u64> {
+    let machines = group.codes.iter().map(|code| (code.id, code.expires));
+    let phones = group.phones.iter().flat_map(|phones| &phones.codes).map(|code| (code.id, code.expires));
+    machines.chain(phones).find(|(code, _)| *code == id).map(|(_, expires)| expires)
+}
+
+/// The phone a code is for, which has no name until it pairs where the code gave it none.
+fn phone_named(code: &PhoneCode) -> String {
+    code.name.clone().unwrap_or_else(|| "a phone".to_owned())
 }
 
 fn addresses(addresses: &[SocketAddr]) -> String {

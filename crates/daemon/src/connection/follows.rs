@@ -167,6 +167,9 @@ fn update(daemon: &Daemon, change: ListChange, addresses: bool) -> WorkspaceUpda
 /// time either changes, and what the other machines list as that does.
 pub(super) struct GroupFeed {
     daemon: Arc<Daemon>,
+    /// Whether an app of this machine follows, which alone is told of the machine's phones: a phone administers
+    /// nothing, and has no use for the others' names.
+    local: bool,
     /// The other machines' listings as the client's copy has them, where it asked for their changes.
     told: Option<BTreeMap<String, CachedListing>>,
     machines: watch::Receiver<()>,
@@ -175,13 +178,13 @@ pub(super) struct GroupFeed {
 }
 
 impl GroupFeed {
-    pub(super) fn of(daemon: Arc<Daemon>, changes: bool) -> Self {
+    pub(super) fn of(daemon: Arc<Daemon>, changes: bool, local: bool) -> Self {
         let mut machines = daemon.machines.follow();
         let mut reachability = daemon.machines.follow_reachability();
         machines.mark_changed();
         reachability.mark_changed();
         let catalogue = daemon.machines.follow_catalogue();
-        Self { daemon, told: changes.then(BTreeMap::new), machines, catalogue, reachability }
+        Self { daemon, local, told: changes.then(BTreeMap::new), machines, catalogue, reachability }
     }
 
     /// `None` where the client has nothing to be told of them.
@@ -220,7 +223,8 @@ impl Source<GroupUpdate, ()> for GroupFeed {
                 Err(_) => return Streamed::End(Ended::Failed(stopping())),
                 // A roster that cannot be read is not sent; the next change sends it.
                 Ok(true) => match self.daemon.machines.list() {
-                    Ok(list) => {
+                    Ok(mut list) => {
+                        list.phones = self.local.then(|| self.daemon.machines.told_phones());
                         // The catalogue is addressed by the names in this roster, and projects can change with it.
                         self.catalogue.mark_changed();
                         return Streamed::Item(GroupUpdate::Machines(Box::new(list)));

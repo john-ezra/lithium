@@ -6,8 +6,8 @@ use super::noise::{PublicKey, read_transport, receive, send, write_transport};
 use super::streams::{Streams, carry};
 use super::{Admits, Code, Machines, files, lock, named, said, since_epoch};
 use lithium_protocol::machines::{
-    GRANTED, HANDSHAKE_FRAME, LONGEST_NAME, MachinesAnswer, PHONE, PHONE_LEAVING, PHONE_PAIRING, PairedPhone, REFUSED,
-    name_fault,
+    GRANTED, HANDSHAKE_FRAME, LONGEST_NAME, MachinesAnswer, PHONE, PHONE_LEAVING, PHONE_PAIRING, PairedPhone,
+    PhoneCode, REFUSED, name_fault,
 };
 use lithium_remote::phone::{Introduced, Introduction, Welcome};
 use serde::{Deserialize, Serialize};
@@ -95,8 +95,24 @@ impl Machines {
     }
 
     pub(super) fn listed_phones(&self) -> MachinesAnswer {
-        let phones = self.phones.0.borrow().phones.iter().map(|phone| phone.shown.clone()).collect();
-        MachinesAnswer::Phones { phones }
+        MachinesAnswer::Phones { phones: self.paired_phones() }
+    }
+
+    fn paired_phones(&self) -> Vec<PairedPhone> {
+        self.phones.0.borrow().phones.iter().map(|phone| phone.shown.clone()).collect()
+    }
+
+    /// What an app of this machine is told of its phones, again whenever [`Machines::follow`] says the group changed.
+    pub(crate) fn told_phones(&self) -> lithium_protocol::machines::Phones {
+        let now = SystemTime::now();
+        let unused = |code: &Code| match &code.admits {
+            Admits::Phone { name } if code.expires > now => {
+                Some(PhoneCode { id: code.id, name: name.clone(), expires: since_epoch(code.expires) })
+            }
+            _ => None,
+        };
+        let codes = lock(&self.codes).iter().filter_map(unused).collect();
+        lithium_protocol::machines::Phones { paired: self.paired_phones(), codes }
     }
 
     pub(super) fn forget_phone(&self, name: &str) -> Result<MachinesAnswer, String> {
@@ -132,6 +148,7 @@ impl Machines {
         change(&mut kept)?;
         files::write_phones(&self.directory, &kept).map_err(said)?;
         self.phones.0.send_replace(kept);
+        self.changed.send_replace(());
         Ok(())
     }
 
