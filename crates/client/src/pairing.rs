@@ -61,8 +61,16 @@ pub fn phone_invitation(link: &str, drawn: bool) -> String {
     }
 }
 
-pub fn forgot_phone(name: &str) -> String {
-    format!("Removed the phone {name}. Its connection has ended, and it must be paired again to work here.")
+/// Of a phone of this machine, or of the member named.
+pub fn forgot_phone(name: &str, machine: Option<&str>) -> String {
+    match machine {
+        None => {
+            format!("Removed the phone {name}. Its connection has ended, and it must be paired again to work here.")
+        }
+        Some(machine) => format!(
+            "Removed the phone {name} from {machine}. Its connection has ended, and it must be paired again to work there."
+        ),
+    }
 }
 
 pub fn revoked(code: u64) -> String {

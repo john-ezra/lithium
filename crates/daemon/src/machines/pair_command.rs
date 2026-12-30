@@ -89,11 +89,13 @@ async fn run(args: &[&str]) -> Result<String, String> {
             MachinesRequest::Approve { id, kind }
         }
         ["--allow", name] => MachinesRequest::Allow { name: (*name).into(), kind },
-        ["--phone"] => MachinesRequest::AllowPhone { name: None },
-        ["--phone", name] => MachinesRequest::AllowPhone { name: Some((*name).into()) },
-        ["--phones"] => MachinesRequest::Phones,
-        ["--forget-phone", name] => MachinesRequest::ForgetPhone { name: (*name).into() },
-        ["--revoke", id] => MachinesRequest::Revoke { code: id.parse().map_err(|_| "Expected a code number.")? },
+        ["--phone"] => MachinesRequest::AllowPhone { machine: None, name: None },
+        ["--phone", name] => MachinesRequest::AllowPhone { machine: None, name: Some((*name).into()) },
+        ["--phones"] => MachinesRequest::Phones { machine: None, known: None },
+        ["--forget-phone", name] => MachinesRequest::ForgetPhone { machine: None, name: (*name).into() },
+        ["--revoke", id] => {
+            MachinesRequest::Revoke { machine: None, code: id.parse().map_err(|_| "Expected a code number.")? }
+        }
         ["--lan", enabled @ ("on" | "off")] => MachinesRequest::SetLan { enabled: *enabled == "on" },
         ["--reachable-by", "tailscale"] => MachinesRequest::SetReachability { by: ReachableBy::Tailscale },
         ["--reachable-by", "code"] => MachinesRequest::SetReachability { by: ReachableBy::Code },
@@ -115,7 +117,7 @@ async fn run(args: &[&str]) -> Result<String, String> {
         }
         MachinesAnswer::Done if args[0] == "--revoke" => Ok("Link revoked.".into()),
         MachinesAnswer::Done if args[0] == "--forget-phone" => Ok("Phone removed.".into()),
-        MachinesAnswer::Phones { phones } => Ok(phones_listed(&phones)),
+        MachinesAnswer::Phones { phones, .. } => Ok(phones_listed(&phones)),
         MachinesAnswer::Done if let Some(request) = approving => Ok(request.approved_as(kind)),
         MachinesAnswer::Code { id, code, listening, .. } => {
             if listening.is_empty() {

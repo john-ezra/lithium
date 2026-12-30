@@ -14,11 +14,12 @@ use crate::settings::{Section, TerminalFit};
 use crate::theme::toned;
 use crate::window::Window;
 use lithium_client::daemons::{Daemons, MachinesListed, Reachability, Ticket};
+use lithium_client::data::Phones;
 use lithium_client::home::pairing_title;
 use lithium_client::keys::{Command, DialogKind};
 use lithium_client::link::Disconnected;
 use lithium_client::machine::Machine;
-use lithium_client::machines_page::{self, Asked, Asking, Cell, Leave, Line, Mark, Width};
+use lithium_client::machines_page::{self, Asked, Asking, Cell, Leave, Line, Mark, Stretch, Width};
 use lithium_client::palette::Tone;
 use lithium_client::response::Response;
 use lithium_client::response::machines::MachinesResponse;
@@ -65,7 +66,9 @@ impl Asking for Asks<'_> {
             Asked::SetLan(on) => daemons.set_lan(on),
             Asked::SetReachability(by) => daemons.set_reachability(by),
             Asked::SetKind { machine, kind } => daemons.set_kind(machine, kind),
-            Asked::Revoke(code) => daemons.revoke_pairing_code(code),
+            Asked::Revoke(machine, code) => daemons.revoke_pairing_code(machine, code),
+            Asked::AllowPhone(machine) => daemons.make_phone_code(machine, None),
+            Asked::ForgetPhone(machine, name) => daemons.forget_phone(machine, name),
         };
         self.0.hear(ticket);
         ticket
@@ -83,6 +86,12 @@ impl Asking for Asks<'_> {
 
     fn startup(&mut self, machine: Option<String>, enabled: Option<bool>) -> Ticket {
         let ticket = self.0.daemons().startup(machine, enabled);
+        self.0.hear(ticket);
+        ticket
+    }
+
+    fn phones(&mut self, machine: String, known: Option<Phones>) -> Ticket {
+        let ticket = self.0.daemons().phones(Some(machine), known);
         self.0.hear(ticket);
         ticket
     }
@@ -213,10 +222,11 @@ impl MachinesPage {
             None => self.named.row(app, self.switcher.hints(self.model.hints()), usize::from(width)),
         };
         self.keys.set_text(named);
-        let mut lines = Lines { app, theme, inside, drawn: Vec::new(), kept: None, marked: None, rows: Vec::new() };
+        let room = usize::from(height).saturating_sub(1 + self.named.rows() + asked.len() + noticed.len());
+        let (drawn, rows) = (Vec::new(), Vec::new());
+        let mut lines = Lines { app, theme, inside, room, drawn, kept: None, marked: None, rows };
         lines.all(&self.model.lines(&fit, &down));
         self.rows.clear();
-        let room = usize::from(height).saturating_sub(1 + self.named.rows() + asked.len() + noticed.len());
         let shown = self.window.show(lines.drawn.len(), room, lines.marked.clone().zip(lines.kept.clone()));
         for line in &lines.drawn[shown] {
             self.rows.add(line);
@@ -231,6 +241,8 @@ struct Lines<'a> {
     app: &'a App,
     theme: Theme,
     inside: usize,
+    /// How many lines show at once.
+    room: usize,
     drawn: Vec<View>,
     kept: Option<std::ops::Range<usize>>,
     marked: Option<Mark>,
@@ -333,6 +345,15 @@ impl Lines<'_> {
                         self.continuation(std::str::from_utf8(chunk).expect("ASCII pairing link"));
                     }
                 }
+                Line::Qr(code) => {
+                    let squares = code.lines();
+                    // A code cut short cannot be read, so it shows whole, with its row over it, or not at all.
+                    if squares.len() < self.room && 4 + code.side() <= self.inside {
+                        squares.iter().for_each(|line| self.squares(line));
+                    } else {
+                        self.said_in(QR_NEEDS_ROOM, 4, self.theme.muted);
+                    }
+                }
             }
         }
     }
@@ -380,15 +401,35 @@ impl Lines<'_> {
         self.drawn.push(view);
     }
 
-    /// Keep the code in view with the row that revokes it, even in a short terminal.
-    fn continuation(&mut self, text: &str) {
+    /// The next line stays in view with the chosen row it follows, while there is room for both.
+    fn keep_next(&mut self) {
         if let Some(range) = &mut self.kept
             && range.end == self.drawn.len()
+            && range.len() < self.room
         {
             range.end += 1;
         }
+    }
+
+    /// Keep the code in view with the row that revokes it.
+    fn continuation(&mut self, text: &str) {
+        self.keep_next();
         let indent = self.inside.saturating_sub(columns(self.app, text)).min(4);
         self.text(&format!("{}{text}", " ".repeat(indent)));
+    }
+
+    /// A line of a QR code, in black and white whatever the theme, as a camera needs.
+    fn squares(&mut self, line: &[Stretch]) {
+        self.keep_next();
+        let app = self.app;
+        let (black, white) = (Color::rgb(0, 0, 0), Color::rgb(255, 255, 255));
+        let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
+        view.add(&Text::new(app, "    ").shrink(0.0).wrap(WrapMode::None));
+        for Stretch { dark, text } in line {
+            let (ink, ground) = if *dark { (white, black) } else { (black, white) };
+            view.add(&Text::new(app, text.as_str()).shrink(0.0).wrap(WrapMode::None).fg(ink).bg(ground));
+        }
+        self.drawn.push(view);
     }
 
     fn text(&mut self, text: &str) {
@@ -401,6 +442,8 @@ impl Lines<'_> {
         }
     }
 }
+
+const QR_NEEDS_ROOM: &str = "The QR code needs a larger terminal.";
 
 fn pad(app: &App, text: &str, width: usize) -> String {
     format!("{text}{}", " ".repeat(width.saturating_sub(columns(app, text))))

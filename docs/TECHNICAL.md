@@ -616,9 +616,9 @@ If pairing fails, check that `lithiumd` runs on both machines, TCP port `7300` o
 
 ### Pairing a phone
 
-Run `lithium pair --phone [<name>]` to print a five-minute one-use link and QR code, or `lithium pair --revoke <number>` to cancel it early. Scan the QR code with the iPhone Camera or paste the link into the Lithium app. The phone must reach one of the machine's listening addresses.
+Choose **Pair a phone** on the machine's **Connection & startup** page in Settings, in either app, or run `lithium pair --phone [<name>]` on the machine, for a five-minute one-use link and its QR code. The page is under **This machine** on the machine itself, and under **Remote machines** on any other Controller or Both machine of its group, which shows the code on the screen in front of you. Cancel the link early on that page or with `lithium pair --revoke <number>` on the machine. Scan the QR code with the iPhone Camera or paste the link into the Lithium app. The phone must reach one of the machine's listening addresses.
 
-A phone runs no daemon and is not a group member. It connects to one paired machine to reach the group and can work with threads, projects, files, and terminals. It cannot pair devices, change roles or settings, manage accounts or updates, or stop the daemon. What an agent asks can be answered on it, except a request for a secret or a project's setup, which is answered at a machine. List paired phones with `lithium pair --phones`, and disconnect one immediately with `lithium pair --forget-phone <name>` or **Forget this machine** in the app. Already-started work keeps running. Pair only your own phone.
+A phone runs no daemon and is not a group member. It connects to one paired machine to reach the group and can work with threads, projects, files, and terminals. It cannot pair devices, change roles or settings, manage accounts or updates, or stop the daemon. What an agent asks can be answered on it, except a request for a secret or a project's setup, which is answered at a machine. **Connection & startup** lists the machine's paired phones, as `lithium pair --phones` does on the machine. Disconnect one immediately by choosing it there, with `lithium pair --forget-phone <name>` on the machine, or with **Forget this machine** in the app. Already-started work keeps running. Pair only your own phone.
 
 ### Moving or replacing the hub
 
@@ -705,23 +705,24 @@ bin/mac-disk-image                         # rebuild DMG layout after editing ap
 bin/ios-bridge                     # build bridge, generate Swift bindings, collect icons and notices
 bin/ios-install                    # build, sign for development, and install on an iPhone paired with this Mac
 bin/check-ios                      # format, lint, build, test, and run end-to-end check on simulator
-bin/ios-simulator                  # print UDID of Lithium's dedicated simulator
+bin/ios-simulator                  # print UDID of the simulator reserved for bin/check-ios
 ```
 
 Run `bin/ios-bridge` before building in Xcode and after changing Rust crates, the font set or `apps/ios/Info.plist`. With the built-in `test` agent, messages starting with `Pretend to work` emit sample steps and Markdown, `Pretend to keep working` holds a running command until steered or stopped, `Pretend to ask leave` asks to run a command, and `Pretend to ask a question` or `Pretend to ask questions` asks one question or two. Nothing is run.
 
 `LITHIUM_IOS_TEAM=<team identifier> bin/ios-install [<iPhone>]` needs an Apple Account of that team in Xcode under **Settings > Accounts**, and Developer Mode on the phone. The phone is reached over the network it shares with the Mac, or a cable; the first install needs the cable, to pair the two. Signing acts on that account: it registers the phone with Apple and makes the development certificate and profile where there are none. The app works only through a machine whose daemon speaks the same protocol, the first number after the version in `lithiumd --package-info`.
 
-Run headlessly on Lithium's simulator. Always pass the device ID, never `booted`:
+`bin/check-ios` runs one at a time on a Mac: a second run says that it waits, and starts when the first ends. The simulator named "Lithium iPhone" is the check's alone. To run the app by hand, make a simulator of your own and delete it afterwards. Run headlessly, and always pass the device ID, never `booted`:
 
 ```sh
-device=$(bin/ios-simulator)
+device=$(xcrun simctl create "Lithium by hand" "iPhone 17")    # on the newest installed iOS
 xcrun simctl boot "$device"
 xcrun simctl install "$device" apps/ios/target/xcode/Build/Products/Debug-iphonesimulator/Lithium.app
 xcrun simctl ui "$device" appearance dark          # or light
 xcrun simctl launch "$device" null.lithium.ios
 xcrun simctl io "$device" screenshot lithium.png
 xcrun simctl shutdown "$device"
+xcrun simctl delete "$device"
 ```
 
 ### Measuring, Codex schema, and prices

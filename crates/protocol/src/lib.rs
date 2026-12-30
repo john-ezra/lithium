@@ -678,6 +678,10 @@ pub struct MachinesListed {
     pub codes: Vec<machines::UnusedCode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pairing_requests: Vec<machines::PairingRequest>,
+    /// This machine's phones, which are no part of the group. Only on the local group stream, to an app of this
+    /// machine and never to a phone. `None` from a daemon that does not tell them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phones: Option<machines::Phones>,
 }
 
 /// An item of the group's stream: each but [`GroupUpdate::Listings`] replaces what the client was told of the same
@@ -685,9 +689,9 @@ pub struct MachinesListed {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum GroupUpdate {
-    /// Whenever a member comes, goes, or changes, a known link in the group starts or ends, or a code is made, used, or
-    /// revoked. A code running out sends nothing: `codes` says when each does. A roster the daemon cannot read is
-    /// not sent, and the next change sends it.
+    /// Whenever a member comes, goes, or changes, a known link in the group starts or ends, a code is made, used, or
+    /// revoked, or a phone is paired or removed. A code running out sends nothing: `codes` says when each does. A
+    /// roster the daemon cannot read is not sent, and the next change sends it.
     Machines(Box<MachinesListed>),
     /// What every other member lists, whenever any of it changes.
     Catalogue { listings: Vec<CachedListing> },

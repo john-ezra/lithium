@@ -9,7 +9,7 @@ use lithium_protocol::{
     Options, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, TaskStatus, Thread, Todo, TodoState,
     WorkspaceUpdate,
 };
-use lithiumd::{Adapter, Agents, Antigravity, Bridge};
+use lithiumd::{Adapter, Agents, Antigravity, Bridge, TestAgent};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io;
@@ -191,7 +191,14 @@ async fn a_client_following_the_list_is_told_the_commands_a_session_reports_as_i
     let first = recorded("resume_after_restart.jsonl").remove(0);
     let prompts = prompts(&first);
     let (antigravity, _) = scripted(vec![first]);
-    let agents = agents(&antigravity)
+    let session = antigravity.clone();
+    // The models are asked for as the client follows, which Antigravity's own lister would start the one `agy` for.
+    let agents = Agents::new()
+        .register_choosing(
+            "antigravity",
+            move |folder, kept| Box::new(session.agent(folder, kept)),
+            TestAgent::lister(),
+        )
         .listing_commands("antigravity", antigravity.commander())
         .telling_commands("antigravity", antigravity.changed_commands());
     let path = SocketPath::new();

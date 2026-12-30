@@ -6,7 +6,8 @@
 //!
 //! A pairing code is a secret while it lives. The library holds the one made here while the page shows it, and what
 //! is typed where a code goes, which no text field sees; a click on the code or a pairing link copies it, as selecting
-//! it in a terminal does. Nothing of either is noted, logged or kept.
+//! it in a terminal does. Nothing of either is noted, logged or kept, and a phone's link is drawn as a QR code for
+//! only as long as it is good.
 
 use super::settings::{Menu, Menus, select};
 use crate::daemons::{Daemons, Link};
@@ -17,17 +18,18 @@ use crate::look::{self, CHOICE, DETAIL, LINE, Look, MARGIN, TEXT, UNIT};
 use crate::parts::{self, Lit};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Div, EventEmitter, FocusHandle, InteractiveElement, IntoElement,
-    Keystroke, ParentElement, Pixels, Render, ScrollHandle, StatefulInteractiveElement, Styled, Task, Window, div, px,
+    AnyElement, App, Bounds, ClipboardItem, Context, Div, EventEmitter, FocusHandle, InteractiveElement, IntoElement,
+    Keystroke, ParentElement, Pixels, Render, ScrollHandle, StatefulInteractiveElement, Styled, Task, Window, canvas,
+    div, fill, point, px, size,
 };
 use lithium_client::client::{Client, Notice, Outcome, Part, Snapshot, Ticket};
 use lithium_client::daemons::{MachinesListed, Reachability};
-use lithium_client::data::ReleaseAction;
+use lithium_client::data::{Phones, ReleaseAction};
 use lithium_client::home::pairing_title;
 use lithium_client::keys::{Key, KeyCode, Modifiers, Press};
 use lithium_client::link::Disconnected;
 use lithium_client::machine::Machine;
-use lithium_client::machines_page::{self, Asked, Asking, Cell, Leave, Line, Mark, Row, Switch};
+use lithium_client::machines_page::{self, Asked, Asking, Cell, Leave, Line, Mark, Qr, Row, Switch};
 use lithium_client::palette::Tone;
 use lithium_client::revision::Revision;
 use lithium_client::settings::{Fit, Section};
@@ -78,7 +80,9 @@ impl Asking for Asks<'_> {
             Asked::SetLan(on) => client.set_lan(on),
             Asked::SetReachability(by) => client.set_reachability(by),
             Asked::SetKind { machine, kind } => client.set_kind(machine, kind),
-            Asked::Revoke(code) => client.revoke_pairing_code(code),
+            Asked::Revoke(machine, code) => client.revoke_pairing_code(machine, code),
+            Asked::AllowPhone(machine) => client.make_phone_code(machine, None),
+            Asked::ForgetPhone(machine, name) => client.forget_phone(machine, name),
         }
     }
 
@@ -92,6 +96,10 @@ impl Asking for Asks<'_> {
 
     fn startup(&mut self, machine: Option<String>, enabled: Option<bool>) -> Ticket {
         self.client.startup(machine, enabled)
+    }
+
+    fn phones(&mut self, machine: String, known: Option<Phones>) -> Ticket {
+        self.client.phones(Some(machine), known)
     }
 
     fn group_told(&mut self) -> (Revision, Revision) {
@@ -340,8 +348,39 @@ impl Machines {
                     }));
                 div().flex_none().pl(dialog::set_in()).pr(MARGIN).py(UNIT).flex().child(secret).into_any_element()
             }
+            Line::Qr(code) => div()
+                .flex_none()
+                .pl(dialog::set_in())
+                .pr(MARGIN)
+                .py(UNIT)
+                .flex()
+                .child(squares(code))
+                .into_any_element(),
         }
     }
+}
+
+/// A QR code, black on white whatever the theme, as a camera needs. A square is one [`UNIT`] wide, which is a whole
+/// number of the screen's own pixels at every scale a desktop offers, so that no seam shows between two of them.
+fn squares(code: &Qr) -> Div {
+    let (code, side) = (code.clone(), UNIT * code.side() as f32);
+    let dark = canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            for (down, row) in code.rows().enumerate() {
+                // A run of dark squares is painted as one.
+                let mut from = 0;
+                for run in row.chunk_by(|a, b| a == b) {
+                    if run[0] {
+                        let at = point(bounds.origin.x + UNIT * from as f32, bounds.origin.y + UNIT * down as f32);
+                        window.paint_quad(fill(Bounds::new(at, size(UNIT * run.len() as f32, UNIT)), gpui::black()));
+                    }
+                    from += run.len();
+                }
+            }
+        },
+    );
+    div().flex_none().size(side).rounded(look::round::BLOCK).bg(gpui::white()).child(dark.size_full())
 }
 
 /// What a row lit so says beside its name, in the tone the library tells it in: the row's own ink where that is the
@@ -540,7 +579,10 @@ impl Render for Machines {
         let notice = match (self.model.notice(), self.copied) {
             (Some((said, refusing)), _) => Some((said, refusing)),
             (None, true) if self.model.counts_down() => {
-                Some(("Copied. Paste it on the other machine while the code is good.".to_owned(), false))
+                // On a machine's connection page the only link is a phone's.
+                let next =
+                    if self.connection.is_some() { "Open it on the phone" } else { "Paste it on the other machine" };
+                Some((format!("Copied. {next} while the code is good."), false))
             }
             (None, _) => None,
         };

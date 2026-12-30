@@ -16,8 +16,8 @@ pub use lithium_protocol::environment::{
 };
 pub use lithium_protocol::machines::{
     Availability, Channel, GroupPreview, HubAction, MachineKind, Member, PackageVersion, PairedPhone, PairingCode,
-    PairingGoal, PairingPlan, PairingPreview, PairingRequest, ReachableBy, ReleaseAction, ReleaseStatus, TailnetDevice,
-    UnusedCode, UpdateOffer,
+    PairingGoal, PairingPlan, PairingPreview, PairingRequest, PhoneCode, Phones, ReachableBy, ReleaseAction,
+    ReleaseStatus, TailnetDevice, UnusedCode, UpdateOffer,
 };
 pub use lithium_protocol::matching::{WHOLE_WORD, fold_search_query, match_class, score_search_terms, score_thread};
 pub use lithium_protocol::preferences::{Preference, PreferenceAction, PreferenceStatus, Profile, ToolCalls, Values};

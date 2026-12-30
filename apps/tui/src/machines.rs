@@ -128,7 +128,7 @@ impl PairCommand {
             Self::Pair { name, .. } => Some(paired(&printable_line(name))),
             Self::Forget(name) => Some(forgot(&printable_line(name))),
             Self::Revoke(code) => Some(revoked(*code)),
-            Self::ForgetPhone(name) => Some(forgot_phone(&printable_line(name))),
+            Self::ForgetPhone(name) => Some(forgot_phone(&printable_line(name), None)),
             _ => None,
         }
     }
@@ -312,7 +312,7 @@ pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Pat
             };
             Ok(format!("{made}\n\n{invited}\nlithium pair --revoke {id} takes the code back before it is used."))
         }
-        (PairCommand::Phones, MachinesResponse::Phones(phones)) => Ok(phones_listed(&phones)),
+        (PairCommand::Phones, MachinesResponse::Phones(phones)) => Ok(phones_listed(&phones.paired)),
         (command, MachinesResponse::Done) if let Some(said) = command.done() => {
             Ok(if matches!(command, PairCommand::Forget(_)) { with_notices(said, &mut link).await } else { said })
         }

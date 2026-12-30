@@ -154,7 +154,11 @@ pub const PAIRING_WAIT: &str = "pairing_wait";
 const STOP: &str = "stop_v1";
 /// Takes [`MachinesRequest::AllowPhone`], [`MachinesRequest::Phones`] and [`MachinesRequest::ForgetPhone`].
 pub const PHONES: &str = "phones";
-pub const MACHINE_CAPABILITIES: &[&str] = &[RELEASE, PAIRING_LINKS, REVIEW_PAIRING, PAIRING_WAIT, STOP, PHONES];
+/// Takes those and [`MachinesRequest::Revoke`] with a machine named. A daemon without it would read each as asked of
+/// itself.
+pub const MEMBER_PHONES: &str = "member_phones";
+pub const MACHINE_CAPABILITIES: &[&str] =
+    &[RELEASE, PAIRING_LINKS, REVIEW_PAIRING, PAIRING_WAIT, STOP, PHONES, MEMBER_PHONES];
 
 /// Sent first by a client to speak the machines protocol, and answered with the daemon's own.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -395,21 +399,38 @@ pub enum MachinesRequest {
         on: bool,
     },
     /// Answered with [`MachinesAnswer::Done`], or with [`MachinesAnswer::Refused`] where the code is used, revoked, run
-    /// out, or unknown.
+    /// out, or unknown. `machine` is as for [`MachinesRequest::Phones`].
     Revoke {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
         code: u64,
     },
     /// A code for a phone, good once and for five minutes, in place of any unused one for a phone of that name.
     /// With no name, in place of any other unused one with none, and the phone is kept under its own for itself, numbered where another phone has it. Answered
     /// with [`MachinesAnswer::Code`], or with [`MachinesAnswer::Refused`] where a paired phone has the name.
+    /// `machine` is as for [`MachinesRequest::Phones`].
     AllowPhone {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
-    /// Answered with [`MachinesAnswer::Phones`].
-    Phones,
-    /// Ends the phone's connection at once. Answered with [`MachinesAnswer::Done`].
+    /// The phones of this machine, or of the member named, which only a full member may ask of another. Answered with
+    /// [`MachinesAnswer::Phones`]: at once where `known` is not what the machine holds, and else once that changes or
+    /// [`PHONES_HELD`] has passed, so that asking again with each answer follows them. `known` is compared whole as the
+    /// asker sends it back, so a field added to what is told must be one an earlier asker returns, or its ask is never
+    /// held.
+    Phones {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        known: Option<Phones>,
+    },
+    /// Ends the phone's connection at once. Answered with [`MachinesAnswer::Done`]. `machine` is as for
+    /// [`MachinesRequest::Phones`].
     ForgetPhone {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
         name: String,
     },
 }
@@ -417,7 +438,18 @@ pub enum MachinesRequest {
 impl MachinesRequest {
     /// Whether only a daemon that offers [`PHONES`] knows it.
     pub fn concerns_phones(&self) -> bool {
-        matches!(self, Self::AllowPhone { .. } | Self::Phones | Self::ForgetPhone { .. })
+        matches!(self, Self::AllowPhone { .. } | Self::Phones { .. } | Self::ForgetPhone { .. })
+    }
+
+    /// Whether it asks about a member's phones, which only a daemon that offers [`MEMBER_PHONES`] asks of it.
+    pub fn concerns_member_phones(&self) -> bool {
+        matches!(
+            self,
+            Self::AllowPhone { machine: Some(_), .. }
+                | Self::Phones { machine: Some(_), .. }
+                | Self::ForgetPhone { machine: Some(_), .. }
+                | Self::Revoke { machine: Some(_), .. }
+        )
     }
 
     pub fn waits_for_approval(&self) -> bool {
@@ -514,9 +546,12 @@ pub enum MachinesAnswer {
         machine: Option<String>,
         kind: MachineKind,
     },
-    /// Those paired with this machine, in the order they were.
+    /// Those paired with the machine, in the order they were, and its codes for a phone still good and unused, oldest
+    /// first.
     Phones {
         phones: Vec<PairedPhone>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        codes: Vec<PhoneCode>,
     },
     Done,
     /// In words for the user.
@@ -637,6 +672,27 @@ pub struct PairedPhone {
     pub device: String,
     /// Seconds since the Unix epoch.
     pub paired: u64,
+}
+
+/// A code a phone can still pair with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneCode {
+    /// The number [`MachinesRequest::Revoke`] takes.
+    pub id: u64,
+    /// What the phone will be kept under, or `None` for its own name for itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Seconds since the Unix epoch.
+    pub expires: u64,
+}
+
+/// What a machine tells an app of its own, and a full member that asks, about the phones that work through its daemon.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Phones {
+    /// In the order they were paired.
+    pub paired: Vec<PairedPhone>,
+    /// Still good and unused, oldest first.
+    pub codes: Vec<PhoneCode>,
 }
 
 /// A request from a device on this user's Tailscale account. A group shares it only with full members.
@@ -797,6 +853,9 @@ pub const QUIET_FOR: std::time::Duration = std::time::Duration::from_secs(20);
 pub const SILENT_FOR: std::time::Duration = std::time::Duration::from_secs(75);
 
 pub const ANSWERED_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a machine holds [`MachinesRequest::Phones`] where its phones are as the asker knows them.
+pub const PHONES_HELD: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub const HANDSHAKE_FRAME: usize = 256;
 

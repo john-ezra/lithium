@@ -456,7 +456,7 @@ fn a_code_revoked_pairs_no_machine_and_another_code_still_does() {
         })
     };
 
-    assert_eq!(target.ask(&MachinesRequest::Revoke { code: revoked }), MachinesAnswer::Done);
+    assert_eq!(target.ask(&MachinesRequest::Revoke { machine: None, code: revoked }), MachinesAnswer::Done);
     let with_revoked = pair(taken_back);
     let with_good = pair(good);
 

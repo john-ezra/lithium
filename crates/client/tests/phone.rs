@@ -144,6 +144,31 @@ fn a_phone_cannot_administer_the_machine_it_is_paired_with() {
     daemon.stop();
 }
 
+#[test]
+fn an_app_on_the_machine_is_told_of_its_phones_as_they_change_and_a_phone_of_none() {
+    let places = Places::new("phone-told");
+    let daemon = listening(&places);
+    let (sender, told) = channel();
+    let socket = places.socket().to_string_lossy().into_owned();
+    let client = Client::start(socket, None, Box::new(Told(Mutex::new(sender))), Typed::default()).unwrap();
+    // An app of the machine's own, heard as a phone is.
+    let app = Phone { client, told };
+    let names = |snapshot: &Snapshot| {
+        let phones = snapshot.machines_listed()?.phones?;
+        Some(phones.paired.into_iter().map(|phone| phone.name).collect::<Vec<_>>())
+    };
+    app.until(|_, snapshot| names(snapshot)?.is_empty().then_some(()));
+
+    let phone = Phone::start(&paired(&places)).unwrap();
+    app.until(|_, snapshot| (names(snapshot)? == ["Pocket"]).then_some(()));
+    let told = phone.until(|_, snapshot| snapshot.machines_listed());
+    assert_eq!(told.phones, None);
+
+    on_the_machine(&places, async |link| link.forget_phone("Pocket".to_owned()).await);
+    app.until(|_, snapshot| names(snapshot)?.is_empty().then_some(()));
+    daemon.stop();
+}
+
 /// Carries a phone's connection to the daemon until it is held, then carries nothing and closes nothing, as a network a
 /// phone slept on or left does.
 struct Relay {
