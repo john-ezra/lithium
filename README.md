@@ -6,7 +6,7 @@ Run Claude Code, Codex, and Antigravity in one terminal app or the experimental 
 
 [![Side by side in Lithium, Codex fixes an installer on Linux and Claude Code tests it on a Mac mini.](docs/DELEGATION.svg)](docs/DELEGATION.svg?raw=true)
 
-[Install](#installing) · [Getting started](docs/GETTING-STARTED.md) · [Connect your machines](#connect-your-machines) · [Manual](docs/TECHNICAL.md) · [Report a bug](https://github.com/john-ezra/lithium/issues/new?template=bug_report.yml) · [Request a feature](https://github.com/john-ezra/lithium/issues/new?template=feature_request.yml) · [Privacy](PRIVACY.md)
+[Install](#installing) · [Getting started](docs/GETTING-STARTED.md) · [Connect your machines](#connect-your-machines) · [Manual](docs/TECHNICAL.md) · [Discord](https://discord.gg/qnjBDr5WDX) · [Report a bug](https://github.com/john-ezra/lithium/issues/new?template=bug_report.yml) · [Request a feature](https://github.com/john-ezra/lithium/issues/new?template=feature_request.yml) · [Privacy](PRIVACY.md)
 
 ## Put your machines to work together
 
