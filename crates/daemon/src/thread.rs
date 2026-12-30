@@ -13,9 +13,9 @@ use crate::subagents::Natives;
 use crate::usage::Reporting;
 use lithium_protocol::runs::ListedThread;
 use lithium_protocol::{
-    ARCHIVING_WHILE_RUNNING, Action, Answer, At, Attachment, CommandList, DelegatedFrom, Head, ItemId, Joined,
-    OrganizeAction, Project, ProjectId, RememberedChoice, Reply, RuntimeMode, SETTLING_WHILE_RUNNING, Selection,
-    SendId, Settings, Thread as Snapshot, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Writer,
+    ARCHIVING_WHILE_RUNNING, Action, Answer, At, Attachment, CommandList, ContentHash, DelegatedFrom, Head, ItemId,
+    Joined, OrganizeAction, Project, ProjectId, RememberedChoice, Reply, RuntimeMode, SETTLING_WHILE_RUNNING,
+    Selection, SendId, Settings, Thread as Snapshot, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Writer,
 };
 use std::collections::HashSet;
 use std::io;
@@ -256,7 +256,7 @@ pub struct SentMessage {
     pub selection: Option<Selection>,
     /// The item that opened the running turn this message steers.
     pub steer: Option<ItemId>,
-    /// Already kept by the store.
+    /// Kept by the store already, or to be once it follows the message, as [`lithium_protocol::Following`] says.
     pub attachments: Vec<Attachment>,
     pub unattended: bool,
     /// As [`WaitingMessage::scheduled_task`] says.
@@ -738,6 +738,48 @@ impl Thread {
         state.turn.send_now(&state.log, message, turn)
     }
 
+    /// Offers the agent a message a person sent into `turn`, as [`Self::send_now`] does, but after each they sent into
+    /// it before, and not until `kept` ends where its files are still to be kept.
+    pub(crate) fn send_into(
+        self: &Arc<Self>,
+        message: ItemId,
+        turn: ItemId,
+        kept: Option<impl Future<Output = ()> + Send + 'static>,
+    ) {
+        {
+            let state = &mut *self.record.peek();
+            state.turn.send_into(&state.log, message, turn, kept.is_none());
+        }
+        let Some(kept) = kept else { return };
+        let thread = Arc::downgrade(self);
+        tokio::spawn(async move {
+            kept.await;
+            if let Some(thread) = thread.upgrade() {
+                let state = &mut *thread.record.peek();
+                state.turn.kept(&state.log, message);
+            }
+        });
+    }
+
+    /// The size of the file and each name the thread's messages give it, where any of them names it.
+    pub(crate) fn names(&self, file: ContentHash) -> Option<(u64, Vec<String>)> {
+        let state = self.record.lock();
+        let thread = state.log.thread();
+        let waiting = thread.waiting.iter().flat_map(|waiting| &waiting.attachments);
+        let mut named: Option<(u64, Vec<String>)> = None;
+        for attachment in waiting.chain(thread.items.iter().flat_map(|item| &item.attachments)) {
+            if let Attachment::File { name, sha256, size, .. } = attachment
+                && *sha256 == file
+            {
+                let (_, names) = named.get_or_insert((*size, Vec::new()));
+                if !names.contains(name) {
+                    names.push(name.clone());
+                }
+            }
+        }
+        named
+    }
+
     /// Ends the running turn so that `message`, which waits or which the agent's program holds unread, is answered
     /// next: ahead of every other message but a wake and one the agent was handed to open a turn. False, with nothing
     /// changed, where the message is held or no turn runs to be ended.
@@ -848,17 +890,26 @@ async fn answer(
         // The turn begins before its checkpoint is made, so that a stop or a change of the message while the checkpoint
         // is made meets a running turn, and not a message chosen before it.
         let begun = Turn::begin(record.clone(), store.clone(), seats.account(), &opening, handoff);
-        let Some((mut turn, interrupted)) = begun else { return };
+        let Some((mut turn, mut interrupted)) = begun else { return };
         if let Some(checkpoints) = &checkpoints
             && checkpointed != Some(turns)
         {
             Box::pin(checkpoints.before_turn(Path::new(&folder), turns)).await;
         }
+        let files = match &opening {
+            TurnOpener::Message(message) => store.arrived(&message.attachments),
+            TurnOpener::Woke(_) => store.arrived(&[]),
+        };
         // A turn the agent started is its own already, and runs whether or not the file can be written or its folder is
         // there.
         let ending = match (opening.start(), gone.or_else(|| record.refusal(&folder))) {
             (TurnStart::Message(_), Some(refused)) => refused,
-            (start, _) => Box::pin(run(agent::run_turn(seats.agent(), start, &mut turn), interrupted)).await,
+            // The agent is given a message once the files that follow it are kept. The turn runs meanwhile, so that
+            // what a turn holds off is held off, and a stop ends it.
+            (start, _) => match Box::pin(before(files, &mut interrupted)).await {
+                true => Box::pin(run(agent::run_turn(seats.agent(), start, &mut turn), interrupted)).await,
+                false => TurnOutcome::Interrupted(INTERRUPTED.to_owned()),
+            },
         };
         if turn.is_set_aside() {
             continue;
@@ -935,6 +986,16 @@ async fn rewind(
 
 const NO_CHECKPOINT: &str =
     "The daemon has no checkpoint of the folder from before this message, so its files cannot be reverted.";
+
+/// Whether `awaited` ended before the turn was interrupted.
+async fn before(awaited: impl Future<Output = ()>, interrupted: &mut oneshot::Receiver<()>) -> bool {
+    tokio::select! {
+        // First, so that a turn with nothing to wait for begins as it always did.
+        biased;
+        () = awaited => true,
+        Ok(()) = interrupted => false,
+    }
+}
 
 async fn run(
     running: impl Future<Output = Result<(), TurnFailed>>,

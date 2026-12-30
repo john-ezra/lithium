@@ -141,7 +141,7 @@ impl Daemons {
     }
 
     /// Asks the new connection for each thread followed, `first` before the rest, and for each something sent holds
-    /// open.
+    /// open, and sends it the files still owed the messages their threads took.
     pub(super) fn follow_again(&mut self, machine: Machine, first: Option<ThreadId>) {
         let others = self.held_on(machine).into_iter().filter(|id| Some(*id) != first);
         self.daemon(machine);
@@ -151,6 +151,7 @@ impl Daemons {
         for id in self.daemon(machine).submitted.keys().copied().collect::<Vec<_>>() {
             self.follow_sent(ThreadAt::new(machine, id));
         }
+        self.send_pieces(machine);
     }
 
     /// Of a thread something was sent to: what its daemon has yet to take is sent again as soon as the thread shows so,

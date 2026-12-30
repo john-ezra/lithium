@@ -990,7 +990,7 @@ async fn a_message_sent_into_the_turn_goes_to_claude_next_waiting_for_no_subagen
     };
     client.send(send("First", None, Vec::new())).await;
     client.follow_until(&mut thread, |thread| !thread.tasks.is_empty()).await;
-    client.send(send("Second", thread.running_turn, vec![shot])).await;
+    client.send(send("Second", thread.running_turn, vec![shot.into()])).await;
     tokio::time::timeout(Duration::from_secs(10), client.settle(&mut thread)).await.expect("the turn never ended");
 
     assert_eq!(

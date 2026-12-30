@@ -13,10 +13,11 @@ use lithium_client::reopen::Typed;
 use lithium_client::response::Response;
 use lithium_client::response::machines::MachinesResponse;
 use lithium_client::unsent::DraftOf;
-use lithiumd::ListenAddress;
+use lithium_protocol::{Bytes, ItemKind, Upload};
+use lithiumd::{Agent, Agents, ListenAddress, Turn, TurnFuture, TurnStart};
 use served::{Daemon, Places, WAIT, test_agent};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -177,6 +178,16 @@ struct Relay {
 
 impl Relay {
     fn to(daemon: SocketAddr) -> Self {
+        Self::carrying(daemon, None)
+    }
+
+    /// The first connection ends once the phone has sent `after` bytes over it, as one a network drops part way, and
+    /// each after it is carried whole.
+    fn dropping(daemon: SocketAddr, after: usize) -> Self {
+        Self::carrying(daemon, Some(after))
+    }
+
+    fn carrying(daemon: SocketAddr, mut dropped_after: Option<usize>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let (address, held) = (listener.local_addr().unwrap(), Arc::new(AtomicBool::new(false)));
         let holding = held.clone();
@@ -184,15 +195,21 @@ impl Relay {
             for phone in listener.incoming() {
                 let phone = phone.unwrap();
                 let daemon = TcpStream::connect(daemon).unwrap();
-                for (mut from, mut to) in [(phone.try_clone().unwrap(), daemon.try_clone().unwrap()), (daemon, phone)] {
+                let ways = [(phone.try_clone().unwrap(), daemon.try_clone().unwrap()), (daemon, phone)];
+                for ((mut from, mut to), dropped_after) in ways.into_iter().zip([dropped_after.take(), None]) {
                     let held = holding.clone();
                     std::thread::spawn(move || {
-                        let mut bytes = [0; 4096];
+                        let (mut bytes, mut carried) = ([0; 4096], 0);
                         while let Ok(read) = from.read(&mut bytes)
                             && read > 0
                         {
                             while held.load(Ordering::Relaxed) {
                                 std::thread::sleep(Duration::from_millis(50));
+                            }
+                            carried += read;
+                            if dropped_after.is_some_and(|after| carried > after) {
+                                let _ = (from.shutdown(Shutdown::Both), to.shutdown(Shutdown::Both));
+                                return;
                             }
                             if to.write_all(&bytes[..read]).is_err() {
                                 return;
@@ -223,5 +240,73 @@ fn a_phone_back_in_front_finds_at_once_that_its_connection_went_silent() {
     phone.client.woke();
     // Sooner than the daemon's silence would tell it, which is longer than `until` waits.
     phone.until(|_, snapshot| snapshot.machines().into_iter().find_map(|machine| machine.down).map(|_| ()));
+    daemon.stop();
+}
+
+/// Says each file its message came with as it reads it at the start of its turn, or why it could not.
+struct Reader;
+
+impl Agent for Reader {
+    fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        Box::pin(async move {
+            turn.handing_over()?;
+            let mut read = Vec::new();
+            for file in turn.attachments().to_vec() {
+                read.push(file.read().await.map_or_else(|error| error, |bytes| said(&file.name, &bytes)));
+            }
+            turn.say(ItemKind::AssistantText, &format!("Read {}.", read.join(", ")));
+            Ok(())
+        })
+    }
+}
+
+/// A file by its name, its size, and a sum that moves with any byte of it or their order.
+fn said(name: &str, bytes: &[u8]) -> String {
+    let sum = bytes.iter().fold(0u64, |sum, byte| sum.wrapping_mul(31).wrapping_add(u64::from(*byte)));
+    format!("{name} of {} bytes summing to {sum}", bytes.len())
+}
+
+/// The faults this catches show nothing wrong: an agent that answers without the file it was sent, or with part of
+/// it, and a message that the thread holds twice or out of order once its link came back.
+#[test]
+fn a_message_whose_link_drops_part_way_through_its_files_is_answered_once_in_order_with_each_file_whole() {
+    let places = Places::new("phone-files");
+    let agents = Agents::new().register("test", |_, _| Box::new(Reader));
+    let daemon = Daemon::listening(&places, agents, vec![ListenAddress::At("127.0.0.1:0".parse().unwrap())]);
+    let mut paired = paired(&places);
+    // More than all that is sent before the files, and less than the first of them.
+    let relay = Relay::dropping(paired.addresses[0].parse().unwrap(), 200_000);
+    paired.addresses = vec![relay.address.to_string()];
+    let phone = Phone::start(&paired).unwrap();
+    let texts = |snapshot: &Snapshot, at, items: usize| {
+        let thread = snapshot.thread(at)?.thread();
+        let texts: Vec<String> = thread.items.iter().map(|item| item.text.clone()).collect();
+        (thread.running_turn.is_none() && thread.waiting.is_empty() && texts.len() == items).then_some(texts)
+    };
+    phone.client.open_new_thread(NewThread::named(Some("test".to_owned()), places.work("alpha")));
+    phone.client.type_into(DraftOf::New, "first".to_owned());
+    phone.client.start_new(Machine::HERE, false);
+    let at = phone.until(|notice, _| if let Notice::Started(at) = notice { Some(*at) } else { None });
+    phone.client.show(Shown { page: Page::Thread(at), ..Shown::default() });
+    phone.until(|_, snapshot| texts(snapshot, at, 2));
+
+    // Not a whole number of the pieces a file goes in, then one with nothing in it, then one smaller than a piece.
+    let large: Vec<u8> = (0..500_003u32).map(|at| (at % 251) as u8).collect();
+    let files = [("large.bin", &large[..]), ("empty.bin", &[][..]), ("small.txt", &b"notes"[..])];
+    let upload = |(name, bytes): &(&str, &[u8])| Upload {
+        name: (*name).to_owned(),
+        media_type: "application/octet-stream".to_owned(),
+        bytes: Bytes(bytes.to_vec()),
+        pasted: false,
+    };
+    phone.client.attach_files(DraftOf::Thread(at), files.iter().map(upload).collect());
+    phone.client.send(at, "second".to_owned(), None);
+    phone.client.send(at, "third".to_owned(), None);
+    phone.until(|notice, _| matches!(notice, Notice::Dropped { .. }).then_some(()));
+    let texts = phone.until(|_, snapshot| texts(snapshot, at, 6));
+
+    let read: Vec<String> = files.iter().map(|(name, bytes)| said(name, bytes)).collect();
+    let expected = ["first", "Read .", "second", &format!("Read {}.", read.join(", ")), "third", "Read ."];
+    assert_eq!(texts, expected.map(str::to_owned).to_vec());
     daemon.stop();
 }

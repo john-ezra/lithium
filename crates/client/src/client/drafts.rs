@@ -128,7 +128,7 @@ impl Snapshot {
         self.drafts.refused.get(&of).cloned()
     }
 
-    /// Whether anything the user typed has yet to be taken by a daemon.
+    /// Whether anything the user typed has yet to be taken by a daemon, or sent every file of.
     pub fn has_input(&self) -> bool {
         self.drafts.has_input
     }

@@ -6,8 +6,8 @@
 use crate::environment::CheckoutId;
 use crate::{
     AccountChange, Bytes, ContentHash, Defaults, Held, ItemId, LinearAsk, NewWorktree, OrganizeAction, ProjectAction,
-    ProjectId, RequestId, RuntimeMode, ScheduleAct, Selection, SendId, TerminalId, TerminalNumber, TerminalSize,
-    ThreadId, Upload, Writer,
+    ProjectId, RequestId, RuntimeMode, ScheduleAct, Selection, SendId, SentFile, TerminalId, TerminalNumber,
+    TerminalSize, ThreadId, Writer,
 };
 #[cfg(doc)]
 use crate::{ClientMessage, ItemKind, Retitled, Thread, ThreadEvent, ThreadNotLoaded, ThreadUpdate, WorkspaceUpdate};
@@ -132,7 +132,9 @@ pub struct Group {
 /// during a turn is held too, and one sent while none runs is not. A message releases nothing: a client a person types
 /// into follows it with [`Resume`]. `agent`, which `selection` is then a choice of, may be any the daemon offers; one
 /// other than the thread's waits for a turn of its own, whatever `steer` says, and the thread goes on with that agent
-/// from there.
+/// from there. A file that [follows](SentFile::Following) holds up only what the agent is handed: its message steers
+/// once its files are kept, where the turn still runs then, each message a person sends into that turn meanwhile
+/// steers after it, and a turn it opens waits for them as it begins.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Send {
     pub thread: ThreadId,
@@ -143,7 +145,7 @@ pub struct Send {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<Selection>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<Upload>,
+    pub attachments: Vec<SentFile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steer: Option<ItemId>,
 }
@@ -458,10 +460,24 @@ pub struct GitAct {
     pub act: crate::GitAct,
 }
 
-/// What the daemon keeps under the hash, whole and as it is kept, whether text or a picture.
+/// What the daemon keeps under the hash, whole and as it is kept, whether text or a picture. Of a file a message names
+/// that has yet to [follow](crate::Following) it, answered once the file is kept.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Content {
     pub sha256: ContentHash,
+}
+
+/// Bytes of a file that a message the thread holds names as [following](crate::Following) it. Taken only where `at`
+/// is how many of the file's bytes the daemon holds from this connection, and answered with how many it holds then:
+/// the file's size once all of it has come and is kept, or where the daemon kept it already. Not found where no
+/// message in the thread names the file, as when its message was removed, and fails where the whole of it is not the
+/// file named or cannot be kept.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Piece {
+    pub thread: ThreadId,
+    pub sha256: ContentHash,
+    pub at: u64,
+    pub bytes: Bytes,
 }
 
 /// A file for the user to look at, read whole: anywhere the user's account can read but the daemon's own state, and

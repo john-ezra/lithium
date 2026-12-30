@@ -299,6 +299,11 @@ pub trait Transport {
     fn carries(&self, _machine: Machine) -> bool {
         true
     }
+    /// Whether the daemon that the machine's current connection reached said it offers the capability. Not known of
+    /// a connection still being made, and a test transport offers none unless it says so.
+    fn offers(&self, _machine: Machine, _capability: &str) -> bool {
+        false
+    }
     fn link(&mut self, machine: Machine, name: &str);
     /// Nothing more is heard of it.
     fn unlink(&mut self, machine: Machine);
@@ -332,7 +337,7 @@ struct LinkTask {
 impl LinkTask {
     fn start(link: Option<Link>, route: Route, on: Option<String>, told: Told) -> Self {
         let (connection, queue) = mpsc::unbounded_channel();
-        let outbox = Outbox::new(connection);
+        let outbox = Outbox::new(connection, link.as_ref());
         let (refresh, requested) = watch::channel(());
         let task = tokio::spawn(keep((link, queue), route, on, outbox.clone(), told, requested)).abort_handle();
         Self { outbox, task, refresh }
@@ -360,6 +365,10 @@ impl Transport for Links {
 
     fn carries(&self, machine: Machine) -> bool {
         self.carried.contains_key(&machine)
+    }
+
+    fn offers(&self, machine: Machine, capability: &str) -> bool {
+        self.carried.get(&machine).is_some_and(|carried| carried.outbox.offers(capability))
     }
 
     fn link(&mut self, machine: Machine, name: &str) {
@@ -510,13 +519,20 @@ async fn ask_machine(
 struct Outbox(Arc<Mutex<Connections>>);
 
 struct Connections {
-    current: mpsc::UnboundedSender<ClientLine>,
+    current: Connection,
     /// In the order made, each taken as the app hears of it.
-    parked: VecDeque<mpsc::UnboundedSender<ClientLine>>,
+    parked: VecDeque<Connection>,
+}
+
+struct Connection {
+    lines: mpsc::UnboundedSender<ClientLine>,
+    /// What its daemon said it offers, and nothing until it has said.
+    offered: Vec<String>,
 }
 
 impl Outbox {
-    fn new(current: mpsc::UnboundedSender<ClientLine>) -> Self {
+    fn new(lines: mpsc::UnboundedSender<ClientLine>, met: Option<&Link>) -> Self {
+        let current = Connection { lines, offered: met.map(Link::offered).unwrap_or_default() };
         Self(Arc::new(Mutex::new(Connections { current, parked: VecDeque::new() })))
     }
 
@@ -525,11 +541,20 @@ impl Outbox {
     }
 
     fn send(&self, line: ClientLine) -> bool {
-        self.connections().current.send(line).is_ok()
+        self.connections().current.lines.send(line).is_ok()
     }
 
-    fn park(&self, connection: mpsc::UnboundedSender<ClientLine>) {
-        self.connections().parked.push_back(connection);
+    fn offers(&self, capability: &str) -> bool {
+        self.connections().current.offered.iter().any(|offered| offered == capability)
+    }
+
+    /// The first connection, which takes what was sent while it was being made, has reached its daemon.
+    fn met(&self, link: &Link) {
+        self.connections().current.offered = link.offered();
+    }
+
+    fn park(&self, lines: mpsc::UnboundedSender<ClientLine>, link: &Link) {
+        self.connections().parked.push_back(Connection { lines, offered: link.offered() });
     }
 
     fn take_parked(&self) {
@@ -618,6 +643,10 @@ impl Link {
 
     pub fn supports_thread(&self, name: &str) -> bool {
         self.threads.offers(name)
+    }
+
+    fn offered(&self) -> Vec<String> {
+        self.threads.capabilities.clone()
     }
 
     async fn for_request(route: &Route, request: &MachinesRequest) -> io::Result<Self> {
@@ -1071,13 +1100,14 @@ async fn keep(
             }
         };
         if let Some(queue) = first.take() {
+            outbox.met(&up);
             link = Some((up, queue));
             continue;
         }
         let (connection, queue) = mpsc::unbounded_channel();
         // Taken as the app hears of it, in order with what it hears, so that what it sent before it learned of the new
         // connection never goes over it.
-        outbox.park(connection);
+        outbox.park(connection, &up);
         if !told.tell(Heard::Reconnected).await {
             return;
         }
@@ -1278,7 +1308,7 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let link = runtime.block_on(Link::connect_within(&Route::from(&path), HELLO_WITHIN)).ok().unwrap();
         let (connection, queue) = mpsc::unbounded_channel();
-        let outbox = Outbox::new(connection);
+        let outbox = Outbox::new(connection, Some(&link));
         let told = Told { machine: Machine::HERE, listener: Arc::new(Taking) };
 
         let kept = runtime.block_on(async {

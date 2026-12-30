@@ -15,8 +15,8 @@ use lithium_protocol::request;
 use lithium_protocol::{
     AcceptedAnswers, Account, Action, Attachment, Choice, ClientLine, ClientMessage, DaemonLine, Ended, Failure,
     GroupUpdate, ItemData, ItemId, ItemKind, ItemState, ModelList, Project, ProjectId, Question, RememberedChoice,
-    Replied, RequestId, ScheduleList, SendId, Sourced, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary,
-    ThreadUpdate, Workspace, WorkspaceUpdate, decode,
+    Replied, RequestId, ScheduleList, SendId, SentFile, Sourced, Thread, ThreadEvent, ThreadId, ThreadState,
+    ThreadSummary, ThreadUpdate, Upload, Workspace, WorkspaceUpdate, decode,
 };
 use lithium_testing::TestFolder;
 use opentui::prelude::App;
@@ -32,6 +32,12 @@ pub(crate) const THREAD: ThreadId = ThreadId(1);
 /// Stands in for the identifier the screen made, which a test cannot know.
 pub(crate) fn unnamed_id() -> SendId {
     decode("\"00000000000000000000000000000000\"").unwrap()
+}
+
+/// A file as the screen sent it through a test's transport, which carries every file in its message.
+pub(crate) fn whole(file: &SentFile) -> &Upload {
+    let SentFile::Whole(upload) = file else { panic!("the file was to follow its message: {file:?}") };
+    upload
 }
 
 pub(crate) fn unnamed(sent: &[ClientMessage]) -> Vec<ClientMessage> {

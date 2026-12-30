@@ -45,6 +45,7 @@ use streams::Following;
 pub(crate) use streams::Reading;
 
 mod outlines;
+mod sending;
 mod shown;
 mod streams;
 mod threads;
@@ -117,6 +118,11 @@ struct Daemon {
     side_chats: HashMap<RequestId, SideChat>,
     /// In the order sent, each settled once the thread holds its `send_id`. Until then this is the only record of them.
     submitted: HashMap<ThreadId, Vec<SubmittedMessage>>,
+    /// Each message its thread took whose files are still following it, as [`sending`] says, until the daemon keeps
+    /// them.
+    following: HashMap<ThreadId, Vec<SubmittedMessage>>,
+    /// How many pieces of those files the current connection has yet to answer.
+    pieces: usize,
     /// Carried by each message sent from the thread's page until the daemon takes one that carried it.
     chosen: HashMap<ThreadId, Choice>,
     /// Of each thread followed when the link dropped that the daemon did not open again, until the app lets it go.
@@ -224,15 +230,13 @@ impl Daemon {
     fn settle(&mut self, thread: ThreadId, holds: impl Fn(SendId) -> bool) {
         let Some(submitted) = self.submitted.get_mut(&thread) else { return };
         let chosen = self.chosen.get(&thread);
-        let mut carried = false;
-        submitted.retain(|submitted| {
-            let taken = holds(submitted.send_id);
-            carried |= taken && chosen.is_some() && submitted.choice().as_ref() == chosen;
-            !taken
-        });
-        if carried {
+        let (taken, untaken) = std::mem::take(submitted).into_iter().partition(|sent| holds(sent.send_id));
+        *submitted = untaken;
+        let taken: Vec<SubmittedMessage> = taken;
+        if chosen.is_some() && taken.iter().any(|taken| taken.choice().as_ref() == chosen) {
             self.chosen.remove(&thread);
         }
+        self.follow_taken(thread, taken);
     }
 }
 
@@ -494,6 +498,9 @@ pub(crate) struct SubmittedMessage {
     /// To the current connection.
     #[serde(skip)]
     pub handed: bool,
+    /// Those of `files` that follow the message, where the daemon it was handed to takes them so.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    following: Vec<sending::Follows>,
 }
 
 /// A message sent that the daemon has yet to show it took, as a conversation shows it.
@@ -508,13 +515,6 @@ pub struct OnItsWay {
 }
 
 impl SubmittedMessage {
-    pub(crate) fn message(&self, thread: ThreadId) -> request::Send {
-        let (send_id, agent, selection) = (self.send_id, self.agent.clone(), self.selection.clone());
-        let text = comments::sent(&self.text, &self.contexts);
-        let (steer, attachments) = (self.steer, self.files.clone());
-        request::Send { thread, text, send_id, agent, selection, steer, attachments }
-    }
-
     fn choice(&self) -> Option<Choice> {
         Some(Choice { agent: self.agent.clone(), selection: self.selection.clone()? })
     }
@@ -1177,10 +1177,16 @@ impl Daemons {
         daemon.workspace.set(None);
         daemon.schedules = None;
         let side_chats: Vec<_> = daemon.side_chats.drain().map(|(_, side_chat)| side_chat).collect();
-        daemon.submitted.values_mut().flatten().for_each(|submitted| submitted.handed = false);
+        let sent = daemon.submitted.values_mut().chain(daemon.following.values_mut());
+        sent.flatten().for_each(SubmittedMessage::dropped);
+        daemon.pieces = 0;
         let mut unsent: Vec<(ThreadId, Vec<SubmittedMessage>)> = match ends {
             true => Vec::new(),
-            false => daemon.submitted.drain().collect(),
+            false => {
+                // What a thread took cannot be given back, and its files have no connection left to follow it on.
+                daemon.following.clear();
+                daemon.submitted.drain().collect()
+            }
         };
         unsent.sort_by_key(|(thread, _)| thread.0);
         let mut unanswered = Vec::new();
@@ -1315,6 +1321,7 @@ impl Daemons {
         daemon.not_reopened.remove(&id.id);
         daemon.chosen.remove(&id.id);
         daemon.submitted.remove(&id.id);
+        daemon.following.remove(&id.id);
         let Followed { copy: held, stream } = daemon.threads.remove(&id.id).unwrap_or_default();
         self.refused_actions.remove(&DraftOf::Thread(id));
         self.unsent.remove(id);
@@ -1341,8 +1348,10 @@ impl Daemons {
 
     /// Handed to the link, and sent again to each new connection until the daemon shows it took it.
     fn hand(&mut self, id: ThreadAt, mut submitted: SubmittedMessage) {
-        submitted.handed = self.hand_over(id, submitted.send_id, submitted.message(id.id));
+        let message = submitted.message(id.id, self.files_follow(id.machine));
+        submitted.handed = self.hand_over(id, submitted.send_id, message);
         self.daemon(id.machine).submitted.entry(id.id).or_default().push(submitted);
+        self.send_pieces(id.machine);
     }
 
     /// Whether it was handed to the link. Not kept, it goes back to the thread's box, with why.
@@ -1383,7 +1392,18 @@ impl Daemons {
         });
         self.hand(
             id,
-            SubmittedMessage { send_id, text, files, contexts, agent, selection, steer, command, handed: false },
+            SubmittedMessage {
+                send_id,
+                text,
+                files,
+                contexts,
+                agent,
+                selection,
+                steer,
+                command,
+                handed: false,
+                following: Vec::new(),
+            },
         );
         // The daemon leaves releasing held messages to the client, which knows a person sent this one.
         if self.thread(id).is_some_and(|thread| thread.holds_queue()) {
@@ -1699,6 +1719,7 @@ impl Daemons {
                 steer,
                 command,
                 handed: false,
+                following: Vec::new(),
             },
         );
     }
@@ -1728,6 +1749,7 @@ impl Daemons {
             steer: None,
             command: false,
             handed: false,
+            following: Vec::new(),
         });
         let Some(ticket) = self.ask_side_chat(parent, send_id, first, false) else {
             return Ok(None);
@@ -1741,9 +1763,10 @@ impl Daemons {
     /// What the thread's connection has yet to be handed. The daemon takes each message once, however many times it
     /// comes.
     fn resend(&mut self, id: ThreadAt) {
-        let Some(daemon) = self.each.get(&id.machine) else { return };
-        let untaken = daemon.submitted.get(&id.id).into_iter().flatten().filter(|sent| !sent.handed);
-        let untaken: Vec<_> = untaken.map(|sent| (sent.send_id, sent.message(id.id))).collect();
+        let follow = self.files_follow(id.machine);
+        let submitted = self.each.get_mut(&id.machine).and_then(|daemon| daemon.submitted.get_mut(&id.id));
+        let untaken = submitted.into_iter().flatten().filter(|sent| !sent.handed);
+        let untaken: Vec<_> = untaken.map(|sent| (sent.send_id, sent.message(id.id, follow))).collect();
         for (send_id, message) in untaken {
             let handed = self.hand_over(id, send_id, message);
             let submitted = self.each.get_mut(&id.machine).and_then(|daemon| daemon.submitted.get_mut(&id.id));
@@ -1751,6 +1774,7 @@ impl Daemons {
                 sent.handed = handed;
             }
         }
+        self.send_pieces(id.machine);
     }
 
     /// The reason the daemon gave for not keeping the message, including commands.
@@ -1820,11 +1844,13 @@ impl Daemons {
         })
     }
 
-    /// What the user typed that no daemon has taken.
+    /// What the user typed that no daemon has taken, or has yet to be sent every file of.
     pub fn has_input(&self) -> bool {
         self.unsent.has_input()
             || self.each.values().any(|daemon| {
-                daemon.submitted.values().any(|messages| !messages.is_empty()) || !daemon.side_chats.is_empty()
+                daemon.submitted.values().any(|messages| !messages.is_empty())
+                    || !daemon.following.is_empty()
+                    || !daemon.side_chats.is_empty()
             })
     }
 

@@ -1,6 +1,7 @@
 use crate::hex;
 use crate::terminal::Bytes;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest, Sha256};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -57,6 +58,55 @@ pub struct Upload {
 impl Upload {
     pub fn is_image(&self) -> bool {
         self.media_type.starts_with("image/")
+    }
+
+    /// What names the file where its bytes follow the message.
+    pub fn following(&self) -> Following {
+        Following {
+            name: self.name.clone(),
+            media_type: self.media_type.clone(),
+            sha256: ContentHash(Sha256::digest(&self.bytes.0).into()),
+            size: self.bytes.0.len() as u64,
+            pasted: self.pasted,
+        }
+    }
+}
+
+/// A file as a message carries it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SentFile {
+    /// In the message itself, which everything sent after it then waits behind.
+    Whole(Upload),
+    /// Only to a daemon that offers [`crate::FILES_FOLLOW`].
+    Following(Following),
+}
+
+impl From<Upload> for SentFile {
+    fn from(upload: Upload) -> Self {
+        Self::Whole(upload)
+    }
+}
+
+/// A file whose bytes come after the message that names it, in [`crate::request::Piece`]s, so that nothing sent
+/// meanwhile waits behind them. The message is the thread's from when it is sent, and its agent is given it once the
+/// daemon keeps every file it names. What a connection sent of a file not yet whole goes with the connection, so a
+/// connection made anew sends the file from its start.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Following {
+    pub name: String,
+    pub media_type: String,
+    pub sha256: ContentHash,
+    /// In bytes.
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pasted: bool,
+}
+
+impl From<Following> for Attachment {
+    fn from(file: Following) -> Self {
+        let Following { name, media_type, sha256, size, pasted } = file;
+        Self::File { name, media_type, sha256, size, pasted }
     }
 }
 

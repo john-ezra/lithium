@@ -86,6 +86,7 @@ impl Daemons {
                 || self.shown.panes.contains(id)
                 || self.shown.answering.contains(id)
                 || self.unsettled(*id)
+                || self.sending_files(*id)
                 || self.rewinding(*id)
                 || self.unsent.holds(*id)
         };
