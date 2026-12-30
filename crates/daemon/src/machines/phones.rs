@@ -6,8 +6,8 @@ use super::noise::{PublicKey, read_transport, receive, send, write_transport};
 use super::streams::{Streams, carry};
 use super::{Admits, Code, Machines, files, lock, named, said, since_epoch};
 use lithium_protocol::machines::{
-    GRANTED, HANDSHAKE_FRAME, LONGEST_NAME, MachinesAnswer, PHONE, PHONE_LEAVING, PHONE_PAIRING, PairedPhone,
-    PhoneCode, REFUSED, name_fault,
+    GRANTED, HANDSHAKE_FRAME, LONGEST_NAME, MachinesAnswer, PHONE, PHONE_LEAVING, PHONE_PAIRING, PHONES_HELD,
+    PairedPhone, PhoneCode, Phones as Told, REFUSED, name_fault,
 };
 use lithium_remote::phone::{Introduced, Introduction, Welcome};
 use serde::{Deserialize, Serialize};
@@ -72,6 +72,21 @@ impl Kept {
 /// What `phones.json` holds. Each phone's connection watches it, and ends once the phone is not in it.
 pub(super) struct Phones(watch::Sender<Kept>);
 
+/// What is asked about a machine's phones: by an app of its own, or of it by a full member through the group, which
+/// its own app could as well have asked.
+#[derive(Serialize, Deserialize)]
+pub(super) enum PhoneAction {
+    /// The phones as they stand where they are not those the asker knows, and else once they change or
+    /// [`PHONES_HELD`] has passed.
+    Follow(Option<Told>),
+    /// A code for a phone to be kept under the name, or under its own for itself.
+    Allow(Option<String>),
+    /// The phone kept under the name.
+    Forget(String),
+    /// A code not yet used, by its number.
+    Revoke(u64),
+}
+
 impl Phones {
     pub(super) fn load(directory: &Path) -> Self {
         let kept = files::read_phones(directory).unwrap_or_else(|error| {
@@ -83,7 +98,34 @@ impl Phones {
 }
 
 impl Machines {
-    pub(super) async fn allow_phone(&self, name: Option<String>) -> Result<MachinesAnswer, String> {
+    pub(super) async fn phones_asked(&self, action: PhoneAction) -> Result<MachinesAnswer, String> {
+        match action {
+            PhoneAction::Follow(known) => {
+                let Told { paired, codes } = self.phones_unlike(known).await;
+                Ok(MachinesAnswer::Phones { phones: paired, codes })
+            }
+            PhoneAction::Allow(name) => self.allow_phone(name).await,
+            PhoneAction::Forget(name) => self.forget_phone(&name),
+            PhoneAction::Revoke(code) => self.revoke(code),
+        }
+    }
+
+    /// A code that runs out changes nothing told, so the asker hears of it when the hold ends, and counts it down
+    /// itself meanwhile.
+    async fn phones_unlike(&self, known: Option<Told>) -> Told {
+        let mut changed = self.changed.subscribe();
+        let unlike = async {
+            loop {
+                let phones = self.told_phones();
+                if known.as_ref() != Some(&phones) || changed.changed().await.is_err() {
+                    return phones;
+                }
+            }
+        };
+        tokio::time::timeout(PHONES_HELD, unlike).await.unwrap_or_else(|_| self.told_phones())
+    }
+
+    async fn allow_phone(&self, name: Option<String>) -> Result<MachinesAnswer, String> {
         if let Some(name) = &name {
             named(name)?;
             if self.phones.0.borrow().named(name).is_some() {
@@ -94,16 +136,13 @@ impl Machines {
         self.make_code(Admits::Phone { name }).await
     }
 
-    pub(super) fn listed_phones(&self) -> MachinesAnswer {
-        MachinesAnswer::Phones { phones: self.paired_phones() }
-    }
-
     fn paired_phones(&self) -> Vec<PairedPhone> {
         self.phones.0.borrow().phones.iter().map(|phone| phone.shown.clone()).collect()
     }
 
-    /// What an app of this machine is told of its phones, again whenever [`Machines::follow`] says the group changed.
-    pub(crate) fn told_phones(&self) -> lithium_protocol::machines::Phones {
+    /// What an app of this machine is told of its phones, again whenever [`Machines::follow`] says the group changed,
+    /// and what a full member that asks is.
+    pub(crate) fn told_phones(&self) -> Told {
         let now = SystemTime::now();
         let unused = |code: &Code| match &code.admits {
             Admits::Phone { name } if code.expires > now => {
@@ -112,10 +151,10 @@ impl Machines {
             _ => None,
         };
         let codes = lock(&self.codes).iter().filter_map(unused).collect();
-        lithium_protocol::machines::Phones { paired: self.paired_phones(), codes }
+        Told { paired: self.paired_phones(), codes }
     }
 
-    pub(super) fn forget_phone(&self, name: &str) -> Result<MachinesAnswer, String> {
+    fn forget_phone(&self, name: &str) -> Result<MachinesAnswer, String> {
         self.change_phones(|kept| {
             kept.remove(kept.named(name).ok_or(NO_SUCH_PHONE)?);
             Ok(())

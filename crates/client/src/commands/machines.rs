@@ -10,7 +10,7 @@ use crate::machine;
 use crate::pairing::PairingLink;
 use crate::response::Response;
 use crate::response::machines::{self, MachinesResponse};
-use lithium_protocol::machines::{MachineKind, MachinesRequest, ReachableBy};
+use lithium_protocol::machines::{MachineKind, MachinesRequest, Phones, ReachableBy};
 use std::io;
 
 impl Daemons {
@@ -137,20 +137,29 @@ impl Daemons {
         self.ask_group(MachinesRequest::Switch { name, on })
     }
 
-    /// Refused where the code is used, revoked, run out, or unknown.
-    pub fn revoke_pairing_code(&self, code: u64) -> Ticket {
-        self.ask_group(MachinesRequest::Revoke { code })
+    /// Refused where the code is used, revoked, run out, or unknown. `machine` is as for [`Daemons::phones`].
+    pub fn revoke_pairing_code(&self, machine: Option<String>, code: u64) -> Ticket {
+        self.ask_group(MachinesRequest::Revoke { machine, code })
+    }
+
+    /// The phones of this machine, or of the member named, which answers a full member alone: at once where `known`
+    /// is not what it holds, and else once that changes or after half a minute, so that asking again with each answer
+    /// follows them.
+    pub fn phones(&self, machine: Option<String>, known: Option<Phones>) -> Ticket {
+        self.ask_group(MachinesRequest::Phones { machine, known })
     }
 
     /// A code for a phone, as [`Daemons::make_pairing_code`] makes one for a machine. Without a `name`, the phone is
-    /// kept under its own for itself. Refused where a paired phone has the name.
-    pub fn make_phone_code(&self, name: Option<String>) -> Ticket {
-        self.ask_group(MachinesRequest::AllowPhone { name })
+    /// kept under its own for itself. Refused where a paired phone has the name. `machine` is as for
+    /// [`Daemons::phones`].
+    pub fn make_phone_code(&self, machine: Option<String>, name: Option<String>) -> Ticket {
+        self.ask_group(MachinesRequest::AllowPhone { machine, name })
     }
 
-    /// Ends the phone's connection at once. Refused where no paired phone has the name.
-    pub fn forget_phone(&self, name: String) -> Ticket {
-        self.ask_group(MachinesRequest::ForgetPhone { name })
+    /// Ends the phone's connection at once. Refused where no paired phone has the name. `machine` is as for
+    /// [`Daemons::phones`].
+    pub fn forget_phone(&self, machine: Option<String>, name: String) -> Ticket {
+        self.ask_group(MachinesRequest::ForgetPhone { machine, name })
     }
 }
 
@@ -250,21 +259,21 @@ impl Link {
     }
 
     pub async fn revoke_pairing_code(&mut self, code: u64) -> Response {
-        self.ask_group(MachinesRequest::Revoke { code }).await
+        self.ask_group(MachinesRequest::Revoke { machine: None, code }).await
     }
 
     /// Makes a code for a phone, as [`Self::make_pairing_code`] makes one for a machine. Without a
     /// `name`, the phone is kept under its own for itself.
     pub async fn make_phone_code(&mut self, name: Option<String>) -> Response {
-        self.ask_group(MachinesRequest::AllowPhone { name }).await
+        self.ask_group(MachinesRequest::AllowPhone { machine: None, name }).await
     }
 
     pub async fn list_phones(&mut self) -> Response {
-        self.ask_group(MachinesRequest::Phones).await
+        self.ask_group(MachinesRequest::Phones { machine: None, known: None }).await
     }
 
     pub async fn forget_phone(&mut self, name: String) -> Response {
-        self.ask_group(MachinesRequest::ForgetPhone { name }).await
+        self.ask_group(MachinesRequest::ForgetPhone { machine: None, name }).await
     }
 
     async fn ask_group(&mut self, asked: MachinesRequest) -> Response {

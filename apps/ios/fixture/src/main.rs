@@ -85,7 +85,7 @@ fn main() {
             other => fail(&format!("the daemon made no code: {other:?}")),
         },
         [socket, "phones"] => match on_the_machine(socket, async |link| link.list_phones().await) {
-            MachinesResponse::Phones(phones) => phones.iter().for_each(|phone| println!("{}", phone.name)),
+            MachinesResponse::Phones(phones) => phones.paired.iter().for_each(|phone| println!("{}", phone.name)),
             other => fail(&format!("the daemon listed no phones: {other:?}")),
         },
         [socket, "forget", name] => {

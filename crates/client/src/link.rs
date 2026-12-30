@@ -678,6 +678,11 @@ impl Link {
                 reason: "Update this machine’s Lithium daemon to pair a phone with it.".into(),
             });
         }
+        if request.concerns_member_phones() && !self.supports_machine(lithium_protocol::machines::MEMBER_PHONES) {
+            return Ok(MachinesAnswer::Refused {
+                reason: "Update this machine’s Lithium daemon to manage another machine’s phones.".into(),
+            });
+        }
         if matches!(
             request,
             MachinesRequest::Discover | MachinesRequest::InspectPairing { .. } | MachinesRequest::ConfirmPairing { .. }

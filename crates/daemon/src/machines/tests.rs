@@ -635,6 +635,29 @@ async fn a_demoted_machine_loses_its_existing_work_link_and_cannot_open_another(
 }
 
 #[tokio::test]
+async fn what_a_full_member_asks_about_another_machines_phones_is_done_on_that_machine() {
+    let (hub, member, _) = paired().await;
+    let there = || Some("Mac mini".to_owned());
+    let codes = |daemon: &Daemon| daemon.machines.told_phones().codes.iter().map(|code| code.id).collect::<Vec<_>>();
+
+    let allowed = member.ask(MachinesRequest::AllowPhone { machine: there(), name: Some("Pocket".into()) }).await;
+    let MachinesAnswer::Code { id, .. } = allowed else { panic!("no code: {allowed:?}") };
+    assert_eq!((codes(&hub), codes(&member)), (vec![id], Vec::new()));
+    match member.ask(MachinesRequest::Phones { machine: there(), known: None }).await {
+        MachinesAnswer::Phones { phones, codes } => {
+            assert!(phones.is_empty());
+            assert_eq!(
+                codes.iter().map(|code| (code.id, code.name.as_deref())).collect::<Vec<_>>(),
+                [(id, Some("Pocket"))]
+            );
+        }
+        other => panic!("no phones: {other:?}"),
+    }
+    assert_eq!(member.ask(MachinesRequest::Revoke { machine: there(), code: id }).await, MachinesAnswer::Done);
+    assert!(codes(&hub).is_empty());
+}
+
+#[tokio::test]
 async fn a_worker_cannot_use_a_full_members_sync_requests_or_reclaim_its_former_role() {
     use super::exchange::{Answer, Request, ask_direct};
     use super::management::{Management, Route};
