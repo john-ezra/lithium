@@ -937,8 +937,11 @@ base64 < identity.p12 | gh secret set DEVELOPER_ID_P12 --env release
 gh secret set DEVELOPER_ID_PASSWORD --env release
 gh secret set NOTARY_APPLE_ID --env release
 gh secret set NOTARY_PASSWORD --env release
+gh secret set LITHIUM_FONTS_KEY --env release < font-repository-read-key
 gh variable set AUTOMATIC_RELEASES --body true
 ```
+
+Only the official Lithium workflow needs `LITHIUM_FONTS_KEY`, a read-only deploy key for the private font repository. Changing [the pinned commit](../apps/gui/fonts/the-future.rev) rebuilds the desktop package. For a manual official desktop or iPhone build, check out that commit separately and set `LITHIUM_THE_FUTURE_DIR` to its absolute path before building. Pull requests and forks use Inter without the key.
 
 #### Manual releases
 
