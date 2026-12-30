@@ -20,6 +20,8 @@ import XCTest
 final class PairsAndLists: XCTestCase {
     @MainActor
     func testPairsListsReadsAndForgets() throws {
+        // Every step needs the one before it. A missed pairing would otherwise fail every wait that follows.
+        continueAfterFailure = false
         let asked = ProcessInfo.processInfo.environment
         let link = try XCTUnwrap(asked["LITHIUM_LINK"].flatMap(URL.init(string:)), "LITHIUM_LINK names no link")
         let started = try XCTUnwrap(asked["LITHIUM_STARTED"], "LITHIUM_STARTED names no thread")
@@ -33,22 +35,19 @@ final class PairsAndLists: XCTestCase {
         XCTAssert(app.staticTexts["Pair this phone"].waitForExistence(timeout: 10), "the app did not open on pairing")
 
         app.open(link)
-        // iOS asks before a link opens an app, as it does when the Camera opens one.
-        let open = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Open"]
-        if open.waitForExistence(timeout: 5) {
-            open.tap()
-        }
-        XCTAssert(shown(app, "Draw the first page", within: 30), "the seeded threads were not listed: \(says(app))")
-        XCTAssert(shown(app, "Plan the next slice", within: 1), "a seeded project was not listed")
+        XCTAssert(listed(app, allowing: "Open"), "the seeded threads were not listed: \(says(app))")
+        XCTAssert(shown(app, "Plan the next slice", within: 10), "a seeded project was not listed")
         XCTAssert(shown(app, started, within: 60), "the thread started elsewhere did not appear")
 
         button(app, read).tap()
         XCTAssert(shown(app, "nothing was run or changed", within: 30), "the reply was not shown")
         // Its line stands over the reply, which leaves it no room on a smaller phone.
-        if !button(app, "Worked for").isHittable {
+        let work = button(app, "Worked for")
+        if !work.isHittable {
             app.swipeDown()
+            XCTAssert(work.wait(for: \.isHittable, toEqual: true, timeout: 10), "the turn's work stayed out of reach")
         }
-        button(app, "Worked for").tap()
+        work.tap()
         XCTAssert(shown(app, "Ran 1 command", within: 10), "the turn's work did not unfold")
         button(app, "Ran 1 command").tap()
         XCTAssert(shown(app, "cargo test", within: 10), "the run did not open to its steps")
@@ -116,24 +115,24 @@ final class PairsAndLists: XCTestCase {
         UIPasteboard.general.string = try String(contentsOfFile: anew, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         app.buttons["Paste"].tap()
-        allowPaste(until: row(app, "Draw the first page"))
         XCTAssert(
-            shown(app, "Draw the first page", within: 30), "pairing again from a pasted link did not list: \(says(app))"
+            listed(app, allowing: "Allow Paste"), "pairing again from a pasted link did not list: \(says(app))"
         )
     }
 
-    /// Waits until the paste has been taken, which `taken` shows, or iOS asks leave for it, which is given. iOS pastes on
-    /// a tap on its own button without asking, but only where it judges that the button was plain to see as it was
-    /// tapped. Its judgment is of what was drawn, which nothing the run can read tells, and no app hears that it asks.
+    /// iOS can open the link or paste it without asking. Watch for its prompt until the list arrives, since the
+    /// app cannot tell when iOS is waiting for permission. Only the seeded thread proves the phone paired.
     @MainActor
-    private func allowPaste(until taken: XCUIElement) {
-        let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow Paste"]
-        let either = NSPredicate { _, _ in MainActor.assumeIsolated { allow.exists || taken.exists } }
-        _ = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: either, object: nil)], timeout: 30)
-        if allow.exists {
-            print("PairsAndLists: iOS asked before it pasted, and was given leave")
-            allow.tap()
-        }
+    private func listed(_ app: XCUIApplication, allowing prompt: String) -> Bool {
+        let thread = row(app, "Draw the first page")
+        let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons[prompt]
+        let either = NSPredicate { _, _ in MainActor.assumeIsolated { thread.exists || allow.exists } }
+        let ready = XCTNSPredicateExpectation(predicate: either, object: nil)
+        guard XCTWaiter.wait(for: [ready], timeout: 60) == .completed else { return false }
+        if thread.exists { return true }
+        print("PairsAndLists: iOS asked for \(prompt)")
+        allow.tap()
+        return thread.waitForExistence(timeout: 30)
     }
 
     /// What the app says where it did not pair, which is where the page says why.
