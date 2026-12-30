@@ -43,12 +43,19 @@ fn told(client: &mut Client, id: ThreadAt, heard: Heard) -> Vec<Told> {
     told
 }
 
+fn answer_open(client: &mut Client, thread: Thread) -> RequestId {
+    let stream = client.request_id(|message| matches!(message, ClientMessage::Open(open) if open.thread == thread.id));
+    client.hear_line(lithium_testing::reply(stream, Ok(())));
+    client.hear_line(lithium_testing::whole(stream, 1, &ThreadUpdate::Snapshot { thread: Box::new(thread) }));
+    stream
+}
+
 /// A thread followed on its stream, numbered 1 so far, with a pin asked of it.
 fn pinning() -> (Client, ThreadAt, RequestId, Ticket, RequestId) {
     let mut client = Client::new();
     let id = ThreadAt::new(Machine::HERE, ThreadId(3));
-    let stream = RequestId(1);
-    client.daemons.follow(id, Opened { thread: Thread::new(id.id, "test", "/work/project"), stream, number: 1 });
+    client.daemons.open(id).unwrap();
+    let stream = answer_open(&mut client, Thread::new(id.id, "test", "/work/project"));
     let ticket = client.daemons.organize_thread(id, OrganizeAction::Pin).unwrap();
     let asked = client.request_id(|message| matches!(message, ClientMessage::Organize(_)));
     (client, id, stream, ticket, asked)
@@ -93,14 +100,12 @@ fn what_a_left_stream_still_says_changes_nothing_of_the_thread_opened_again() {
     let mut client = Client::new();
     let id = ThreadAt::new(Machine::HERE, ThreadId(3));
     let thread = Thread::new(id.id, "test", "/work/project");
-    let first = RequestId(1);
-    client.daemons.follow(id, Opened { thread: thread.clone(), stream: first, number: 1 });
+    client.daemons.open(id).unwrap();
+    let first = answer_open(&mut client, thread.clone());
 
     client.daemons.show(Shown::default());
     client.daemons.open(id).unwrap();
-    let again = client.request_id(|message| matches!(message, ClientMessage::Open(open) if open.thread == id.id));
-    client.hear_line(lithium_testing::reply(again, Ok(())));
-    client.hear_line(lithium_testing::whole(again, 1, &ThreadUpdate::Snapshot { thread: Box::new(thread) }));
+    let again = answer_open(&mut client, thread);
     client.hear_line(lithium_testing::item(first, 2, &said(0, "Said before it was left")));
     client.hear_line(lithium_testing::item(again, 2, &said(1, "Said since")));
 
@@ -167,7 +172,8 @@ fn a_question_under_a_child_asks_on_the_thread_shown_and_again_once_the_link_is_
         client.hear_line(lithium_testing::item(workspace, number, &listed));
     };
 
-    client.daemons.follow(at, Opened { thread: parent.clone(), stream: RequestId(1), number: 1 });
+    client.daemons.open(at).unwrap();
+    answer_open(&mut client, parent.clone());
     made(&mut client, 1, &child);
     outlined(&mut client, &child);
     made(&mut client, 2, &asking);
@@ -176,8 +182,8 @@ fn a_question_under_a_child_asks_on_the_thread_shown_and_again_once_the_link_is_
     client.hear(Heard::Dropped(Disconnected { reason: "gone".to_owned(), outage: Outage::Retrying }));
     let down = asks(&client);
     client.hear(Heard::Reconnected);
-    let again = client.request_id(|asked| matches!(asked, ClientMessage::Open(_)));
-    client.hear_line(lithium_testing::whole(again, 1, &ThreadUpdate::Snapshot { thread: Box::new(parent) }));
+    answer_open(&mut client, parent);
+    assert!(client.daemons.follows(at));
     // Every depth is asked for at once, so the deepest may answer first.
     outlined(&mut client, &asking);
     outlined(&mut client, &child);
