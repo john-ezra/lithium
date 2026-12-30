@@ -85,9 +85,10 @@ impl Source<(u64, WorkspaceUpdate), ()> for WorkspaceFeed {
                 self.changes = Some(changes);
                 // After `whole`, so its Git check for scratch never waits behind reading every folder's head.
                 self.daemon.read_heads();
-                // Only now, since the limits are asked for only while the workspace is followed.
+                // Only now, since the limits are asked for, and the models ahead, only while the workspace is followed.
                 self.daemon.accounts().subscriptions().asking().look();
                 self.daemon.proxies().look();
+                self.daemon.agents().look();
                 return Streamed::Item((at, WorkspaceUpdate::Snapshot { workspace: Box::new(workspace) }));
             };
             match changes.numbered().await {
