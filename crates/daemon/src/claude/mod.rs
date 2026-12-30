@@ -1296,13 +1296,14 @@ impl ClaudeAgent {
                     let own = call.is_some();
                     let call = call.and_then(|call| items.get(&call));
                     let takes = AcceptedAnswers { session: for_session.is_some(), words: true };
-                    let item = turn.ask(&text, call, detail.as_deref(), takes).await;
+                    let item =
+                        turn.ask_for(translate::asker(line).as_deref(), &text, call, detail.as_deref(), takes).await;
                     asked.insert(item.id(), OpenRequest { request, input, for_session, questions: false, own });
                     // Failed if Claude withdraws it, which changes nothing once it is answered.
                     items.insert(key, item);
                 }
                 Step::Questions { key, request, questions, input } => {
-                    let item = turn.ask_questions(questions);
+                    let item = turn.ask_questions_for(translate::asker(line).as_deref(), questions);
                     asked.insert(
                         item.id(),
                         OpenRequest { request, input, for_session: None, questions: true, own: true },

@@ -8,6 +8,7 @@ use lithium_client::client::{Client, Notice, Observer, Outcome, Snapshot, Ticket
 use lithium_client::comments::{Comment, MessageContext, Point, Rows, Side};
 use lithium_client::daemons::{NotSent, Page, Shown};
 use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::message_box::typing::Typing;
 use lithium_client::new_thread::{Handoff, NewThread};
 use lithium_client::reopen::{Left, Typed};
 use lithium_client::response::Response;
@@ -386,4 +387,37 @@ fn all_that_was_typed_when_an_update_replaced_the_app_is_in_the_first_snapshot_o
     assert_eq!(app.faults(), Vec::<String>::new());
     drop(app);
     daemon.stop();
+}
+
+#[test]
+fn a_message_given_back_never_takes_the_place_of_words_typed_since() {
+    let places = Places::new("typing");
+    let _daemon = Daemon::start(&places);
+    let mut app = App::start(&places);
+    let (of, mut typing) = (DraftOf::New, Typing::default());
+    let holds = |snapshot: &Snapshot, text: &str| snapshot.draft(of).text == text;
+
+    typing.typed(&app.client, of, "sent".to_owned());
+    app.until(|_, snapshot| holds(snapshot, "sent"));
+    // The box empties as the message goes, and its user types on while the library still holds the message.
+    let before = app.client.snapshot();
+    app.client.clear_draft(of);
+    typing.typed(&app.client, of, String::new());
+    typing.typed(&app.client, of, "typed".to_owned());
+    assert_eq!(typing.follow(&before, of, "typed"), None);
+    app.until(|_, snapshot| holds(snapshot, "typed"));
+    assert_eq!(typing.follow(&app.client.snapshot(), of, "typed"), None);
+
+    // It is given back, and more is typed before the box shows it.
+    app.client.put_back(of, "sent".to_owned());
+    typing.typed(&app.client, of, "typed s".to_owned());
+    typing.typed(&app.client, of, "typed since".to_owned());
+    app.until(|_, snapshot| holds(snapshot, "sent\ntyped since"));
+    let shown = typing.follow(&app.client.snapshot(), of, "typed since");
+    assert_eq!(shown.as_deref(), Some("sent\ntyped since"));
+
+    // Shown, it is the box's as any other words are.
+    typing.typed(&app.client, of, "typed since".to_owned());
+    app.until(|_, snapshot| holds(snapshot, "typed since"));
+    assert_eq!(typing.follow(&app.client.snapshot(), of, "typed since"), None);
 }

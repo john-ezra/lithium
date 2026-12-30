@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn the_check_as_the_interface_opens_reaches_only_the_machines_the_user_chose() {
+fn startup_checks_only_this_machine_unless_the_user_chose_the_group() {
     use lithium_client::link::MachinesReply;
     use lithium_client::settings::Scope;
     use lithium_protocol::machines::{Channel, MachinesAnswer, MachinesRequest, ReleaseAction, ReleaseStatus};
@@ -26,14 +26,13 @@ fn the_check_as_the_interface_opens_reaches_only_the_machines_the_user_chose() {
 
     keep(r#"{"update_channel":"dev"}"#);
     let unset = reached();
-    assert!(Interface::in_state(&state.0).set_startup_check(Some(Scope::Machine)));
-    let machine = reached();
-    assert!(Interface::in_state(&state.0).set_startup_check(None));
-    let off = reached();
-    // As an interface from before the choice had three values keeps it.
+    keep(r#"{"check_updates_on_startup":false}"#);
+    let previously_off = reached();
     keep(r#"{"check_updates_on_startup":true}"#);
-    let earlier = reached();
-    assert_eq!([unset, machine, off, earlier], [(false, false), (true, false), (false, false), (true, true)]);
+    let group = reached();
+    assert!(Interface::in_state(&state.0).set_startup_check(Scope::Machine));
+    let local = reached();
+    assert_eq!([unset, previously_off, group, local], [(true, false), (true, false), (true, true), (true, false)]);
 }
 
 /// Once the page has asked where the folder stands, as it does every so often.
@@ -127,7 +126,7 @@ fn what_is_typed_and_attached_while_a_new_thread_starts_is_that_threads_and_no_l
     let Some(ClientMessage::Send(request::Send { thread, text, attachments, .. })) = sent_then else {
         panic!("{sent_then:?}")
     };
-    let names: Vec<_> = attachments.iter().map(|file| file.name.as_str()).collect();
+    let names: Vec<_> = attachments.iter().map(|file| whole(file).name.as_str()).collect();
     assert_eq!((thread, text.as_str(), &names[..]), (ThreadId(7), "And then", &["shot.png"][..]));
     assert!(!new.contains("And then") && !new.contains("shot.png"), "{new}");
 }
@@ -313,7 +312,7 @@ fn a_thread_chosen_in_the_search_while_a_new_thread_starts_leaves_its_first_mess
         panic!("the first message was not sent")
     };
     assert_eq!((thread, text.as_str(), attachments.len()), (ThreadId(9), "Hello", 1));
-    assert_eq!(attachments[0].bytes, Bytes(pasted.into_bytes()));
+    assert_eq!(whole(&attachments[0]).bytes, Bytes(pasted.into_bytes()));
 }
 
 /// A thread made on a branch other than the one the box shows looks right until the user finds their work there.

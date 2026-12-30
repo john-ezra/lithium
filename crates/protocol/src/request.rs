@@ -5,12 +5,12 @@
 
 use crate::environment::CheckoutId;
 use crate::{
-    AccountChange, Bytes, ContentHash, Defaults, ItemId, LinearAsk, NewWorktree, OrganizeAction, ProjectAction,
-    ProjectId, RequestId, RuntimeMode, ScheduleAct, Selection, SendId, TerminalId, TerminalNumber, TerminalSize,
-    ThreadId, Upload, Writer,
+    AccountChange, Bytes, ContentHash, Defaults, Held, ItemId, LinearAsk, NewWorktree, OrganizeAction, ProjectAction,
+    ProjectId, RequestId, RuntimeMode, ScheduleAct, Selection, SendId, SentFile, TerminalId, TerminalNumber,
+    TerminalSize, ThreadId, Writer,
 };
 #[cfg(doc)]
-use crate::{ClientMessage, ItemKind, Retitled, Thread, ThreadEvent, ThreadNotLoaded, WorkspaceUpdate};
+use crate::{ClientMessage, ItemKind, Retitled, Thread, ThreadEvent, ThreadNotLoaded, ThreadUpdate, WorkspaceUpdate};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -46,6 +46,28 @@ pub struct StartTask(pub Start);
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Open {
     pub thread: ThreadId,
+    /// Of the copy the client holds from before, which the stream then opens without, as [`ThreadUpdate::Resumed`]
+    /// says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<Held>,
+}
+
+/// The thread's outline as it stands, then whole again each time any of it changes, numbered as [`Open`]'s stream is:
+/// what a client shows of a thread it does not show the conversation of. It ends as deleted once the thread is. Refused
+/// where the daemon has no such thread.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Outline {
+    pub thread: ThreadId,
+}
+
+/// As [`Outline`], for the daemon of the machine a task was delegated from, whose thread works on it here. Once the
+/// thread has [settled](Thread::settled), the stream comes to what the task did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FollowTask {
+    pub thread: ThreadId,
+    /// The message the task began with, as [`crate::Task::child_message`] names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<SendId>,
 }
 
 /// Starts a thread on the same agent, in the same folder, that carries on `thread`'s conversation through the end of
@@ -96,8 +118,13 @@ pub struct Workspace {
 
 /// Opens the group's stream: the machines of this machine's group, then how the daemon may be reached, then each change
 /// to either. Refused over a link from another machine, whose clients have no say in this machine's group.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Group {}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Group {
+    /// Whether what the other machines list comes as [`crate::GroupUpdate::Listings`], which only a client that keeps
+    /// a copy can read. A daemon from before that sends [`crate::GroupUpdate::Catalogue`] whatever is asked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changes: bool,
+}
 
 /// Answered once the thread's file holds the message. A `send_id` the thread already holds changes nothing, whatever
 /// the text, and is answered as taken. A message the daemon cannot keep in the thread's file is not taken, and fails.
@@ -105,7 +132,9 @@ pub struct Group {}
 /// during a turn is held too, and one sent while none runs is not. A message releases nothing: a client a person types
 /// into follows it with [`Resume`]. `agent`, which `selection` is then a choice of, may be any the daemon offers; one
 /// other than the thread's waits for a turn of its own, whatever `steer` says, and the thread goes on with that agent
-/// from there.
+/// from there. A file that [follows](SentFile::Following) holds up only what the agent is handed: its message steers
+/// once its files are kept, where the turn still runs then, each message a person sends into that turn meanwhile
+/// steers after it, and a turn it opens waits for them as it begins.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Send {
     pub thread: ThreadId,
@@ -116,7 +145,7 @@ pub struct Send {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<Selection>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<Upload>,
+    pub attachments: Vec<SentFile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steer: Option<ItemId>,
 }
@@ -431,10 +460,24 @@ pub struct GitAct {
     pub act: crate::GitAct,
 }
 
-/// What the daemon keeps under the hash, whole and as it is kept, whether text or a picture.
+/// What the daemon keeps under the hash, whole and as it is kept, whether text or a picture. Of a file a message names
+/// that has yet to [follow](crate::Following) it, answered once the file is kept.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Content {
     pub sha256: ContentHash,
+}
+
+/// Bytes of a file that a message the thread holds names as [following](crate::Following) it. Taken only where `at`
+/// is how many of the file's bytes the daemon holds from this connection, and answered with how many it holds then:
+/// the file's size once all of it has come and is kept, or where the daemon kept it already. Not found where no
+/// message in the thread names the file, as when its message was removed, and fails where the whole of it is not the
+/// file named or cannot be kept.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Piece {
+    pub thread: ThreadId,
+    pub sha256: ContentHash,
+    pub at: u64,
+    pub bytes: Bytes,
 }
 
 /// A file for the user to look at, read whole: anywhere the user's account can read but the daemon's own state, and
@@ -621,10 +664,16 @@ pub struct SetDefaultMode {
 }
 
 /// Holds for every thread an agent on this machine starts from then on, wherever it runs. Told on the workspace's
-/// stream with [`WorkspaceUpdate::AgentsStartFast`].
+/// stream with [`WorkspaceUpdate::AgentSettings`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LetAgentsStartFast {
     pub allowed: bool,
+}
+
+/// Applies to work on this machine, including work already in progress.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetKeepAwake {
+    pub enabled: bool,
 }
 
 /// Sent once the client shows the thread to the user. Takes effect only if `turn` opened the thread's last

@@ -128,6 +128,10 @@ impl PullRequests<'_> {
         end_watches(&mut self.0.record.peek().log);
     }
 
+    pub(crate) fn unreachable(&self, url: &str) {
+        self.0.record.peek().checking.remove(url);
+    }
+
     /// News is not told while a turn runs or a message is about to open one, since the turn may overtake it or learn it
     /// by itself. Its watch is left as it was, for a read once the turn has ended to tell the news, as a task that ends
     /// meanwhile is told of then. Returns the pull requests that wait for such a read.
@@ -145,10 +149,16 @@ impl PullRequests<'_> {
             if link.watching().is_none_or(|on| on.started != started) {
                 continue;
             }
+            let url = link.url.clone();
             let watched = link.watch.as_deref() != Some(&watch);
             if let Some(snapshot) = snapshot.filter(|snapshot| link.snapshot.as_ref() != Some(snapshot)) {
                 let (host, repository) = (host.clone(), repository.clone());
                 state.log.publish(ThreadEvent::PullRequestSynced { host, repository, number, snapshot });
+            }
+            if !watch.ended && watch.checks_pending == Some(true) {
+                state.checking.insert(url);
+            } else {
+                state.checking.remove(&url);
             }
             if found.is_some() && !hears {
                 owed.push((host, repository, number));
@@ -177,13 +187,11 @@ impl PullRequests<'_> {
         let items = &state.log.thread().items;
         let from = since.and_then(|since| items.iter().position(|item| item.id == since)).map_or(0, |at| at + 1);
         let completed = |item: &&Item| item.kind == ItemKind::ToolCall && item.state == ItemState::Complete;
-        items[from..].iter().filter(completed).filter_map(|item| Some((item.id, command_of(item)?))).collect()
-    }
-
-    pub(crate) fn command(&self, item: ItemId) -> Option<String> {
-        let state = self.0.record.lock();
-        let call = state.log.thread().items.iter().rev().find(|held| held.id == item)?;
-        (call.kind == ItemKind::ToolCall).then(|| command_of(call))?
+        items[from..]
+            .iter()
+            .filter(completed)
+            .filter_map(|item| Some((item.id, command_of(item)?.to_owned())))
+            .collect()
     }
 }
 
@@ -202,11 +210,11 @@ pub(super) fn end_watches(log: &mut Log) {
 
 /// Whole where the conversation keeps it, else its opening; a call kept before calls' inputs were gives the call's
 /// line.
-fn command_of(item: &Item) -> Option<String> {
+pub(crate) fn command_of(item: &Item) -> Option<&str> {
     match &item.input {
-        Some(Input::Command { command: Attachment::Inline { text, .. } }) => Some(text.clone()),
-        Some(Input::Command { command: Attachment::Stored { preview: Some(opening), .. } }) => Some(opening.clone()),
-        Some(Input::Command { .. }) | None => Some(item.text.clone()),
+        Some(Input::Command { command: Attachment::Inline { text, .. } }) => Some(text),
+        Some(Input::Command { command: Attachment::Stored { preview: Some(opening), .. } }) => Some(opening),
+        Some(Input::Command { .. }) | None => Some(&item.text),
         Some(Input::Edit { .. } | Input::Tool { .. }) => None,
     }
 }

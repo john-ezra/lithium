@@ -725,6 +725,7 @@ dependencies = [
  "jiff 1.0.3",
  "lithium-local",
  "lithium-protocol",
+ "lithium-remote",
  "lithium-testing",
  "lithium-update",
  "lithiumd",
@@ -758,6 +759,8 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "sha2",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -769,6 +772,18 @@ dependencies = [
  "lithiumd",
  "serde_json",
  "vt100",
+]
+
+[[package]]
+name = "lithium-remote"
+version = "0.0.0"
+dependencies = [
+ "lithium-protocol",
+ "qrcode",
+ "serde",
+ "sha2",
+ "snow",
+ "tokio",
 ]
 
 [[package]]
@@ -804,6 +819,7 @@ dependencies = [
  "libc",
  "lithium-local",
  "lithium-protocol",
+ "lithium-remote",
  "lithium-testing",
  "lithium-update",
  "ring",
@@ -952,6 +968,12 @@ dependencies = [
  "memchr",
  "unicase",
 ]
+
+[[package]]
+name = "qrcode"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ace1a365f55004297f2cf24acfd96d02966246ca423385273b58a7dc873ee14d"
 
 [[package]]
 name = "quote"
@@ -1983,6 +2005,12 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+
+[[package]]
+name = "zlib-rs"
+version = "0.6.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
 
 [[package]]
 name = "zmij"

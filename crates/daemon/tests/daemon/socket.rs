@@ -1,9 +1,9 @@
 use crate::client::{Client, Heard, Run, SocketPath, start_daemon, temp_folder};
 use ItemState::{Complete, Failed};
 use lithium_protocol::{
-    AcceptedAnswers, Action, Answer, Attachment, Bytes, Choice, ClientMessage, Ended, Hello, Item, ItemId, ItemKind,
-    ItemState, Limits, NotLoadedReason, Question, Reply, Request, SendId, Streamed, Thread, ThreadEvent, ThreadId,
-    ThreadNotLoaded, ThreadState, ThreadSummary, ThreadUpdate, decode, encode, request,
+    AcceptedAnswers, Action, Answer, Attachment, Bytes, Choice, ClientMessage, Ended, Hello, Item, ItemData, ItemId,
+    ItemKind, ItemState, Limits, NotLoadedReason, Question, Reply, Request, SendId, Streamed, Thread, ThreadEvent,
+    ThreadId, ThreadNotLoaded, ThreadState, ThreadSummary, ThreadUpdate, decode, encode, request,
 };
 use lithiumd::{
     Agent, Agents, FromUser, LocalSocket, REPLY, THREAD_VERSION, TestAgent, Turn, TurnFailed, TurnFuture, TurnStart,
@@ -130,13 +130,19 @@ fn a_rejoining_viewer_cannot_report_an_approval_answered_while_it_was_away() {
     });
     let first_current = async || {
         let mut viewer = Client::join(&viewer.0).await;
-        let group = viewer.subscribe(request::Group {}).await.unwrap();
+        let group = viewer.subscribe(request::Group { changes: true }).await.unwrap();
+        let mut threads: Vec<ThreadSummary> = Vec::new();
         loop {
-            if let Streamed::Item(GroupUpdate::Catalogue { listings }) = viewer.streamed::<request::Group>(group).await
-                && let Some(listing) = listings.iter().find(|l| l.machine == "Owner" && l.current)
-                && let Some(job) = listing.threads.first()
+            if let Streamed::Item(GroupUpdate::Listings { changed, .. }) =
+                viewer.streamed::<request::Group>(group).await
+                && let Some(listing) = changed.into_iter().find(|listing| listing.machine == "Owner")
             {
-                break (job.state, job.activity.input_item);
+                listing.threads.make(&mut threads);
+                if listing.current
+                    && let Some(job) = threads.first()
+                {
+                    break (job.state, job.activity.input_item);
+                }
             }
         }
     };
@@ -299,7 +305,7 @@ fn a_request_pending_when_the_daemon_stops_comes_back_unanswered() {
 
 fn item(id: u64, kind: ItemKind, text: &str, state: ItemState) -> Item {
     let text = text.to_owned();
-    Item {
+    ItemData {
         switch: None,
         id: ItemId(id),
         kind,
@@ -315,6 +321,7 @@ fn item(id: u64, kind: ItemKind, text: &str, state: ItemState) -> Item {
         started: None,
         ended: None,
     }
+    .into()
 }
 
 fn fresh(started: &Thread, agent: &str, folder: impl Into<String>) -> Thread {
@@ -329,17 +336,23 @@ fn fresh(started: &Thread, agent: &str, folder: impl Into<String>) -> Thread {
 }
 
 fn said(id: u64, text: &str, send_id: SendId) -> Item {
-    Item { send_id: Some(send_id), ..item(id, ItemKind::UserMessage, text, Complete) }
+    let mut said = item(id, ItemKind::UserMessage, text, Complete);
+    said.send_id = Some(send_id);
+    said
 }
 
 /// The daemon's clock sets these, which a test cannot know.
 fn untimed(items: &[Item]) -> Vec<Item> {
-    items.iter().map(|item| Item { started: None, ended: None, ..item.clone() }).collect()
+    let mut items = items.to_vec();
+    items.iter_mut().for_each(|item| (item.started, item.ended) = (None, None));
+    items
 }
 
 /// A test that sent them by [`Client::exchange`] cannot know what they were named by.
 fn unnamed(items: &[Item]) -> Vec<Item> {
-    untimed(items).into_iter().map(|item| Item { send_id: None, ..item }).collect()
+    let mut items = untimed(items);
+    items.iter_mut().for_each(|item| item.send_id = None);
+    items
 }
 
 fn after_one_exchange(thread: &Thread, message: &str, send_id: SendId) -> Thread {
@@ -746,7 +759,7 @@ async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connecti
             first: None,
             send_id: SendId::new().unwrap(),
         }),
-        ClientMessage::Open(request::Open { thread: ThreadId(41) }),
+        ClientMessage::Open(request::Open { thread: ThreadId(41), held: None }),
     ] {
         let asked = client.send(message).await;
         let refused = client.reply(asked).await.read::<()>();
@@ -928,7 +941,7 @@ fn a_stored_thread_whose_agent_is_not_registered_is_left_as_it_is_and_the_others
     let second = Run::start(&path, agents(Duration::ZERO));
     let (refused, answered) = second.block_on(async {
         let mut client = Client::join(&path.0).await;
-        let refused = client.opened(request::Open { thread: orphan.id }).await;
+        let refused = client.opened(request::Open { thread: orphan.id, held: None }).await;
         let mut thread = client.open(kept.id).await;
         client.exchange(&mut thread, "Two").await;
         (refused, thread)
@@ -1005,10 +1018,10 @@ fn a_daemon_killed_mid_reply_comes_back_with_the_turn_failed_and_what_it_wrote_k
             })
             .await;
         // Well past the first second of the reply, which the daemon writes while the rest streams.
-        let mut pieces = 0;
-        while pieces < 35 {
-            if let Some(Heard::Event { event: ThreadEvent::TextAppended { .. }, .. }) = client.message().await {
-                pieces += 1;
+        let mut written = 0;
+        while written < REPLY.len() * 3 / 4 {
+            if let Some(Heard::Event { event: ThreadEvent::TextAppended { text, .. }, .. }) = client.message().await {
+                written += text.len();
             }
         }
         thread.id
@@ -1641,7 +1654,7 @@ async fn two_threads_run_turns_at_once_each_making_progress_while_the_other_is_m
     }
     let mut switching = Client::join(&path.0).await;
     let mut opened_first = switching.open(first.id).await;
-    let opening = switching.send(request::Open { thread: second.id }).await;
+    let opening = switching.send(request::Open { thread: second.id, held: None }).await;
     let mut opened_second = switching.first_of(opening).await.expect("the second thread was not opened");
     let answered = |thread: &Thread| thread.items.len() == 2 && thread.running_turn.is_none();
     follow_all_until(&mut client, &mut [&mut first, &mut second], answered).await;
@@ -1687,7 +1700,7 @@ async fn a_thread_left_by_a_client_behind_on_its_events_and_opened_again_is_told
     assert_eq!(sender.open(thread).await.waiting.len(), 24);
     let left = behind.stream_of(thread);
     behind.send(request::LeaveStream { stream: left }).await;
-    let opening = behind.send(request::Open { thread }).await;
+    let opening = behind.send(request::Open { thread, held: None }).await;
     let opened_again = behind.first_of(opening).await.expect("the thread was not opened again");
     sender.send(message("Last".to_owned())).await;
     let next = behind.streamed::<request::Open>(opening).await;

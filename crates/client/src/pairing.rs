@@ -50,8 +50,31 @@ pub fn forgot(name: &str) -> String {
     format!("Removed {name} from the group, for every machine in it: it keeps a group of itself alone.")
 }
 
+/// What a phone reads to pair: the link, and as a QR code as well where it is `drawn`, which only a terminal can show.
+pub fn phone_invitation(link: &str, drawn: bool) -> String {
+    let code = if drawn { lithium_remote::qr::drawn(link) } else { None };
+    match code {
+        Some(code) => format!(
+            "Scan this with the phone's camera, or open the link below it on the phone:\n\n{code}\n    {link}\n"
+        ),
+        None => format!("Open this link on the phone:\n\n    {link}\n"),
+    }
+}
+
+/// Of a phone of this machine, or of the member named.
+pub fn forgot_phone(name: &str, machine: Option<&str>) -> String {
+    match machine {
+        None => {
+            format!("Removed the phone {name}. Its connection has ended, and it must be paired again to work here.")
+        }
+        Some(machine) => format!(
+            "Removed the phone {name} from {machine}. Its connection has ended, and it must be paired again to work there."
+        ),
+    }
+}
+
 pub fn revoked(code: u64) -> String {
-    format!("Revoked code {code}: no machine can pair with it.")
+    format!("Revoked code {code}: nothing can pair with it.")
 }
 
 pub const NOT_ASKED: &str = "the daemon answered with what was not asked";

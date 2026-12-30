@@ -149,7 +149,11 @@ pub(crate) async fn rerun(
 ) -> Result<Vec<Rerun>, String> {
     let git = daemon.git();
     let checks = pulls::chosen_checks(git, folder, target, check).await?;
-    pulls::rerun(git, folder, target, checks).await
+    let reruns = pulls::rerun(git, folder, target, checks).await?;
+    if reruns.iter().any(|check| check.rerun) {
+        daemon.syncing().recheck(&target.host, &target.repository(), target.number);
+    }
+    Ok(reruns)
 }
 
 pub(crate) struct WatchOutcome {

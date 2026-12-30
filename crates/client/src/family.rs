@@ -6,16 +6,18 @@ use crate::machine::{Roster, ThreadAt};
 use crate::thread_list::ThreadList;
 use lithium_protocol::{ThreadState, ThreadSummary};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// A child is under its parent wherever the parent shows, but for one archived while its parent is not: the archive
 /// gives that one a row of its own, the only place it can be unarchived from.
+#[derive(Debug)]
 pub struct Family {
     parents: HashMap<ThreadAt, ThreadAt>,
     children: HashMap<ThreadAt, Vec<ThreadAt>>,
 }
 
 impl Family {
-    pub fn of(threads: &HashMap<ThreadAt, ThreadSummary>, machines: &Roster) -> Self {
+    pub fn of(threads: &HashMap<ThreadAt, Arc<ThreadSummary>>, machines: &Roster) -> Self {
         let under = |child: &ThreadSummary, parent: &ThreadSummary| {
             parent.place.archived.is_some() || child.place.archived.is_none()
         };
@@ -78,8 +80,6 @@ impl Family {
 /// What the client can confirm for a grouped row. A thread's own state still describes its agent alone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Activity {
-    pub tasks: u32,
-    pub commands: u32,
     pub source: Option<(ThreadAt, ActivityKind)>,
 }
 
@@ -113,10 +113,6 @@ impl Activity {
             _ if thread.activity.terminals.iter().any(|t| t.unknown()) => Some(TerminalOpen),
             _ => None,
         };
-        if current {
-            self.tasks += thread.tasks_running;
-            self.commands += thread.commands_running;
-        }
         let Some(kind) = kind.map(|kind| if current { kind } else { Unconfirmed }) else { return };
         // Stable even when two machines report work of the same urgency in a different order.
         let rank = |at: ThreadAt, kind| (kind, at.machine, at.id.0);
@@ -219,7 +215,6 @@ mod tests {
         assert_eq!(activity(&list).kind(), Some(ActivityKind::Asking));
         list.dropped(far);
         assert_eq!(activity(&list).kind(), Some(ActivityKind::Unconfirmed));
-        assert_eq!(activity(&list).commands, 0);
         list.replace(far, &[], &[Thread::new(id, "test", "/").summary()]);
         assert_eq!(activity(&list), Activity::default());
     }

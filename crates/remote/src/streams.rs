@@ -1,9 +1,13 @@
 //! Either end of a work link can start a conversation. Each direction of each stream has its own window of
 //! unacknowledged blocks. The link reader never waits on a particular conversation or on the link writer.
 
+use crate::noise;
+use lithium_protocol::machines::{LINK_PAYLOAD, QUIET_FOR, SILENT_FOR};
 use std::collections::HashMap;
 use std::io;
+use std::sync::{Mutex, PoisonError};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter, DuplexStream};
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
@@ -12,34 +16,34 @@ const WINDOW: usize = 8;
 const BETWEEN: usize = 64 * 1024;
 
 #[derive(Clone)]
-pub(super) struct Streams(mpsc::Sender<oneshot::Sender<DuplexStream>>);
+pub struct Streams(mpsc::Sender<oneshot::Sender<DuplexStream>>);
 
-pub(super) struct Driver {
+pub struct Driver {
     openings: mpsc::Receiver<oneshot::Sender<DuplexStream>>,
     // The dialer opens odd streams, its peer even ones. Neither reuses a number on this link.
     next: u64,
 }
 
 impl Streams {
-    pub(super) fn pair(dialer: bool) -> (Self, Driver) {
+    pub fn pair(dialer: bool) -> (Self, Driver) {
         let (open, openings) = mpsc::channel(16);
         (Self(open), Driver { openings, next: if dialer { 1 } else { 2 } })
     }
 
-    pub(super) async fn open(&self) -> io::Result<DuplexStream> {
+    pub async fn open(&self) -> io::Result<DuplexStream> {
         let (reply, stream) = oneshot::channel();
         self.0.send(reply).await.map_err(|_| io::ErrorKind::BrokenPipe)?;
         stream.await.map_err(|_| io::ErrorKind::BrokenPipe.into())
     }
 
-    pub(super) fn is_closed(&self) -> bool {
+    pub fn is_closed(&self) -> bool {
         self.0.is_closed()
     }
 }
 
 impl Driver {
     /// Dropping this future or failing to hand off an incoming stream ends the whole link and all its streams.
-    pub(super) async fn run(
+    pub async fn run(
         mut self,
         wire: impl AsyncRead + AsyncWrite + Unpin,
         mut incoming: impl FnMut(DuplexStream) -> io::Result<()>,
@@ -103,6 +107,51 @@ impl Driver {
             result = sending => result,
             result = receiving => result,
         }
+    }
+}
+
+/// Runs `driver` over a connection both ends have proven, until either breaks. Dropping this future ends the
+/// connection and all its streams.
+pub async fn carry(
+    driver: Driver,
+    (stream, transport): (TcpStream, snow::TransportState),
+    incoming: impl FnMut(DuplexStream) -> io::Result<()>,
+) -> io::Result<()> {
+    let (network, local) = tokio::io::duplex(BETWEEN);
+    tokio::select! {
+        result = driver.run(local, incoming) => result,
+        result = sealed(stream, transport, network) => result,
+    }
+}
+
+/// Once either direction fails, every user of the connection must reconnect. A quiet
+/// connection still needs to notice a sleeping peer before the next request.
+async fn sealed(stream: TcpStream, transport: snow::TransportState, wire: DuplexStream) -> io::Result<()> {
+    let transport = Mutex::new(transport);
+    let (mut from, mut to) = stream.into_split();
+    let (mut reader, mut writer) = tokio::io::split(wire);
+    let sending = async {
+        let mut plain = vec![0; LINK_PAYLOAD];
+        loop {
+            let length = match tokio::time::timeout(QUIET_FOR, reader.read(&mut plain)).await {
+                Ok(Ok(0)) => return Ok(()),
+                Ok(n) => n?,
+                Err(_) => 0,
+            };
+            let sealed = noise::seal(&mut transport.lock().unwrap_or_else(PoisonError::into_inner), &plain[..length])?;
+            tokio::time::timeout(SILENT_FOR, noise::write_frame(&mut to, &sealed)).await??;
+        }
+    };
+    let receiving = async {
+        loop {
+            let frame = tokio::time::timeout(SILENT_FOR, noise::read_frame(&mut from, usize::from(u16::MAX))).await??;
+            let plain = noise::open(&mut transport.lock().unwrap_or_else(PoisonError::into_inner), &frame)?;
+            writer.write_all(&plain).await?;
+        }
+    };
+    tokio::select! {
+        result = sending => result,
+        result = receiving => result,
     }
 }
 
@@ -174,7 +223,8 @@ struct Route {
 
 impl Route {
     fn start(id: u64, outgoing: &mpsc::Sender<(u64, Frame)>, tasks: &mut JoinSet<u64>) -> (Self, DuplexStream) {
-        let (local, stream) = tokio::io::duplex(BETWEEN);
+        // Nothing can overtake what waits here, so it holds only one block.
+        let (local, stream) = tokio::io::duplex(BLOCK);
         let (blocks, receive) = mpsc::channel(WINDOW);
         let (credits, replenish) = mpsc::channel(WINDOW);
         let outgoing = outgoing.clone();

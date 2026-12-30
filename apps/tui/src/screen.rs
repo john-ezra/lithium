@@ -134,10 +134,7 @@ pub fn build(
     #[cfg(test)]
     let heard_in_tests = inbox.clone();
     let mut daemons = Daemons::new(transport, inbox, machines.clone());
-    let mut list = List::new(app, &threads, home.clone(), &daemons, keys.clone(), &clicks, {
-        let now = now.clone();
-        move || now()
-    });
+    let mut list = List::new(app, &threads, home.clone(), &daemons, keys.clone(), &clicks);
     list.list_every_project(interface.lists_every_project());
     let named = || KeysLine::new(&clicks);
     let mut companions = Companions::new(app, height, &clicks, home.clone());
@@ -180,7 +177,7 @@ pub fn build(
     let panes = workspace::Layout::new(app, &main);
     app.root().add(&View::new(app).row().grow(1.0).child(&list.view).child(&main).child(&details.view));
     app.root().add(&popup.view);
-    // Added last, over everything, as they ask only while it has the keyboard.
+    // Deletion can ask for confirmation over Settings as well as the projects list.
     app.root().add(&list.popup.view);
     app.root().add(&list.menu.view);
     let controls = arrange::Controls::new(app, &clicks);
@@ -192,7 +189,7 @@ pub fn build(
         let flushed = this.clone();
         let marks = Marks::new(move |app| {
             if let Some(screen) = flushed.upgrade() {
-                screen.borrow_mut().flush(app);
+                screen.borrow_mut().flush_pending(app);
             }
         });
         RefCell::new(Screen {
@@ -252,16 +249,15 @@ pub fn build(
     screen.borrow_mut().reveal(app);
     if let Some(left) = left {
         screen.borrow_mut().take_up(app, left);
-    } else if screen.borrow().interface.startup_check().is_some() {
+    } else {
         let screen = Rc::downgrade(&screen);
         app.set_timeout(STARTUP_CHECK_AFTER, move |cx| {
             let Some(screen) = screen.upgrade() else { return };
             let mut screen = screen.borrow_mut();
-            if let Some(scope) = screen.interface.refresh_startup_check() {
-                screen.lend(cx.app(), DialogKind::Settings, |dialogs, around| {
-                    dialogs.settings.updates.check_on_startup(scope, &mut crate::settings::Releasing(around));
-                });
-            }
+            let scope = screen.interface.refresh_startup_check();
+            screen.lend(cx.app(), DialogKind::Settings, |dialogs, around| {
+                dialogs.settings.updates.check_on_startup(scope, &mut crate::settings::Releasing(around));
+            });
         });
     }
     app.set_interval(AGES_EVERY, {
@@ -431,6 +427,7 @@ pub fn build(
         let screen = screen.clone();
         move |cx, text| {
             let mut screen = screen.borrow_mut();
+            screen.flush_pending(cx.app());
             if screen.guide.visible() {
                 screen.guide.dismiss(cx.app());
                 let paste = Event::Paste(text.to_owned());
@@ -586,12 +583,16 @@ const PULL_REQUESTS_EVERY: Duration = Duration::from_secs(5);
 impl Screen {
     /// Everything heard that waits, each as the library applied it.
     fn hear(&mut self, app: &App) {
+        let before = self.daemons.revision();
         // Every view draws what the library holds before anything else is told, which may act on what one shows. What
         // the library follows waits for what is told, which may show another thread.
         while let Some(notice) = self.daemons.notice(&self.shown()) {
             match notice {
                 Notice::Response { ticket, response } => {
-                    self.views_catch_up(app);
+                    // Views already level with the library need not look again, as between two pieces of a terminal's output.
+                    if self.page_drawn != self.daemons.revision() {
+                        self.views_catch_up(app);
+                    }
                     self.respond(app, ticket, response);
                 }
                 Notice::Dropped { machine, disconnected, dropped } => {
@@ -605,7 +606,9 @@ impl Screen {
                 told => self.told(app, told),
             }
         }
-        self.marks.refresh(app);
+        if self.daemons.revision() != before {
+            self.marks.refresh_by_frame(app);
+        }
     }
 
     /// To what asked under the ticket: the feature that hears it, or the screen, for its own opening of a thread,
@@ -700,6 +703,7 @@ impl Screen {
         if key.kind == KeyEventKind::Release {
             return false;
         }
+        self.flush_pending(app);
         let press = crate::keys::press(key);
         if keys::held_enter(&press, &self.seen(app)) {
             return true;
@@ -709,6 +713,12 @@ impl Screen {
         if self.confirming.asks() {
             self.confirming_key(app, key);
             return true;
+        }
+        if self.list.confirming_over_dialog() {
+            return self.list_key(app, key, None);
+        }
+        if self.stack().dialog() == Some(DialogKind::Settings) {
+            self.list.cancel_pending_delete();
         }
         if self.guide.pending() {
             return self.follow_leader(app, key);
@@ -774,12 +784,18 @@ impl Screen {
     /// text to copy it is not taken for a click. The right button, which selects nothing, clicks a thread's row, and
     /// text, which is the left button's to select. What it gives back is the key a click stands for.
     fn mouse(&mut self, app: &App, event: &MouseEvent) -> Option<KeyEvent> {
+        if event.kind != MouseEventKind::Moved {
+            self.flush_pending(app);
+        }
         self.touch(app);
         if self.guide.pending() && !self.guide.visible() && matches!(event.kind, MouseEventKind::Down(_)) {
             self.guide.dismiss(app);
         }
-        if self.confirming.asks() || self.guide.visible() {
+        if self.confirming.asks() || self.list.confirming_over_dialog() || self.guide.visible() {
             return self.overlay_click(event);
+        }
+        if self.stack().dialog() == Some(DialogKind::Settings) && matches!(event.kind, MouseEventKind::Down(_)) {
+            self.list.cancel_pending_delete();
         }
         if self.control_mouse(app, event) {
             return None;
@@ -800,7 +816,7 @@ impl Screen {
         let on = self.clicks.under(event).filter(|click| right || !matches!(click, Click::Text(_)));
         if keys == Layer::Column(Column::Details)
             && matches!(event.kind, MouseEventKind::Down(_))
-            && !matches!(on, Some(Click::Command(Command::Leader)))
+            && !matches!(on, Some(Click::Command(Command::Leader | Command::Help)))
         {
             self.reveal(app);
         }
@@ -835,9 +851,15 @@ impl Screen {
             _ => return None,
         }
         let (button, pressed, at) = self.pressed.take()?;
-        if event.kind != MouseEventKind::Up(button) || pressed != on {
+        if event.kind != MouseEventKind::Up(button) {
             return None;
         }
+        let on = match pressed {
+            // The rows may move while the button is down. The click is still on the row it was made on.
+            Some(Click::Row(_)) if at == (event.x, event.y) => pressed,
+            _ if pressed == on => on,
+            _ => return None,
+        };
         if button == MouseButton::Right && !matches!(on, Some(Click::Text(_))) {
             self.right_click(app, event, on);
             return None;
@@ -969,6 +991,12 @@ impl Screen {
             return self.pane_menu(app);
         }
         let Some(Click::Row(row)) = on.filter(|_| !self.starting()) else { return };
+        if self.stack().dialog() == Some(DialogKind::Settings) {
+            if self.dialogs.borrow_mut().settings.archive_menu(row) {
+                self.marks.over(app);
+            }
+            return;
+        }
         if !self.list.mark_thread(row) {
             return;
         }
@@ -1199,7 +1227,7 @@ impl Screen {
 
     fn page_list_action(&self, command: Command) -> bool {
         let entry = keys::entry_of(command);
-        (entry.owner == Owner::List || command == Command::ProjectSettings)
+        (self.stack().owner(command) == Owner::List || command == Command::ProjectSettings)
             && command != Command::NewWithoutProject
             && self.stack().place() == CommandPlace::Page
             && entry.offered(CommandPlace::Page)
@@ -1262,8 +1290,7 @@ impl Screen {
     }
 
     fn listed(&self) -> Option<Listed> {
-        let shows = |archive| if archive { Listed::Archive } else { Listed::Projects(self.list.chosen_project()) };
-        (self.stack().place() == CommandPlace::List).then(|| shows(self.list.shows_archive()))
+        (self.stack().place() == CommandPlace::List).then(|| Listed(self.list.chosen_project()))
     }
 
     fn page_conversation(&self) -> Option<Rc<RefCell<Conversation>>> {
@@ -1398,6 +1425,8 @@ impl Screen {
         match instance {
             Instance::List => self.list_changed(app),
             Instance::Dialog(kind) if self.stack().dialog() == Some(*kind) => self.marks.over(app),
+            // Settings owns the update notice on the page even when the dialog is closed.
+            Instance::Dialog(DialogKind::Settings) => self.marks.page(app),
             Instance::Dialog(_) => {}
             Instance::Pane(opened) => self.marks.pane(app, opened.companion),
             Instance::Conversation(_) | Instance::MessageBox => self.marks.page(app),
@@ -1486,6 +1515,10 @@ impl Screen {
                 Ask::Leave { thread, to } => self.go_on(app, thread, to),
                 Ask::Tell(thread, said) => self.tell(app, thread, &said),
                 Ask::Organize(thread, change) => self.list_acts(app, |list, cx| list.organize_one(thread, change, cx)),
+                Ask::Archived(thread, command) => {
+                    self.list_acts(app, |list, cx| list.archived(app, thread, command, cx));
+                    self.list_changed(app);
+                }
                 Ask::Forget(started_by) => self.forget(started_by),
                 Ask::Enter(project) => self.enter(app, project),
                 Ask::ChooseDefaults(project) => self.show_defaults(app, project),
@@ -1624,11 +1657,7 @@ impl Screen {
     fn ask_delegated(&mut self, app: &App, chat: Chat) {
         let Some(conversation) = self.page_of(chat).conversation().cloned() else { return };
         let Some(shown) = self.thread_of(chat) else { return };
-        let children = self.daemons.delegated(shown).into_iter().filter_map(|id| {
-            let at = ThreadAt::new(shown.machine, id);
-            self.daemons.follows(at).then(|| self.daemons.thread(at)).flatten()
-        });
-        let (delegated, private) = lithium_client::review::delegated(children);
+        let (delegated, private) = self.daemons.asks_under(shown);
         conversation.borrow_mut().set_delegated(app, delegated, private);
     }
 
@@ -1641,8 +1670,18 @@ impl Screen {
         machine: Machine,
         answer: feature::Answer,
     ) -> bool {
-        let hear = |feature: &mut dyn Feature, cx: &mut dyn Context| feature.heard(app, ticket, machine, answer, cx);
-        self.act_in(app, by, hear)
+        // The emulator draws a terminal's output by itself. All else that shows of it is whether there are lines to
+        // scroll back through, which says what the keys and the search offer.
+        let output = matches!(&answer, feature::Answer::Response(response) if response.is_output());
+        let scrolled = output.then(|| self.companions.scrolled_terminals());
+        let heard = self.lend_to(app, by, None, |feature, cx| {
+            feature.heard(app, ticket, machine, answer, cx);
+            !output
+        });
+        if scrolled.is_some_and(|before| before != self.companions.scrolled_terminals()) {
+            self.marks.all_by_frame(app);
+        }
+        heard
     }
 
     fn draw_page(&mut self, app: &App) {
@@ -1863,17 +1902,20 @@ impl Screen {
         let dialogs = self.dialogs.borrow();
         let section = dialog.and_then(|kind| dialogs.settings_section(kind, self.cover.under_search()));
         let placement = match dialog {
-            Some(DialogKind::Settings) => dialogs.settings.navigation.placement(app, None, true),
-            _ if section.is_some() => dialogs.settings.navigation.placement(
-                app,
-                section.map(|page| page.root(dialogs.settings.remote())),
-                section != Some(crate::settings::Section::SourceControl),
-            ),
+            Some(DialogKind::Settings | DialogKind::Help) => crate::sidebar::placement(app),
+            _ if let Some(page) = section => {
+                dialogs.settings.navigation.editor(
+                    app,
+                    page.root(dialogs.settings.remote()),
+                    page != crate::settings::Section::SourceControl,
+                );
+                crate::sidebar::placement(app)
+            }
             Some(DialogKind::Search | DialogKind::Keys) => dialog::Placement::Center,
             Some(DialogKind::Large) => dialog::Placement::FullScreen,
             _ => dialog::Placement::Top,
         };
-        if !matches!(placement, dialog::Placement::Fixed { .. }) {
+        if dialog != Some(DialogKind::Settings) && section.is_none() {
             dialogs.settings.navigation.view.visible(false);
         }
         drop(dialogs);
@@ -1935,7 +1977,8 @@ impl Screen {
     fn draw_list(&mut self, app: &App) {
         let (folder, _, project) = self.here();
         let here = self.list_here(&folder, project);
-        if !self.threads_show() {
+        if !self.threads_show() && !self.list.confirming_over_dialog() {
+            self.list.popup.show(false);
             self.list.take_here(&here);
             return;
         }
@@ -2317,7 +2360,6 @@ impl Screen {
             Some(ListChoice::Resume(project)) => self.resume_project(app, project),
             Some(ListChoice::Open(id)) => self.open(app, id),
             Some(ListChoice::Draft(id)) => self.open_draft(app, id),
-            Some(ListChoice::LeftArchive) => return self.back_to_settings(app),
             Some(ListChoice::Run(command)) => return self.run(app, command),
             None => {}
         }
@@ -2443,8 +2485,16 @@ impl Screen {
     }
 
     fn list_changed(&mut self, app: &App) {
-        if let Some(message) = self.list.page_notice() {
-            self.note(message);
+        if let Some(notice) = self.list.page_notice() {
+            if self.stack().dialog() == Some(DialogKind::Settings) && self.dialogs.borrow().settings.in_archive() {
+                // On success the row leaves the archive. Reserve the page's warning for a refusal.
+                if notice.refusing {
+                    self.dialogs.borrow_mut().settings.tell(&notice.text);
+                    self.marks.over(app);
+                }
+            } else {
+                self.note(notice.text);
+            }
         }
         self.find_home(app);
         self.browse(app);
@@ -2501,6 +2551,13 @@ impl Screen {
         self.confirming.draw(app);
         self.guide.draw(app);
         self.marks.all(app);
+    }
+
+    /// What waits to be drawn, drawn now, so that a key, a paste or a click acts on what the daemons last said.
+    fn flush_pending(&mut self, app: &App) {
+        if self.marks.pending() {
+            self.flush(app);
+        }
     }
 
     /// The one place the screen draws: each part marked since the last flush, once.

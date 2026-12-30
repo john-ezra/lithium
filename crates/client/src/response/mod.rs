@@ -14,7 +14,7 @@ pub mod terminal;
 pub mod thread;
 pub mod usage;
 
-use lithium_protocol::Failure;
+use lithium_protocol::{Failure, TerminalEvent};
 
 /// What a daemon replied to a command, under the ticket the command gave out.
 #[derive(Clone, Debug, PartialEq)]
@@ -33,6 +33,14 @@ pub enum Response {
     Terminal(terminal::TerminalResponse),
     Thread(thread::ThreadResponse),
     Usage(usage::UsageResponse),
+}
+
+impl Response {
+    /// Whether it is what a terminal's programs wrote since its screen was told, which only the app's own emulator of
+    /// the terminal holds.
+    pub fn is_output(&self) -> bool {
+        matches!(self, Self::Terminal(terminal::TerminalResponse::Event(TerminalEvent::Output { .. })))
+    }
 }
 
 /// The reply as `read` reads it, or the daemon's refusal.

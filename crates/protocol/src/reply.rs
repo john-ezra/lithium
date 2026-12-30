@@ -86,6 +86,11 @@ pub struct Replied {
 }
 
 impl Replied {
+    /// Of a request refused before it was carried out, whatever its type.
+    pub fn refused(request: RequestId, failure: Failure) -> Self {
+        Self { request, result: Err(failure), at: At::default() }
+    }
+
     /// A value that is not a `T` is a failure of the daemon's.
     pub fn read<T: DeserializeOwned>(&self) -> Result<T, Failure> {
         let value = self.result.as_ref().map_err(Clone::clone)?;

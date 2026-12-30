@@ -152,6 +152,11 @@ pub fn typed<'t>(text: &'t str, here: &Here) -> Typed<'t> {
     if refused { Typed::Refused(name) } else { Typed::Sent }
 }
 
+/// Said where a command typed is one Lithium does not send.
+pub fn refused(name: &str) -> String {
+    format!("Lithium has no /{name} command")
+}
+
 /// The name a message starts with as a command, and what follows it. A first word that holds another `/` or `\` is a
 /// path.
 fn command(text: &str) -> Option<(&str, &str)> {

@@ -8,6 +8,11 @@ use crate::models::provider_name;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use std::ops::Range;
 
+/// Text from outside on one line, its runs of white space each a space, as an app that shapes its own text shows it.
+pub fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// How long something has run, as `7s`, `3m 04s` or `2h 05m`.
 pub fn elapsed(ms: u64) -> String {
     let seconds = ms / 1000;
@@ -138,6 +143,11 @@ pub fn card_standing(task: &Task, now: u64) -> String {
     format!("{kind} · {state}{ran}")
 }
 
+/// Whether the time a card of `tasks` says goes on counting.
+pub fn counts(tasks: &[Task]) -> bool {
+    tasks.iter().any(|task| task.ended.is_none())
+}
+
 /// What a task card says the task runs on: its agent, its model, and the machine where that is not this one. `model`
 /// is the selected model's name, where the task selected one and its name is known.
 pub fn runs_on(task: &Task, model: Option<String>, machine: Option<&str>, line: impl Fn(&str) -> String) -> String {
@@ -212,7 +222,7 @@ pub fn group_standing(tasks: &[&Task]) -> String {
 }
 
 /// Replies are written as CommonMark with GitHub's tables, strikethrough and task lists.
-const WRITTEN_AS: Options =
+pub(super) const WRITTEN_AS: Options =
     Options::ENABLE_TABLES.union(Options::ENABLE_STRIKETHROUGH).union(Options::ENABLE_TASKLISTS);
 
 /// Plain text for previews, keeping the contents of code spans and links.

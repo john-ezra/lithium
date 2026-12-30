@@ -14,9 +14,9 @@ use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::request;
 use lithium_protocol::{
     AcceptedAnswers, Account, Action, Attachment, Choice, ClientLine, ClientMessage, DaemonLine, Ended, Failure,
-    GroupUpdate, Item, ItemId, ItemKind, ItemState, ModelList, Project, ProjectId, Question, RememberedChoice, Replied,
-    RequestId, ScheduleList, SendId, Sourced, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, ThreadUpdate,
-    Workspace, WorkspaceUpdate, decode,
+    GroupUpdate, ItemData, ItemId, ItemKind, ItemState, ModelList, Project, ProjectId, Question, RememberedChoice,
+    Replied, RequestId, ScheduleList, SendId, SentFile, Sourced, Thread, ThreadEvent, ThreadId, ThreadState,
+    ThreadSummary, ThreadUpdate, Upload, Workspace, WorkspaceUpdate, decode,
 };
 use lithium_testing::TestFolder;
 use opentui::prelude::App;
@@ -32,6 +32,12 @@ pub(crate) const THREAD: ThreadId = ThreadId(1);
 /// Stands in for the identifier the screen made, which a test cannot know.
 pub(crate) fn unnamed_id() -> SendId {
     decode("\"00000000000000000000000000000000\"").unwrap()
+}
+
+/// A file as the screen sent it through a test's transport, which carries every file in its message.
+pub(crate) fn whole(file: &SentFile) -> &Upload {
+    let SentFile::Whole(upload) = file else { panic!("the file was to follow its message: {file:?}") };
+    upload
 }
 
 pub(crate) fn unnamed(sent: &[ClientMessage]) -> Vec<ClientMessage> {
@@ -185,7 +191,7 @@ pub(crate) fn earlier() -> Thread {
         watch_wakes: Vec::new(),
         question_wakes: Vec::new(),
         items: vec![
-            Item {
+            ItemData {
                 switch: None,
                 id: ItemId(0),
                 kind: ItemKind::UserMessage,
@@ -200,8 +206,9 @@ pub(crate) fn earlier() -> Thread {
                 scheduled_task: None,
                 started: None,
                 ended: None,
-            },
-            Item {
+            }
+            .into(),
+            ItemData {
                 switch: None,
                 id: ItemId(1),
                 kind: ItemKind::AssistantText,
@@ -216,7 +223,8 @@ pub(crate) fn earlier() -> Thread {
                 scheduled_task: None,
                 started: None,
                 ended: None,
-            },
+            }
+            .into(),
         ],
         waiting: Vec::new(),
         running_turn: None,
@@ -317,6 +325,7 @@ impl From<WholeList> for WorkspaceUpdate {
             threads,
             default_mode: Default::default(),
             agents_start_fast: false,
+            keep_awake: None,
             last_agent: None,
             writer: None,
             writers: Vec::new(),
@@ -518,6 +527,16 @@ fn thread_line(machine: Machine, said: &ThreadSaid, streams: &ThreadStreams) -> 
     })
 }
 
+/// The outline of the thread as the stand-in daemon says it, on the stream the app last asked for it on.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct OutlineSaid(pub Thread);
+
+fn outline_lines(machine: Machine, OutlineSaid(thread): &OutlineSaid) -> Vec<DaemonLine> {
+    let asks = |asked: &ClientMessage| matches!(asked, ClientMessage::Outline(asked) if asked.thread == thread.id);
+    let replied = oldest(machine, asks).map(|request| lithium_testing::reply(request, Ok(())));
+    replied.into_iter().chain([on_stream(machine, asks, &thread.outline())]).collect()
+}
+
 /// Of the requests still unanswered on the machine, the oldest that `is` says is the one, which is then answered.
 fn oldest(machine: Machine, is: impl Fn(&ClientMessage) -> bool) -> Option<RequestId> {
     UNANSWERED.with_borrow_mut(|unanswered| {
@@ -579,6 +598,12 @@ pub(crate) fn heard_through(app: &App, inbox: &Inbox, take: impl Fn(&App) + Clon
     let (said, of) = (say(), streams.clone());
     on_machine(app, move |app, machine, of_thread: &ThreadSaid| {
         if let Some(line) = thread_line(machine, of_thread, &of) {
+            said(app, machine, line);
+        }
+    });
+    let said = say();
+    on_machine(app, move |app, machine, outline: &OutlineSaid| {
+        for line in outline_lines(machine, outline) {
             said(app, machine, line);
         }
     });

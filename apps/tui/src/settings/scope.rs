@@ -45,13 +45,8 @@ impl Settings {
             };
             return Some(SettingsChoice::Act(Act::Configure(action)));
         }
-        if section.is_updates() {
-            let target = match (section, &self.remote) {
-                (Section::GroupUpdates, _) => UpdateTarget::Group,
-                (_, Some((_, name))) => UpdateTarget::Remote(name.clone()),
-                (_, None) => UpdateTarget::Local,
-            };
-            self.cursor = self.updates.review(target).map(Act::Manage);
+        if section == Section::Updates {
+            self.cursor = self.updates.review().map(Act::Manage);
             return Some(SettingsChoice::Act(Act::Manage(Manage::Enter)));
         }
         None

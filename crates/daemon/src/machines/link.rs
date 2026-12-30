@@ -1,25 +1,24 @@
 //! Nothing that passes over a link is kept or logged.
 
-use super::noise::{self, PrivateKey, PublicKey, read_frame, read_handshake, remote, write_handshake};
+use super::dial::{Fault, dial_any};
+use super::noise::{self, PublicKey, read_frame, read_handshake, remote, write_handshake};
 use super::presence::Snapshot;
 use super::roster::Roster;
 use super::{Machines, files, lock, since_epoch};
-use lithium_protocol::machines::{HANDSHAKE_FRAME, LINK_PAYLOAD, MachinesAnswer, QUIET_FOR, SILENT_FOR};
+use lithium_protocol::machines::{HANDSHAKE_FRAME, MachinesAnswer};
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
-
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
+use std::time::SystemTime;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::TcpStream;
-
-/// For each address, from dialing to the end of the handshake.
-pub(super) const LINKED_WITHIN: Duration = Duration::from_secs(10);
 
 pub(crate) struct Channel {
     pub(crate) stream: DuplexStream,
     pub(super) key: PublicKey,
+    /// Whether a phone opened it, whose key names no member.
+    pub(super) phone: bool,
 }
 
 impl Channel {
@@ -125,17 +124,6 @@ pub(super) enum Why {
     },
 }
 
-pub(super) enum Fault {
-    Unreached(io::Error),
-    Failed(io::Error),
-    /// As a machine does that does not allow this one.
-    NotAllowed,
-    /// The group can tell us about a member before it tells that member about us.
-    Joining,
-    /// Took longer than [`LINKED_WITHIN`].
-    Silent,
-}
-
 impl NoLink {
     /// A refusal before the handshake is also what a peer running an older
     /// link format sends. Do not abandon a saved delegation during an upgrade.
@@ -163,7 +151,7 @@ impl NoLink {
             Why::Unmade(why) | Why::Waiting(why) | Why::Declined(why) => why.clone(),
             Why::Tried { name, tried } => {
                 let mut said: Vec<String> =
-                    tried.iter().map(|(address, fault)| fault.says(name, placed.then_some(*address))).collect();
+                    tried.iter().map(|(address, fault)| said(fault, name, placed.then_some(*address))).collect();
                 if !placed {
                     // Without their addresses, two that failed alike say the same.
                     said.dedup();
@@ -174,25 +162,23 @@ impl NoLink {
     }
 }
 
-impl Fault {
-    fn says(&self, name: &str, at: Option<SocketAddr>) -> String {
-        let place = at.map(|address| format!(" at {address}"));
-        let at = place.as_deref().unwrap_or_default();
-        match self {
-            Self::Unreached(error) => format!("{name} cannot be reached{at}: {error}"),
-            Self::Failed(error) => format!("linking with {name} failed: {error}"),
-            Self::Joining => {
-                format!("{name}{at} has not accepted the first connection yet. The group may still be syncing.")
-            }
-            Self::NotAllowed => {
-                let at = place.as_deref().unwrap_or(" in its place");
-                format!(
-                    "{name} refused the connection{at}. Check that both machines are in the same group, enabled and \
-                     running compatible versions of Lithium."
-                )
-            }
-            Self::Silent => format!("{name} did not answer{at} within ten seconds"),
+fn said(fault: &Fault, name: &str, at: Option<SocketAddr>) -> String {
+    let place = at.map(|address| format!(" at {address}"));
+    let at = place.as_deref().unwrap_or_default();
+    match fault {
+        Fault::Unreached(error) => format!("{name} cannot be reached{at}: {error}"),
+        Fault::Failed(error) => format!("linking with {name} failed: {error}"),
+        Fault::Joining => {
+            format!("{name}{at} has not accepted the first connection yet. The group may still be syncing.")
         }
+        Fault::NotAllowed => {
+            let at = place.as_deref().unwrap_or(" in its place");
+            format!(
+                "{name} refused the connection{at}. Check that both machines are in the same group, enabled and \
+                 running compatible versions of Lithium."
+            )
+        }
+        Fault::Silent => format!("{name} did not answer{at} within ten seconds"),
     }
 }
 
@@ -218,13 +204,26 @@ impl Machines {
         }
         let caller = remote(&handshake)?;
         if !takes(&self.roster().map_err(io::Error::other)?, &caller) {
-            refused("its key is not a member's of this machine's group");
+            refused("its key is not one this machine takes there");
             return Ok(None);
         }
         write_handshake(&mut stream, &mut handshake).await?;
         let transport = handshake.into_transport_mode().map_err(noise::failed)?;
         self.answered.through(&from, || format!("took a connection from {from} again"));
         Ok(Some((stream, transport, caller)))
+    }
+
+    /// As [`dial_any`], trying first the address of the member that last worked.
+    pub(super) async fn dial_member<T, F: Future<Output = Result<T, Fault>>>(
+        &self,
+        key: PublicKey,
+        addresses: &[SocketAddr],
+        handshake: impl Fn(TcpStream) -> F,
+    ) -> Result<T, Vec<(SocketAddr, Fault)>> {
+        let last = lock(&self.last_good).get(&key).copied();
+        let (address, linked) = dial_any(addresses, last, handshake).await?;
+        lock(&self.last_good).insert(key, address);
+        Ok(linked)
     }
 
     /// Keeps nothing for a machine no longer a member.
@@ -237,25 +236,6 @@ impl Machines {
         })
         .map(|_| ())
     }
-}
-
-/// A machine that closes the handshake has not taken this one, as one of whose group this is not a member does, and as
-/// one of an earlier Lithium that knows no such connection does.
-pub(super) async fn dial(
-    first: u8,
-    address: SocketAddr,
-    own: &PrivateKey,
-    target: &PublicKey,
-) -> Result<(TcpStream, snow::TransportState), Fault> {
-    let mut stream = TcpStream::connect(address).await.map_err(Fault::Unreached)?;
-    let mut handshake = noise::known_handshake(first, own, Some(target)).map_err(Fault::Failed)?;
-    let second = noise::first_reply(&mut stream, first, &mut handshake)
-        .await
-        .map_err(Fault::Failed)?
-        .ok_or(Fault::NotAllowed)?;
-    read_handshake(&mut handshake, &second).map_err(Fault::Failed)?;
-    let transport = handshake.into_transport_mode().map_err(|error| Fault::Failed(noise::failed(error)))?;
-    Ok((stream, transport))
 }
 
 /// A local client owns only its stream. Closing the client leaves the work connection open.
@@ -274,39 +254,4 @@ pub(crate) async fn carry(
         writer.shutdown().await
     };
     tokio::try_join!(sending, receiving).map(|_| ())
-}
-
-/// Once either direction fails, every user of the connection must reconnect. A quiet
-/// connection still needs to notice a sleeping peer before the next request.
-pub(super) async fn transport(
-    stream: TcpStream,
-    transport: snow::TransportState,
-    wire: DuplexStream,
-) -> io::Result<()> {
-    let transport = Mutex::new(transport);
-    let (mut from, mut to) = stream.into_split();
-    let (mut reader, mut writer) = tokio::io::split(wire);
-    let sending = async {
-        let mut plain = vec![0; LINK_PAYLOAD];
-        loop {
-            let length = match tokio::time::timeout(QUIET_FOR, reader.read(&mut plain)).await {
-                Ok(Ok(0)) => return Ok(()),
-                Ok(n) => n?,
-                Err(_) => 0,
-            };
-            let sealed = noise::seal(&mut lock(&transport), &plain[..length])?;
-            tokio::time::timeout(SILENT_FOR, noise::write_frame(&mut to, &sealed)).await??;
-        }
-    };
-    let receiving = async {
-        loop {
-            let frame = tokio::time::timeout(SILENT_FOR, read_frame(&mut from, usize::from(u16::MAX))).await??;
-            let plain = noise::open(&mut lock(&transport), &frame)?;
-            writer.write_all(&plain).await?;
-        }
-    };
-    tokio::select! {
-        result = sending => result,
-        result = receiving => result,
-    }
 }

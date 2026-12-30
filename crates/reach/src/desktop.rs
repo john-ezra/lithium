@@ -115,7 +115,7 @@ fn converse(
     let start = request::Start {
         selection: None,
         agent: Some("test".to_owned()),
-        folder,
+        folder: folder.clone(),
         worktree: None,
         first: None,
         send_id,
@@ -139,6 +139,9 @@ fn converse(
         .map_err(|error| format!("cannot send a message: {error}"))?;
     shown_thread.wait_until("the end of its turn", |thread| turns_ended(thread) == 1)?;
     shown_thread.holds(&[Turn { message: MESSAGE, items: vec![said(lithiumd::REPLY)] }])?;
+    // Home starts without a project and can still choose one as projects arrive.
+    call(started.until_it_answers(&places.socket)?, request::NoProject {})
+        .map_err(|error| format!("cannot open No project: {error}"))?;
 
     let showing = RunRecorder::new(APP, start_app(scratch, screen, places, app)?, runs);
     let started_at = Instant::now();
@@ -163,14 +166,21 @@ fn converse(
     };
     let seen = |thread: &lithium_protocol::Thread| thread.ended.is_some() && thread.seen == thread.ended;
     shown(shown_thread.until("its turn seen in the app", jump, seen))?;
-    // The new thread is on the agent the app was started with.
-    screen.type_keys(&led(NEW_THREAD))?;
+    // Another project is now the most recent. New thread must still start in the open thread's project.
+    let other = scratch.0.join("other");
+    call(started.until_it_answers(&places.socket)?, request::AddProject { folder: other.display().to_string() })
+        .map_err(|error| format!("cannot add another project: {error}"))?;
     std::thread::sleep(SETTLE);
+    screen.type_keys(&led(NEW_THREAD))?;
     screen.type_keys(&[TYPED_IN_APP])?;
     screen.type_keys(&["-k", "Return"])?;
     let started_in_app = ThreadFile::new(&places.lithium.userdata(), &[&id]);
     started_in_app.wait_until("the end of its turn", |thread| turns_ended(thread) == 1)?;
     started_in_app.holds(&[Turn { message: TYPED_IN_APP, items: vec![said(lithiumd::REPLY)] }])?;
+    let started_in = started_in_app.read()?.folder;
+    if started_in != folder {
+        return Err(format!("new thread started in {started_in} from a thread in {folder}"));
+    }
     let (_, kept) = started_in_app.found()?;
 
     screen.type_keys(&led(CHANGES))?;

@@ -96,12 +96,13 @@ impl Question {
 
 impl List {
     pub(super) fn draw_question(&mut self, app: &App, presentation: Presentation, model: &Model) {
-        if !matches!(presentation, Presentation::Confirmation | Presentation::Prompt) {
+        let confirming = presentation == Presentation::Confirmation || self.confirming_over_dialog();
+        if !confirming && presentation != Presentation::Prompt {
             self.popup.show(false);
             return;
         }
         self.question.prepare(app);
-        if presentation == Presentation::Confirmation {
+        if confirming {
             self.draw_confirmation(app);
         } else {
             self.draw_asking(app, model);

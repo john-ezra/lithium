@@ -134,8 +134,7 @@ async fn attempt(daemon: &Daemon, thread: &Thread, writer: &Writer, from: &Title
     // A worktree removed by hand leaves the thread's folder gone, where no provider's program can start.
     let folder = thread.folder();
     let folder = if Path::new(&folder).is_dir() { folder } else { project.folder.clone() };
-    let attached = attachments.iter().filter_map(|attachment| Attached::of(daemon.store(), attachment));
-    let attached: Vec<Attached> = attached.collect();
+    let attached = crate::attachments::kept_to_name(daemon.store(), &attachments).await;
     let prompt = title_prompt(&message, &project.title, previous.as_deref(), &attached);
     let asked = WriteRequest { prompt, keys: TITLE_KEYS, images: attached, apart: true };
     let written = writer.write(Path::new(&folder), &asked).await?;
@@ -417,8 +416,7 @@ pub(crate) fn name_branch(thread: &Arc<Thread>, naming: BranchNaming) {
 }
 
 async fn renamed(naming: &BranchNaming, writer: &Writer, first: FirstMessage) -> Result<String, String> {
-    let attached = first.attachments.iter().filter_map(|attachment| Attached::of(&naming.store, attachment));
-    let attached: Vec<Attached> = attached.collect();
+    let attached = crate::attachments::kept_to_name(&naming.store, &first.attachments).await;
     let asked = WriteRequest {
         prompt: branch_prompt(&first.text, &attached),
         keys: BRANCH_KEYS,

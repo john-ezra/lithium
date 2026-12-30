@@ -7,7 +7,7 @@
 use super::Shell;
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Asked, Heard, Opening, Place, SaidIn, Word};
-use crate::features::ChooserPage;
+use crate::features::chooser_page;
 use crate::keys::{Column, DialogKind, Owner};
 use crate::look;
 use crate::shown::{PaneOf, Showing};
@@ -166,11 +166,12 @@ impl Shell {
         self.shown_moved(window, cx);
     }
 
-    /// The library follows what the window shows, and every view hears that it moved.
+    /// The request view saves unfinished answers on `Shown`. Until then the library has no reason to keep
+    /// following a subagent whose parent just left the page.
     pub(super) fn shown_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.follow(cx);
         self.navigation.arrived(window, cx);
         self.tell_all(Heard::Shown, window, cx);
+        self.follow(cx);
         cx.notify();
     }
 
@@ -320,7 +321,7 @@ impl Shell {
                         Page::New(_) => new.choices.asked_agent(),
                     };
                     let listed = snapshot.list().listed.contains(&machine);
-                    let fresh = NewThread::from_page(&ChooserPage::of(None, cx), agent, machine, folder, listed);
+                    let fresh = NewThread::from_page(&chooser_page(None, cx), agent, machine, folder, listed);
                     leave_new(cx);
                     client.open_new_thread(fresh);
                 }

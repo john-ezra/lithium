@@ -5,7 +5,7 @@ use lithium_protocol::{
     ContextUsage, Cost, Cut, DaemonLine, DefaultModel, Defaults, DelegatedFrom, Deleted, Delivery, Diff, DiffPage,
     Discussion, Ended, Failure, FailureKind, FileDiff, FileEntry, FileMatches, ForkedFrom, Found, FoundMessage,
     FoundThread, GitAct, GitAction, GitDone, GitStatus, Goal, GoalStatus, Head, Hello, Hint, HintField, Input,
-    IssueLink, IssueLinkSource, Item, ItemId, ItemKind, ItemState, Limit, LimitReading, Limits, Lines, LinkSource,
+    IssueLink, IssueLinkSource, ItemData, ItemId, ItemKind, ItemState, Limit, LimitReading, Limits, Lines, LinkSource,
     MarkedSpan, MergeMethod, Model, ModelList, ModelOption, ModelUsage, Models, NewWorktree, OptionValue, Options,
     OrganizeAction, PeriodThreads, PeriodUsage, Pool, Project, ProjectAction, ProjectId, PullRequestAccess,
     PullRequestAct, PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
@@ -218,27 +218,30 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ]
         .into_iter()
         .zip(0..)
-        .map(|(kind, id)| Item {
-            switch: (kind == ItemKind::Switched)
-                .then(|| lithium_protocol::Switch { from: "one".to_owned(), to: "another".to_owned() }),
-            id: ItemId(id),
-            kind,
-            text: text.clone(),
-            attachments: if id == 3 { attachments.clone() } else { Vec::new() },
-            input: (kind == ItemKind::ToolCall).then(|| Input::Command { command: attachments[0].clone() }),
-            state: [ItemState::Open, ItemState::Complete, ItemState::Failed][id as usize % 3],
-            request: (kind == ItemKind::PermissionRequest).then(|| Request {
-                call: Some(ItemId(3)),
-                answer: Some(Answer::DenyWith(text.clone())),
-                takes: AcceptedAnswers { session: true, words: true },
-            }),
-            questions: (kind == ItemKind::Question)
-                .then(|| Questions { asked: questions.clone(), replies: replies.clone() }),
-            todos: if kind == ItemKind::Todos { todos.clone() } else { Vec::new() },
-            send_id: (kind == ItemKind::UserMessage).then_some(send_id),
-            scheduled_task: (kind == ItemKind::UserMessage).then(|| "Morning check".to_owned()),
-            started: Some(1_764_547_200_000 + id),
-            ended: (id % 3 != 0).then_some(1_764_547_260_000 + id),
+        .map(|(kind, id)| {
+            ItemData {
+                switch: (kind == ItemKind::Switched)
+                    .then(|| lithium_protocol::Switch { from: "one".to_owned(), to: "another".to_owned() }),
+                id: ItemId(id),
+                kind,
+                text: text.clone(),
+                attachments: if id == 3 { attachments.clone() } else { Vec::new() },
+                input: (kind == ItemKind::ToolCall).then(|| Input::Command { command: attachments[0].clone() }),
+                state: [ItemState::Open, ItemState::Complete, ItemState::Failed][id as usize % 3],
+                request: (kind == ItemKind::PermissionRequest).then(|| Request {
+                    call: Some(ItemId(3)),
+                    answer: Some(Answer::DenyWith(text.clone())),
+                    takes: AcceptedAnswers { session: true, words: true },
+                }),
+                questions: (kind == ItemKind::Question)
+                    .then(|| Questions { asked: questions.clone(), replies: replies.clone() }),
+                todos: if kind == ItemKind::Todos { todos.clone() } else { Vec::new() },
+                send_id: (kind == ItemKind::UserMessage).then_some(send_id),
+                scheduled_task: (kind == ItemKind::UserMessage).then(|| "Morning check".to_owned()),
+                started: Some(1_764_547_200_000 + id),
+                ended: (id % 3 != 0).then_some(1_764_547_260_000 + id),
+            }
+            .into()
         })
         .collect(),
         waiting: vec![
@@ -390,7 +393,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::SendNow(request::SendNow { thread, item, turn: item }));
     round_trip(&ClientMessage::EditWaiting(request::EditWaiting { thread, item, text: text.clone() }));
     round_trip(&ClientMessage::RemoveWaiting(request::RemoveWaiting { thread, item }));
-    round_trip(&ClientMessage::Open(request::Open { thread }));
+    round_trip(&ClientMessage::Open(request::Open { thread, held: None }));
     round_trip(&ClientMessage::Fork(request::Fork { thread, reply: ItemId(2), send_id: SendId::new().unwrap() }));
     round_trip(&ClientMessage::SideChat(request::SideChat {
         agent: None,
@@ -694,7 +697,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         round_trip(&line);
     }
     round_trip(&ClientMessage::Workspace(request::Workspace { proxy_addresses: true }));
-    round_trip(&ClientMessage::Group(request::Group {}));
+    round_trip(&ClientMessage::Group(request::Group { changes: true }));
     round_trip(&ClientMessage::Schedules(request::Schedules {}));
     let states =
         [ThreadState::Idle, ThreadState::Working, ThreadState::Asking, ThreadState::Failed, ThreadState::Waiting];
@@ -803,6 +806,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         threads,
         default_mode: RuntimeMode::Auto,
         agents_start_fast: true,
+        keep_awake: Some(false),
         last_agent: Some(text.clone()),
         writer: writer.clone(),
         writers: vec![text.clone()],
@@ -820,6 +824,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         threads: Vec::new(),
         default_mode: RuntimeMode::FullAccess,
         agents_start_fast: false,
+        keep_awake: None,
         last_agent: None,
         writer: None,
         writers: Vec::new(),
@@ -898,7 +903,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&WorkspaceUpdate::NewThreads { mode: RuntimeMode::Auto, agent: Some(text.clone()) });
     round_trip(&WorkspaceUpdate::NewThreads { mode: RuntimeMode::FullAccess, agent: None });
     round_trip(&ClientMessage::LetAgentsStartFast(request::LetAgentsStartFast { allowed: true }));
-    round_trip(&WorkspaceUpdate::AgentsStartFast { allowed: true });
+    round_trip(&ClientMessage::SetKeepAwake(request::SetKeepAwake { enabled: false }));
+    round_trip(&WorkspaceUpdate::AgentSettings { agents_start_fast: true, keep_awake: Some(true) });
     round_trip(&ClientMessage::Seen(request::Seen { thread, turn: item }));
     round_trip(&ClientMessage::MarkUnread(request::MarkUnread { thread }));
     reply_round_trip(project.clone());
@@ -933,7 +939,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         whole(Thread { selection: None, ..snapshot.clone() }),
         whole(snapshot),
     ];
-    stream_round_trip(&request::Open { thread }, snapshots, Ended::Deleted);
+    stream_round_trip(&request::Open { thread, held: None }, snapshots, Ended::Deleted);
     let events = [
         ThreadEvent::MessageWaiting {
             agent: Some("another".to_owned()),
@@ -1091,7 +1097,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::PullRequestFound { found: None },
     ];
     let events = events.into_iter().map(|event| ThreadUpdate::Event { event }).collect();
-    stream_round_trip(&request::Open { thread }, events, Ended::Left);
+    stream_round_trip(&request::Open { thread, held: None }, events, Ended::Left);
 }
 
 #[test]
@@ -1270,6 +1276,30 @@ fn a_turn_the_agent_starts_by_itself_opens_with_its_reason_which_names_it() {
             (1, ItemKind::UserMessage, "Second".to_owned(), ItemState::Complete),
         ]
     );
+}
+
+/// A thread that came out other than it went in would be shown as the conversation it is not.
+#[test]
+fn a_whole_thread_reads_back_as_it_was_sent_and_is_compressed_only_for_a_reader_that_offered() {
+    let mut thread = Thread::new(ThreadId(1), "Test agent", "/");
+    for item in 0..200 {
+        let text = format!("Step {item}: \"naïve\" \\ 🏁\nline {}", item * 7919);
+        thread.apply(&ThreadEvent::ItemStarted { item: ItemId(item), kind: ItemKind::ToolCall, text, at: None });
+    }
+    let whole = ThreadUpdate::Snapshot { thread: Box::new(thread) };
+    let asked = request::Open { thread: ThreadId(1), held: None };
+    let sent = |reader: &Hello| {
+        let line = encode(&asked.streamer(RequestId(7)).packing_for(reader).at(3, &whole));
+        let Ok(DaemonLine::Stream { line: read, .. }) = decode(std::str::from_utf8(&line).unwrap()) else {
+            panic!("not a line of the stream")
+        };
+        assert_eq!(read.number(), Some(3));
+        assert_eq!(read.read::<ThreadUpdate, ()>(), Ok(Streamed::Item(whole.clone())));
+        line.len()
+    };
+    let (plain, compressed) = (sent(&Hello::current()), sent(&Hello::over_network()));
+    assert!(plain > serde_json::to_string(&whole).unwrap().len(), "compressed for a reader that did not offer");
+    assert!(compressed * 2 < plain, "{compressed} of {plain} bytes");
 }
 
 /// Peers of different versions must still read each other's hello, so its wire form is fixed.

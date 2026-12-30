@@ -1,0 +1,170 @@
+#!/bin/sh
+# Builds what the iPhone app's Xcode project takes from the client library, into apps/ios/target/bridge: the bridge
+# crate for iPhone and for the simulator, packaged as LithiumBridge.xcframework; the Swift side of it, which UniFFI
+# writes from the library itself, in Swift; the app's icons and what its launch screen draws, in Icons.xcassets; its
+# fonts and the Info.plist that registers them; and the notices the app carries. Run it before building the app, and
+# again after a change to its fonts, Info.plist, the bridge or the crates it is built from. It needs Xcode and rustup's
+# iPhone targets.
+# bin/ios-bridge
+set -eu
+cd "$(dirname "$0")/.."
+root=$PWD
+cd apps/ios
+
+# The C that the library compiles is stamped with the oldest iOS it runs on, the app's own, and not the SDK's.
+IPHONEOS_DEPLOYMENT_TARGET=$(sed -n 's/^[[:space:]]*IPHONEOS_DEPLOYMENT_TARGET = \([0-9.]*\);$/\1/p' \
+    Lithium.xcodeproj/project.pbxproj | sort -u)
+case $IPHONEOS_DEPLOYMENT_TARGET in
+    '' | *[!0-9.]*)
+        echo "ios-bridge: the project should name one IPHONEOS_DEPLOYMENT_TARGET, and names '$IPHONEOS_DEPLOYMENT_TARGET'" >&2
+        exit 1
+        ;;
+esac
+export IPHONEOS_DEPLOYMENT_TARGET
+
+out=target/bridge
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# An iOS custom font is named by its PostScript name. Both families' files are named for those, so one list supplies
+# Swift with the exact face to use for each weight and slant, and iOS with the files to register.
+fonts=../gui/fonts
+family=inter
+if [ "${LITHIUM_THE_FUTURE_DIR+set}" = set ] || [ -d "$fonts/the-future" ]; then
+    family=the-future
+fi
+source_dir=${LITHIUM_THE_FUTURE_DIR-"$root/apps/gui/fonts/$family"}
+case $source_dir in
+    /*) ;;
+    *) echo "ios-bridge: LITHIUM_THE_FUTURE_DIR must be an absolute path" >&2; exit 1 ;;
+esac
+mkdir "$work/Fonts"
+cp Info.plist "$work/Info.plist"
+plutil -insert UIAppFonts -array "$work/Info.plist"
+echo 'enum SansFace: String {' > "$work/SansFace.swift"
+while IFS= read -r file; do
+    name=${file%.*}
+    case ${name#*-} in
+        Regular) face=regular ;;
+        Medium) face=emphasis ;;
+        Bold | SemiBold) face=strong ;;
+        Italic) face=italic ;;
+        BoldItalic | SemiBoldItalic) face=strongItalic ;;
+        *) echo "ios-bridge: unknown font face $file" >&2; exit 1 ;;
+    esac
+    if [ ! -s "$source_dir/$file" ]; then
+        echo "ios-bridge: missing or empty $file for $family" >&2
+        exit 1
+    fi
+    cp "$source_dir/$file" "$work/Fonts/"
+    plutil -insert UIAppFonts -string "Fonts/$file" -append "$work/Info.plist"
+    echo "    case $face = \"$name\"" >> "$work/SansFace.swift"
+done < "$fonts/$family.txt"
+echo '}' >> "$work/SansFace.swift"
+
+# The paths of the sources, which a panic's message names, are given from Cargo's home and the repository, so that the
+# app carries nothing of the home it was built in.
+cargo_home=${CARGO_HOME:-$HOME/.cargo}
+export RUSTFLAGS="--remap-path-prefix=$cargo_home=cargo --remap-path-prefix=$root/="
+export CFLAGS="-ffile-prefix-map=$cargo_home=cargo"
+for target in aarch64-apple-ios aarch64-apple-ios-sim; do
+    cargo build --locked --release -p lithium-bridge --target "$target" --message-format=json-render-diagnostics \
+        > "$work/$target.jsonl"
+done
+unset RUSTFLAGS CFLAGS
+
+# UniFFI reads what the bridge exports from the library it built, so the two sides cannot disagree.
+cargo run --locked --quiet -p lithium-bindgen -- generate --language swift --metadata-no-deps --out-dir "$work/swift" \
+    target/aarch64-apple-ios-sim/release/liblithium_bridge.a
+mkdir "$work/headers"
+mv "$work/swift/lithium_bridgeFFI.h" "$work/headers/"
+mv "$work/swift/lithium_bridgeFFI.modulemap" "$work/headers/module.modulemap"
+
+rm -rf "$out"
+mkdir -p "$out/Notices/licenses"
+xcodebuild -create-xcframework -output "$out/LithiumBridge.xcframework" \
+    -library target/aarch64-apple-ios/release/liblithium_bridge.a -headers "$work/headers" \
+    -library target/aarch64-apple-ios-sim/release/liblithium_bridge.a -headers "$work/headers" > /dev/null
+mv "$work/SansFace.swift" "$work/swift/"
+mv "$work/swift" "$out/Swift"
+mv "$work/Fonts" "$work/Info.plist" "$out/"
+
+# The icons are Lucide's, taken from the files of the crate the desktop app takes its own from, at the version and
+# checksum the desktop app's lockfile pins, so that the two draw alike. That crate builds only with GPUI, so it is read
+# here and not built. The marks Lithium draws itself are the desktop app's own files.
+lucide_version=$(sed -n '/^name = "gpui-kit-assets"$/{n;s/^version = "\(.*\)"$/\1/p;}' ../gui/Cargo.lock)
+lucide_sha256=$(sed -n '/^name = "gpui-kit-assets"$/{n;n;n;s/^checksum = "\(.*\)"$/\1/p;}' ../gui/Cargo.lock)
+lucide=target/lucide/gpui-kit-assets-$lucide_version
+if [ ! -f "$lucide/.checksum" ] || [ "$(cat "$lucide/.checksum")" != "$lucide_sha256" ]; then
+    curl --fail --location --silent --show-error --output "$work/assets.crate" \
+        "https://static.crates.io/crates/gpui-kit-assets/gpui-kit-assets-$lucide_version.crate"
+    actual=$(shasum -a 256 "$work/assets.crate" | cut -d ' ' -f 1)
+    if [ "$actual" != "$lucide_sha256" ]; then
+        echo "ios-bridge: gpui-kit-assets $lucide_version has SHA-256 $actual, where the desktop app's lockfile pins $lucide_sha256" >&2
+        exit 1
+    fi
+    rm -rf "$lucide"
+    mkdir -p target/lucide
+    tar -xzf "$work/assets.crate" -C target/lucide "gpui-kit-assets-$lucide_version/assets/icons" \
+        "gpui-kit-assets-$lucide_version/LICENSE-LUCIDE"
+    echo "$lucide_sha256" > "$lucide/.checksum"
+fi
+# Each by the name the app asks for it by, as the desktop app names the same in apps/gui/src/parts/icons.rs, and the
+# file it is drawn from: Lucide's by its name, and Lithium's own under own/.
+catalog=$out/Icons.xcassets
+mkdir -p "$catalog"
+echo '{ "info" : { "author" : "xcode", "version" : 1 } }' > "$catalog/Contents.json"
+for icon in Arc:own/arc Asking:circle-alert Back:chevron-left Blocked:triangle-alert Check:check Close:x \
+    Command:terminal Copy:copy Deleting:trash Doing:own/doing Edit:pencil Failed:circle-x Folded:chevron-right \
+    Folder:folder More:ellipsis New:square-pen Resume:play Ring:own/ring Search:search Send:arrow-up \
+    Stop:own/stop Tasks:list-todo Terminal:square-terminal Thought:lightbulb Ticked:square-check ToEnd:arrow-down \
+    Tool:wrench Unfolded:chevron-down Unknown:circle-question-mark Unread:own/unread Unticked:square Waiting:ellipsis; do
+    name=${icon%%:*} file=${icon#*:}
+    case $file in
+        own/*) from=../gui/src/parts/$file.svg ;;
+        *) from=$lucide/assets/icons/$file.svg ;;
+    esac
+    mkdir "$catalog/$name.imageset"
+    cp "$from" "$catalog/$name.imageset/$name.svg"
+    # Tinted with the color it is drawn in, and kept as lines so that it is sharp at every size text is set at.
+    cat > "$catalog/$name.imageset/Contents.json" <<CONTENTS
+{
+  "images" : [ { "filename" : "$name.svg", "idiom" : "universal" } ],
+  "info" : { "author" : "xcode", "version" : 1 },
+  "properties" : { "preserves-vector-representation" : true, "template-rendering-intent" : "template" }
+}
+CONTENTS
+done
+cp "$lucide/LICENSE-LUCIDE" "$out/Notices/licenses/Lucide"
+
+# What iOS draws from the tap on the app's icon until the app itself draws: the mark on the window's ground, in the
+# library's own colors and at the size the app draws the mark. Info.plist names the two. The alpha is written 1.000,
+# since a plain 1 compiles to 1 in 255, which iOS draws as black. iOS keeps the picture it draws from these until the
+# phone or simulator restarts, even where the app is deleted, so see a change on a simulator that has not had the app.
+mkdir "$catalog/LaunchGround.colorset" "$catalog/LaunchMark.imageset"
+cargo run --locked --quiet -p lithium-bridge --example launch > "$work/launch"
+grounds= marks=
+while read -r mode ground ink; do
+    sed "s/currentColor/#$ink/g; s/<svg /&width=\"52\" height=\"52\" /" ../gui/src/parts/lithium.svg \
+        > "$catalog/LaunchMark.imageset/$mode.svg"
+    only="\"appearances\" : [ { \"appearance\" : \"luminosity\", \"value\" : \"$mode\" } ], "
+    [ "$mode" = dark ] || only=
+    rgb=$(echo "$ground" | sed 's/\(..\)\(..\)\(..\)/"red" : "0x\1", "green" : "0x\2", "blue" : "0x\3"/')
+    grounds="$grounds${grounds:+,
+    }{ $only\"idiom\" : \"universal\", \"color\" : { \"color-space\" : \"srgb\", \"components\" : { $rgb, \"alpha\" : \"1.000\" } } }"
+    marks="$marks${marks:+,
+    }{ $only\"idiom\" : \"universal\", \"filename\" : \"$mode.svg\" }"
+done < "$work/launch"
+info='"info" : { "author" : "xcode", "version" : 1 }'
+echo "{ \"colors\" : [ $grounds ], $info }" > "$catalog/LaunchGround.colorset/Contents.json"
+echo "{ \"images\" : [ $marks ], $info, \"properties\" : { \"preserves-vector-representation\" : true } }" \
+    > "$catalog/LaunchMark.imageset/Contents.json"
+
+# The notices of what is in the library, the same crates for both, as bin/package-gui gathers the desktop app's.
+cp "$root/LICENSE.md" "$out/Notices/"
+(cd "$root" && bin/crate-notices) < "$work/aarch64-apple-ios.jsonl" > "$out/Notices/licenses/Rust"
+if [ "$family" = the-future ]; then
+    cp "$fonts/THE-FUTURE-NOTICE" "$out/Notices/licenses/TheFuture"
+else
+    cp "$fonts/inter/LICENSE" "$out/Notices/licenses/Inter"
+fi

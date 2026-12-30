@@ -1,14 +1,15 @@
-use super::Connection;
+use super::turns::Lane;
+use super::{Connection, Replying};
 use crate::adding::Told;
 use lithium_protocol::environment::{CheckoutAdded, CheckoutStep};
-use lithium_protocol::{DaemonLine, Ended, Failure, Replied, Replier, Replies, RequestId, Sourced, Streamed, Streamer};
+use lithium_protocol::{DaemonLine, Ended, Failure, Replier, Replies, RequestId, Sourced, Streamed, Streamer};
 use serde::Serialize;
 use std::convert::Infallible;
 use tokio::sync::{mpsc, oneshot, watch};
 
 /// What a stream's items come from, until it says how the stream ends. A stream numbered by what it follows has each
 /// item said with its number, as `(number, item)`.
-pub(super) trait Source<I, O>: Send + 'static {
+pub(crate) trait Source<I, O>: Send + 'static {
     fn next(&mut self) -> impl Future<Output = Streamed<I, O>> + Send;
 }
 
@@ -32,24 +33,27 @@ impl Source<CheckoutStep, CheckoutAdded> for watch::Receiver<Told> {
 
 impl<W> Connection<'_, W> {
     /// The reply, and on success the stream that `source` feeds after it, which ends as it says or as the client leaves
-    /// it. Its lines go through the outbox, so they come after the reply.
+    /// it.
     pub(super) fn open_stream<I: Serialize + Send + 'static, O: Serialize + Send + 'static>(
         &mut self,
         reply: Replier<()>,
         streamer: Streamer<I, O>,
         source: Result<impl Source<I, O>, Failure>,
-    ) -> Replied {
+    ) -> Replying {
         self.open(reply, streamer, source, Streamer::item)
     }
 
-    /// As [`Self::open_stream`], of a stream numbered by what it follows.
+    /// As [`Self::open_stream`], of a stream numbered by what it follows, its wholes compressed where the client takes
+    /// them so.
     pub(super) fn open_numbered<I: Serialize + Sourced + Send + 'static, O: Serialize + Send + 'static>(
         &mut self,
         reply: Replier<()>,
         streamer: Streamer<I, O>,
         source: Result<impl Source<(u64, I), O>, Failure>,
-    ) -> Replied {
-        self.open(reply, streamer, source, |streamer, (number, item)| streamer.at(*number, item))
+    ) -> Replying {
+        self.open(reply, streamer.packing_for(&self.hello), source, |streamer, (number, item)| {
+            streamer.at(*number, item)
+        })
     }
 
     fn open<S: Send + 'static, I: Serialize + Send + 'static, O: Serialize + Send + 'static>(
@@ -58,15 +62,15 @@ impl<W> Connection<'_, W> {
         streamer: Streamer<I, O>,
         source: Result<impl Source<S, O>, Failure>,
         line: fn(&mut Streamer<I, O>, &S) -> DaemonLine,
-    ) -> Replied {
+    ) -> Replying {
         let source = match source {
             Ok(source) => source,
-            Err(failure) => return reply.reply(Err(failure)),
+            Err(failure) => return Replying::Now(reply.reply(Err(failure))),
         };
         let (leaving, left) = oneshot::channel();
         self.streams.insert(streamer.stream(), leaving);
-        self.streaming.spawn(forward(streamer, source, line, left, self.outbox.clone()));
-        reply.reply(Ok(()))
+        let telling = move |lane| Box::pin(forward(streamer, source, line, left, lane)) as _;
+        Replying::Stream(reply.reply(Ok(())), Box::new(telling))
     }
 
     /// The stream ends as left, after what it has already handed on.
@@ -83,7 +87,7 @@ async fn forward<S, I: Serialize, O: Serialize>(
     mut source: impl Source<S, O>,
     line: fn(&mut Streamer<I, O>, &S) -> DaemonLine,
     mut left: oneshot::Receiver<Infallible>,
-    outbox: mpsc::Sender<DaemonLine>,
+    lane: Lane,
 ) -> RequestId {
     let stream = streamer.stream();
     let end = loop {
@@ -94,13 +98,13 @@ async fn forward<S, I: Serialize, O: Serialize>(
         };
         match said {
             Streamed::Item(item) => {
-                if outbox.send(line(&mut streamer, &item)).await.is_err() {
+                if lane.say(stream, &line(&mut streamer, &item)).await.is_err() {
                     return stream;
                 }
             }
             Streamed::End(end) => break end,
         }
     };
-    let _ = outbox.send(streamer.end(end)).await;
+    let _ = lane.say(stream, &streamer.end(end)).await;
     stream
 }

@@ -42,7 +42,7 @@ fn a_pasted_path_and_a_long_paste_are_attached_to_the_message_sent() {
     let ClientMessage::Send(request::Send { text: typed, attachments, .. }) = &unnamed(&sent.borrow())[0] else {
         panic!()
     };
-    assert_eq!((typed.as_str(), &attachments[..]), ("Look", &[image, text][..]));
+    assert_eq!((typed.as_str(), &attachments[..]), ("Look", &[image.into(), text.into()][..]));
 }
 
 #[test]
@@ -62,7 +62,7 @@ fn removing_a_draft_image_sends_only_the_other_files_with_the_text() {
 
     let sent = sent.borrow();
     let [ClientMessage::Send(send)] = sent.as_slice() else { panic!("{sent:?}") };
-    let files: Vec<_> = send.attachments.iter().map(|file| file.bytes.0.as_slice()).collect();
+    let files: Vec<_> = send.attachments.iter().map(|file| whole(file).bytes.0.as_slice()).collect();
     assert_eq!((send.text.as_str(), files), ("Look", vec![b"notes".as_slice(), b"share".as_slice()]));
 }
 
@@ -194,7 +194,10 @@ fn going_back_to_a_thread_shows_at_once_what_happened_while_away_and_what_was_ty
     let again = settled(&app);
 
     let look = |id| ClientMessage::Look(request::Look { thread: ThreadId(id) });
-    assert_eq!(unnamed(&sent.borrow()), [ClientMessage::Open(request::Open { thread: ThreadId(4) }), look(1), look(4)]);
+    assert_eq!(
+        unnamed(&sent.borrow()),
+        [ClientMessage::Open(request::Open { thread: ThreadId(4), held: None }), look(1), look(4)]
+    );
     assert!(!opened.contains("Half a thought"), "what was typed for one thread shows in another:\n{opened}");
     assert!(!away.contains("Answered while away"), "{away}");
     assert_eq!(rows(&back)[0], "Earlier question · project · test working", "{back}");

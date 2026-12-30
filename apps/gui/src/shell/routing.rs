@@ -9,13 +9,11 @@ use crate::shown::PaneOf;
 use gpui::{App, Context, Keystroke, Window};
 use lithium_client::keys::{PaneKeys, Press};
 
-/// The shell as it stands, for what the library asks of it. `under_dialog` asks as it stands under the dialog shown,
-/// as the palette lists the commands of what it covers.
+/// The palette asks what can run before it covers the view that has the keys.
 pub(super) struct Seen<'a> {
     pub shell: &'a Shell,
     pub window: &'a Window,
     pub cx: &'a App,
-    pub under_dialog: bool,
 }
 
 impl Seen<'_> {
@@ -26,8 +24,7 @@ impl Seen<'_> {
 
 impl Shown<PaneOf> for Seen<'_> {
     fn stack(&self) -> Stack<PaneOf> {
-        let stack = self.shell.stack(self.cx);
-        if self.under_dialog { Stack { dialog: None, ..stack } } else { stack }
+        self.shell.stack(self.cx)
     }
 
     fn available(&self, command: Command) -> bool {
@@ -69,7 +66,7 @@ pub(super) struct Hearing<'a, 'c> {
 
 impl Hearing<'_, '_> {
     fn seen(&self) -> Seen<'_> {
-        Seen { shell: self.shell, window: self.window, cx: self.cx, under_dialog: false }
+        Seen { shell: self.shell, window: self.window, cx: self.cx }
     }
 }
 

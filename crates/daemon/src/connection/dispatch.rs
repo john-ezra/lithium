@@ -1,24 +1,25 @@
+use super::arriving::Taken;
 use super::follows::{GroupFeed, ScheduleFeed, WorkspaceFeed};
 use super::threads::Starting;
-use super::{Connection, Replying};
+use super::{Caller, Connection, Replying};
 use crate::daemon::{Daemon, Start, no_such_thread};
+use crate::delegation::{OutlineFeed, TaskFeed};
 use crate::github::Target;
 use crate::projects::no_such_project;
 use crate::pull_requests;
 use crate::setup::AskedBy;
-use crate::thread::{ForkAt, SentMessage};
+use crate::thread::{ForkAt, SentMessage, Thread};
 use lithium_protocol::request;
 use lithium_protocol::{
-    At, Call, ClientMessage, Deleted, Delivered, Ended, Failure, FileMatches, Found, Replies, RequestId, Source,
-    Streamed, Subscription,
+    At, Call, ClientMessage, Deleted, Delivered, Ended, Failure, FileMatches, Found, Replies, RequestId, SentFile,
+    Source, Streamed, Subscription, ThreadId,
 };
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot};
 
-impl<W: AsyncWrite + Unpin> Connection<'_, W> {
+impl<W> Connection<'_, W> {
     fn start_thread(&self, request: RequestId, asked: request::Start, delegated: bool) -> Replying {
         let reply = asked.replier(request);
         if !delegated && let Err(why) = self.daemon.machines.standing().require_host() {
@@ -30,12 +31,12 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
     }
 
     /// Says, for each message a client sends, how it is carried out, and so when its reply comes. Every request gets a
-    /// [`Replying`] that holds its one reply, which [`Connection::take`] sends.
+    /// [`Replying`] that holds its one reply, which [`Connection::reply`] sends.
     pub(super) async fn dispatch(&mut self, request: RequestId, message: ClientMessage) -> io::Result<Replying> {
         let daemon = self.daemon;
         Ok(match message {
             ClientMessage::Start(asked) => self.start_thread(request, asked, false),
-            ClientMessage::StartTask(asked) => self.start_thread(request, asked.0, self.linked),
+            ClientMessage::StartTask(asked) => self.start_thread(request, asked.0, self.caller.is_linked()),
             ClientMessage::Fork(asked) => {
                 let (reply, streamer) = (asked.replier(request), asked.streamer(request));
                 let request::Fork { thread, reply: at, send_id } = asked;
@@ -68,7 +69,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             }
             ClientMessage::ProjectCheckout(asked) => {
                 let reply = asked.replier(request);
-                if !self.linked {
+                if !self.caller.is_linked() {
                     return Ok(Replying::Now(reply.reply(listed(Err("Choose a linked machine.".into())))));
                 }
                 let daemon = daemon.clone();
@@ -76,12 +77,12 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             }
             ClientMessage::AddCheckout(asked) => {
                 let (reply, streamer) = (asked.replier(request), asked.streamer(request));
-                if self.linked && asked.assign_to.is_some() {
+                if self.caller.is_linked() && asked.assign_to.is_some() {
                     return Ok(Replying::Now(
                         reply.reply(Err(Failure::refused("Add a Worker checkout through your local daemon."))),
                     ));
                 }
-                Replying::Now(self.open_stream(reply, streamer, Ok(crate::adding::begin(daemon, asked))))
+                self.open_stream(reply, streamer, Ok(crate::adding::begin(daemon, asked)))
             }
             ClientMessage::StopCheckout(asked) => {
                 daemon.adding.stop(&asked.folder);
@@ -105,7 +106,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             }
             ClientMessage::EditProject(asked) => {
                 let (reply, daemon) = (asked.replier(request), daemon.clone());
-                if self.linked {
+                if self.caller.is_linked() {
                     return Ok(Replying::Now(
                         reply.reply(listed(Err("Edit the group project through your local daemon.".into()))),
                     ));
@@ -121,28 +122,39 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 })
             }
 
-            ClientMessage::Open(asked) => {
-                let id = asked.thread;
+            ClientMessage::Open(mut asked) => {
+                let (id, held) = (asked.thread, asked.held.take());
                 let thread = daemon.thread(id).ok_or_else(|| Failure::not_found(no_such_thread(id)));
-                let source = thread.and_then(|thread| self.thread_feed(thread));
+                let source = thread.and_then(|thread| self.thread_feed(thread, held));
                 daemon.opened(id);
-                Replying::Now(self.open_numbered(asked.replier(request), asked.streamer(request), source))
+                self.open_numbered(asked.replier(request), asked.streamer(request), source)
+            }
+            ClientMessage::Outline(asked) => {
+                let source = self.thread(asked.thread).and_then(|thread| OutlineFeed::of(thread, self.linked()));
+                self.open_numbered(asked.replier(request), asked.streamer(request), source)
+            }
+            ClientMessage::FollowTask(asked) => {
+                let thread = self.thread(asked.thread);
+                let source = thread.and_then(|thread| TaskFeed::of(thread, asked.message, self.linked()));
+                self.open_numbered(asked.replier(request), asked.streamer(request), source)
             }
             ClientMessage::Workspace(asked) => {
-                let source = Ok(WorkspaceFeed::of(daemon.clone(), self.linked, asked.proxy_addresses));
-                Replying::Now(self.open_numbered(asked.replier(request), asked.streamer(request), source))
+                let source = Ok(WorkspaceFeed::of(daemon.clone(), self.caller.is_linked(), asked.proxy_addresses));
+                self.open_numbered(asked.replier(request), asked.streamer(request), source)
             }
             // Another machine's client has no say in this machine's group.
             ClientMessage::Group(asked) => {
-                let source = match self.linked {
+                let source = match self.caller.is_linked() {
                     true => Err(Failure::refused("a client of another machine does not follow this machine's group")),
-                    false => Ok(GroupFeed::of(daemon.clone())),
+                    false => Ok(GroupFeed::of(daemon.clone(), asked.changes, self.caller == Caller::Local)),
                 };
-                Replying::Now(self.open_stream(asked.replier(request), asked.streamer(request), source))
+                // Which opens on everything the other machines list.
+                let streamer = asked.streamer(request).packing_for(&self.hello);
+                self.open_stream(asked.replier(request), streamer, source)
             }
             ClientMessage::Schedules(asked) => {
                 let source = Ok(ScheduleFeed::of(daemon.clone()));
-                Replying::Now(self.open_numbered(asked.replier(request), asked.streamer(request), source))
+                self.open_numbered(asked.replier(request), asked.streamer(request), source)
             }
             ClientMessage::OpenTerminal(asked) => {
                 let request::OpenTerminal { thread: id, number, size } = asked;
@@ -290,9 +302,13 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let set = daemon.remembered().let_agents_start_fast(asked.allowed);
                 Replying::Now(asked.replier(request).reply(listed(set.map(|at| ((), at)))))
             }
+            ClientMessage::SetKeepAwake(asked) => {
+                let set = daemon.remembered().set_keep_awake(asked.enabled);
+                Replying::Now(asked.replier(request).reply(listed(set.map(|at| ((), at)))))
+            }
             ClientMessage::ArchiveSubagents(asked) => {
                 let reply = asked.replier(request);
-                if !self.linked {
+                if !self.caller.is_linked() {
                     return Ok(Replying::Now(reply.reply(done_at(Err(Failure::refused("Only for linked machines."))))));
                 }
                 let daemon = daemon.clone();
@@ -372,7 +388,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 Replying::read(reply, async move { Ok(removable.await) })
             }
             ClientMessage::ListThreads(asked) => {
-                let (reply, daemon, linked) = (asked.replier(request), daemon.clone(), self.linked);
+                let (reply, daemon, linked) = (asked.replier(request), daemon.clone(), self.caller.is_linked());
                 Replying::read(reply, async move {
                     let no_project = || Failure::not_found(no_such_project(asked.project.unwrap_or_default()));
                     let mut listed = daemon.listed(asked.project).ok_or_else(no_project)?;
@@ -394,6 +410,20 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             ClientMessage::Models(asked) => {
                 let (reply, models) = (asked.replier(request), daemon.agents().models(asked.agent));
                 Replying::read(reply, async move { Ok(models.await) })
+            }
+            ClientMessage::Piece(asked) => {
+                let (reply, thread, sha256) = (asked.replier(request), asked.thread, asked.sha256);
+                match self.arriving.take(daemon, asked).await {
+                    Ok(Taken::Held(held)) => Replying::Now(reply.reply(Ok(held))),
+                    Ok(Taken::Whole { names, bytes }) => {
+                        let daemon = daemon.clone();
+                        Replying::run(reply, async move {
+                            let kept = crate::attachments::keep_followed(daemon.store(), thread, sha256, names, bytes);
+                            kept.await.map_err(Failure::failed)
+                        })
+                    }
+                    Err(refused) => Replying::Now(reply.reply(Err(refused))),
+                }
             }
             ClientMessage::Content(asked) => {
                 let (reply, content) = (asked.replier(request), daemon.store().content_of(asked.sha256));
@@ -440,7 +470,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             }
             ClientMessage::Usage(asked) => {
                 let (reply, daemon) = (asked.replier(request), daemon.clone());
-                let local = !self.linked;
+                let local = !self.caller.is_linked();
                 Replying::read(reply, async move {
                     let mut report = daemon.usage(Some(asked.starts.clone())).await.map_err(Failure::failed)?;
                     if local {
@@ -539,7 +569,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                     });
                     told
                 });
-                Replying::Now(self.open_stream(asked.replier(request), asked.streamer(request), source))
+                self.open_stream(asked.replier(request), asked.streamer(request), source)
             }
             ClientMessage::GitStatus(asked) => {
                 let thread =
@@ -552,7 +582,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                     });
                     told
                 });
-                Replying::Now(self.open_stream(asked.replier(request), asked.streamer(request), source))
+                self.open_stream(asked.replier(request), asked.streamer(request), source)
             }
             // A checkout cut off part way would leave the folder half moved.
             ClientMessage::Switch(asked) => {
@@ -593,14 +623,14 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
         })
     }
 
+    /// The thread, or that the daemon has no such thread.
+    fn thread(&self, id: ThreadId) -> Result<Arc<Thread>, Failure> {
+        self.daemon.thread(id).ok_or_else(|| Failure::not_found(no_such_thread(id)))
+    }
+
     /// What the thread does with what was asked, or that the daemon has no such thread.
-    fn with_thread<T>(
-        &self,
-        id: lithium_protocol::ThreadId,
-        act: impl FnOnce(&crate::thread::Thread) -> T,
-    ) -> Result<T, Failure> {
-        let thread = self.daemon.thread(id).ok_or_else(|| Failure::not_found(no_such_thread(id)))?;
-        Ok(act(&thread))
+    fn with_thread<T>(&self, id: ThreadId, act: impl FnOnce(&Thread) -> T) -> Result<T, Failure> {
+        Ok(act(&*self.thread(id)?))
     }
 }
 
@@ -624,14 +654,19 @@ async fn take_message(
 ) -> Result<(Option<Delivered>, At), Failure> {
     let request::Send { thread: id, text, send_id, agent, selection, steer, attachments } = asked;
     let thread = daemon.thread(id).ok_or_else(|| Failure::not_found(no_such_thread(id)))?;
+    let following = attachments.iter().any(|file| matches!(file, SentFile::Following(_)));
     // Kept before the message is sent, since the message refers to them.
     let kept = crate::attachments::keep(daemon.store(), id, attachments).await.map_err(Failure::failed)?;
+    // A person's message is offered to the turn it was sent into once its files are kept, and after each they sent
+    // into it before. An agent's, which no file follows, is offered as it is taken, and the agent told how it joined.
+    let into = steer.filter(|_| from == Sender::Person);
+    let arrived = into.filter(|_| following).map(|_| daemon.store().arrived(&kept));
     let message = SentMessage {
         text,
         send_id,
         agent: agent.clone(),
         selection: selection.clone(),
-        steer,
+        steer: steer.filter(|_| into.is_none()),
         attachments: kept,
         unattended: from != Sender::Person,
         scheduled_task: None,
@@ -642,6 +677,9 @@ async fn take_message(
     };
     let sent = crate::delegation::send(daemon, &thread, message, author).map_err(Failure::failed)?;
     let Some(taken) = sent else { return Ok((None, thread.at())) };
+    if let Some(turn) = into {
+        thread.send_into(taken.message, turn, arrived);
+    }
     let taken = if from == (Sender::Agent { restart: true }) { taken.restarting(&thread) } else { taken };
     let listed = |count: Option<u64>| count.map_or_else(At::default, |count| At::of(Source::Workspace, count));
     let on = agent.unwrap_or_else(|| thread.runs_on().0);

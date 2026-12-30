@@ -22,15 +22,19 @@ mod updates;
 
 pub use index::NONE_FOUND;
 pub use kept::{Kept, StoredToolCalls, in_force, keeps_lane};
-pub use pages::{Fit, General, Host, Providers, general, overview, providers, switcher, threads, unavailable};
+pub use pages::{
+    Fit, General, Host, Providers, archive, archive_allows, archive_title, general, overview, providers, switcher,
+    threads, unavailable,
+};
 pub use sign_ins::{Reveal, Revealed, SignIns};
 pub use updates::{
-    Manage, Releases, STARTUP_CHECK_AFTER, Scope, UpdateReview, UpdateTarget, Updates, availability, found,
-    package_versions,
+    Manage, Releases, STARTUP_CHECK_AFTER, Scope, UPDATE_ACTIONS, UpdateReview, Updates, availability,
+    package_versions, update_notice,
 };
 
 use crate::data::{Preference, PreferenceAction, RuntimeMode, ToolCalls};
-use crate::machine::Machine;
+use crate::keys::Command;
+use crate::machine::{Machine, ThreadAt};
 use crate::search::SettingsPage;
 use crate::theme::ThemeChoice;
 
@@ -42,7 +46,6 @@ pub enum Section {
     Defaults,
     AllAccounts,
     Connection,
-    GroupUpdates,
     Library,
     General,
     Updates,
@@ -60,14 +63,14 @@ pub enum Section {
 
 /// Only the destinations in the sidebar. Search also reaches the pages within each.
 pub const GROUPS: [(&str, &[Section]); 2] = [
-    ("", &[Section::Local, Section::Remote, Section::Group]),
+    ("", &[Section::Local, Section::Remote, Section::Group, Section::Updates]),
     ("Workspace", &[Section::Projects, Section::ScheduledTasks, Section::Archive]),
 ];
 
 const INTERFACE: &[Section] = &[Section::General, Section::Keybindings];
 const AGENTS: &[Section] = &[Section::Providers, Section::Accounts, Section::Threads];
-const SYSTEM: &[Section] = &[Section::Updates, Section::Connection];
-const MEMBERSHIP: &[Section] = &[Section::Environments, Section::GroupUpdates];
+const SYSTEM: &[Section] = &[Section::Connection];
+const MEMBERSHIP: &[Section] = &[Section::Environments];
 const SHARED: &[Section] = &[Section::Defaults, Section::Library, Section::AllAccounts, Section::SourceControl];
 
 /// A section that is a view of its own, which Settings shows in its place.
@@ -77,7 +80,6 @@ pub enum Apart {
     Schedules,
     Linear,
     Machines,
-    Archived,
 }
 
 /// What typing on the first page asks for, before anything is typed.
@@ -114,10 +116,6 @@ impl Section {
         matches!(self, Self::Accounts | Self::AllAccounts)
     }
 
-    pub fn is_updates(self) -> bool {
-        matches!(self, Self::Updates | Self::GroupUpdates)
-    }
-
     /// Every page as search lists it, by its name and its words, numbered in the order of [`Section::all`].
     pub fn searched() -> Vec<SettingsPage> {
         Self::all().map(|section| SettingsPage { name: section.name(), words: section.words() }).collect()
@@ -136,7 +134,6 @@ impl Section {
             Section::Defaults => "Interface defaults",
             Section::AllAccounts => "Account overview",
             Section::Library => "Skills library",
-            Section::GroupUpdates => "Group updates",
             Section::Connection => "Connection & startup",
             Section::General => "Interface",
             Section::Updates => "Updates",
@@ -160,16 +157,15 @@ impl Section {
             Section::Group => "Members and shared settings",
             Section::Defaults => "Preferences shared by the group",
             Section::AllAccounts => "Compare sign-ins across machines",
-            Section::Connection => "Connections and starting the server at login",
-            Section::GroupUpdates => "Versions, channel and updates across the group",
+            Section::Connection => "Connections, paired phones and starting the server at login",
             Section::Library => "Share skills and instructions",
             Section::General => "Theme, alerts, tool calls, skills, thread width, and project list",
-            Section::Updates => "Installed versions and release channel",
+            Section::Updates => "Installed versions, release channels and updates for all machines",
             Section::Keybindings => "Search commands and their shortcuts",
             Section::Configuration => "Skills and instructions on this machine",
             Section::Providers => "Launch options and text generation",
             Section::Accounts => "Sign in to Claude and Codex",
-            Section::Threads => "Permissions and fast mode for subagents",
+            Section::Threads => "Permissions, delegation and background activity",
             Section::ScheduledTasks => "Prompts that run on a schedule",
             Section::Projects => "Defaults, setup, private files, secrets and machines",
             Section::SourceControl => "Connect Linear for the group",
@@ -187,7 +183,6 @@ impl Section {
             Section::Defaults => &["group defaults", "shared preferences", "inherit"],
             Section::AllAccounts => &["group accounts", "account status"],
             Section::Library => &["group library", "distribution", "share", "skills and instructions"],
-            Section::GroupUpdates => &["update all", "all machines", "check for updates", "release channel"],
             Section::Connection => &[
                 "start at login",
                 "start server at login",
@@ -198,6 +193,10 @@ impl Section {
                 "connections",
                 "network",
                 "listen",
+                "phone",
+                "iphone",
+                "pair a phone",
+                "qr code",
             ],
             Section::General => &[
                 "general",
@@ -224,9 +223,18 @@ impl Section {
                 "empty",
                 "sidebar",
             ],
-            Section::Updates => {
-                &["check for updates", "check for updates on startup", "update channel", "stable", "dev", "version"]
-            }
+            Section::Updates => &[
+                "check for updates",
+                "check for updates on startup",
+                "update all",
+                "all machines",
+                "group updates",
+                "release channel",
+                "update channel",
+                "stable",
+                "dev",
+                "version",
+            ],
             Section::Keybindings => &["keys", "keybindings", "shortcuts", "help"],
             Section::Configuration => &[
                 "agent configuration",
@@ -270,6 +278,9 @@ impl Section {
                 "speed",
                 "subagents",
                 "limits",
+                "background activity",
+                "keep awake while agents work",
+                "sleep",
             ],
             Section::ScheduledTasks => &["schedule", "scheduled", "tasks", "workflows"],
             Section::Projects => &[
@@ -316,7 +327,6 @@ impl Section {
             Section::ScheduledTasks => Some(Apart::Schedules),
             Section::SourceControl => Some(Apart::Linear),
             Section::Environments | Section::Connection => Some(Apart::Machines),
-            Section::Archive => Some(Apart::Archived),
             _ => None,
         }
     }
@@ -348,6 +358,8 @@ pub enum Line<A> {
         name: String,
         options: Vec<(Mark<A>, String)>,
         in_force: Option<usize>,
+        /// An action menu has no saved value.
+        placeholder: &'static str,
         source: Option<String>,
     },
     /// A switch holds both marks so the cursor stays here after the daemon acknowledges the change.
@@ -358,31 +370,30 @@ pub enum Line<A> {
         on: bool,
         source: Option<String>,
     },
-    /// A chart that takes no key: what heads each column, then its rows.
-    Chart {
-        columns: Vec<String>,
-        rows: Vec<ChartRow>,
+    /// An installed release and the action available for that machine.
+    Release {
+        machine: String,
+        versions: String,
+        status: String,
+        action: Option<(Stop<A>, &'static str)>,
     },
-}
-
-/// A row of a [`Line::Chart`]: a cell under each heading, or under the first ones alone where it has no more to
-/// show, and what is said after them, where anything is.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ChartRow {
-    pub cells: Vec<String>,
-    pub said: String,
 }
 
 impl<A> Line<A> {
     pub fn values(name: &str, options: Vec<(Mark<A>, String)>, in_force: Option<usize>) -> Self {
-        Self::Select { name: name.to_owned(), options, in_force, source: None }
+        Self::Select { name: name.to_owned(), options, in_force, placeholder: "Mixed", source: None }
+    }
+
+    pub fn selected(&self) -> Option<&str> {
+        let Self::Select { options, in_force, placeholder, .. } = self else { return None };
+        Some(in_force.and_then(|at| options.get(at)).map_or(placeholder, |(_, label)| label))
     }
 }
 
 /// A row takes one step to cross, however many choices its menu offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stop<A> {
-    at: Mark<A>,
+    pub at: Mark<A>,
     others: Vec<Mark<A>>,
     select: bool,
 }
@@ -397,6 +408,7 @@ impl<A: Copy + Eq> Line<A> {
     pub fn stop(&self) -> Option<Stop<A>> {
         match self {
             Self::Choice { mark, .. } => Some(Stop { at: *mark, others: vec![], select: false }),
+            Self::Release { action: Some((stop, _)), .. } => Some(stop.clone()),
             Self::Switch { mark, other, .. } => Some(Stop { at: *mark, others: vec![*other], select: false }),
             Self::Select { options, in_force, .. } => {
                 let at = options.get(in_force.unwrap_or_default())?.0;
@@ -409,6 +421,7 @@ impl<A: Copy + Eq> Line<A> {
     pub fn holds(&self, mark: Mark<A>) -> bool {
         match self {
             Self::Choice { mark: m, .. } => *m == mark,
+            Self::Release { action: Some((stop, _)), .. } => stop.holds(mark),
             Self::Switch { mark: m, other, .. } => *m == mark || *other == mark,
             Self::Select { options, .. } => options.iter().any(|(m, _)| *m == mark),
             _ => false,
@@ -428,6 +441,12 @@ pub fn landing<A: Copy + Eq>(stops: &[Stop<A>], at: Mark<A>) -> Option<Mark<A>> 
     stops.iter().find(|stop| stop.holds(at)).map(|stop| stop.at)
 }
 
+/// When the selected row leaves the page, stay near it even if another row arrived above it.
+pub fn neighbor<A: Copy + Eq>(before: &[Stop<A>], after: &[Stop<A>], mark: Mark<A>) -> Option<Mark<A>> {
+    let row = before.iter().position(|stop| stop.holds(mark))?;
+    before[row + 1..].iter().chain(before[..row].iter().rev()).find_map(|stop| landing(after, stop.at))
+}
+
 /// Where Enter opens a dropdown, the mark to put on its current value.
 pub fn dropdown<A: Copy + Eq>(stops: &[Stop<A>], at: Mark<A>) -> Option<Mark<A>> {
     stops.iter().find(|s| s.select && s.holds(at)).map(|s| s.at)
@@ -436,8 +455,8 @@ pub fn dropdown<A: Copy + Eq>(stops: &[Stop<A>], at: Mark<A>) -> Option<Mark<A>>
 /// Replace a closed dropdown by its current value and choices. While open, only those choices take keys.
 pub fn expand<A: Copy + Eq>(lines: &mut Vec<Line<A>>, at: Mark<A>) -> Option<Vec<Stop<A>>> {
     let i = lines.iter().position(|l| l.holds(at))?;
-    let Line::Select { name, options, in_force, .. } = &lines[i] else { return None };
-    let said = in_force.and_then(|n| options.get(n)).map_or_else(|| "Mixed".into(), |(_, label)| label.clone());
+    let Line::Select { name, .. } = &lines[i] else { return None };
+    let said = lines[i].selected()?.to_owned();
     let current = Line::Status { name: name.clone(), said };
     let Line::Select { options, in_force, .. } = std::mem::replace(&mut lines[i], current) else { unreachable!() };
     let end = i + 1 + options.len();
@@ -471,6 +490,7 @@ pub enum Mark<A> {
 /// What choosing a row of a page the library makes does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Choice {
+    Archived(ThreadAt, Command),
     Theme(ThemeChoice),
     Open(Section),
     Remote(Machine),
@@ -486,6 +506,7 @@ pub enum Choice {
     EveryProject(bool),
     Mode(RuntimeMode),
     AgentsStartFast(bool),
+    KeepAwake(bool),
     /// The machine's daemon is asked for its providers, which nothing has asked for yet.
     Connect(Machine),
     /// The provider of the machine's first accounts, by its place among them, is switched on or off.
@@ -539,8 +560,9 @@ impl Choice {
             | Choice::Readable(_)
             | Choice::EveryProject(_)
             | Choice::Mode(_) => "choose",
-            Choice::AgentsStartFast(_) | Choice::LoadedSkills(_) => "toggle",
+            Choice::AgentsStartFast(_) | Choice::KeepAwake(_) | Choice::LoadedSkills(_) => "toggle",
             Choice::Open(_) | Choice::On(..) | Choice::Remote(_) => "open",
+            Choice::Archived(..) => "choose",
             Choice::ResetPreference(_) => "reset",
             Choice::Connect(_) => "connect",
             Choice::Provider(..) | Choice::ShowAccounts(..) => "toggle",

@@ -3,15 +3,15 @@
 
 mod browse;
 
-use super::chooser::Page;
+use super::chooser::page;
 use crate::choices::{self, Line};
 use crate::daemons::Daemons;
 use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View};
 use crate::keys::{Command, DialogKind, Hint, Owner};
-use crate::listing::Listed;
 use crate::look::one_line;
 use crate::parts::Icon;
+use crate::shown::Showing;
 use browse::Folder;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, Keystroke, ParentElement,
@@ -53,8 +53,7 @@ fn machines(snapshot: &Snapshot) -> Vec<Machine> {
 }
 
 fn offered_now(cx: &App) -> Vec<PickableProject> {
-    let read = Listed::of(cx);
-    read.pickable_from(read.current_group(cx))
+    Daemons::global(cx).snapshot().pickable(Showing::global(cx).page())
 }
 
 impl Projects {
@@ -65,7 +64,7 @@ impl Projects {
     fn take(&mut self, key: Key, cx: &mut Context<Self>) {
         let Mode::Pick(picking) = &mut self.mode else { return };
         let typed = self.input.read(cx).value();
-        match picking.key(key, &typed, &offered_now(cx), &Page::of(None, cx)) {
+        match picking.key(key, &typed, &offered_now(cx), &page(None, cx)) {
             None => {}
             Some(Chosen::Back) => cx.emit(Ask::Close),
             Some(Chosen::Resume { at, .. }) => {
@@ -88,7 +87,7 @@ impl View for Projects {
     const OWNERS: &[Owner] = &[Owner::Dialog(DialogKind::Projects)];
 
     fn available(&self, _command: Command, cx: &App) -> bool {
-        project_picker::available(&Page::of(None, cx))
+        project_picker::available(&page(None, cx))
     }
 
     fn run(&mut self, _command: Command, _window: &mut Window, cx: &mut Context<Self>) {

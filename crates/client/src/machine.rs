@@ -4,7 +4,7 @@
 //! same name: the daemon lists no key to its clients, and its name for a member never changes, while where the group
 //! dials it can.
 
-use crate::link::Link;
+use crate::link::{Link, Route};
 use crate::models::Catalog;
 use crate::revision::Revision;
 use lithium_protocol::machines::{MachineKind, Member};
@@ -12,7 +12,7 @@ use lithium_protocol::{MemberId, ProjectId, Task, ThreadId};
 use std::cell::{Ref, RefCell};
 use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
+
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -20,6 +20,16 @@ pub struct Machine(u32);
 
 impl Machine {
     pub const HERE: Self = Self(0);
+
+    /// The number it is known by, for a binding to another language to carry, and [`Machine::numbered`] to give back.
+    pub fn number(self) -> u32 {
+        self.0
+    }
+
+    /// The machine whose [`Machine::number`] this is.
+    pub fn numbered(number: u32) -> Self {
+        Self(number)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -174,10 +184,13 @@ impl Machines {
     }
 
     /// The machines this one links to, in the order an app lists them, and this machine's kind, as this machine's
-    /// daemon says on a connection of its own.
-    pub async fn of_group(path: &Path) -> io::Result<Self> {
-        let mut link = Link::connect_for_machines(path).await?;
+    /// daemon says on a connection of its own. To a phone, this machine is the one it is paired with, by its name.
+    pub async fn of_group(route: &Route) -> io::Result<Self> {
+        let mut link = Link::connect_for_machines(route.clone()).await?;
         let machines = Self::new(link.linked_machines().await?);
+        if let Some(name) = route.paired_with() {
+            machines.0.borrow_mut().roster.named[0].name = name.to_owned();
+        }
         machines.here_is(link.own_kind().await?);
         Ok(machines)
     }
@@ -335,7 +348,8 @@ impl Roster {
 
     /// The member of the group this machine links to by `name`, which a user named it by, or why there is none.
     pub fn member(&self, name: &str) -> Result<Machine, String> {
-        self.named(name).ok_or_else(|| format!("{name} is not a member of this machine's group that it links to"))
+        self.named(name)
+            .ok_or_else(|| format!("{name} is not a member of {}'s group that it links to", self.name(Machine::HERE)))
     }
 
     pub fn named(&self, name: &str) -> Option<Machine> {

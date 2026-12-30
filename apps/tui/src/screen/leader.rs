@@ -8,6 +8,7 @@ use crate::keys_line::{Line, NamedKeys, stacked};
 use lithium_client::keys::guide::{self, Choice, Does, PAUSE, Row};
 use lithium_client::keys::map::About;
 use lithium_client::keys::{Key, Shown as _};
+use lithium_client::listing::NEW_THREAD;
 use opentui::style::Stylize;
 
 /// The widest a list is drawn.
@@ -110,14 +111,16 @@ impl Guide {
         let labels: Vec<_> = controls.iter().map(|row| format!("{} {}", row.keys, row.title)).collect();
         let buttons = labels.join("   ");
         let button_width = columns(app, &buttons);
-        let pressed = guide::pressed(pending.leader, &pending.after);
+        let pressed = guide::pressed(&pending.after).map(|keys| format!("{keys}   ")).unwrap_or_default();
+        let prefix = columns(app, &pressed);
+        let reserved = prefix + 3 + button_width;
         let listed: usize = widths.iter().map(|(_, wide)| wide + BETWEEN).sum::<usize>().saturating_sub(BETWEEN);
-        let least = columns(app, &pressed) + 3 + columns(app, &pending.heading) + 3 + button_width;
+        let least = reserved + columns(app, &pending.heading);
         let inside = listed.max(least.min(room)).max(NARROWEST.min(room));
         self.popup.set_width(inside as u16 + 4);
         self.popup.fit(app, width, height, dialog::Placement::Center);
-        let named = cut_end(app, &pending.heading, inside.saturating_sub(columns(app, &pressed) + 6 + button_width));
-        let start = columns(app, &pressed) + 3 + columns(app, &named);
+        let named = cut_end(app, &pending.heading, inside.saturating_sub(reserved));
+        let start = prefix + columns(app, &named);
         let gap = inside.saturating_sub(start + button_width).max(1);
         let parts = labels
             .iter()
@@ -126,7 +129,7 @@ impl Guide {
         self.controls.show(vec![Line::of(app, start + gap, parts, inside)]);
         self.heading.set_text(vec![
             pressed.fg(theme.foreground).bold(),
-            format!("   {named}").fg(theme.foreground),
+            named.fg(theme.foreground),
             format!("{}{buttons}", " ".repeat(gap)).fg(theme.muted),
         ]);
 
@@ -165,7 +168,7 @@ impl Screen {
         // A menu leaves shortcuts to the selection underneath it.
         let from_commands = self.stack().dialog() == Some(DialogKind::Search)
             && self.seen(app).opened_by(DialogKind::Search) == Some(Command::Commands);
-        if from_commands {
+        if from_commands || self.stack().dialog() == Some(DialogKind::Help) {
             self.put_away(app);
         }
         // The pane's menu goes, and a resize by key stays as made.
@@ -258,6 +261,9 @@ impl Screen {
             About::App => None,
             About::Project => self.action_row(app, Command::RenameProject).and_then(|spot| self.list.title_of(spot)),
             About::Pane => Some(self.panes.keys().name()),
+            About::Thread if self.stack().dialog() == Some(DialogKind::Settings) => {
+                self.dialogs.borrow().settings.archived_thread().and_then(|id| self.list.title_of(Spot::Thread(id)))
+            }
             About::Thread if self.stack().place() == CommandPlace::List => self
                 .list
                 .chosen(app)
@@ -270,7 +276,7 @@ impl Screen {
                     _ => None,
                 };
                 let titled =
-                    || thread.map_or_else(|| "New thread".to_owned(), |thread| self.list.titled(self.on, &thread));
+                    || thread.map_or_else(|| NEW_THREAD.to_owned(), |thread| self.list.titled(self.on, &thread));
                 Some(child.unwrap_or_else(titled))
             }
         };

@@ -7,7 +7,6 @@ use crate::look::one_line;
 use crate::shown::Showing;
 use gpui::App;
 use lithium_client::client::Snapshot;
-use lithium_client::daemons::Page;
 use lithium_client::data::{Project, ThreadSummary};
 use lithium_client::family::Family;
 use lithium_client::group::{self, Group, GroupKey, PickableProject};
@@ -24,14 +23,13 @@ pub struct Listed {
     snapshot: Snapshot,
     list: Arc<ThreadList>,
     roster: Arc<Roster>,
-    family: Family,
+    family: Arc<Family>,
     machine: Machine,
 }
 
 impl Listed {
     pub fn new(snapshot: Snapshot, machine: Machine) -> Self {
-        let (list, roster) = (snapshot.list(), snapshot.roster());
-        let family = Family::of(&list.threads, &roster);
+        let (list, roster, family) = (snapshot.list(), snapshot.roster(), snapshot.family());
         Self { snapshot, list, roster, family, machine }
     }
 
@@ -54,7 +52,7 @@ impl Listed {
 
     /// A project's group, as the daemons last said: one not listed then is a group of its own.
     pub fn group_of(&self, at: ProjectAt) -> GroupKey {
-        self.snapshot.group_of(at).unwrap_or(GroupKey::Own(at))
+        self.snapshot.key_of(at)
     }
 
     pub fn key_of(&self) -> impl Fn(ProjectAt, &Project) -> GroupKey + '_ {
@@ -62,7 +60,7 @@ impl Listed {
     }
 
     pub fn groups(&self) -> Vec<Group<'_>> {
-        group::groups(&self.list.projects, self.key_of())
+        self.snapshot.groups(&self.list)
     }
 
     pub fn group(&self, key: GroupKey) -> Option<Group<'_>> {
@@ -71,19 +69,7 @@ impl Listed {
 
     /// The project group of the conversation or draft on screen.
     pub fn current_group(&self, cx: &App) -> Option<GroupKey> {
-        let project = match Showing::global(cx).page() {
-            Page::Thread(at) => ProjectAt::new(at.machine, self.list.threads.get(&at)?.project),
-            Page::New(machine) => {
-                let folder = self.snapshot.new_thread().choices.folder;
-                ProjectAt::new(machine, self.list.project_in(machine, &folder)?.id)
-            }
-        };
-        self.snapshot.group_of(project)
-    }
-
-    /// Projects available from this machine, with the current group first when given.
-    pub fn pickable_from(&self, current: Option<GroupKey>) -> Vec<PickableProject> {
-        group::pickable(self.groups(), &self.roster, self.machine, current)
+        self.snapshot.group_of(self.snapshot.page_project(Showing::global(cx).page())?)
     }
 
     /// What removing the project at `at` asks, as the terminal asks it: of the project or checkout by name and machine,
@@ -115,21 +101,20 @@ impl Listing for Listed {
     }
 
     fn summary(&self, at: ThreadAt) -> Option<&ThreadSummary> {
-        self.list.threads.get(&at)
+        self.list.threads.get(&at).map(Arc::as_ref)
     }
 
     fn listed(&self) -> Vec<(ThreadAt, &ThreadSummary)> {
         let threads = self.list.threads.iter().filter(|(at, thread)| self.family.lists(**at, thread));
-        threads.map(|(at, thread)| (*at, thread)).collect()
+        threads.map(|(at, thread)| (*at, &**thread)).collect()
     }
 
     fn project_title(&self, at: ProjectAt) -> Option<String> {
-        let key = self.snapshot.group_of(at)?;
-        Some(group::group(&self.list.projects, self.key_of(), key)?.title().to_owned())
+        self.snapshot.project_title(at)
     }
 
     fn pickable(&self) -> Vec<PickableProject> {
-        self.pickable_from(None)
+        group::pickable(self.groups(), &self.roster, self.machine, None)
     }
 
     fn name(&self, machine: Machine) -> String {

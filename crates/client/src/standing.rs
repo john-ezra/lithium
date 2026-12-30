@@ -3,7 +3,7 @@
 //! the word and the color each standing shows, the mark turning for work under way, and the word for its pull requests.
 
 use crate::agents::task_name;
-use crate::data::{PullRequestBadge, PullRequestStanding, Task, Thread, ThreadState, ThreadSummary};
+use crate::data::{PullRequestStanding, Task, TaskStatus, Thread, ThreadState, ThreadSummary};
 use crate::family::{Activity, ActivityKind};
 use crate::palette::Tone;
 use std::time::Duration;
@@ -73,6 +73,22 @@ impl ThreadStanding {
         }
     }
 
+    /// The mark a list draws for a thread that stands so, with a reply its user has `unseen`: the reply takes the mark
+    /// from work that goes on and from a terminal left open, until it is read, and then the ongoing activity shows
+    /// again.
+    pub fn marked(self, unseen: bool) -> Self {
+        match unseen && (self.turns() || self == Self::TerminalOpen) {
+            true => Self::Done,
+            false => self,
+        }
+    }
+
+    /// Whether a list says it in a word beside the mark, where it has room for words: always of a thread that asks,
+    /// and never of one with nothing to say.
+    pub fn said(self, room: bool) -> bool {
+        self == Self::In(ThreadState::Asking) || (room && self != Self::In(ThreadState::Idle))
+    }
+
     /// Whether its mark changes with the spinner's steps.
     pub fn turns(self) -> bool {
         matches!(self, ThreadStanding::Running | ThreadStanding::In(ThreadState::Working | ThreadState::Waiting))
@@ -116,32 +132,52 @@ impl ThreadStanding {
     }
 }
 
-/// What a thread has running beside its own turn: its subagents and the commands left running, as `2 subagents, 1
-/// command running`, or, `narrow`, as `↳2 $1`. Empty where nothing runs.
-pub fn running_badge(tasks: u32, commands: u32, narrow: bool) -> String {
-    let counted = |count: u32, mark: &str, one: &str, many: &str| match (count, narrow) {
-        (0, _) => None,
-        (count, true) => Some(format!("{mark}{count}")),
-        (1, false) => Some(format!("1 {one}")),
-        (count, false) => Some(format!("{count} {many}")),
-    };
-    let parts: Vec<String> = [
-        counted(tasks, RUNNING_MARK, "subagent", "subagents"),
-        counted(commands, COMMANDS_MARK, "command", "commands"),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    match (parts.is_empty(), narrow) {
-        (true, _) => String::new(),
-        (false, true) => parts.join(" "),
-        (false, false) => format!("{} running", parts.join(", ")),
+impl ThreadStanding {
+    /// How a task stands to the thread that delegated it, as the list of agents marks one that stands so.
+    pub fn of_task(task: &Task) -> Self {
+        match task.ended.as_ref().map(|ended| ended.status) {
+            None => Self::In(ThreadState::Working),
+            Some(TaskStatus::Failed) => Self::In(ThreadState::Failed),
+            Some(TaskStatus::Completed) => Self::Done,
+            Some(TaskStatus::Cancelled | TaskStatus::Interrupted) => Self::In(ThreadState::Idle),
+        }
+    }
+
+    /// The mark an app that draws icons gives it, which [`Self::tone`] colors.
+    pub fn icon(self) -> Mark {
+        match self {
+            Self::In(ThreadState::Idle) => Mark::Idle,
+            Self::In(ThreadState::Working) => Mark::Working,
+            Self::Running | Self::In(ThreadState::Waiting) => Mark::Waiting,
+            Self::Done => Mark::Unread,
+            Self::In(ThreadState::Asking) => Mark::Asking,
+            Self::In(ThreadState::Failed) => Mark::Failed,
+            Self::Unconfirmed => Mark::Unknown,
+            Self::TerminalBlocked => Mark::Blocked,
+            Self::TerminalOpen => Mark::Terminal,
+            Self::Deleting => Mark::Deleting,
+        }
     }
 }
 
-const RUNNING_MARK: &str = "↳";
-
-const COMMANDS_MARK: &str = "$";
+/// The mark of how a thread stands, as an app that draws icons draws it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    /// Nothing to tell: the mark's room is left empty.
+    Idle,
+    /// A ring with an arc that turns on it.
+    Working,
+    /// An ellipsis that fades and comes back.
+    Waiting,
+    /// A dot.
+    Unread,
+    Asking,
+    Failed,
+    Unknown,
+    Blocked,
+    Terminal,
+    Deleting,
+}
 
 /// The working mark turns, so that it reads as work under way and not as something asking to be looked at.
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -154,6 +190,15 @@ const WAITING: [&str; 4] = ["⠁", "⠃", "⠇", "⠇"];
 const WAITING_HOLDS: usize = 4;
 
 pub const SPIN_EVERY: Duration = Duration::from_millis(80);
+
+/// Where an app draws the working mark as an arc that turns, a turn takes ten of the spinner's steps.
+pub const TURN: Duration = SPIN_EVERY.saturating_mul(10);
+
+/// Where an app fades the waiting mark, it fades to [`FAINT`] over sixteen of the spinner's steps, slower than the arc
+/// turns, and comes back as slowly.
+pub const FADE: Duration = SPIN_EVERY.saturating_mul(16);
+
+pub const FAINT: f32 = 0.3;
 
 pub(crate) fn awaited_agents(thread: &Thread, remote: impl Fn(&Task) -> Option<String>) -> Option<String> {
     let first = match thread.awaited_tasks().as_slice() {
@@ -190,17 +235,5 @@ pub fn pull_request_word(standing: PullRequestStanding) -> (&'static str, Tone) 
         PullRequestStanding::Draft => ("draft", Tone::Muted),
         PullRequestStanding::Merged => ("merged", Tone::Accent),
         PullRequestStanding::Closed => ("closed", Tone::Error),
-    }
-}
-
-/// The pull requests of a thread as a list of threads names them, as `#12 open` or `3 PRs merged`.
-pub fn pull_requests_word(badge: PullRequestBadge) -> (String, Tone) {
-    let (named, standing) = match badge {
-        PullRequestBadge::One { number, standing } => (format!("#{number}"), standing),
-        PullRequestBadge::Several { count, standing } => (format!("{count} PRs"), Some(standing)),
-    };
-    match standing.map(pull_request_word) {
-        Some((word, tone)) => (format!("{named} {word}"), tone),
-        None => (named, Tone::Muted),
     }
 }

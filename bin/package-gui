@@ -96,6 +96,9 @@ fi
 test "$("$package/bin/lithium-gui" --version)" = "lithium-gui $version"
 cp LICENSE.md "$package/$notices/"
 bin/crate-notices < "$work/artifacts.jsonl" > "$package/$notices/licenses/Rust"
-# The face is in the program, and its license asks that its notice go wherever the face does.
-cp apps/gui/fonts/inter/LICENSE "$package/$notices/licenses/Inter"
+if [ "${LITHIUM_THE_FUTURE_DIR+set}" = set ] || [ -d apps/gui/fonts/the-future ]; then
+    cp apps/gui/fonts/THE-FUTURE-NOTICE "$package/$notices/licenses/TheFuture"
+else
+    cp apps/gui/fonts/inter/LICENSE "$package/$notices/licenses/Inter"
+fi
 bin/archive "$package" "$root/target/dist"

@@ -54,6 +54,7 @@ fn changed(mut thread: Thread, events: &[ThreadEvent]) -> Thread {
     thread
 }
 
+/// Without what an opening says is held of the thread, which only changes how much of it comes.
 fn thread_requests(sent: &[ClientMessage]) -> Vec<ClientMessage> {
     sent.iter()
         .filter(|message| {
@@ -66,6 +67,10 @@ fn thread_requests(sent: &[ClientMessage]) -> Vec<ClientMessage> {
             )
         })
         .cloned()
+        .map(|message| match message {
+            ClientMessage::Open(open) => ClientMessage::Open(request::Open { held: None, ..open }),
+            other => other,
+        })
         .collect()
 }
 

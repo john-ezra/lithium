@@ -1,0 +1,71 @@
+name: Check the iPhone app
+
+# The iPhone app's Rust is a Cargo workspace of its own, which bin/check never builds, and its Swift needs Xcode, so it
+# is checked apart: on a change to the app, or to what it is built from, the crates it shares and the desktop app's face,
+# mark and icons among them, or to the daemon its last step runs against.
+on:
+  pull_request:
+    paths: &paths
+      - apps/ios/**
+      - apps/gui/fonts/**
+      - apps/gui/src/parts/lithium.svg
+      - apps/gui/src/parts/own/**
+      - apps/gui/Cargo.lock
+      - crates/**
+      - Cargo.toml
+      - Cargo.lock
+      - rustfmt.toml
+      - bin/check-ios
+      - bin/ios-bridge
+      - bin/ios-simulator
+      - bin/crate-notices
+      - licenses/**
+      - .github/workflows/check-ios.yml
+  push:
+    branches: [main, dev]
+    paths: *paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-ios-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check-ios:
+    name: bin/check-ios
+    runs-on: macos-26
+    env:
+      # The Rust the rest is checked with, so that formatting and lints agree with bin/check's.
+      RUST_VERSION: 1.99.1
+      NODE_VERSION: 26
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Show the Xcode and simulators the check builds and runs with
+        run: |
+          xcodebuild -version
+          xcrun simctl list runtimes available
+
+      - name: Install Rust ${{ env.RUST_VERSION }}
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy \
+            --target aarch64-apple-ios,aarch64-apple-ios-sim
+          rustup default "$RUST_VERSION"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            apps/ios
+            .
+
+      - run: bin/check-ios

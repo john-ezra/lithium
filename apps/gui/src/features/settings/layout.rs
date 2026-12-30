@@ -2,19 +2,15 @@
 
 use super::machine_page::{Prompt, Typed};
 use super::{Act, Ask, Choice, Daemons, Line, Mark, Menus, Section, Settings, View, hosts, settings, switched};
-use crate::dialog;
-use crate::look::{
-    self, CHOICE, DETAIL, EMPHASIS, HAIRLINE, HEAD, LINE, Look, MARGIN, READING, SMALL, SMALL_CODE, SMALL_LINE, TEXT,
-    UNIT, tabular,
-};
-use crate::parts::{self, Edge, Icon, Lit};
+use crate::dialog::{self, sections};
+use crate::look::{self, CHOICE, HAIRLINE, LINE, Look, MARGIN, SMALL, SMALL_LINE, UNIT, tabular};
+use crate::parts::{self, Icon, Lit};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, Context, Div, InteractiveElement, IntoElement, Keystroke, ParentElement, Render, Stateful,
-    StatefulInteractiveElement, Styled, Window, div, px, relative,
+    StatefulInteractiveElement, Styled, Window, div, relative,
 };
-use gpui_component::input::Input;
-use lithium_client::settings::ChartRow;
+use sections::{bar, title};
 
 const NAMED: f32 = 0.5;
 
@@ -24,7 +20,7 @@ fn icon(section: Section) -> Icon {
         Section::Remote => Icon::Remote,
         Section::Group | Section::Environments => Icon::Group,
         Section::General | Section::Defaults => Icon::Interface,
-        Section::Updates | Section::GroupUpdates => Icon::Updates,
+        Section::Updates => Icon::Updates,
         Section::Keybindings => Icon::Keybindings,
         Section::Providers => Icon::Providers,
         Section::Accounts | Section::AllAccounts => Icon::Accounts,
@@ -35,14 +31,6 @@ fn icon(section: Section) -> Icon {
         Section::SourceControl => Icon::Issue,
         Section::Archive => Icon::Archive,
     }
-}
-
-fn title(text: impl IntoElement) -> Div {
-    div().min_w_0().truncate().font_weight(EMPHASIS).text_size(READING).child(text)
-}
-
-fn bar() -> Div {
-    div().flex_none().h(HEAD + UNIT * 2.).px(MARGIN).flex().items_center().gap(UNIT * 2.)
 }
 
 /// A name and what is said of it, which takes no key: set in as the names of rows are, and as high as a row.
@@ -59,35 +47,13 @@ fn status(name: &str, said: &str, cx: &App) -> Div {
         .child(dialog::giving_way(dialog::beside(said.to_owned(), Lit::No, cx).pl(UNIT * 2.5)))
 }
 
-/// A chart among the rows, set in to where their names begin, each column as wide as what it holds, with a hairline
-/// under what heads the columns. What a row says after its cells takes a last column, from where the cells it has
-/// end.
-fn chart(columns: &[String], rows: &[ChartRow], cx: &App) -> Div {
-    let look = Look::global(cx);
-    let tones = look.tones;
-    let across = columns.len() as u16 + 1;
-    let heads = columns.iter().map(|head| div().text_size(SMALL).text_color(tones.note).child(head.clone()));
-    let cells = rows.iter().flat_map(|row| {
-        let cells = row.cells.iter().enumerate().map(|(at, cell)| {
-            let figure = |cell: Div| cell.font_family(look.mono.clone()).text_size(SMALL_CODE).font_features(tabular());
-            div().text_color(if cell == "-" { tones.note } else { tones.rest }).when(at > 0, figure).child(cell.clone())
-        });
-        let short = (columns.len() - row.cells.len().min(columns.len())) as u16;
-        cells.chain([div().col_span(short + 1).text_color(tones.note).child(row.said.clone())])
-    });
-    div()
-        .flex_none()
-        .pl(dialog::set_in())
-        .pr(MARGIN)
-        .py(UNIT)
-        .grid()
-        .grid_cols_max_content(across)
-        .gap_x(MARGIN)
-        .line_height(DETAIL)
-        .children(heads)
-        .child(div())
-        .child(parts::rule(cx).col_span(across))
-        .children(cells)
+fn update_button(line: &Line) -> bool {
+    matches!(line, Line::Choice { mark: Mark::Act(Act::Updates(_)), .. })
+}
+
+/// Adjacent update buttons share one row, both on screen and when scrolling to a setting.
+pub(super) fn rows(lines: &[Line]) -> impl Iterator<Item = &[Line]> {
+    lines.chunk_by(|left, right| update_button(left) && update_button(right))
 }
 
 impl Settings {
@@ -147,37 +113,26 @@ impl Settings {
     }
 
     fn navigation(&self, wide: bool, cx: &mut Context<Self>) -> Div {
-        let tones = Look::global(cx).tones;
         let head = bar().child(title("Settings").flex_1()).when(!wide, |head| head.child(self.close(cx)));
         let enabled = !self.editing(cx);
-        let input = Input::new(&self.search).appearance(false).disabled(!enabled).px_0().text_size(TEXT);
-        let search = dialog::line(Edge::Rest, cx)
-            .id("settings-search")
-            .flex_none()
-            .mx(UNIT * 3.)
-            .mb(UNIT * 2.)
-            .gap(UNIT * 2.)
-            .child(parts::small_icon(Icon::Search, Look::global(cx).colors.muted))
-            .child(div().flex_1().min_w_0().child(input))
-            .when(enabled && self.page.is_some(), |field| {
+        let search = sections::search("settings-search", &self.search, enabled, cx).when(
+            enabled && self.page.is_some(),
+            |field| {
                 field.on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(|settings, _, window, cx| {
                         settings.sidebar(window, cx);
                     }),
                 )
-            });
+            },
+        );
         let rows = settings::sections()
             .into_iter()
             .enumerate()
             .map(|(at, line)| self.nav_row(at, line, enabled, cx))
             .collect::<Vec<_>>();
         let list = dialog::list("settings-sections", &self.sidebar).max_h_full().flex_1().children(rows);
-        div()
-            .flex()
-            .flex_col()
-            .min_h_0()
-            .when(wide, |nav| nav.w(px(216.)).flex_none().border_r(HAIRLINE).border_color(tones.line))
+        sections::sidebar(wide, cx)
             .when(!wide && !self.searching(cx), |nav| nav.flex_1().min_w_0())
             .when(!wide && self.searching(cx), |nav| nav.flex_none())
             .child(head)
@@ -244,8 +199,38 @@ impl Settings {
                 if at == 0 { heading } else { dialog::ruled(heading, cx) }.into_any_element()
             }
             Line::Select { .. } | Line::Switch { .. } => self.control(at, line, marked, window, cx),
+            Line::Status { .. } if self.section() == Section::Updates => self.control(at, line, marked, window, cx),
             Line::Status { name, said } => status(name, said, cx).into_any_element(),
-            Line::Chart { columns, rows } => chart(columns, rows, cx).into_any_element(),
+            Line::Release { machine, versions, status, action } => {
+                let on = dialog::lit(marked.is_some_and(|mark| line.holds(mark)));
+                let title = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x(UNIT * 3.)
+                    .child(div().child(machine.clone()))
+                    .when(!status.is_empty(), |title| title.child(dialog::beside(status.clone(), on, cx)));
+                let details =
+                    div().flex_1().min_w_0().line_height(LINE).child(title).when(!versions.is_empty(), |details| {
+                        details.child(
+                            dialog::beside(versions.clone(), on, cx).font_features(tabular()).line_height(SMALL_LINE),
+                        )
+                    });
+                parts::row(if action.is_some() { on } else { Lit::Off }, cx)
+                    .id(("setting", at))
+                    .flex_none()
+                    .h_auto()
+                    .mx(MARGIN - parts::ROW_SIDE)
+                    .py(UNIT)
+                    .child(details)
+                    .when_some(action.as_ref(), |row, (stop, label)| {
+                        let mark = stop.at;
+                        row.child(parts::button(on, cx).child(*label))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |settings, _, window, cx| settings.choose(mark, window, cx)))
+                    })
+                    .into_any_element()
+            }
             Line::Said(text) if text.is_empty() => div().flex_none().h(UNIT * 2.).into_any_element(),
             Line::Said(text) => dialog::note(text.clone(), cx).into_any_element(),
             Line::Choice { mark, name, said, chosen } => {
@@ -309,7 +294,21 @@ impl Settings {
         }
     }
 
-    fn body(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn update_buttons(&self, at: usize, lines: &[Line], marked: Option<Mark>, cx: &mut Context<Self>) -> Div {
+        let mut row = div().flex_none().px(MARGIN).py(UNIT).flex().flex_wrap().items_center().gap(UNIT * 2.);
+        for (index, line) in lines.iter().enumerate() {
+            let Line::Choice { mark, name, said, .. } = line else { continue };
+            let mark = *mark;
+            let button = parts::button(marked == Some(mark), cx)
+                .id(("update", at + index))
+                .child(name.clone())
+                .on_click(cx.listener(move |settings, _, window, cx| settings.choose(mark, window, cx)));
+            row = row.child(button).when(!said.is_empty(), |row| row.child(parts::aside(said.clone(), cx)));
+        }
+        row
+    }
+
+    fn body(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         let colors = Look::global(cx).colors;
         let preview = self.page.is_none() && !self.searching(cx);
         let section = self.section();
@@ -317,7 +316,7 @@ impl Settings {
             Vec::new()
         } else if !preview {
             self.lines(cx)
-        } else if section.apart().is_some() {
+        } else if section.apart().is_some() || section == Section::Updates {
             vec![Line::Choice {
                 mark: Mark::Section(section),
                 name: format!("Open {}", section.name()),
@@ -327,10 +326,23 @@ impl Settings {
         } else {
             self.page_lines(section, cx)
         };
-        let marked = if preview || self.menu.is_some() { None } else { self.marked(&lines) };
+        let marked = match self.page {
+            Some(Section::Archive) => self.mark_archive(&lines, cx),
+            _ if preview || self.menu.is_some() => None,
+            _ => self.marked(&lines),
+        };
         let rows: Vec<AnyElement> = match lines.iter().all(|line| matches!(line, Line::Said(_))) {
             true => lines.iter().map(|line| said_alone(line, cx)).collect(),
-            false => lines.iter().enumerate().map(|(at, line)| self.row(at, line, marked, window, cx)).collect(),
+            false => rows(&lines)
+                .enumerate()
+                .map(|(at, group)| {
+                    if update_button(&group[0]) {
+                        self.update_buttons(at, group, marked, cx).into_any_element()
+                    } else {
+                        self.row(at, &group[0], marked, window, cx)
+                    }
+                })
+                .collect(),
         };
         // What a page asks, over its rows: the question, the field it is answered in, and what is asked for.
         let asked = |question: String, field: Div, about: Option<&'static str>| {
@@ -394,8 +406,7 @@ fn said_alone(line: &Line, cx: &App) -> AnyElement {
 
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let size = window.viewport_size();
-        let wide = size.width >= px(720.);
+        let (panel, wide) = sections::panel(window, &self.focus);
         let nav = (wide || self.page.is_none()).then(|| self.navigation(wide, cx));
         let show = wide || self.page.is_some();
         let header = show.then(|| self.heading(window, cx));
@@ -405,17 +416,6 @@ impl Render for Settings {
         } else {
             None
         };
-        div()
-            .w(px(840.))
-            .max_w_full()
-            .h((size.height * 0.7).min(px(576.)))
-            .min_h_0()
-            .self_start()
-            .flex()
-            .when(!wide, |dialog| dialog.flex_col())
-            .track_focus(&self.focus)
-            .text_size(TEXT)
-            .children(nav)
-            .children(content)
+        panel.children(nav).children(content)
     }
 }

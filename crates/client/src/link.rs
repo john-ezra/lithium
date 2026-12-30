@@ -1,16 +1,19 @@
 //! The link to each machine's daemon, kept up in the background and brought back after a drop. A link to another
-//! machine's daemon runs through this machine's daemon. Only a daemon of this user's own account is used, since whoever
-//! serves the socket reads every message. Errors are in words for the user.
+//! machine's daemon runs through this machine's daemon, or through the one a phone is paired with, which stands in for
+//! it: [`Route`] says which. Only a daemon of this user's own account is used, since whoever serves the socket reads
+//! every message. Errors are in words for the user.
 
 use crate::machine::Machine;
-use lithium_local::{LocalUser, Reader, Writer, connect, split};
+use crate::phone::{Carrying, Remote};
+use lithium_local::{LocalUser, connect, split};
 use lithium_protocol::machines::{
     HubAction, MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest, PAIRING_LINKS, ReleaseAction,
 };
 use lithium_protocol::{
     ADD_CHECKOUT, ASSIGN_CHECKOUT, Call, ClientLine, ClientMessage, DaemonLine, DecodeError, Ended, Failure, Hello,
-    PROTOCOL_VERSION, PROVIDER_SIGN_IN, Project, ProjectId, Replied, Replies, RequestId, SendId, StreamNumbers,
-    Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate, Workspace, WorkspaceUpdate, decode, encode, request,
+    Incoming, PROTOCOL_VERSION, PROVIDER_SIGN_IN, Project, ProjectId, Replied, Replies, RequestId, SendId,
+    StreamNumbers, Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate, Workspace, WorkspaceUpdate, decode, encode,
+    request,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -18,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
@@ -29,6 +32,9 @@ pub const DROPPED: &str = "the link to the daemon dropped before it answered";
 pub const UNREACHED: &str = "the daemon could not be reached";
 
 const HELLO_WITHIN: Duration = Duration::from_secs(5);
+
+/// As long as a daemon that is reached takes to say hello, on a network a phone has just woken on.
+const WAKE_WITHIN: Duration = Duration::from_secs(3);
 
 const FIRST_WAIT: Duration = Duration::from_millis(250);
 
@@ -47,8 +53,145 @@ pub(crate) fn asking(message: impl Into<ClientMessage>) -> ClientLine {
     ClientLine { id: next_request(), message: message.into() }
 }
 
+type Reader = Box<dyn AsyncRead + Send + Unpin>;
+type Writer = Box<dyn AsyncWrite + Send + Unpin>;
+
+/// How the library reaches the daemon it links through, which it asks of the group and which carries every other link.
+#[derive(Clone)]
+pub struct Route(Through);
+
+#[derive(Clone)]
+enum Through {
+    /// This machine's daemon, at its socket, trusted where it is this user's.
+    Local(PathBuf, LocalUser),
+    Paired(Arc<Remote>),
+}
+
+impl<P: AsRef<Path> + ?Sized> From<&P> for Route {
+    fn from(socket: &P) -> Self {
+        Self(Through::Local(socket.as_ref().to_owned(), LocalUser::current()))
+    }
+}
+
+impl From<Remote> for Route {
+    fn from(remote: Remote) -> Self {
+        Self(Through::Paired(Arc::new(remote)))
+    }
+}
+
+impl Route {
+    /// The socket of a daemon on this machine, which an app may start where nothing listens.
+    pub(crate) fn socket(&self) -> Option<&Path> {
+        match &self.0 {
+            Through::Local(socket, _) => Some(socket),
+            Through::Paired(_) => None,
+        }
+    }
+
+    /// The name of the machine a phone is paired with.
+    pub(crate) fn paired_with(&self) -> Option<&str> {
+        match &self.0 {
+            Through::Local(..) => None,
+            Through::Paired(remote) => Some(&remote.name),
+        }
+    }
+
+    /// What a link to the daemon itself says first.
+    fn hello(&self) -> Hello {
+        match &self.0 {
+            Through::Local(..) => Hello::current(),
+            Through::Paired(_) => Hello::over_network(),
+        }
+    }
+
+    /// Who answers there, as an error names it.
+    fn answerer(&self) -> String {
+        match &self.0 {
+            Through::Local(socket, _) => format!("the program listening at {}", socket.display()),
+            Through::Paired(remote) => format!("Lithium on {}", remote.name),
+        }
+    }
+
+    /// A stream on a phone's connection while it is up, without making one.
+    async fn live(&self) -> Option<(Reader, Writer, Carrying)> {
+        let Through::Paired(remote) = &self.0 else { return None };
+        let (stream, carrying) = remote.live().await?;
+        let (reader, writer) = tokio::io::split(stream);
+        Some((Box::new(reader), Box::new(writer), carrying))
+    }
+
+    /// With what ends the connection the stream is on, where others share it.
+    async fn open(&self) -> Result<(Reader, Writer, Option<Carrying>), ConnectFailure> {
+        match &self.0 {
+            Through::Local(socket, user) => {
+                let (reader, writer) = open_local(socket, user).await?;
+                Ok((reader, writer, None))
+            }
+            Through::Paired(remote) => {
+                let (stream, carrying) = remote.open().await?;
+                let (reader, writer) = tokio::io::split(stream);
+                Ok((Box::new(reader), Box::new(writer), Some(carrying)))
+            }
+        }
+    }
+}
+
+async fn open_local(path: &Path, user: &LocalUser) -> Result<(Reader, Writer), ConnectFailure> {
+    let stream = connect(path).await.map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => ConnectFailure::unanswered(io::Error::new(
+            error.kind(),
+            format!(
+                "no daemon is listening at {}. Open Lithium on this machine or run `{} serve` in a terminal",
+                path.display(),
+                lithium_update::command_name()
+            ),
+        )),
+        // The socket and the directories to it are this account's own wherever its daemon serves.
+        io::ErrorKind::PermissionDenied => ConnectFailure::refused(io::Error::new(
+            error.kind(),
+            format!(
+                "the socket at {} is not this account's to use, so another account may serve it: {error}",
+                path.display()
+            ),
+        )),
+        _ => ConnectFailure::unanswered(error),
+    })?;
+    let peer = LocalUser::of_peer(&stream).map_err(|error| {
+        let reason = format!("cannot tell who serves the socket at {}: {error}", path.display());
+        ConnectFailure::unanswered(io::Error::new(error.kind(), reason))
+    })?;
+    user.check_peer(&peer).map_err(|error| {
+        ConnectFailure::refused(io::Error::new(
+            error.kind(),
+            format!(
+                "the socket at {} is served by another account, so lithium will not use it: {error}",
+                path.display()
+            ),
+        ))
+    })?;
+    let (reader, writer) = split(stream);
+    Ok((Box::new(reader), Box::new(writer)))
+}
+
+/// The daemon's lines, each whole, whatever parts it came in.
+struct Lines {
+    read: tokio::io::Lines<BufReader<Reader>>,
+    parts: Incoming,
+}
+
+impl Lines {
+    async fn next_line(&mut self) -> io::Result<Option<String>> {
+        while let Some(line) = self.read.next_line().await? {
+            if let Some(line) = self.parts.take(line) {
+                return Ok(Some(line));
+            }
+        }
+        Ok(None)
+    }
+}
+
 pub struct Link {
-    lines: Lines<BufReader<Reader>>,
+    lines: Lines,
     /// Includes its hello.
     received: u64,
     writer: Writer,
@@ -83,13 +226,15 @@ pub enum Outage {
     Newer,
     /// Nothing that is expected brings it back.
     Refused,
+    /// The daemon removed this phone, so only pairing again brings it back.
+    Removed,
 }
 
 impl Outage {
     /// Whether the link, or the one an app that replaces this one makes, is still to come back, so that what the
     /// daemon had yet to show it took waits to be sent again.
     pub fn ends(self) -> bool {
-        self != Self::Refused
+        !matches!(self, Self::Refused | Self::Removed)
     }
 }
 
@@ -154,6 +299,11 @@ pub trait Transport {
     fn carries(&self, _machine: Machine) -> bool {
         true
     }
+    /// Whether the daemon that the machine's current connection reached said it offers the capability. Not known of
+    /// a connection still being made, and a test transport offers none unless it says so.
+    fn offers(&self, _machine: Machine, _capability: &str) -> bool {
+        false
+    }
     fn link(&mut self, machine: Machine, name: &str);
     /// Nothing more is heard of it.
     fn unlink(&mut self, machine: Machine);
@@ -163,12 +313,14 @@ pub trait Transport {
     fn ask_machines(&mut self, request: u64, asked: MachinesRequest);
     /// Withdraw a pending Tailscale pairing by closing its dedicated connection.
     fn cancel_pairing(&mut self, _request: u64) {}
+    /// The app is in front again after the system held it still, which can break a connection without a word.
+    fn woke(&mut self) {}
 }
 
 /// Its links run on the runtime it owns, on threads of the runtime's own, which end with it.
 pub struct Links {
     runtime: Runtime,
-    path: PathBuf,
+    route: Route,
     listener: Arc<dyn Listener>,
     carried: HashMap<Machine, LinkTask>,
     pairings: HashMap<u64, AbortHandle>,
@@ -183,25 +335,25 @@ struct LinkTask {
 }
 
 impl LinkTask {
-    fn start(link: Option<Link>, path: PathBuf, on: Option<String>, told: Told) -> Self {
+    fn start(link: Option<Link>, route: Route, on: Option<String>, told: Told) -> Self {
         let (connection, queue) = mpsc::unbounded_channel();
-        let outbox = Outbox::new(connection);
+        let outbox = Outbox::new(connection, link.as_ref());
         let (refresh, requested) = watch::channel(());
-        let task = tokio::spawn(keep((link, queue), path, on, outbox.clone(), told, requested)).abort_handle();
+        let task = tokio::spawn(keep((link, queue), route, on, outbox.clone(), told, requested)).abort_handle();
         Self { outbox, task, refresh }
     }
 }
 
 impl Links {
     /// `runtime` is the one any link to be carried was made on.
-    pub fn new(runtime: Runtime, path: PathBuf, listener: Arc<dyn Listener>) -> Self {
-        Self { runtime, path, listener, carried: HashMap::new(), pairings: HashMap::new() }
+    pub fn new(runtime: Runtime, route: Route, listener: Arc<dyn Listener>) -> Self {
+        Self { runtime, route, listener, carried: HashMap::new(), pairings: HashMap::new() }
     }
 
     /// Of a link made before the app began.
     pub fn carry(&mut self, machine: Machine, link: Link) {
         let _on = self.runtime.enter();
-        let carried = link.carry(machine, self.path.clone(), self.listener.clone());
+        let carried = link.carry(machine, self.route.clone(), self.listener.clone());
         self.carried.insert(machine, carried);
     }
 }
@@ -215,6 +367,10 @@ impl Transport for Links {
         self.carried.contains_key(&machine)
     }
 
+    fn offers(&self, machine: Machine, capability: &str) -> bool {
+        self.carried.get(&machine).is_some_and(|carried| carried.outbox.offers(capability))
+    }
+
     fn link(&mut self, machine: Machine, name: &str) {
         if let Some(link) = self.carried.get(&machine) {
             link.refresh.send_replace(());
@@ -222,7 +378,7 @@ impl Transport for Links {
         }
         let _on = self.runtime.enter();
         let told = Told { machine, listener: self.listener.clone() };
-        let link = LinkTask::start(None, self.path.clone(), Some(name.to_owned()), told);
+        let link = LinkTask::start(None, self.route.clone(), Some(name.to_owned()), told);
         self.carried.insert(machine, link);
     }
 
@@ -246,11 +402,11 @@ impl Transport for Links {
                 }
             }
         }
-        let (path, listener) = (self.path.clone(), self.listener.clone());
+        let (route, listener) = (self.route.clone(), self.listener.clone());
         let pairing = asked.waits_for_approval();
         let task = self.runtime.spawn(async move {
             let told = Told { machine: Machine::HERE, listener };
-            let answer = ask_machine(&path, &asked, Some((&told, request))).await.map_err(|error| error.to_string());
+            let answer = ask_machine(&route, &asked, Some((&told, request))).await.map_err(|error| error.to_string());
             told.tell(Heard::Machines(MachinesReply { request, answer })).await;
         });
         if pairing {
@@ -264,11 +420,44 @@ impl Transport for Links {
             task.abort();
         }
     }
+
+    /// Each link waiting to try again tries at once, and a phone's connection that is up is checked.
+    fn woke(&mut self) {
+        let route = self.route.clone();
+        self.runtime.spawn(async move { still_answers(&route).await });
+        for link in self.carried.values() {
+            link.refresh.send_replace(());
+        }
+    }
+}
+
+/// A phone's links share one connection, which can look up after the system held the app still until the daemon has
+/// been silent for [`lithium_protocol::machines::SILENT_FOR`]. A hello unanswered on it within [`WAKE_WITHIN`] ends it,
+/// and the links make another. Where no connection is up, nothing is dialed: the links are already making one.
+async fn still_answers(route: &Route) {
+    let Some((reader, mut writer, carrying)) = route.live().await else { return };
+    let mut reader = BufReader::new(reader);
+    let said = tokio::time::timeout(WAKE_WITHIN, greet(&mut reader, &mut writer, &encode(&Hello::current()))).await;
+    if !matches!(said, Ok(Ok(_))) {
+        carrying.end();
+    }
+}
+
+/// Says `opening` and reads the first line said back.
+async fn greet(reader: &mut BufReader<Reader>, writer: &mut Writer, opening: &[u8]) -> io::Result<Vec<u8>> {
+    writer.write_all(opening).await?;
+    let mut line = Vec::new();
+    reader.read_until(b'\n', &mut line).await?;
+    match line.pop() {
+        Some(b'\n') => Ok(line),
+        // As it does when a daemon stops partway, so it is worth trying again.
+        _ => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the daemon closed the connection")),
+    }
 }
 
 /// Command-line updates use the same confirmation and version verification as Settings.
 pub async fn local_release(path: &Path, action: ReleaseAction) -> io::Result<crate::data::ReleaseStatus> {
-    match ask_machine(path, &MachinesRequest::Release { machine: None, action }, None).await? {
+    match ask_machine(&path.into(), &MachinesRequest::Release { machine: None, action }, None).await? {
         MachinesAnswer::Release { status } => Ok(status),
         MachinesAnswer::Refused { reason } => Err(io::Error::other(reason)),
         _ => Err(answered_otherwise()),
@@ -278,11 +467,11 @@ pub async fn local_release(path: &Path, action: ReleaseAction) -> io::Result<cra
 /// Losing the service connection is expected during a restart. Only a fresh daemon
 /// reporting the selected version confirms it. Never repeat the install request.
 async fn ask_machine(
-    path: &Path,
+    route: &Route,
     asked: &MachinesRequest,
     progress: Option<(&Told, u64)>,
 ) -> io::Result<MachinesAnswer> {
-    let mut link = Link::for_request(path, asked).await?;
+    let mut link = Link::for_request(route, asked).await?;
     let answer = link.ask(asked).await;
     if let (Ok(pending @ MachinesAnswer::PairingPending { .. }), Some((told, request))) = (&answer, progress) {
         let reply = MachinesReply { request, answer: Ok(pending.clone()) };
@@ -310,7 +499,7 @@ async fn ask_machine(
     let verify = async {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            if let Ok(mut link) = Link::for_request(path, &query).await
+            if let Ok(mut link) = Link::for_request(route, &query).await
                 && let Ok(MachinesAnswer::Release { status }) = link.ask(&query).await
                 && matches(&status)
             {
@@ -330,13 +519,20 @@ async fn ask_machine(
 struct Outbox(Arc<Mutex<Connections>>);
 
 struct Connections {
-    current: mpsc::UnboundedSender<ClientLine>,
+    current: Connection,
     /// In the order made, each taken as the app hears of it.
-    parked: VecDeque<mpsc::UnboundedSender<ClientLine>>,
+    parked: VecDeque<Connection>,
+}
+
+struct Connection {
+    lines: mpsc::UnboundedSender<ClientLine>,
+    /// What its daemon said it offers, and nothing until it has said.
+    offered: Vec<String>,
 }
 
 impl Outbox {
-    fn new(current: mpsc::UnboundedSender<ClientLine>) -> Self {
+    fn new(lines: mpsc::UnboundedSender<ClientLine>, met: Option<&Link>) -> Self {
+        let current = Connection { lines, offered: met.map(Link::offered).unwrap_or_default() };
         Self(Arc::new(Mutex::new(Connections { current, parked: VecDeque::new() })))
     }
 
@@ -345,11 +541,20 @@ impl Outbox {
     }
 
     fn send(&self, line: ClientLine) -> bool {
-        self.connections().current.send(line).is_ok()
+        self.connections().current.lines.send(line).is_ok()
     }
 
-    fn park(&self, connection: mpsc::UnboundedSender<ClientLine>) {
-        self.connections().parked.push_back(connection);
+    fn offers(&self, capability: &str) -> bool {
+        self.connections().current.offered.iter().any(|offered| offered == capability)
+    }
+
+    /// The first connection, which takes what was sent while it was being made, has reached its daemon.
+    fn met(&self, link: &Link) {
+        self.connections().current.offered = link.offered();
+    }
+
+    fn park(&self, lines: mpsc::UnboundedSender<ClientLine>, link: &Link) {
+        self.connections().parked.push_back(Connection { lines, offered: link.offered() });
     }
 
     fn take_parked(&self) {
@@ -362,14 +567,14 @@ impl Outbox {
 
 /// `outage` says what ends it.
 #[derive(Debug)]
-struct ConnectFailure {
-    outage: Outage,
-    error: io::Error,
+pub(crate) struct ConnectFailure {
+    pub(crate) outage: Outage,
+    pub(crate) error: io::Error,
 }
 
 impl ConnectFailure {
     /// Worth trying again: a daemon starting changes it.
-    fn unanswered(error: io::Error) -> Self {
+    pub(crate) fn unanswered(error: io::Error) -> Self {
         Self { outage: Outage::Retrying, error }
     }
 
@@ -379,18 +584,24 @@ impl ConnectFailure {
     }
 }
 
-fn unmatched(daemon: &str, on: Option<&str>, theirs: u32, ours: u32) -> ConnectFailure {
+/// `paired` is the machine a phone is paired with, and `on` the one asked for through this machine's daemon or that.
+fn unmatched(paired: Option<&str>, on: Option<&str>, theirs: u32, ours: u32) -> ConnectFailure {
+    let daemon = on.or(paired).map_or_else(|| "the daemon".to_owned(), |name| format!("the daemon on {name}"));
     let versions = format!("protocol {theirs}, where this lithium speaks {ours}");
     let (outage, reason) = match theirs < ours {
         true => {
-            let upgrade = match on {
-                Some(on) => format!("open Settings > Remote machines > {on} > Updates"),
-                None => "finish active work, then run lithium update or restart the updated daemon".to_owned(),
+            let upgrade = match (on, paired) {
+                (on, Some(paired)) => format!("update Lithium on {}", on.unwrap_or(paired)),
+                (Some(on), None) => format!("open Settings > Updates and update {on}"),
+                (None, None) => "finish active work, then run lithium update or restart the updated daemon".to_owned(),
             };
             (Outage::Older, format!("{daemon} runs an older Lithium ({versions}): {upgrade}"))
         }
         false => {
-            let upgrade = format!("update the {} on this machine", crate::reopen::interface());
+            let upgrade = match paired {
+                Some(_) => "update the Lithium app on this phone".to_owned(),
+                None => format!("update the {} on this machine", crate::reopen::interface()),
+            };
             (Outage::Newer, format!("{daemon} runs a newer Lithium ({versions}): {upgrade}"))
         }
     };
@@ -404,26 +615,26 @@ impl From<ConnectFailure> for io::Error {
 }
 
 impl Link {
-    pub async fn connect(path: &Path) -> io::Result<Self> {
-        Ok(Self::connect_as(path, LocalUser::current(), HELLO_WITHIN).await?)
+    pub async fn connect(route: impl Into<Route>) -> io::Result<Self> {
+        Ok(Self::connect_within(&route.into(), HELLO_WITHIN).await?)
     }
 
-    pub async fn connect_on(path: &Path, on: &str) -> io::Result<Self> {
-        Ok(Self::reach(path, Some(on), LocalUser::current(), HELLO_WITHIN).await?)
+    pub async fn connect_on(route: impl Into<Route>, on: &str) -> io::Result<Self> {
+        Ok(Self::reach(&route.into(), Some(on)).await?)
     }
 
     /// As [`Link::connect`], or [`Link::connect_on`] where `on` names a member, saying why it could not as a drop is
-    /// told: whether trying again can bring it; and whether nothing listens at `path` at all, as
+    /// told: whether trying again can bring it; and whether nothing listens there at all, as
     /// [`crate::startup::absent`] tells.
-    pub async fn reach_told(path: &Path, on: Option<&str>) -> Result<Self, (Disconnected, bool)> {
-        Self::reach(path, on, LocalUser::current(), HELLO_WITHIN).await.map_err(|failed| {
+    pub async fn reach_told(route: &Route, on: Option<&str>) -> Result<Self, (Disconnected, bool)> {
+        Self::reach(route, on).await.map_err(|failed| {
             let absent = crate::startup::absent(&failed.error);
             (Disconnected { reason: failed.error.to_string(), outage: failed.outage }, absent)
         })
     }
 
-    pub async fn connect_for_machines(path: &Path) -> io::Result<Self> {
-        Ok(Self::for_machines(path, LocalUser::current(), HELLO_WITHIN, None).await?)
+    pub async fn connect_for_machines(route: impl Into<Route>) -> io::Result<Self> {
+        Ok(Self::for_machines(&route.into(), None).await?)
     }
 
     pub fn supports_machine(&self, name: &str) -> bool {
@@ -431,41 +642,35 @@ impl Link {
     }
 
     pub fn supports_thread(&self, name: &str) -> bool {
-        self.threads.capabilities.iter().any(|s| s == name)
+        self.threads.offers(name)
     }
 
-    async fn for_request(path: &Path, request: &MachinesRequest) -> io::Result<Self> {
-        Ok(Self::for_machines(path, LocalUser::current(), HELLO_WITHIN, Some(request)).await?)
+    fn offered(&self) -> Vec<String> {
+        self.threads.capabilities.clone()
     }
 
-    async fn for_machines(
-        path: &Path,
-        user: LocalUser,
-        hello_within: Duration,
-        request: Option<&MachinesRequest>,
-    ) -> Result<Self, ConnectFailure> {
+    async fn for_request(route: &Route, request: &MachinesRequest) -> io::Result<Self> {
+        Ok(Self::for_machines(route, Some(request)).await?)
+    }
+
+    async fn for_machines(route: &Route, request: Option<&MachinesRequest>) -> Result<Self, ConnectFailure> {
         let opening = encode(&MachinesHello::current());
         // A restart can change the thread protocol. Machine requests only need MachinesHello.
-        let mut link = Self::meet(path, user, hello_within, &opening).await?;
+        let mut link = Self::meet(route, HELLO_WITHIN, &opening).await?;
         let line = next_line(&mut link.lines).await.map_err(ConnectFailure::unanswered)?;
         link.received += 1;
         let hello: MachinesHello =
             decode(&line).map_err(|error| ConnectFailure::refused(unreadable(link.received, error)))?;
         if !hello.is_compatible() && !request.is_some_and(|asked| hello.accepts(asked)) {
-            return Err(unmatched("the daemon", None, hello.machines, MACHINES_VERSION));
+            return Err(unmatched(route.paired_with(), None, hello.machines, MACHINES_VERSION));
         }
         link.machines = Some(hello);
         Ok(link)
     }
 
-    async fn reach(
-        path: &Path,
-        on: Option<&str>,
-        user: LocalUser,
-        hello_within: Duration,
-    ) -> Result<Self, ConnectFailure> {
-        let Some(on) = on else { return Self::connect_as(path, user, hello_within).await };
-        let mut link = Self::for_machines(path, user, hello_within, None).await?;
+    async fn reach(route: &Route, on: Option<&str>) -> Result<Self, ConnectFailure> {
+        let Some(on) = on else { return Self::connect_within(route, HELLO_WITHIN).await };
+        let mut link = Self::for_machines(route, None).await?;
         match link.ask(&MachinesRequest::Link { name: on.to_owned() }).await.map_err(ConnectFailure::unanswered)? {
             MachinesAnswer::Done => {}
             MachinesAnswer::Unreachable { reason } => return Err(ConnectFailure::unanswered(io::Error::other(reason))),
@@ -473,22 +678,22 @@ impl Link {
             _ => return Err(ConnectFailure::refused(io::Error::other("the daemon answered with what was not asked"))),
         }
         let exchange = async {
-            link.writer.write_all(&encode(&Hello::current())).await?;
+            link.writer.write_all(&encode(&Hello::over_network())).await?;
             next_line(&mut link.lines).await
         };
-        let line = tokio::time::timeout(hello_within, exchange)
+        let line = tokio::time::timeout(HELLO_WITHIN, exchange)
             .await
             .map_err(|_| {
                 ConnectFailure::unanswered(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    format!("the daemon on {on} did not say hello within {} seconds", hello_within.as_secs_f32()),
+                    format!("the daemon on {on} did not say hello within {} seconds", HELLO_WITHIN.as_secs_f32()),
                 ))
             })?
             .map_err(ConnectFailure::unanswered)?;
         link.received += 1;
         let hello: Hello = decode(&line).map_err(|error| ConnectFailure::refused(unreadable(link.received, error)))?;
         if !hello.is_compatible() {
-            return Err(unmatched(&format!("the daemon on {on}"), Some(on), hello.protocol, PROTOCOL_VERSION));
+            return Err(unmatched(route.paired_with(), Some(on), hello.protocol, PROTOCOL_VERSION));
         }
         link.threads = hello;
         link.machines = None;
@@ -497,6 +702,16 @@ impl Link {
     }
 
     pub(crate) async fn ask(&mut self, request: &MachinesRequest) -> io::Result<MachinesAnswer> {
+        if request.concerns_phones() && !self.supports_machine(lithium_protocol::machines::PHONES) {
+            return Ok(MachinesAnswer::Refused {
+                reason: "Update this machine’s Lithium daemon to pair a phone with it.".into(),
+            });
+        }
+        if request.concerns_member_phones() && !self.supports_machine(lithium_protocol::machines::MEMBER_PHONES) {
+            return Ok(MachinesAnswer::Refused {
+                reason: "Update this machine’s Lithium daemon to manage another machine’s phones.".into(),
+            });
+        }
         if matches!(
             request,
             MachinesRequest::Discover | MachinesRequest::InspectPairing { .. } | MachinesRequest::ConfirmPairing { .. }
@@ -541,87 +756,44 @@ impl Link {
         decode(&line).map_err(|error| unreadable(self.received, error))
     }
 
-    async fn connect_as(path: &Path, user: LocalUser, hello_within: Duration) -> Result<Self, ConnectFailure> {
-        let link = Self::meet(path, user, hello_within, &encode(&Hello::current())).await?;
+    async fn connect_within(route: &Route, hello_within: Duration) -> Result<Self, ConnectFailure> {
+        let link = Self::meet(route, hello_within, &encode(&route.hello())).await?;
         if !link.threads.is_compatible() {
-            return Err(unmatched("the daemon", None, link.threads.protocol, PROTOCOL_VERSION));
+            return Err(unmatched(route.paired_with(), None, link.threads.protocol, PROTOCOL_VERSION));
         }
         Ok(link)
     }
 
-    async fn meet(
-        path: &Path,
-        user: LocalUser,
-        hello_within: Duration,
-        opening: &[u8],
-    ) -> Result<Self, ConnectFailure> {
-        let stream = connect(path).await.map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => ConnectFailure::unanswered(io::Error::new(
-                error.kind(),
-                format!(
-                    "no daemon is listening at {}. Open Lithium on this machine or run `{} serve` in a terminal",
-                    path.display(),
-                    lithium_update::command_name()
-                ),
-            )),
-            // The socket and the directories to it are this account's own wherever its daemon serves.
-            io::ErrorKind::PermissionDenied => ConnectFailure::refused(io::Error::new(
-                error.kind(),
-                format!(
-                    "the socket at {} is not this account's to use, so another account may serve it: {error}",
-                    path.display()
-                ),
-            )),
-            _ => ConnectFailure::unanswered(error),
-        })?;
-        let peer = LocalUser::of_peer(&stream).map_err(|error| {
-            let reason = format!("cannot tell who serves the socket at {}: {error}", path.display());
-            ConnectFailure::unanswered(io::Error::new(error.kind(), reason))
-        })?;
-        user.check_peer(&peer).map_err(|error| {
-            ConnectFailure::refused(io::Error::new(
-                error.kind(),
-                format!(
-                    "the socket at {} is served by another account, so lithium will not use it: {error}",
-                    path.display()
-                ),
-            ))
-        })?;
-        let (reader, mut writer) = split(stream);
+    async fn meet(route: &Route, hello_within: Duration, opening: &[u8]) -> Result<Self, ConnectFailure> {
+        let (reader, mut writer, shared) = route.open().await?;
         let mut reader = BufReader::new(reader);
 
-        let exchange = async {
-            writer.write_all(opening).await?;
-            let mut line = Vec::new();
-            reader.read_until(b'\n', &mut line).await?;
-            match line.pop() {
-                Some(b'\n') => Ok(line),
-                // As it does when a daemon stops partway, so it is worth trying again.
-                _ => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the daemon closed the connection")),
-            }
-        };
-        let line = tokio::time::timeout(hello_within, exchange)
+        let line = tokio::time::timeout(hello_within, greet(&mut reader, &mut writer, opening))
             .await
             .map_err(|_| {
+                // As when the phone slept or changed networks, which breaks a connection without a word of it.
+                if let Some(shared) = &shared {
+                    shared.end();
+                }
                 ConnectFailure::unanswered(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
-                        "the program listening at {} did not say hello within {} seconds, as a daemon does at once",
-                        path.display(),
+                        "{} did not say hello within {} seconds, as a daemon does at once",
+                        route.answerer(),
                         hello_within.as_secs_f32()
                     ),
                 ))
             })?
             .map_err(ConnectFailure::unanswered)?;
         let no_daemon = |why: String| {
-            let reason = format!("the program listening at {} is no daemon of this kind: {why}", path.display());
+            let reason = format!("{} is no daemon of this kind: {why}", route.answerer());
             ConnectFailure::refused(io::Error::new(io::ErrorKind::InvalidData, reason))
         };
         let line = String::from_utf8(line)
             .map_err(|_| no_daemon("its first line is not UTF-8, where a hello was due".to_owned()))?;
         let hello: Hello =
             decode(&line).map_err(|error| no_daemon(format!("its first line is {error}, where a hello was due")))?;
-        let lines = reader.lines();
+        let lines = Lines { read: reader.lines(), parts: Incoming::default() };
         let (held, sending, numbering) = (Vec::new(), HashMap::new(), StreamNumbers::default());
         Ok(Self { lines, received: 1, writer, on: None, threads: hello, machines: None, held, sending, numbering })
     }
@@ -629,7 +801,7 @@ impl Link {
     /// Only for a link never carried: the thread as it stands, and the stream that goes on with it, which the app reads
     /// once the link is carried, or [`Self::follow`] reads. Every other line before the thread is held for the app.
     pub async fn open(&mut self, thread: ThreadId) -> io::Result<Opened> {
-        let asked = asking(request::Open { thread });
+        let asked = asking(request::Open { thread, held: None });
         self.writer.write_all(&encode(&asked)).await?;
         loop {
             match self.read().await? {
@@ -703,10 +875,9 @@ impl Link {
                 DaemonLine::Stream { stream: of, line } if of == *stream => match line.read::<ThreadUpdate, ()>() {
                     Ok(Streamed::Item(item)) => {
                         *number = line.number().unwrap_or(*number);
-                        match item {
-                            ThreadUpdate::Event { event } => thread.apply(&event),
-                            ThreadUpdate::Snapshot { thread: now } => *thread = *now,
-                        }
+                        thread
+                            .take(item)
+                            .map_err(|failure| io::Error::new(io::ErrorKind::InvalidData, failure.message))?;
                         return Ok(Followed::Changed);
                     }
                     Ok(Streamed::End(Ended::Deleted)) => return Ok(Followed::Gone),
@@ -760,14 +931,14 @@ impl Link {
     }
 
     /// No timer runs while the link is up.
-    fn carry(mut self, machine: Machine, path: PathBuf, listener: Arc<dyn Listener>) -> LinkTask {
+    fn carry(mut self, machine: Machine, route: Route, listener: Arc<dyn Listener>) -> LinkTask {
         let told = Told { machine, listener };
         for held in std::mem::take(&mut self.held) {
             // Only an app that has ended refuses it, and then nothing is to be told.
             told.listener.hear(machine, Heard::Said(Box::new(held)));
         }
         let on = self.on.clone();
-        LinkTask::start(Some(self), path, on, told)
+        LinkTask::start(Some(self), route, on, told)
     }
 
     /// `None` when the app has ended. Once it returns, `queue` takes nothing more.
@@ -800,6 +971,10 @@ fn unsupported(hello: &Hello, line: &ClientLine) -> Option<Replied> {
     let login = || hello.capabilities.iter().any(|name| name == lithium_protocol::PROVIDER_LOGIN);
     let update = || Failure::refused("Update this machine's daemon to manage sign-ins.");
     match &line.message {
+        ClientMessage::SetKeepAwake(ask) if !hello.offers(lithium_protocol::KEEP_AWAKE) => {
+            let reason = Failure::refused("Keeping this machine awake is unavailable.");
+            Some(ask.replier(line.id).reply((Err(reason), Default::default())))
+        }
         ClientMessage::ProviderLoginStatus(ask) if !login() => Some(ask.replier(line.id).reply(Err(update()))),
         ClientMessage::ProviderLogin(ask) if !login() => Some(ask.replier(line.id).reply(Err(update()))),
         ClientMessage::ProviderLoginInput(ask) if !login() => Some(ask.replier(line.id).reply(Err(update()))),
@@ -877,7 +1052,7 @@ impl Backoff {
 
 async fn keep(
     (start, queue): (Option<Link>, mpsc::UnboundedReceiver<ClientLine>),
-    path: PathBuf,
+    route: Route,
     on: Option<String>,
     outbox: Outbox,
     told: Told,
@@ -902,12 +1077,12 @@ async fn keep(
         }
         tokio::select! {
             () = tokio::time::sleep(waits.take()) => {},
-            changed = refresh.changed(), if on.is_some() => {
+            changed = refresh.changed() => {
                 if changed.is_err() { return; }
                 waits = Backoff::new();
             }
         }
-        let up = match Link::reach(&path, on.as_deref(), LocalUser::current(), HELLO_WITHIN).await {
+        let up = match Link::reach(&route, on.as_deref()).await {
             Ok(up) => up,
             Err(failed) => {
                 drop(first.take());
@@ -915,7 +1090,7 @@ async fn keep(
                 if !told.tell(Heard::Dropped(Disconnected { reason, outage })).await {
                     return;
                 }
-                if matches!(outage, Outage::Newer | Outage::Refused) {
+                if matches!(outage, Outage::Newer | Outage::Refused | Outage::Removed) {
                     if on.is_none() || refresh.changed().await.is_err() {
                         return;
                     }
@@ -925,13 +1100,14 @@ async fn keep(
             }
         };
         if let Some(queue) = first.take() {
+            outbox.met(&up);
             link = Some((up, queue));
             continue;
         }
         let (connection, queue) = mpsc::unbounded_channel();
         // Taken as the app hears of it, in order with what it hears, so that what it sent before it learned of the new
         // connection never goes over it.
-        outbox.park(connection);
+        outbox.park(connection, &up);
         if !told.tell(Heard::Reconnected).await {
             return;
         }
@@ -957,7 +1133,7 @@ impl Told {
     }
 }
 
-async fn next_line(lines: &mut Lines<BufReader<Reader>>) -> io::Result<String> {
+async fn next_line(lines: &mut Lines) -> io::Result<String> {
     lines
         .next_line()
         .await?
@@ -977,12 +1153,7 @@ fn unreadable(number: u64, error: DecodeError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("the daemon's line {number} is {error}"))
 }
 
-async fn receive(
-    lines: &mut Lines<BufReader<Reader>>,
-    mut received: u64,
-    mut numbering: StreamNumbers,
-    told: &Told,
-) -> Option<String> {
+async fn receive(lines: &mut Lines, mut received: u64, mut numbering: StreamNumbers, told: &Told) -> Option<String> {
     loop {
         let said = match lines.next_line().await {
             Ok(Some(line)) => {
@@ -1032,10 +1203,11 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         // Expecting another account makes this process, which runs the listener, the stranger.
         let expected = LocalUser(LocalUser::current().0.wrapping_add(1));
+        let stranger = Route(Through::Local(path.clone(), expected));
 
         // A client that trusted the listener would wait forever for a hello it never sends.
         let link = runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(2), Link::connect_as(&path, expected, HELLO_WITHIN)).await
+            tokio::time::timeout(Duration::from_secs(2), Link::connect_within(&stranger, HELLO_WITHIN)).await
         });
 
         let Err(ConnectFailure { outage: Outage::Refused, error: refused }) =
@@ -1060,7 +1232,7 @@ mod tests {
         let within = Duration::from_millis(200);
 
         let link = runtime.block_on(async {
-            tokio::time::timeout(within * 10, Link::connect_as(&path, LocalUser::current(), within)).await
+            tokio::time::timeout(within * 10, Link::connect_within(&Route::from(&path), within)).await
         });
         drop(listener);
 
@@ -1088,7 +1260,7 @@ mod tests {
             connection.write_all(first).unwrap();
         });
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let link = runtime.block_on(Link::connect_as(path, LocalUser::current(), HELLO_WITHIN));
+        let link = runtime.block_on(Link::connect_within(&path.into(), HELLO_WITHIN));
         listening.join().unwrap();
         link
     }
@@ -1134,15 +1306,15 @@ mod tests {
             listener.accept().map(|_| ())
         });
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let link = runtime.block_on(Link::connect_as(&path, LocalUser::current(), HELLO_WITHIN)).ok().unwrap();
+        let link = runtime.block_on(Link::connect_within(&Route::from(&path), HELLO_WITHIN)).ok().unwrap();
         let (connection, queue) = mpsc::unbounded_channel();
-        let outbox = Outbox::new(connection);
+        let outbox = Outbox::new(connection, Some(&link));
         let told = Told { machine: Machine::HERE, listener: Arc::new(Taking) };
 
         let kept = runtime.block_on(async {
             tokio::time::timeout(
                 LONGEST_WAIT * 2,
-                keep((Some(link), queue), path.clone(), None, outbox, told, watch::channel(()).1),
+                keep((Some(link), queue), Route::from(&path), None, outbox, told, watch::channel(()).1),
             )
             .await
         });

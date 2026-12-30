@@ -9,7 +9,7 @@ use crate::family::{ActivityKind, Family};
 use crate::machine::{Machine, Roster, ThreadAt};
 use crate::measure::Measure;
 use crate::palette::Tone;
-use crate::standing::{ThreadStanding, awaited_agents, running_badge, watch_holds_for};
+use crate::standing::{ThreadStanding, awaited_agents, watch_holds_for};
 use crate::terminal_pane::label as terminal_label;
 use crate::thread_list::ThreadList;
 
@@ -50,6 +50,17 @@ pub enum Activity {
         state: String,
         tone: Tone,
     },
+}
+
+/// The mark beside how the page's thread stands, where it has one: as its row in the list of threads marks it, `listed`,
+/// so that the two agree, but asking where it passes on a request of a thread under it. None of a thread at rest, nor
+/// while its daemon cannot be told of or is being caught up with, when none is known.
+pub fn marked(activity: &Activity, listed: Option<ThreadStanding>, current: bool) -> Option<ThreadStanding> {
+    match activity {
+        _ if !current => None,
+        Activity::NeedsInput { .. } => Some(ThreadStanding::In(ThreadState::Asking)),
+        _ => listed.filter(|stands| *stands != ThreadStanding::In(ThreadState::Idle)),
+    }
 }
 
 pub fn new_thread(starting: bool) -> Activity {
@@ -186,7 +197,11 @@ impl Status<'_> {
                 format!("{name}{suffix}")
             }
         };
-        let running = running_badge(0, self.commands, false);
+        let running = match self.commands {
+            0 => String::new(),
+            1 => "1 command running".to_owned(),
+            count => format!("{count} commands running"),
+        };
         let said = [state, running].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
         measure.cut(&format!("{place}{said}"), room)
     }

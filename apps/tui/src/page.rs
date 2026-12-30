@@ -12,7 +12,6 @@ use crate::frame::{Lane, Room};
 use crate::keys::key_named;
 use crate::keys_line::{self, KeysLine};
 use crate::limits;
-use crate::list::branch_shown;
 use crate::menu::{self, Then};
 use crate::message_box::{self, MessageBox, SendMode};
 use crate::shown::{LeavePermit, PageContents, Shown};
@@ -35,7 +34,8 @@ use lithium_client::meters;
 use lithium_client::new_thread::NewThread;
 use lithium_client::page_bar;
 use lithium_client::placement;
-use lithium_client::settings::{found, keeps_lane};
+use lithium_client::settings::{UPDATE_ACTIONS, keeps_lane, update_notice};
+use lithium_client::thread_list::branch_named;
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -206,7 +206,7 @@ pub struct Page {
     session_room: Cell<bool>,
     refusal: Text,
     refusal_row: View,
-    updates: Text,
+    updates: composer::Row,
     asks: Text,
     /// A click on the project the page names chooses another.
     asks_keys: keys_line::NamedKeys,
@@ -380,9 +380,9 @@ impl Page {
         session.visible(false);
         // Broken into rows by hand before it is shown.
         let refusal = Text::new(app, "").wrap(WrapMode::None);
-        let updates = Text::new(app, "").wrap(WrapMode::None).visible(false);
-        clicks.on(&updates, Click::Command(Command::Updates));
-        let refusal_row = margins(View::new(app).column()).child(&refusal).child(&updates).visible(false);
+        let updates = composer::Row::new(app, clicks);
+        updates.view.height(1).visible(false);
+        let refusal_row = margins(View::new(app).column()).child(&refusal).child(&updates.view).visible(false);
         // Alt+Enter is unbound so that it does nothing where neither the queue nor background sends work, rather than
         // OpenTUI's default of submitting.
         let message = crate::keys::multiline(app).bind("enter", EditorAction::Submit).unbind("alt+enter");
@@ -610,7 +610,7 @@ impl Page {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
                 let (project, agent) = (facts.project.clone(), thread.agent.clone());
-                let (title, branch) = (facts.title.clone(), branch_shown(app, thread.head.as_ref(), thread.worktree));
+                let (title, branch) = (facts.title.clone(), branch_named(thread.head.as_ref(), thread.worktree));
                 let branch = one_line(app, &page_bar::branch(branch, &thread.issues));
                 let scrolled = (conversation.scrolls(), conversation.away_from_end());
                 (title, project, branch, agent, scrolled, conversation.editing().is_some())
@@ -946,13 +946,26 @@ impl Page {
         self.session.height(given.session).visible(given.session > 0);
         let show_updates = usize::from(given.refusal) > about.len();
         self.refusal.visible(!about.is_empty()).set_text(about_shown(app, about, room, usize::from(given.refusal)));
-        self.updates.visible(show_updates);
+        self.updates.view.visible(show_updates);
         if show_updates {
-            let page = crate::settings::updates_section(model);
-            let path = format!("Settings > {} > {}", page.root(None).name(), page.name());
-            let (notice, short) = found(facts.updates, &path);
-            let notice = if columns(app, &notice) <= room { notice } else { short };
-            self.updates.fg(app.theme().accent).set_text(cut_end(app, &notice, room));
+            let mut notice = Label {
+                text: update_notice(facts.updates),
+                style: Style::new().fg(app.theme().accent),
+                lead: "",
+                click: Some(Click::Command(Command::Updates)),
+                gives_way: 0,
+            };
+            let actions = UPDATE_ACTIONS.map(|(name, command)| Label {
+                text: name.to_owned(),
+                style: Style::new().fg(app.theme().foreground),
+                lead: " · ",
+                click: Some(Click::Command(command)),
+                gives_way: u8::from(command == Command::Updates),
+            });
+            if composer::width(app, std::slice::from_ref(&notice), &actions) > room {
+                notice.text = format!("Updates ({})", facts.updates);
+            }
+            self.updates.show(app, vec![notice], actions.into(), room);
         }
         self.refusal_row.height(given.refusal).visible(given.refusal > 0);
         let unplaced = self.unplaced(unsent);

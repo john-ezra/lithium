@@ -24,6 +24,7 @@ mod linear;
 mod machines;
 mod new_thread;
 mod owner;
+mod page;
 mod project;
 mod pull_request;
 mod schedule;
@@ -34,14 +35,14 @@ mod thread;
 mod usage;
 
 use crate::daemons::{Daemons, NotChanged, NotReopened, NotSent, Shown};
-use crate::link::{Disconnected, Outage};
+use crate::link::{Disconnected, Outage, Route};
 use crate::machine::{Machine, ThreadAt};
+use crate::phone::{PairedDaemon, Remote};
 use crate::reopen::Typed;
 use crate::response::Response;
 use crate::unsent::Draft;
 use lithium_protocol::{ItemId, SendId, Thread, ThreadId};
 use owner::{Owner, Post, Published, Sent};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -49,8 +50,9 @@ use std::thread::JoinHandle;
 
 pub use machines::MachineState;
 pub use new_thread::NewThreadState;
+pub use page::PageFacts;
 pub use snapshot::Snapshot;
-pub use thread::OfThread;
+pub use thread::{OfThread, PageHead};
 
 /// Told on the library's own thread, holding nothing of the library's, so it may call anything of [`Client`]'s. It must
 /// return soon: the library tells nothing more, and takes nothing more the daemons say, until it does. An app that draws
@@ -69,7 +71,8 @@ pub enum Notice {
     /// A different copy of this interface was installed from outside this window.
     InterfaceUpdated,
     /// The thread's copy, or what its next message would run on, moved, or the library let go of it. What changed of
-    /// the thread is [`OfThread::since`] the revision last drawn.
+    /// the thread is [`OfThread::since`] the revision last drawn. Told as well of a thread at work under one shown,
+    /// which no copy need be held of, where what [`Snapshot`] says of what it asks or does there moved.
     Thread(ThreadAt),
     /// A part of what the library holds moved.
     Changed(Part),
@@ -206,6 +209,8 @@ pub struct Client {
     posts: Sender<Post>,
     published: Arc<Published>,
     tickets: AtomicU64,
+    /// Counts the edits told of a box's field.
+    typed: AtomicU64,
     owner: Option<JoinHandle<()>>,
 }
 
@@ -221,12 +226,34 @@ impl Client {
         observer: Box<dyn Observer>,
         typed: Typed,
     ) -> Result<Self, StartFailed> {
+        Self::through(Route::from(&socket), on, observer, typed)
+    }
+
+    /// As [`Client::start`], on a phone: links to the daemon it is `paired` with, which stands in everywhere for this
+    /// machine's own, over one connection. Fails with [`Outage::Removed`] where that machine's user removed the phone.
+    pub fn start_paired(
+        paired: PairedDaemon,
+        on: Option<String>,
+        observer: Box<dyn Observer>,
+        typed: Typed,
+    ) -> Result<Self, StartFailed> {
+        let refused = |reason| StartFailed { reason, outage: Outage::Refused };
+        let remote = Remote::try_from(paired).map_err(refused)?;
+        Self::through(Route::from(remote), on, observer, typed)
+    }
+
+    fn through(
+        route: Route,
+        on: Option<String>,
+        observer: Box<dyn Observer>,
+        typed: Typed,
+    ) -> Result<Self, StartFailed> {
         let (posts, taken) = mpsc::channel();
         let published = Arc::new(Mutex::default());
         let (started, starting) = mpsc::sync_channel(1);
         let owner = std::thread::Builder::new().name("lithium-client".to_owned()).spawn({
             let (posts, published) = (posts.clone(), published.clone());
-            move || match owner::start(PathBuf::from(socket), on, observer, typed, posts, published) {
+            move || match owner::start(route, on, observer, typed, posts, published) {
                 Ok(owner) => {
                     _ = started.send(Ok(()));
                     owner.run(&taken);
@@ -238,7 +265,7 @@ impl Client {
         let ended =
             || StartFailed { reason: "the client's thread ended as it started".to_owned(), outage: Outage::Retrying };
         starting.recv().map_err(|_| ended())??;
-        Ok(Self { posts, published, tickets: AtomicU64::new(0), owner: Some(owner) })
+        Ok(Self { posts, published, tickets: AtomicU64::new(0), typed: AtomicU64::new(0), owner: Some(owner) })
     }
 
     /// What the library holds, as it stood when last published.
@@ -250,6 +277,13 @@ impl Client {
     /// releases it, and leaves what nothing does.
     pub fn show(&self, shown: Shown) {
         self.post(move |owner| owner.shown = shown);
+    }
+
+    /// The app is back in front after the system held it still, as a phone does an app in the background: what it
+    /// shows is brought up to date within moments, where a broken connection would otherwise go unnoticed until the
+    /// daemon had been silent for over a minute.
+    pub fn woke(&self) {
+        self.change(|daemons| daemons.woke());
     }
 
     /// Nothing more comes under the ticket, as the app no longer waits on it.

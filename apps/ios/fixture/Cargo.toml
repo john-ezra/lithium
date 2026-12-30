@@ -1,0 +1,12 @@
+[package]
+name = "lithium-ios-fixture"
+description = "Sets up a scratch Lithium daemon for the iPhone app to be checked against"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+lithium-client = { path = "../../../crates/client" }
+# Runs the requests the machine itself answers, as `lithium pair` does.
+tokio = { version = "1.54", features = ["rt", "time"] }

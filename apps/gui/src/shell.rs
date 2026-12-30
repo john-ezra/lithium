@@ -470,7 +470,7 @@ impl Shell {
             // Run again, each puts away what it shows, which the key that showed it does as the dialog hears it.
             Command::Palette | Command::Commands | Command::Keys => {
                 let kind = if command == Command::Keys { DialogKind::Keys } else { DialogKind::Search };
-                let seen = Seen { shell: self, window, cx, under_dialog: false };
+                let seen = Seen { shell: self, window, cx };
                 Some(self.dialog != Some(kind) || seen.opened_by(kind) != Some(command))
             }
             Command::Focus(toward) => Some(self.focus_to(toward, window, cx).is_some()),
@@ -489,14 +489,14 @@ impl Shell {
 
     /// Whether the command runs now where the keys are, as a key would run it.
     fn works(&self, command: Command, window: &Window, cx: &App) -> bool {
-        keys::works(command, &Seen { shell: self, window, cx, under_dialog: false })
+        keys::works(command, &Seen { shell: self, window, cx })
     }
 
     /// Whether the command runs now where a view asks for it: it was chosen in what the app draws, a button or a row,
     /// which addresses the app wherever the keys are, as the leader's lists do. So what works anywhere works from a
     /// terminal too, where its key pressed on its own would be the shell's.
     fn works_asked(&self, command: Command, window: &Window, cx: &App) -> bool {
-        let seen = Seen { shell: self, window, cx, under_dialog: false };
+        let seen = Seen { shell: self, window, cx };
         keys::led(command, &seen).unwrap_or_else(|| keys::works(command, &seen))
     }
 
@@ -560,7 +560,7 @@ impl Shell {
 
     /// The three searches share a view. Switching between them always uses the original context.
     fn show_palette(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.dialog, Some(DialogKind::Search | DialogKind::Keys)) {
+        if matches!(self.dialog, Some(DialogKind::Search | DialogKind::Keys | DialogKind::Help)) {
             self.put_away_dialog(window, cx);
         }
         let offered = if command == Command::Keys { Vec::new() } else { self.offered(window, cx) };
@@ -625,9 +625,8 @@ impl Shell {
         let answers = Answers::of(owner, command, self.keyed_pane(cx));
         // As the terminal's search has it: a conversation's pane with the keys, and not under the projects list.
         let pane = under.stack().companion().and_then(|pane| Some((pane, under.pane(pane)?)));
-        // Search runs what it lists once it has gone, so it covers nothing there, nor does the keys view.
-        let listing = |kind| under.under_dialog && matches!(kind, DialogKind::Search | DialogKind::Keys);
-        let covered = self.dialog.is_some_and(|kind| !listing(kind));
+        let works = keys::works(command, under);
+        let covered = self.dialog.is_some_and(|kind| !kind.handles(command) || !works);
         let (daemons, page) = (Daemons::global(cx), Showing::global(cx).page());
         let snapshot = daemons.snapshot();
         let follows = page.thread().is_none_or(|at| snapshot.thread(at).is_some_and(|of| of.follows()));
@@ -646,7 +645,7 @@ impl Shell {
             kept: owner != Owner::Pane && answers.is_none(),
             composer: under.context().composer,
             reviews: keys::can_review(under),
-            works: keys::works(command, under),
+            works,
             own: speaks.and_then(|view| view.why_not(command, cx)),
             starting: snapshot.new_thread().starting,
             thread: page.thread().is_some(),
@@ -677,7 +676,7 @@ impl Shell {
 
     /// Each command the palette lists, as it stands under the palette.
     fn offered(&self, window: &Window, cx: &App) -> Vec<Offered> {
-        let under = Seen { shell: self, window, cx, under_dialog: true };
+        let under = Seen { shell: self, window, cx };
         let bindings = keys::bindings(cx);
         let snapshot = Daemons::global(cx).snapshot();
         let titled = |at| snapshot.thread(at).map(|of| thread_title(&of.thread()));
@@ -694,6 +693,9 @@ impl Shell {
                     _ if unavailable.is_some() => None,
                     Some(Answers::Pane(PaneOf::Child(at))) => titled(at),
                     Some(Answers::Pane(_)) => None,
+                    _ if self.dialog.is_some_and(|kind| kind.handles(command)) => {
+                        self.answering(command, cx).and_then(|view| view.acts_on(command, cx))
+                    }
                     // The row a command of the projects column acts on, as the terminal's search names it.
                     _ if owner == Owner::List => {
                         self.features.at(Place::Threads).and_then(|list| list.acts_on(command, cx))
@@ -768,7 +770,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// The shell adds the margin and buttons around Projects. Details keeps its own margin.
+    /// The shell adds the margin, logo and buttons around Projects. Details keeps its own margin.
     fn column(&self, column: Column, wide: Pixels, cx: &mut Context<Self>) -> Div {
         let place = match column {
             Column::Threads => Place::Threads,
@@ -777,6 +779,18 @@ impl Shell {
         let view =
             self.features.at(place).map(|feature| feature.view.clone().cached(StyleRefinement::default().size_full()));
         let threads = column == Column::Threads;
+        let wordmark = threads.then(|| {
+            let mark = parts::icon(Icon::Lithium, Look::global(cx).colors.foreground).size(px(26.));
+            div()
+                .flex_none()
+                .h(look::HEAD)
+                .pl(UNIT * 2.)
+                .flex()
+                .items_center()
+                .gap(UNIT * 2.5)
+                .child(mark)
+                .child(look::heading("Lithium").text_size(look::HEADLINE).line_height(look::HEADLINE_LINE))
+        });
         let buttons = threads.then(|| self.column_buttons(cx));
         div()
             .w(wide)
@@ -785,6 +799,7 @@ impl Shell {
             .when(threads, |column| column.p(px(EDGE)))
             .flex()
             .flex_col()
+            .children(wordmark)
             .child(div().flex_1().min_h_0().children(view))
             .children(buttons)
     }
@@ -799,7 +814,7 @@ impl Shell {
             let drawn = match command {
                 Command::Settings => Some(Icon::Settings),
                 Command::Usage => Some(Icon::Usage),
-                Command::Leader => Some(Icon::Keybindings),
+                Command::Help => Some(Icon::Help),
                 _ => None,
             };
             let (lit, ink) = match open == Some(command) {
@@ -916,6 +931,7 @@ impl Render for Shell {
             .bg(base)
             .text_color(colors.foreground)
             .font_family(sans)
+            .font_weight(look::INTERFACE)
             .text_size(TEXT)
             .line_height(LINE)
             .when(self.frame.dragging.is_some(), |shell| shell.cursor(CursorStyle::ResizeLeftRight))

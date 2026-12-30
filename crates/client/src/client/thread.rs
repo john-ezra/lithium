@@ -3,12 +3,23 @@
 //! keeps what a view needs to name what changed.
 
 use super::{Client, Snapshot, Ticket};
-use crate::agents::{Lineage, Locates};
+use crate::agents::{Lineage, Locates, listed_title};
+use crate::changes::{self, Mutations};
 use crate::chooser::Part;
-use crate::daemons::{self, NextMessage, Since, ThreadSnapshot};
-use crate::machine::{Machine, ThreadAt};
+use crate::conversation::activity::{self, Activity, Seen};
+use crate::conversation::rows::{Around, Edit, Rows};
+use crate::conversation::words::one_line;
+use crate::conversation::{Visibility, steps};
+use crate::daemons::{self, NextMessage, OnItsWay, Since, ThreadSnapshot, Under};
+use crate::machine::{Machine, ProjectAt, ThreadAt};
+use crate::page_bar;
+use crate::review::{self, DelegatedPrivate, DelegatedRequest};
 use crate::revision::Revision;
-use lithium_protocol::{Answer, ItemId, OrganizeAction, Reply, SecretValue, Selection, SendId, Task, Thread, ThreadId};
+use crate::standing::ThreadStanding;
+use lithium_protocol::{
+    Answer, Item, ItemId, OrganizeAction, PrivateRequest, Reply, SecretValue, Selection, SendId, Task, Thread,
+    ThreadId, ThreadOutline,
+};
 use std::sync::Arc;
 
 /// The commands, each as [`daemons::Daemons`]' own says.
@@ -112,9 +123,15 @@ impl Client {
 }
 
 impl Snapshot {
-    /// Of a thread the library holds a copy of: one shown, one under it, or one something sent or typed holds open.
+    /// Of a thread the library holds a copy of: one shown, or one something sent or typed holds open.
     pub fn thread(&self, at: ThreadAt) -> Option<Arc<OfThread>> {
         self.threads.get(&at).cloned()
+    }
+
+    /// Whether something sent to a thread, or to start one, has yet to show its daemon took it. It is held in memory alone
+    /// until then, so an app its system is about to hold still asks for time to finish.
+    pub fn sending(&self) -> bool {
+        self.new_thread.starting || self.threads.values().any(|of| of.unsettled())
     }
 
     /// Every thread a copy is held of.
@@ -122,9 +139,39 @@ impl Snapshot {
         self.threads.keys().copied().collect()
     }
 
-    /// The threads of the unended tasks under the thread, on its machine, as far down as a copy is held of each.
+    fn outlined(&self, at: ThreadAt) -> Option<&Outlined> {
+        self.outlines.get(&at)
+    }
+
+    fn under(&self, at: ThreadAt) -> Vec<Under> {
+        let Some(of) = self.thread(at) else { return Vec::new() };
+        daemons::under(&of.thread(), |child| Some(self.outlined(ThreadAt::new(at.machine, child))?.outline.clone()))
+    }
+
+    /// The threads of the unended tasks under the thread, on its machine, as far down as an outline is held of each.
     pub fn delegated(&self, at: ThreadAt) -> Vec<ThreadId> {
-        daemons::delegated(at, |at| Some(self.thread(at)?.thread()))
+        self.under(at).into_iter().map(|(child, _)| child).collect()
+    }
+
+    /// As [`changes::mutations`], of a thread a copy is held of.
+    pub fn mutations(&self, at: ThreadAt) -> Option<Mutations> {
+        Some(changes::mutations(&self.thread(at)?.thread(), self.under(at)))
+    }
+
+    /// The request or question as it still stands open, of a thread whose copy or outline is held.
+    pub fn asked(&self, at: ThreadAt, item: ItemId) -> Option<Item> {
+        let copy = self.thread(at).map(|of| of.thread());
+        review::asked(copy.as_deref(), self.outlined(at).map(|held| &*held.outline), item)
+    }
+
+    /// What the thread asks privately, while its daemon can be reached and says so on the current connection.
+    pub fn private_request(&self, at: ThreadAt) -> Option<Box<PrivateRequest>> {
+        if !self.up(at.machine) {
+            return None;
+        }
+        let copy = self.thread(at).filter(|of| of.follows()).map(|of| of.thread());
+        let outline = self.outlined(at).filter(|held| held.follows).map(|held| &*held.outline);
+        review::asked_privately(copy.as_deref(), outline)
     }
 
     /// The agents of a thread a copy is held of, as the agents' view and the details column list them. `now` is in
@@ -134,6 +181,62 @@ impl Snapshot {
         let children = Children { snapshot: self, on: at.machine };
         Some(Lineage::for_thread(&thread, at.machine, &self.list(), &children, now))
     }
+
+    /// What asks in the threads under the thread, of those the current connection follows, as [`review::delegated`] says.
+    pub fn asks_under(&self, at: ThreadAt) -> (Vec<DelegatedRequest>, Option<DelegatedPrivate>) {
+        let followed = |child| self.outlined(ThreadAt::new(at.machine, child)).is_some_and(|held| held.follows);
+        review::delegated(self.under(at).into_iter().filter(|(child, _)| followed(*child)))
+    }
+
+    /// What the head of the thread's page says of it.
+    pub fn page_head(&self, at: ThreadAt) -> PageHead {
+        let (list, family) = (self.list(), self.family());
+        let listed = list.threads.get(&at);
+        // Not yet held, as while the app catches up: the list still names it.
+        let Some(of) = self.thread(at) else {
+            let title = listed.map(|thread| listed_title(thread)).unwrap_or_default();
+            return PageHead { title: title.to_owned(), catching_up: true, ..PageHead::default() };
+        };
+        let thread = of.thread();
+        let activity = match of.rewinding() {
+            true => page_bar::Activity::Rewinding,
+            false => page_bar::activity(&thread, at.machine, &family, &list, &self.roster(), || self.delegated(at)),
+        };
+        // As its row in the list of threads tells it, by what its family is doing.
+        let stands = listed.map(|thread| {
+            ThreadStanding::listed(thread, &family.activity(&list, at), list.activity_current(at.machine), false)
+        });
+        PageHead {
+            title: one_line(&list.titled(at.machine, &thread)),
+            project: self.project_title(ProjectAt::new(at.machine, thread.project)).unwrap_or_default(),
+            activity,
+            stands,
+            catching_up: !of.follows(),
+        }
+    }
+
+    /// What brings a view given `rows` so far up to the thread as its copy stands, where one is held. `now` is in
+    /// milliseconds since the Unix epoch.
+    pub fn follow_rows(&self, at: ThreadAt, rows: &mut Rows, now: u64) -> Option<Vec<Edit>> {
+        let of = self.thread(at)?;
+        let children = Children { snapshot: self, on: at.machine };
+        let on_their_way = &of.standing.on_their_way;
+        let around = Around { locates: &children, reachable: of.follows(), on_their_way, now };
+        Some(rows.follow(&of.thread(), &around))
+    }
+}
+
+/// What the head of a thread's page says of it.
+#[derive(Default)]
+pub struct PageHead {
+    /// On one line, and empty where the thread has none.
+    pub title: String,
+    pub project: String,
+    pub activity: page_bar::Activity,
+    /// As its row in the list of threads stands, which [`page_bar::marked`] marks the page by.
+    pub stands: Option<ThreadStanding>,
+    /// The thread is not held, or not followed by the current connection.
+    pub catching_up: bool,
 }
 
 /// Where the tasks of a thread on `on` delegated to, as the snapshot knows the group.
@@ -156,6 +259,14 @@ impl Locates for Children<'_> {
     }
 }
 
+/// The outline of a thread at work under one shown.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Outlined {
+    pub(super) outline: Arc<ThreadOutline>,
+    /// Whether the current connection follows it.
+    pub(super) follows: bool,
+}
+
 /// A thread's copy as it stood, and what the library holds of it besides.
 #[derive(Clone, Debug)]
 pub struct OfThread {
@@ -170,7 +281,7 @@ pub struct OfThread {
 pub(super) struct Standing {
     next: NextMessage,
     follows: bool,
-    unsettled: bool,
+    on_their_way: Vec<OnItsWay>,
     rewinding: bool,
     submitting_compaction: bool,
 }
@@ -180,7 +291,7 @@ impl Standing {
         Self {
             next: daemons.runs_next(at),
             follows: daemons.follows(at),
-            unsettled: daemons.unsettled(at),
+            on_their_way: daemons.on_their_way(at),
             rewinding: daemons.rewinding(at),
             submitting_compaction: daemons.submitting_compaction(at),
         }
@@ -229,6 +340,14 @@ impl OfThread {
         &self.standing.next
     }
 
+    /// What the line of what its agent is doing says, where `visibility` is in force.
+    pub fn activity(&self, visibility: Visibility) -> Option<Activity> {
+        let thread = self.thread();
+        let left_out = steps::left_out_by(&thread, visibility);
+        let (reachable, submitting_compaction) = (self.follows(), self.submitting_compaction());
+        activity::now(&thread, &Seen { reachable, submitting_compaction, visibility, left_out: &left_out })
+    }
+
     /// Whether the current connection follows it, and so whether anything can be done to it.
     pub fn follows(&self) -> bool {
         self.standing.follows
@@ -236,7 +355,7 @@ impl OfThread {
 
     /// Whether something sent to it has yet to show the daemon took it.
     pub fn unsettled(&self) -> bool {
-        self.standing.unsettled
+        !self.standing.on_their_way.is_empty()
     }
 
     /// Whether it is being rewound, asked from here.

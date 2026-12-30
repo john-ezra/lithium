@@ -159,7 +159,7 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
         }
         let mut opened = Vec::new();
         for client in [&mut deleter, &mut watcher] {
-            opened.push(client.opened(request::Open { thread: running.id }).await);
+            opened.push(client.opened(request::Open { thread: running.id, held: None }).await);
         }
         let listed = Client::join(&path.0).await.list().await;
         (running.id, deleter_read, watcher_read, (opened, listed))
@@ -201,7 +201,7 @@ fn a_daemon_started_after_a_deletion_lists_nothing_of_the_thread_and_never_gives
     let (listed, opened, started) = second.block_on(async {
         let mut client = Client::join(&path.0).await;
         let listed = client.list().await;
-        let opened = client.opened(request::Open { thread: deleted }).await;
+        let opened = client.opened(request::Open { thread: deleted, held: None }).await;
         // On a connection of its own, as a client following the list may hear of the thread before it opens it.
         let started = Client::join(&path.0).await.start("test", &temp_folder()).await;
         (listed, opened, started)
@@ -274,7 +274,7 @@ fn a_file_the_user_attached_is_where_the_agent_is_pointed_is_read_by_its_hash_an
                 text,
                 send_id,
                 selection: None,
-                attachments: vec![shot],
+                attachments: vec![shot.into()],
             })
             .await;
         for event in client.events_until_turn_completes(thread.id).await {

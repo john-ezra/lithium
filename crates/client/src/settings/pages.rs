@@ -5,9 +5,14 @@ use super::{AGENTS, Choice, INTERFACE, Line, MEMBERSHIP, Mark, SHARED, SYSTEM, S
 use crate::chooser::mode_name;
 use crate::daemons::WriterOffer;
 use crate::data::{Account, Preference, Profile, ProxyConnection, ProxyReading, RuntimeMode, ToolCalls, Values};
-use crate::machine::Machine;
+use crate::family::Family;
+use crate::group::Group;
+use crate::keys::{Command, entry_of};
+use crate::listing::{self, Beside, Listing, Row};
+use crate::machine::{Machine, Roster, ThreadAt};
 use crate::models::provider_name;
 use crate::theme::ThemeChoice;
+use crate::thread_list::ThreadList;
 use crate::writer::{SAME_AS_CONVERSATION, writer_name};
 use std::collections::HashMap;
 
@@ -25,6 +30,57 @@ pub trait Fit {
     fn cut_name(&self, name: &str) -> String {
         name.to_owned()
     }
+}
+
+/// Keep the same project groups and newest-first order as the thread list. The menu and shortcuts both
+/// name the thread, since a new listing can move a row while its menu is open.
+pub fn archive<'a, A: From<Choice>>(
+    list: &'a ThreadList,
+    family: &Family,
+    groups: Vec<Group<'a>>,
+    machines: &Roster,
+    fit: &dyn Fit,
+) -> Vec<Line<A>> {
+    let rows = listing::ordered(list, family, groups, Listing::Archive, Beside::default());
+    if rows.is_empty() {
+        return listing::NO_ARCHIVED.iter().flat_map(|text| fit.wrapped(text)).map(Line::Said).collect();
+    }
+    rows.into_iter()
+        .map(|row| match row {
+            Row::Project(group) => {
+                let place = group.placed(machines);
+                let title =
+                    if place.is_empty() { group.title().to_owned() } else { format!("{}  {place}", group.title()) };
+                Line::Heading(fit.one_line(&title))
+            }
+            Row::Thread { machine, thread, .. } => {
+                let at = ThreadAt::new(machine, thread.id);
+                let options = [Command::Archive, Command::Delete]
+                    .into_iter()
+                    .filter(|&command| archive_allows(list, at, command))
+                    .map(|command| (Mark::Act(Choice::Archived(at, command).into()), archive_title(command).to_owned()))
+                    .collect();
+                let name = fit.one_line(&thread.title);
+                let name = if name.is_empty() { "New thread".to_owned() } else { name };
+                Line::Select { name, options, in_force: None, placeholder: "Actions", source: None }
+            }
+            Row::Draft(_) | Row::Settled { .. } => unreachable!("the archive only lists projects and threads"),
+        })
+        .collect()
+}
+
+pub fn archive_allows(list: &ThreadList, at: ThreadAt, command: Command) -> bool {
+    let Some(thread) = list.threads.get(&at) else { return false };
+    thread.place.archived.is_some()
+        && match command {
+            Command::Archive => thread.allows(crate::data::Action::Unarchive),
+            Command::Delete => true,
+            _ => false,
+        }
+}
+
+pub fn archive_title(command: Command) -> &'static str {
+    if command == Command::Archive { listing::UNARCHIVE } else { entry_of(command).title }
 }
 
 /// What the general page shows.
@@ -136,14 +192,19 @@ pub fn general<A: From<Choice>>(page: General<'_, A>, fit: &dyn Fit) -> Vec<Line
     lines
 }
 
-pub fn threads<A: From<Choice>>(mode: RuntimeMode, agents_start_fast: bool) -> Vec<Line<A>> {
+pub fn threads<A: From<Choice>>(mode: RuntimeMode, agents_start_fast: bool, keep_awake: Option<bool>) -> Vec<Line<A>> {
     let modes = RuntimeMode::ALL.map(|each| (Choice::Mode(each), mode_name(each), mode == each));
-    vec![
+    let mut lines = vec![
         Line::Heading("New threads".into()),
         select("Permissions", modes),
         Line::Heading("Delegation".into()),
         switch("Fast mode for subagents", agents_start_fast, Choice::AgentsStartFast),
-    ]
+    ];
+    if let Some(enabled) = keep_awake {
+        lines.push(Line::Heading("Background activity".into()));
+        lines.push(switch("Keep awake while agents work", enabled, Choice::KeepAwake));
+    }
+    lines
 }
 
 /// A machine of the group, and what it offers of providers.

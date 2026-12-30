@@ -70,16 +70,25 @@ impl Conversation {
         self.cards.children.of(self.thread.read().task(id)?)
     }
 
-    pub(super) fn add_cards(&mut self, app: &App) {
+    /// The tasks yet to have a card, each with the item its card shows after, by the item still to be added that they
+    /// were started after. Those that wait for no item are under none.
+    pub(super) fn coming_cards(&self, thread: &Thread) -> HashMap<Option<ItemId>, Vec<(u32, Option<ItemId>)>> {
+        let mut coming: HashMap<_, Vec<_>> = HashMap::new();
+        let new: Vec<&Task> = thread.tasks.iter().filter(|task| !self.cards.by_task.contains_key(&task.id)).collect();
+        if new.is_empty() {
+            return coming;
+        }
+        let delegations = steps::delegations(thread);
+        for task in new {
+            let waits_for = task.after.filter(|id| self.items.position(*id).is_none());
+            coming.entry(waits_for).or_default().push((task.id, steps::card_after(&delegations, task.after)));
+        }
+        coming
+    }
+
+    pub(super) fn add_cards(&mut self, app: &App, tasks: Option<Vec<(u32, Option<ItemId>)>>) {
         let theme = self.theme(app);
-        let new = |task: &&Task| {
-            !self.cards.by_task.contains_key(&task.id) && task.after.is_none_or(|id| self.items.position(id).is_some())
-        };
-        let tasks: Vec<(u32, Option<ItemId>)> =
-            self.thread.read().tasks.iter().filter(new).map(|task| (task.id, task.after)).collect();
-        let delegations = if tasks.is_empty() { HashMap::new() } else { steps::delegations(&self.thread.read()) };
-        for (task, after) in tasks {
-            let after = steps::card_after(&delegations, after);
+        for (task, after) in tasks.into_iter().flatten() {
             let card = Card::new(app, &theme);
             self.steps.row(&card.row, Mark::Card(task));
             let group = match self.cards.groups.iter().position(|group| group.after == after) {

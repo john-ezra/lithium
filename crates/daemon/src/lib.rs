@@ -9,6 +9,7 @@ mod agent;
 mod agents;
 mod antigravity;
 mod attachments;
+mod awake;
 mod browse;
 mod checkpoint;
 mod child;
@@ -90,10 +91,17 @@ pub use tools::{Bridge, MODE as TOOLS_MODE, Tools, bridge};
 pub use uninstall::{COMMAND as UNINSTALL_COMMAND, command as uninstall};
 pub use writer::{WriteFn, WriteFuture, WriteInput, claude as claude_writer, codex as codex_writer};
 
+use connection::Caller;
 use daemon::Daemon;
 use std::convert::Infallible;
 use std::io;
 use std::sync::Arc;
+
+/// An embedded daemon can run without making power requests on its host.
+pub enum SleepRequests {
+    System,
+    Disabled,
+}
 
 /// Runs until the future is dropped, which closes the socket. Other machines may reach it while the user's setting lets
 /// them, or, until he has set it, while `listen` names any place; a port of 0 is one the system picks, and an empty
@@ -106,6 +114,7 @@ pub async fn serve(
     git: Git,
     terminals: Terminals,
     listen: Vec<ListenAddress>,
+    sleep: SleepRequests,
 ) -> io::Result<Infallible> {
     let daemon = Arc::new(Daemon::open(store, agents, git, terminals)?);
     if let Err(error) = daemon.linear().upgrade(&daemon).await {
@@ -123,11 +132,16 @@ pub async fn serve(
     listening.spawn(daemon.machines.keep_exchanging());
     listening.spawn(daemon.machines.clone().watch_catalogue(Arc::downgrade(&daemon)));
     let mut watching = tokio::task::JoinSet::new();
+    if matches!(sleep, SleepRequests::System) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        watching.spawn(awake::run(daemon.clone()));
+    }
     watching.spawn(daemon.machines.clone().watch_environments());
     watching.spawn(daemon.machines.clone().watch_native_skills());
     watching.spawn(watch::run(daemon.clone()));
     watching.spawn(sync::run(daemon.clone()));
     watching.spawn(limits::run(daemon.clone()));
+    watching.spawn(agents::list_ahead(daemon.clone()));
     watching.spawn(proxies::run(daemon.clone()));
     watching.spawn(accounts::detect(daemon.clone()));
     if let Some(heard) = daemon.take_subagents() {
@@ -138,7 +152,7 @@ pub async fn serve(
             accepted = socket.accept() => match accepted {
                 Ok(stream) => {
                     let daemon = daemon.clone();
-                    client(async move { connection::serve(stream, &daemon).await });
+                    client(async move { connection::serve(stream, &daemon, Caller::Local).await });
                 }
                 Err(error) => {
                     eprintln!("lithiumd: accepting a client failed: {error}");

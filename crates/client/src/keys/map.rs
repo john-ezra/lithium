@@ -208,8 +208,10 @@ pub static THINGS: &[List] = &[
         about: About::App,
         rows: &[
             Does("s", Settings),
+            Does("h", Help),
             Does("k", Keys),
             Does("u", Updates),
+            Does("d", DismissUpdate),
             Does("p", Pair),
             Does("f", FormGroup),
             Does("j", JoinGroup),

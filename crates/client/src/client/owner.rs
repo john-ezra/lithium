@@ -3,11 +3,11 @@
 //! snapshot is never behind the notice that announced it.
 
 use super::snapshot::{Read, Snapshot};
-use super::thread::{OfThread, Standing};
+use super::thread::{OfThread, Outlined, Standing};
 use super::{Notice, Observer, Outcome, StartFailed, Ticket};
 use crate::daemons::{self, Daemons, ThreadCopy};
 use crate::inbox::{Inbox, Waker};
-use crate::link::{Link, Links, Outage};
+use crate::link::{Link, Links, Outage, Route};
 use crate::machine::{Machine, Machines, ThreadAt};
 use crate::reopen::Typed;
 use crate::response::Response;
@@ -17,7 +17,6 @@ use crate::revision::Revision;
 use crate::unsent::Draft;
 use lithium_protocol::SendId;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -145,7 +144,7 @@ impl Waker for Woken {
 
 /// Of the start: the links made, the group listed, and the first snapshot published, or why not.
 pub(super) fn start(
-    socket: PathBuf,
+    route: Route,
     on: Option<String>,
     observer: Box<dyn Observer>,
     typed: Typed,
@@ -155,19 +154,19 @@ pub(super) fn start(
     let failed = |error: &dyn std::fmt::Display| StartFailed { reason: error.to_string(), outage: Outage::Retrying };
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build();
     let runtime = runtime.map_err(|error| failed(&error))?;
-    let link = crate::startup::connect(&runtime, &socket, on.as_deref())?;
-    let machines = runtime.block_on(Machines::of_group(&socket)).map_err(|error| failed(&error))?;
+    let link = crate::startup::connect(&runtime, &route, on.as_deref())?;
+    let machines = runtime.block_on(Machines::of_group(&route)).map_err(|error| failed(&error))?;
     let named = match &on {
         Some(name) => machines.member(name).map_err(|error| failed(&error))?,
         None => Machine::HERE,
     };
     let mut made = Vec::new();
     if named != Machine::HERE {
-        made.push((Machine::HERE, runtime.block_on(Link::connect(&socket)).map_err(|error| failed(&error))?));
+        made.push((Machine::HERE, runtime.block_on(Link::connect(route.clone())).map_err(|error| failed(&error))?));
     }
     made.push((named, link));
     let inbox = Inbox::new(Arc::new(Woken(posts)));
-    let mut links = Links::new(runtime, socket, Arc::new(inbox.clone()));
+    let mut links = Links::new(runtime, route, Arc::new(inbox.clone()));
     for (machine, link) in made {
         links.carry(machine, link);
     }
@@ -404,6 +403,9 @@ impl Owner {
         let threads = self.threads(&before);
         moved.extend(threads.moved.into_iter().map(Notice::Thread));
         after.threads = Arc::new(threads.held);
+        let outlines = self.outlines(&before);
+        moved.extend(outlines.moved.into_iter().map(Notice::Thread));
+        after.outlines = Arc::new(outlines.held);
 
         if moved.is_empty() {
             return;
@@ -416,9 +418,20 @@ impl Owner {
         }
     }
 
+    /// Each thread at work under one shown, and those that moved, as [`Self::threads`] says.
+    fn outlines(&self, before: &Snapshot) -> Held<Outlined> {
+        let held = self.daemons.outlines();
+        let held = held.map(|(at, outline, follows)| (at, Outlined { outline: outline.clone(), follows }));
+        let held: HashMap<ThreadAt, Outlined> = held.collect();
+        let changed = held.iter().filter(|(at, now)| before.outlines.get(at) != Some(now)).map(|(at, _)| *at);
+        let gone = before.outlines.keys().filter(|at| !held.contains_key(at)).copied();
+        let moved = changed.chain(gone).collect();
+        Held { held, moved }
+    }
+
     /// Each thread a copy is held of, and those that moved: changed, newly held, or let go.
-    fn threads(&mut self, before: &Snapshot) -> Threads {
-        let mut threads = Threads { held: HashMap::new(), moved: Vec::new() };
+    fn threads(&mut self, before: &Snapshot) -> Held<Arc<OfThread>> {
+        let mut threads = Held { held: HashMap::new(), moved: Vec::new() };
         for at in self.daemons.followed() {
             let Some(copy) = self.daemons.copy(at) else { continue };
             let kept = self.copies.entry(at).or_default();
@@ -448,8 +461,8 @@ impl Owner {
     }
 }
 
-struct Threads {
-    held: HashMap<ThreadAt, Arc<OfThread>>,
+struct Held<T> {
+    held: HashMap<ThreadAt, T>,
     moved: Vec<ThreadAt>,
 }
 

@@ -9,13 +9,13 @@ use lithium_client::daemons::Daemons;
 use lithium_client::review::{
     self as asked, Answering, Approval, Decision, LOADING, Open, PREVIEW_ONLY, Reviewed, load_failed, paging_hints,
 };
-pub(crate) use lithium_client::review::{Answers, DelegatedPrivate, DelegatedRequest, ReviewTarget, asking};
+pub(crate) use lithium_client::review::{Answers, DelegatedPrivate, DelegatedRequest, ReviewTarget};
 use opentui::input::KeyEventKind;
 use panel::Panel;
 
 /// The threads with an answer kept for a request they still ask unchanged.
 pub(crate) fn answer_owners(answers: &Answers, daemons: &Daemons) -> Vec<ThreadAt> {
-    answers.owners(|at| daemons.thread(at))
+    answers.owners(|at, item| daemons.asked(at, item))
 }
 
 impl Did {
@@ -306,7 +306,7 @@ impl Review {
     }
 
     fn point(&mut self, app: &App, requests: &Requests, row: RowClick) -> Option<Did> {
-        let at = self.panel.rows.pointed(row)?;
+        let (_, _, at) = self.panel.rows.pointed(row)?;
         if !self.holds_keys(requests.reachable) {
             return Some(Did::Taken);
         }

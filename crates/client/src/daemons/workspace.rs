@@ -5,9 +5,10 @@
 use super::streams::Reading;
 use super::{Daemons, Gone, Notice, Outage, Reachability, WriterOffer};
 use crate::machine::{self, FolderAt, Machine, MachinesChange};
+use crate::thread_list::Listings;
 use lithium_protocol::{
-    Account, Favorites, GroupUpdate, Limits, ProxyConnection, ProxyRouting, RequestId, Streamed, Workspace,
-    WorkspaceUpdate, request,
+    Account, Favorites, GroupUpdate, Limits, MachinesListed, ProxyConnection, ProxyRouting, RequestId, Streamed,
+    Workspace, WorkspaceUpdate, request,
 };
 
 /// Folds into a copy the library holds, told under no ticket.
@@ -27,9 +28,11 @@ impl Daemons {
         self.each[&machine].workspace.set(followed.ok().map(|ticket| RequestId(ticket.request)));
         // Another machine's daemon's group is that machine's own, which this one has no say in.
         if machine == Machine::HERE {
-            let _ = self.subscribing(machine, request::Group {}, QUIET, |daemons, _, said| {
+            // Of this stream alone: the next says it all again, whatever changed while there was none.
+            let mut listings = Listings::default();
+            let _ = self.subscribing(machine, request::Group { changes: true }, QUIET, move |daemons, _, said| {
                 if let Streamed::Item(update) = said {
-                    daemons.group_changed(update);
+                    daemons.group_changed(update, &mut listings);
                 }
                 None
             });
@@ -68,8 +71,11 @@ impl Daemons {
             WorkspaceUpdate::NewThreads { mode, agent } => {
                 self.offered_mut(machine, |offered| (offered.default_mode, offered.last_agent) = (mode, agent));
             }
-            WorkspaceUpdate::AgentsStartFast { allowed } => {
-                self.offered_mut(machine, |offered| offered.agents_start_fast = allowed);
+            WorkspaceUpdate::AgentSettings { agents_start_fast, keep_awake } => {
+                self.offered_mut(machine, |offered| {
+                    offered.agents_start_fast = agents_start_fast;
+                    offered.keep_awake = keep_awake;
+                });
             }
             WorkspaceUpdate::ConfigurationChanged => {
                 self.commands.forget(machine);
@@ -124,6 +130,7 @@ impl Daemons {
             threads,
             default_mode,
             agents_start_fast,
+            keep_awake,
             last_agent,
             writer,
             writers,
@@ -142,6 +149,7 @@ impl Daemons {
             offered.proxies = proxies;
             (offered.default_mode, offered.last_agent) = (default_mode, last_agent);
             offered.agents_start_fast = agents_start_fast;
+            offered.keep_awake = keep_awake;
             offered.writer = Some(WriterOffer { writer, writers });
         });
         self.ask_repositories(machine);
@@ -159,7 +167,7 @@ impl Daemons {
         }
     }
 
-    fn group_changed(&mut self, update: GroupUpdate) {
+    fn group_changed(&mut self, update: GroupUpdate, listings: &mut Listings) {
         let allowed = self.machines.read().remote_work();
         let mut links_changed = false;
         match update {
@@ -181,20 +189,12 @@ impl Daemons {
                 self.group_told.0.bump();
                 self.machines_listed = Some(*list);
             }
-            GroupUpdate::Catalogue { listings } => {
-                if !allowed {
-                    return;
-                }
-                self.list.change(|list| {
-                    for listing in &listings {
-                        let Some(machine) = self.machines.named(&listing.machine) else { continue };
-                        if list.remember(machine, listing) {
-                            self.remember_projects(machine, listing);
-                        }
-                    }
-                    list.reporting(&listings, &self.machines);
-                });
+            // From a daemon that says all of it each time.
+            GroupUpdate::Catalogue { listings: whole } => {
+                *listings = Listings::default();
+                listings.change(whole.iter().filter_map(|listing| listing.since(None)), &[]);
             }
+            GroupUpdate::Listings { changed, gone } => listings.change(changed, &gone),
             GroupUpdate::Reachability { needs_kind, kind, by, lan, listening } => {
                 self.machines.here_is(kind);
                 self.reachability = Some(Reachability { needs_kind, kind, by, lan, listening });
@@ -205,6 +205,27 @@ impl Daemons {
         if links_changed || access_changed {
             self.update_links(access_changed);
         }
+        // After every update, since a machine that came back, or that this one may reach again, was forgotten here and
+        // may have nothing new to say.
+        if self.machines.read().remote_work() {
+            let listings: Vec<_> =
+                listings.iter().filter_map(|(name, held)| Some((self.linked(name)?, held))).collect();
+            self.list.change(|list| {
+                for &(machine, listing) in &listings {
+                    if let Some(places) = list.remember(machine, listing) {
+                        self.remember_projects(machine, &places);
+                    }
+                }
+                list.reporting(&listings);
+            });
+        }
+    }
+
+    /// The machine this one links to by that name. One that went is still named until the app has cleaned up after it,
+    /// and may still be among the listings held.
+    fn linked(&self, name: &str) -> Option<Machine> {
+        let linked = |list: &MachinesListed| list.members.iter().any(|member| member.name == name && !member.off);
+        self.machines_listed.as_ref().is_none_or(linked).then(|| self.machines.named(name))?
     }
 
     fn update_links(&mut self, access_changed: bool) {
@@ -224,7 +245,10 @@ impl Daemons {
                 if access_changed {
                     self.suspend(machine);
                 }
-            } else if self.down(machine).is_some_and(|down| matches!(down.outage, Outage::Newer | Outage::Refused)) {
+            } else if self
+                .down(machine)
+                .is_some_and(|down| matches!(down.outage, Outage::Newer | Outage::Refused | Outage::Removed))
+            {
                 self.transport.get_mut().link(machine, &self.machines.name(machine));
                 if access_changed {
                     // A suspended link was removed. The first connection needs a fresh subscription.

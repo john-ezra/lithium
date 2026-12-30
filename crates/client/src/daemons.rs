@@ -8,6 +8,7 @@
 
 use crate::change::ThreadChange;
 use crate::chooser;
+use crate::client::NewThreadState;
 use crate::command_lists::CommandLists;
 use crate::comments::{self, Comment, MessageContext};
 use crate::group::{self, GroupKey, Grouping};
@@ -15,18 +16,19 @@ use crate::inbox::Inbox;
 use crate::link::{Disconnected, Heard, MachinesReply, Outage, Transport, next_request};
 use crate::listing::DraftId;
 use crate::machine::{FolderAt, Machine, Machines, ProjectAt, ThreadAt};
+use crate::message_box::attach::upload_label;
 use crate::models::Catalog;
 use crate::new_thread::{self, NewThread};
 use crate::response::{self, Response};
 use crate::revision::Revision;
 use crate::schedules::Schedules;
 use crate::settings::adding;
-use crate::thread_list::ListCopy;
-use crate::unsent::{Draft, DraftOf, Edit, EditEnd, EditTakenUp, Parked, Start, StartChoice, Unsent, above};
+use crate::thread_list::{ListCopy, Places};
+use crate::unsent::{self, Draft, DraftOf, Edit, EditEnd, EditTakenUp, Parked, Start, StartChoice, Unsent, above};
 use lithium_protocol::machines::{MachineKind, MachinesRequest, ReachableBy};
 use lithium_protocol::{
-    Account, BranchList, CachedListing, Call, ClientLine, ClientMessage, CommandList, DaemonLine, Defaults, Failure,
-    Favorites, GitStanding, ItemId, ModelList, Project, ProjectId, ProjectRepository, ProxyConnection, ProxyRouting,
+    Account, BranchList, Call, ClientLine, ClientMessage, CommandList, DaemonLine, Defaults, Failure, Favorites,
+    GitStanding, ItemId, ModelList, Project, ProjectId, ProjectRepository, ProxyConnection, ProxyRouting,
     RememberedChoice, Replied, RequestId, RuntimeMode, ScheduledTask, Selection, SendId, Thread, ThreadEvent, ThreadId,
     Upload, Writer, request,
 };
@@ -42,6 +44,8 @@ use std::sync::Arc;
 use streams::Following;
 pub(crate) use streams::Reading;
 
+mod outlines;
+mod sending;
 mod shown;
 mod streams;
 mod threads;
@@ -49,7 +53,8 @@ mod untaken;
 mod workspace;
 
 pub use lithium_protocol::MachinesListed;
-pub(crate) use shown::delegated;
+use outlines::Outlined;
+pub(crate) use outlines::{Under, under};
 pub use shown::{Page, Shown};
 pub(crate) use untaken::Untaken;
 
@@ -92,7 +97,7 @@ pub struct Daemons {
     shown: Shown,
     /// What was shown, and the revision, as the library last followed it.
     followed: Option<(Shown, Revision)>,
-    /// Rises with everything heard.
+    /// Rises with everything heard but a terminal's output.
     revision: Revision,
 }
 
@@ -103,6 +108,8 @@ struct Daemon {
     branches: HashMap<String, BranchList>,
     /// Each thread the app needs followed, by what is held of it and the current connection's stream of it.
     threads: HashMap<ThreadId, Followed>,
+    /// Of each thread at work under one shown, whose conversation the app need not have.
+    outlines: HashMap<ThreadId, Outlined>,
     /// The current connection's stream of the workspace.
     workspace: Cell<Option<RequestId>>,
     /// The current connection's stream of the scheduled tasks, where they are followed.
@@ -111,6 +118,11 @@ struct Daemon {
     side_chats: HashMap<RequestId, SideChat>,
     /// In the order sent, each settled once the thread holds its `send_id`. Until then this is the only record of them.
     submitted: HashMap<ThreadId, Vec<SubmittedMessage>>,
+    /// Each message its thread took whose files are still following it, as [`sending`] says, until the daemon keeps
+    /// them.
+    following: HashMap<ThreadId, Vec<SubmittedMessage>>,
+    /// How many pieces of those files the current connection has yet to answer.
+    pieces: usize,
     /// Carried by each message sent from the thread's page until the daemon takes one that carried it.
     chosen: HashMap<ThreadId, Choice>,
     /// Of each thread followed when the link dropped that the daemon did not open again, until the app lets it go.
@@ -151,7 +163,7 @@ pub(crate) struct Choice {
     pub(crate) selection: Selection,
 }
 
-/// A thread the app needs followed: one it shows, one under it, or one something sent or typed for holds open.
+/// A thread the app needs followed whole: one it shows, or one something sent or typed for holds open.
 #[derive(Default)]
 struct Followed {
     /// `None` until its stream first sends it. Kept while the link is down, so that the next connection is asked for it
@@ -218,15 +230,13 @@ impl Daemon {
     fn settle(&mut self, thread: ThreadId, holds: impl Fn(SendId) -> bool) {
         let Some(submitted) = self.submitted.get_mut(&thread) else { return };
         let chosen = self.chosen.get(&thread);
-        let mut carried = false;
-        submitted.retain(|submitted| {
-            let taken = holds(submitted.send_id);
-            carried |= taken && chosen.is_some() && submitted.choice().as_ref() == chosen;
-            !taken
-        });
-        if carried {
+        let (taken, untaken) = std::mem::take(submitted).into_iter().partition(|sent| holds(sent.send_id));
+        *submitted = untaken;
+        let taken: Vec<SubmittedMessage> = taken;
+        if chosen.is_some() && taken.iter().any(|taken| taken.choice().as_ref() == chosen) {
             self.chosen.remove(&thread);
         }
+        self.follow_taken(thread, taken);
     }
 }
 
@@ -488,16 +498,23 @@ pub(crate) struct SubmittedMessage {
     /// To the current connection.
     #[serde(skip)]
     pub handed: bool,
+    /// Those of `files` that follow the message, where the daemon it was handed to takes them so.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    following: Vec<sending::Follows>,
+}
+
+/// A message sent that the daemon has yet to show it took, as a conversation shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnItsWay {
+    pub send_id: SendId,
+    pub text: String,
+    /// What goes with it, a line each.
+    pub carried: Vec<String>,
+    /// It asks for a compaction, which the activity line speaks for.
+    pub compacts: bool,
 }
 
 impl SubmittedMessage {
-    pub(crate) fn message(&self, thread: ThreadId) -> request::Send {
-        let (send_id, agent, selection) = (self.send_id, self.agent.clone(), self.selection.clone());
-        let text = comments::sent(&self.text, &self.contexts);
-        let (steer, attachments) = (self.steer, self.files.clone());
-        request::Send { thread, text, send_id, agent, selection, steer, attachments }
-    }
-
     fn choice(&self) -> Option<Choice> {
         Some(Choice { agent: self.agent.clone(), selection: self.selection.clone()? })
     }
@@ -513,6 +530,8 @@ pub struct DaemonOffer {
     pub default_mode: RuntimeMode,
     /// As [`Workspace::agents_start_fast`](lithium_protocol::Workspace::agents_start_fast).
     pub agents_start_fast: bool,
+    /// As [`Workspace::keep_awake`](lithium_protocol::Workspace::keep_awake).
+    pub keep_awake: Option<bool>,
     pub accounts: Vec<Account>,
     /// The proxy connections the machine keeps, each with what it last read of the accounts its proxy pools.
     pub proxies: Vec<ProxyConnection>,
@@ -777,6 +796,12 @@ impl Daemons {
         }
     }
 
+    /// The app is in front again after the system held it still, which can break a link without a word of it: each
+    /// link checks now, rather than at its next keepalive, and one waiting to try again tries at once.
+    pub fn woke(&self) {
+        self.transport.borrow_mut().woke();
+    }
+
     /// Whether the message was handed to the link, which it is not while the link is down.
     pub(crate) fn send(&self, machine: Machine, message: impl Into<ClientMessage>) -> bool {
         self.sent(machine, message.into()).is_some()
@@ -792,8 +817,8 @@ impl Daemons {
         self.transport.borrow_mut().send(machine, ClientLine { id, message }).then_some(id)
     }
 
-    /// Of everything the library holds, which rises with anything heard: a view that draws from more than a part with a
-    /// revision of its own draws again where this moved.
+    /// Of everything the library holds, which rises with anything heard but a terminal's output, of which the library
+    /// holds nothing: a view that draws from more than a part with a revision of its own draws again where this moved.
     pub fn revision(&self) -> Revision {
         self.revision
     }
@@ -808,7 +833,8 @@ impl Daemons {
             self.shown = shown.clone();
         }
         let notice = self.take();
-        if notice.is_some() {
+        let output = matches!(&notice, Some(Notice::Response { response, .. }) if response.is_output());
+        if notice.is_some() && !output {
             self.revision.bump();
         }
         notice
@@ -826,7 +852,6 @@ impl Daemons {
                 return Some(notice);
             }
             let (machine, heard) = self.inbox.take()?;
-            self.revision.bump();
             // Heard of a link that ended as its machine was forgotten.
             if !self.machines.has(machine) || !self.machines.permits(machine) {
                 continue;
@@ -834,7 +859,10 @@ impl Daemons {
             return Some(match heard {
                 Heard::Said(line) => match self.said(machine, *line) {
                     Some(notice) => notice,
-                    None => continue,
+                    None => {
+                        self.revision.bump();
+                        continue;
+                    }
                 },
                 Heard::Dropped(disconnected) => {
                     let dropped = self.disconnected(machine, disconnected.clone());
@@ -1113,15 +1141,17 @@ impl Daemons {
         self.list.change(|list| list.unlist_project(machine, project));
     }
 
-    fn remember_projects(&self, machine: Machine, listing: &CachedListing) {
-        self.grouping.remember(machine, &listing.repositories);
-        self.offers.change(machine, |offered| offered.scratch.clone_from(&listing.scratch));
+    fn remember_projects(&self, machine: Machine, places: &Places) {
+        self.grouping.remember(machine, &places.repositories);
+        self.offers.change(machine, |offered| offered.scratch.clone_from(&places.scratch));
     }
 
     fn went(&mut self, machine: Machine, name: &str) -> Gone {
         self.transport.get_mut().unlink(machine);
-        let disconnected =
-            Disconnected { reason: format!("this machine no longer reaches {name}"), outage: Outage::Refused };
+        let disconnected = Disconnected {
+            reason: format!("{} no longer reaches {name}", self.machines.name(Machine::HERE)),
+            outage: Outage::Refused,
+        };
         let dropped = self.disconnected(machine, disconnected.clone());
         self.list.change(|list| list.forget(machine));
         Gone { machine, disconnected, dropped }
@@ -1133,8 +1163,8 @@ impl Daemons {
         let models = self.models.clone();
         let asked = self.asked.get_mut().remove(&machine).unwrap_or_default();
         let streams = self.streams.get_mut().remove(&machine).unwrap_or_default();
-        if let Some(listing) = self.list.change(|list| list.dropped(machine)) {
-            self.remember_projects(machine, &listing);
+        if let Some(places) = self.list.change(|list| list.dropped(machine)) {
+            self.remember_projects(machine, &places);
         }
         let daemon = self.daemon(machine);
         let ends = disconnected.outage.ends();
@@ -1143,13 +1173,20 @@ impl Daemons {
             followed.stream = None;
             followed.copy.is_some()
         });
+        daemon.outlines.retain(|_, held| held.dropped());
         daemon.workspace.set(None);
         daemon.schedules = None;
         let side_chats: Vec<_> = daemon.side_chats.drain().map(|(_, side_chat)| side_chat).collect();
-        daemon.submitted.values_mut().flatten().for_each(|submitted| submitted.handed = false);
+        let sent = daemon.submitted.values_mut().chain(daemon.following.values_mut());
+        sent.flatten().for_each(SubmittedMessage::dropped);
+        daemon.pieces = 0;
         let mut unsent: Vec<(ThreadId, Vec<SubmittedMessage>)> = match ends {
             true => Vec::new(),
-            false => daemon.submitted.drain().collect(),
+            false => {
+                // What a thread took cannot be given back, and its files have no connection left to follow it on.
+                daemon.following.clear();
+                daemon.submitted.drain().collect()
+            }
         };
         unsent.sort_by_key(|(thread, _)| thread.0);
         let mut unanswered = Vec::new();
@@ -1284,6 +1321,7 @@ impl Daemons {
         daemon.not_reopened.remove(&id.id);
         daemon.chosen.remove(&id.id);
         daemon.submitted.remove(&id.id);
+        daemon.following.remove(&id.id);
         let Followed { copy: held, stream } = daemon.threads.remove(&id.id).unwrap_or_default();
         self.refused_actions.remove(&DraftOf::Thread(id));
         self.unsent.remove(id);
@@ -1310,8 +1348,10 @@ impl Daemons {
 
     /// Handed to the link, and sent again to each new connection until the daemon shows it took it.
     fn hand(&mut self, id: ThreadAt, mut submitted: SubmittedMessage) {
-        submitted.handed = self.hand_over(id, submitted.send_id, submitted.message(id.id));
+        let message = submitted.message(id.id, self.files_follow(id.machine));
+        submitted.handed = self.hand_over(id, submitted.send_id, message);
         self.daemon(id.machine).submitted.entry(id.id).or_default().push(submitted);
+        self.send_pieces(id.machine);
     }
 
     /// Whether it was handed to the link. Not kept, it goes back to the thread's box, with why.
@@ -1352,7 +1392,18 @@ impl Daemons {
         });
         self.hand(
             id,
-            SubmittedMessage { send_id, text, files, contexts, agent, selection, steer, command, handed: false },
+            SubmittedMessage {
+                send_id,
+                text,
+                files,
+                contexts,
+                agent,
+                selection,
+                steer,
+                command,
+                handed: false,
+                following: Vec::new(),
+            },
         );
         // The daemon leaves releasing held messages to the client, which knows a person sent this one.
         if self.thread(id).is_some_and(|thread| thread.holds_queue()) {
@@ -1393,9 +1444,13 @@ impl Daemons {
 
     /// Of the project the new thread on `machine` is in, if any.
     fn new_defaults(&self, machine: Machine) -> Defaults {
-        let folder = &self.unsent.new_thread().folder;
+        self.defaults_of(machine, &self.unsent.new_thread().folder)
+    }
+
+    /// Of the project of that folder on `machine`, if any.
+    fn defaults_of(&self, machine: Machine, folder: &str) -> Defaults {
         let list = self.list.read();
-        let project = list.projects.iter().find(|(at, project)| at.machine == machine && project.folder == *folder);
+        let project = list.projects.iter().find(|(at, project)| at.machine == machine && project.folder == folder);
         project.map(|(_, project)| project.defaults.clone()).unwrap_or_default()
     }
 
@@ -1405,7 +1460,7 @@ impl Daemons {
     }
 
     pub fn project(&self, at: ProjectAt) -> Option<Project> {
-        self.list.read().projects.get(&at).cloned()
+        self.list.read().projects.get(&at).map(|project| Project::clone(project))
     }
 
     /// Include alternate checkouts even if the preferred machine is no longer in view.
@@ -1466,7 +1521,7 @@ impl Daemons {
         let key = self.grouping.key_of(at, folder);
         let mut members: Vec<(ProjectAt, &Project)> = (list.projects.iter())
             .filter(|(at, project)| self.grouping.key_of(**at, &project.folder) == key)
-            .map(|(at, project)| (*at, project))
+            .map(|(at, project)| (*at, &**project))
             .collect();
         members.sort_unstable_by_key(|(at, project)| (project.checkout, *at));
         let mut folders: Vec<FolderAt> = Vec::new();
@@ -1560,8 +1615,45 @@ impl Daemons {
         self.start_with(machine, alone, Some(text))
     }
 
+    /// As [`Self::start`], in a project, of the new thread as an app last drew it, which may be behind what is held here.
+    /// Nothing starts while another does, as where its button is tapped twice. One drawn without what it would run on,
+    /// which its machine would then settle, permissions and all, is refused, and so is one on a machine whose link is
+    /// not tried again, as of one that left the group.
+    pub fn start_drawn(&mut self, drawn: &NewThreadState) -> Result<(), NotSent> {
+        if self.unsent.starting() {
+            return Ok(());
+        }
+        let NewThreadState { machine, choices, agent, selection, base, .. } = drawn;
+        if selection.is_none() {
+            self.refuse_start("its machine has yet to say what it would run on".to_owned());
+            return Ok(());
+        }
+        if let Some(Disconnected { reason, outage: Outage::Newer | Outage::Refused | Outage::Removed }) =
+            self.down(*machine)
+        {
+            self.refuse_start(reason);
+            return Ok(());
+        }
+        let choice = StartChoice {
+            handoff: choices.handoff.as_ref().map(|from| from.source),
+            folder: choices.folder.clone(),
+            agent: agent.clone(),
+            selection: selection.clone(),
+            worktree: choices.worktree(base.clone()),
+            alone: false,
+        };
+        self.start_on(*machine, choice, None)
+    }
+
+    /// Told as a start its daemon refused is, the box's words put back in it, as an app empties its field as it sends.
+    fn refuse_start(&mut self, reason: String) {
+        let Draft { text, files, contexts, .. } = self.unsent.take(DraftOf::New);
+        self.unsent.put(DraftOf::New, vec![text], files, contexts);
+        self.start_refused = Some(reason);
+        self.told.push_back(Notice::NotStarted);
+    }
+
     fn start_with(&mut self, machine: Machine, alone: bool, action: Option<String>) -> Result<(), NotSent> {
-        let (send_id, first_id) = (SendId::new()?, SendId::new()?);
         let (new, defaults) = (self.unsent.new_thread(), self.new_defaults(machine));
         // A draft can reach a machine before its first provider listing. Keep any permissions already chosen.
         let mut selection = self.new_selection(machine);
@@ -1572,15 +1664,21 @@ impl Daemons {
             let chosen = new.choice.clone().unwrap_or_default();
             selection = Some(Selection { mode, plan: new.plan.unwrap_or(chosen.plan), ..chosen });
         }
-        // What a new thread starts on is settled as its first message is sent, and holds however often it is asked.
         let choice = StartChoice {
             handoff: new.handoff.as_ref().map(|from| from.source),
             folder: new.folder.clone(),
             agent: self.new_agent(machine),
             selection,
-            worktree: new.worktree(self.branches(machine, &new.folder).as_ref()),
+            worktree: new.worktree(self.new_base(machine)),
             alone,
         };
+        self.start_on(machine, choice, action)
+    }
+
+    /// What a new thread starts on is settled as its first message is sent, and holds however often it is asked.
+    fn start_on(&mut self, machine: Machine, choice: StartChoice, action: Option<String>) -> Result<(), NotSent> {
+        let (send_id, first_id) = (SendId::new()?, SendId::new()?);
+        let defaults = self.defaults_of(machine, &choice.folder);
         let command = action.is_some();
         let Draft { text: first, files, contexts, .. } = self.outgoing(DraftOf::New, action);
         self.start_refused = None;
@@ -1621,6 +1719,7 @@ impl Daemons {
                 steer,
                 command,
                 handed: false,
+                following: Vec::new(),
             },
         );
     }
@@ -1650,6 +1749,7 @@ impl Daemons {
             steer: None,
             command: false,
             handed: false,
+            following: Vec::new(),
         });
         let Some(ticket) = self.ask_side_chat(parent, send_id, first, false) else {
             return Ok(None);
@@ -1663,9 +1763,10 @@ impl Daemons {
     /// What the thread's connection has yet to be handed. The daemon takes each message once, however many times it
     /// comes.
     fn resend(&mut self, id: ThreadAt) {
-        let Some(daemon) = self.each.get(&id.machine) else { return };
-        let untaken = daemon.submitted.get(&id.id).into_iter().flatten().filter(|sent| !sent.handed);
-        let untaken: Vec<_> = untaken.map(|sent| (sent.send_id, sent.message(id.id))).collect();
+        let follow = self.files_follow(id.machine);
+        let submitted = self.each.get_mut(&id.machine).and_then(|daemon| daemon.submitted.get_mut(&id.id));
+        let untaken = submitted.into_iter().flatten().filter(|sent| !sent.handed);
+        let untaken: Vec<_> = untaken.map(|sent| (sent.send_id, sent.message(id.id, follow))).collect();
         for (send_id, message) in untaken {
             let handed = self.hand_over(id, send_id, message);
             let submitted = self.each.get_mut(&id.machine).and_then(|daemon| daemon.submitted.get_mut(&id.id));
@@ -1673,6 +1774,7 @@ impl Daemons {
                 sent.handed = handed;
             }
         }
+        self.send_pieces(id.machine);
     }
 
     /// The reason the daemon gave for not keeping the message, including commands.
@@ -1722,6 +1824,18 @@ impl Daemons {
         self.each.get(&id.machine).and_then(|daemon| daemon.submitted.get(&id.id)).is_some_and(|sent| !sent.is_empty())
     }
 
+    /// What was sent to the thread and awaits the daemon showing it took it, in the order it was sent.
+    pub(crate) fn on_their_way(&self, id: ThreadAt) -> Vec<OnItsWay> {
+        let sent = self.each.get(&id.machine).and_then(|daemon| daemon.submitted.get(&id.id));
+        let on_its_way = |sent: &SubmittedMessage| OnItsWay {
+            send_id: sent.send_id,
+            text: comments::shown(&comments::sent(&sent.text, &sent.contexts)),
+            carried: sent.files.iter().map(upload_label).collect(),
+            compacts: lithium_protocol::is_compact_command(&sent.text, &sent.files),
+        };
+        sent.into_iter().flatten().map(on_its_way).collect()
+    }
+
     /// From submitting the command until the thread shows it or the daemon refuses it.
     pub fn submitting_compaction(&self, id: ThreadAt) -> bool {
         let sent = self.each.get(&id.machine).and_then(|daemon| daemon.submitted.get(&id.id));
@@ -1730,11 +1844,13 @@ impl Daemons {
         })
     }
 
-    /// What the user typed that no daemon has taken.
+    /// What the user typed that no daemon has taken, or has yet to be sent every file of.
     pub fn has_input(&self) -> bool {
         self.unsent.has_input()
             || self.each.values().any(|daemon| {
-                daemon.submitted.values().any(|messages| !messages.is_empty()) || !daemon.side_chats.is_empty()
+                daemon.submitted.values().any(|messages| !messages.is_empty())
+                    || !daemon.following.is_empty()
+                    || !daemon.side_chats.is_empty()
             })
     }
 
@@ -1745,6 +1861,11 @@ impl Daemons {
     /// Of each change to the text of a box on screen: the draft holds it as typed.
     pub fn type_into(&mut self, of: DraftOf, text: String) {
         self.unsent.type_in(of, &text);
+    }
+
+    /// As [`Self::type_into`], of a field that may be ahead of what it was last told.
+    pub(crate) fn type_ahead(&mut self, of: DraftOf, typed: unsent::Typed) {
+        self.unsent.type_ahead(of, typed);
     }
 
     /// Send `text` with what the box carries, as [`Self::send_draft`] does. The box empties.
@@ -2057,7 +2178,10 @@ impl Daemons {
     pub fn down(&self, machine: Machine) -> Option<Disconnected> {
         if !self.machines.permits(machine) {
             return Some(Disconnected {
-                reason: "This machine cannot open work on other members.".into(),
+                reason: format!(
+                    "{} cannot open work on other members.",
+                    crate::search::capitalized(&self.machines.name(Machine::HERE))
+                ),
                 outage: Outage::Refused,
             });
         }
@@ -2110,9 +2234,16 @@ impl Daemons {
     }
 
     /// Asks the machine's daemon which repository each of its projects is of, which [`Self::grouping`] then follows.
+    /// The daemon reads every project's folder to answer, so while it has yet to, it is asked only once more, after it
+    /// does.
     fn ask_repositories(&self, machine: Machine) {
+        if self.grouping.ask_after(machine, |asked| self.awaits(asked)) {
+            return;
+        }
         let listed = move |daemons: &mut Daemons, ticket, listed: Result<Vec<ProjectRepository>, Failure>| {
-            daemons.grouping.answered(machine, ticket, &listed.unwrap_or_default());
+            if daemons.grouping.answered(machine, ticket, &listed.unwrap_or_default()) {
+                daemons.ask_repositories(machine);
+            }
         };
         self.grouping.asking(machine, self.call_quietly(machine, request::Repositories {}, listed).ok());
     }

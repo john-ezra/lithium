@@ -1,0 +1,20 @@
+#!/bin/sh
+# Prints the id of the simulated iPhone that bin/check-ios runs the app on, named "Lithium iPhone", and makes it first
+# if there is none, on the newest iOS the simulator has. It is the check's alone: the check clears its keychain,
+# replaces its app and shuts it down, so whoever runs the app by hand makes a simulator of their own, as
+# docs/TECHNICAL.md shows. It boots nothing and opens no window.
+set -eu
+name="Lithium iPhone"
+
+found=$(xcrun simctl list devices available | sed -n "s/^ *$name (\([0-9A-F-]*\)) .*/\1/p" | head -n 1)
+if [ -n "$found" ]; then
+    echo "$found"
+    exit 0
+fi
+runtime=$(xcrun simctl list runtimes available | grep -o 'com\.apple\.CoreSimulator\.SimRuntime\.iOS-[0-9-]*$' |
+    sort -t - -k 2,2n -k 3,3n | tail -n 1)
+if [ -z "$runtime" ]; then
+    echo "ios-simulator: the simulator has no iOS runtime; Xcode installs one under Settings > Components" >&2
+    exit 1
+fi
+xcrun simctl create "$name" com.apple.CoreSimulator.SimDeviceType.iPhone-17 "$runtime"

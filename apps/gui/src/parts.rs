@@ -45,6 +45,7 @@ mod field;
 mod icon_button;
 mod icons;
 mod instead;
+mod key_label;
 mod pane;
 mod standing;
 mod switch;
@@ -67,6 +68,7 @@ pub use field::{field, message_field, ring};
 pub use icon_button::icon_button;
 pub use icons::{Icon, Icons, icon, leading, small_icon};
 pub use instead::instead;
+pub use key_label::start_key_labels;
 pub use pane::{Edge, head, pane};
 pub use standing::{mark, small_mark};
 pub use switch::switch;
@@ -99,7 +101,8 @@ fn key(chord: String, on: Lit, cx: &App) -> Div {
         .border(HAIRLINE)
         .font_family(look.mono.clone())
         .text_size(KEY)
-        .child(chord);
+        .line_height(CHIP)
+        .child(key_label::KeyLabel(chord.into()));
     match on {
         Lit::Marked => chip.border_color(look.colors.foreground.opacity(0.24)).text_color(look.colors.foreground),
         _ => chip.border_color(look.tones.edge).bg(look.tones.hover).text_color(look.colors.muted),
@@ -143,7 +146,8 @@ pub fn aside(text: impl Into<SharedString>, cx: &App) -> Div {
 
 /// How wide [`aside`] draws those words on one line.
 pub fn aside_wide(text: &str, window: &Window, cx: &App) -> Pixels {
-    let run = TextRun { len: text.len(), font: font(Look::global(cx).sans.clone()), ..TextRun::default() };
+    let font = gpui::Font { weight: look::INTERFACE, ..font(Look::global(cx).sans.clone()) };
+    let run = TextRun { len: text.len(), font, ..TextRun::default() };
     window.text_system().shape_line(text.to_owned().into(), SMALL, &[run], None).width
 }
 
@@ -204,8 +208,11 @@ pub fn button(lit: impl Into<Lit>, cx: &App) -> Div {
         .text_size(SMALL)
         .whitespace_nowrap();
     let ink = colors.foreground;
-    let button = match lit.into() {
-        Lit::Marked => button.border_color(colors.fill).bg(colors.fill).text_color(colors.on_fill).font_weight(STRONG),
+    let lit = lit.into();
+    let weight = if !cfg!(the_future) && lit == Lit::Marked { STRONG } else { look::INTERFACE };
+    let button = button.font_weight(weight);
+    let button = match lit {
+        Lit::Marked => button.border_color(colors.fill).bg(colors.fill).text_color(colors.on_fill),
         // Its edge is left clear, since a second coat of a thinned fill would show as a line about it.
         Lit::Chosen => button.border_color(gpui::transparent_black()).bg(colors.fill.opacity(IN_FORCE)).text_color(ink),
         Lit::No => button.border_color(tones.edge).text_color(ink).hover(|button| button.bg(tones.hover)),
@@ -359,7 +366,7 @@ pub fn meter(percent: u8, used: Tone, cx: &App) -> Div {
 /// its foot, which [`float_head`] and [`float_foot`] round to match.
 pub fn float(cx: &App) -> Div {
     let tones = Look::global(cx).tones;
-    let [wide, close] = tones.shadow;
+    let (wide, close) = (tones.wide_shadow, tones.close_shadow);
     let cast = |color, down: f32, blur: f32| BoxShadow {
         color,
         offset: point(px(0.), px(down)),

@@ -451,8 +451,9 @@ async fn an_unconfirmed_link_does_not_record_a_visit() {
     let address = target.listen_for_links(serve).await;
     let code = target.allow("Laptop").await;
     assert_eq!(caller.pair("Desk", address, &code).await, MachinesAnswer::Done);
+    let socket = TcpStream::connect(address).await.unwrap();
     let (mut stream, _transport) =
-        link::dial(LINK, address, &caller.machines.key().unwrap(), &target.machines.key().unwrap().public())
+        dial::handshake(LINK, socket, &caller.machines.key().unwrap(), &target.machines.key().unwrap().public())
             .await
             .map_err(|_| "handshake failed")
             .unwrap();
@@ -618,22 +619,42 @@ async fn a_demoted_machine_loses_its_existing_work_link_and_cannot_open_another(
     );
     // A Worker keeps a connection to the hub, to take work on. Open a stream on one by hand, so that nothing asks
     // the caller to enforce its new role.
-    let (mut socket, mut transport) =
-        link::dial(LINK, address, &caller.machines.key().unwrap(), &hub_key).await.map_err(|_| "handshake").unwrap();
+    let socket = TcpStream::connect(address).await.unwrap();
+    let (mut socket, mut transport) = dial::handshake(LINK, socket, &caller.machines.key().unwrap(), &hub_key)
+        .await
+        .map_err(|_| "handshake")
+        .unwrap();
     noise::write_transport(&mut socket, &mut transport, &[]).await.unwrap();
     assert_eq!(noise::read_transport(&mut socket, &mut transport, HANDSHAKE_FRAME).await.unwrap(), [READY]);
     let (streams, driver) = Streams::pair(true);
-    let (network, wire) = tokio::io::duplex(64 * 1024);
-    let carrying = tokio::spawn(async move {
-        tokio::select! {
-            _ = driver.run(wire, |_| Ok(())) => {}
-            _ = link::transport(socket, transport, network) => {}
-        }
-    });
+    let carrying = tokio::spawn(streams::carry(driver, (socket, transport), |_| Ok(())));
     streams.open().await.unwrap().write_u8(THREADS).await.unwrap();
     let mut reopened = links.recv().await.unwrap();
     assert_eq!(reopened.admitted(&hub.machines).await.unwrap(), None);
     carrying.abort();
+}
+
+#[tokio::test]
+async fn what_a_full_member_asks_about_another_machines_phones_is_done_on_that_machine() {
+    let (hub, member, _) = paired().await;
+    let there = || Some("Mac mini".to_owned());
+    let codes = |daemon: &Daemon| daemon.machines.told_phones().codes.iter().map(|code| code.id).collect::<Vec<_>>();
+
+    let allowed = member.ask(MachinesRequest::AllowPhone { machine: there(), name: Some("Pocket".into()) }).await;
+    let MachinesAnswer::Code { id, .. } = allowed else { panic!("no code: {allowed:?}") };
+    assert_eq!((codes(&hub), codes(&member)), (vec![id], Vec::new()));
+    match member.ask(MachinesRequest::Phones { machine: there(), known: None }).await {
+        MachinesAnswer::Phones { phones, codes } => {
+            assert!(phones.is_empty());
+            assert_eq!(
+                codes.iter().map(|code| (code.id, code.name.as_deref())).collect::<Vec<_>>(),
+                [(id, Some("Pocket"))]
+            );
+        }
+        other => panic!("no phones: {other:?}"),
+    }
+    assert_eq!(member.ask(MachinesRequest::Revoke { machine: there(), code: id }).await, MachinesAnswer::Done);
+    assert!(codes(&hub).is_empty());
 }
 
 #[tokio::test]

@@ -6,20 +6,43 @@
 use crate::family::{ActivityKind, Family};
 use crate::group::{self, Group, GroupKey};
 use crate::keys::{Command, Hint, entry_of};
-use crate::limits::duration;
 use crate::machine::{Machine, ProjectAt, ThreadAt};
 use crate::thread_list::ThreadList;
 use lithium_protocol::{Action, OrganizeAction, ThreadPlace, ThreadState};
 use lithium_protocol::{Project, RemovableWorktree, SendId, ThreadSummary, UncommittedCounts};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// What the archive says with nothing in it: a line, and a muted line under it.
 pub const NO_ARCHIVED: [&str; 2] = ["No archived threads", "Archived threads will appear here."];
 pub const NO_THREADS: &str = "No threads yet";
 
+/// What a thread's row says where it has no title yet.
+pub const UNTITLED: &str = "new thread";
+
+/// What a new thread's row says where nothing has been typed in it.
+pub const NEW_THREAD: &str = "New thread";
+
+/// Beside a project the daemon has yet to finish removing.
+pub const REMOVING: &str = "removing";
+
+/// The shelf of settled threads.
+pub const SETTLED: &str = "Settled";
+
+/// Beside a new thread not yet started.
+pub const DRAFT: &str = "draft";
+
+/// The list's heading.
+pub const PROJECTS: &str = "Projects";
+
+/// How many threads ask besides the one on the page, where any do.
+pub fn asking_said(asking: usize) -> Option<String> {
+    (asking > 0).then(|| format!("{asking} asking"))
+}
+
 /// The buttons at the foot of the list, in order, each with the command a click runs.
 pub const BUTTONS: [(&str, Command); 3] =
-    [("Settings", Command::Settings), ("Usage", Command::Usage), ("Shortcuts", Command::Leader)];
+    [("Settings", Command::Settings), ("Usage", Command::Usage), ("Help", Command::Help)];
 
 /// An empty list can mean the hub has not been able to send its catalogue yet.
 pub fn empty_projects(group: Option<&lithium_protocol::MachinesListed>) -> &'static [&'static str] {
@@ -29,19 +52,6 @@ pub fn empty_projects(group: Option<&lithium_protocol::MachinesListed>) -> &'sta
         &["Waiting for the hub", "Check the hub under Settings > Group > Members & roles."]
     } else {
         &["No projects yet"]
-    }
-}
-
-/// What keeps a thread where its row is, as `archived 3h ago` or `pinned`, or nothing. `now` is seconds since the Unix
-/// epoch.
-pub fn kept(place: &ThreadPlace, now: u64) -> String {
-    match place.archived {
-        Some(at) => match now.saturating_sub(at / 1000) {
-            seconds if seconds < 60 => "archived just now".to_owned(),
-            seconds => format!("archived {} ago", duration(seconds)),
-        },
-        None if place.pinned.is_some() => "pinned".to_owned(),
-        None => String::new(),
     }
 }
 
@@ -148,7 +158,8 @@ impl Listing {
                 Self::Archive => thread.place.archived.is_some() && family.parent(at).is_none(),
                 Self::Projects { .. } => family.lists(at, thread),
             };
-            (member && list.projects.contains_key(&ProjectAt::new(at.machine, thread.project))).then_some((at, thread))
+            (member && list.projects.contains_key(&ProjectAt::new(at.machine, thread.project)))
+                .then_some((at, &**thread))
         })
     }
 
@@ -318,7 +329,7 @@ pub fn after(rows: &[Spot], row: Option<ThreadAt>) -> Vec<ThreadAt> {
 /// The first of `among` that is neither settled nor archived.
 pub fn first_open(list: &ThreadList, among: &[ThreadAt]) -> Option<ThreadAt> {
     let open = |thread: &ThreadSummary| thread.place.settled.is_none() && thread.place.archived.is_none();
-    among.iter().copied().find(|at| list.threads.get(at).is_some_and(open))
+    among.iter().copied().find(|at| list.threads.get(at).is_some_and(|thread| open(thread)))
 }
 
 /// The next of `len` after `current`, or before it, round from the other end; none where there is nowhere to go.
@@ -357,8 +368,7 @@ pub fn resumed(threads: &[(ThreadAt, Option<SendId>)], remembered: &[SendId]) ->
 }
 
 /// The row chosen as the list takes the keys: a thread asking that the page does not show, else the page's, else the
-/// row chosen before, else the first, each only where its row shows: the archive may list neither the page's thread
-/// nor the row chosen in the list.
+/// row chosen before, else the first, each only where its row shows.
 pub fn chosen_on_showing(
     rows: &[Row],
     list: &ThreadList,
@@ -430,7 +440,7 @@ pub fn project_starts(list: &ThreadList, family: &Family, group: &Group, at: Thr
     if thread.place.settled.is_some() || !family.lists(at, thread) {
         return None;
     }
-    let of_group = |(at, thread): (&ThreadAt, &ThreadSummary)| {
+    let of_group = |(at, thread): (&ThreadAt, &Arc<ThreadSummary>)| {
         let project = ProjectAt::new(at.machine, thread.project);
         group.members().any(|(member, _)| member == project).then_some(thread.started_by).flatten()
     };
@@ -458,7 +468,6 @@ pub struct Chosen<'a> {
     pub thread: Option<&'a ThreadSummary>,
     /// Whether the thread's project is the one of threads without a project.
     pub alone: bool,
-    pub archive: bool,
     /// Whether the page's new thread has a folder to start in, which a new thread with no row chosen starts in.
     pub page_folder: bool,
     /// Whether the Settled shelf counts any thread.
@@ -468,25 +477,22 @@ pub struct Chosen<'a> {
 /// Whether one of the list's own commands acts on the row chosen. Starting without a project is not one: it acts on
 /// the page's machine.
 pub fn offers(command: Command, chosen: &Chosen) -> bool {
-    let (thread, shown) = (chosen.thread, !chosen.archive);
+    let thread = chosen.thread;
     let project = matches!(chosen.spot, Some(Spot::Project(_)));
     let draft = matches!(chosen.spot, Some(Spot::Draft(_)));
     let allows = |action: Action| thread.is_some_and(|thread| thread.allows(action));
     match command {
-        Command::NewThread => {
-            shown && (thread.is_some() || project || draft || (chosen.spot.is_none() && chosen.page_folder))
-        }
-        Command::Rename => shown && thread.is_some(),
-        Command::ProjectSettings | Command::RenameProject | Command::RemoveProject => shown && project,
-        Command::Retitle => shown && thread.is_some(),
-        Command::Pin => shown && allows(Action::Pin),
-        Command::Settle => shown && thread.is_some_and(|thread| thread.allows(settling(&thread.place))),
+        Command::NewThread => thread.is_some() || project || draft || (chosen.spot.is_none() && chosen.page_folder),
+        Command::Rename | Command::Retitle => thread.is_some(),
+        Command::ProjectSettings | Command::RenameProject | Command::RemoveProject => project,
+        Command::Pin => allows(Action::Pin),
+        Command::Settle => thread.is_some_and(|thread| thread.allows(settling(&thread.place))),
         Command::Archive => thread.is_some_and(|thread| thread.allows(archiving(&thread.place))),
-        Command::ArchiveSettled => shown && chosen.shelf,
-        Command::ToggleRead => shown && allows(Action::MarkUnread),
-        Command::TurnIntoProject => shown && chosen.alone && allows(Action::ChangeProject),
-        Command::Delete => thread.is_some() || (shown && draft),
-        Command::AddProject => shown,
+        Command::ArchiveSettled => chosen.shelf,
+        Command::ToggleRead => allows(Action::MarkUnread),
+        Command::TurnIntoProject => chosen.alone && allows(Action::ChangeProject),
+        Command::Delete => thread.is_some() || draft,
+        Command::AddProject => true,
         _ => false,
     }
 }
@@ -508,8 +514,10 @@ pub fn why_not(command: Command, chosen: &Chosen) -> Option<&'static str> {
 
 /// Whether the row chosen has a menu of a thread's actions: a thread's, or a new thread's put aside.
 pub fn has_actions(chosen: &Chosen) -> bool {
-    chosen.thread.is_some() || (!chosen.archive && matches!(chosen.spot, Some(Spot::Draft(_))))
+    chosen.thread.is_some() || matches!(chosen.spot, Some(Spot::Draft(_)))
 }
+
+pub const UNARCHIVE: &str = "Unarchive thread";
 
 /// What the palette calls one of the list's commands, of the row chosen.
 pub fn title(command: Command, chosen: &Chosen) -> &'static str {
@@ -517,7 +525,7 @@ pub fn title(command: Command, chosen: &Chosen) -> &'static str {
     match command {
         Command::Pin if place.is_some_and(|place| place.pinned.is_some()) => "Unpin thread",
         Command::Settle if place.is_some_and(|place| place.settled.is_some()) => "Un-settle thread",
-        Command::Archive if place.is_some_and(|place| place.archived.is_some()) => "Unarchive thread",
+        Command::Archive if place.is_some_and(|place| place.archived.is_some()) => UNARCHIVE,
         Command::ToggleRead => "Mark thread unread",
         Command::Delete if matches!(chosen.spot, Some(Spot::Draft(_))) => "Delete draft",
         command => entry_of(command).title,
@@ -592,7 +600,7 @@ pub fn deleted_with(list: &ThreadList, id: ThreadAt) -> usize {
     let mut found = vec![id.id];
     let mut next = 0;
     while let Some(&at) = found.get(next) {
-        let under = |(child, summary): (&ThreadAt, &ThreadSummary)| {
+        let under = |(child, summary): (&ThreadAt, &Arc<ThreadSummary>)| {
             (child.machine == id.machine && summary.parent == Some(at) && !found.contains(&child.id))
                 .then_some(child.id)
         };

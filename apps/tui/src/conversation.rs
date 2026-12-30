@@ -20,6 +20,7 @@ use crate::{attach, page};
 use lithium_client::change::ThreadChange;
 use lithium_client::comments;
 use lithium_client::conversation::commands::{self, ReadChange};
+use lithium_client::conversation::lines::OpenRequests;
 use lithium_client::conversation::words;
 use lithium_client::conversation::{Visibility, activity, steps, waiting};
 use lithium_client::daemons::{Since, ThreadCopy, Ticket};
@@ -57,7 +58,7 @@ use folding::{Folding, Placement};
 use items::Items;
 use replies::Replies;
 use review::Review;
-pub(crate) use review::{Answers, ReviewTarget, answer_owners, asking};
+pub(crate) use review::{Answers, ReviewTarget, answer_owners};
 
 /// What a key or a click did, carried out through the context at the conversation's edge.
 #[derive(Debug, PartialEq, Eq)]
@@ -470,7 +471,17 @@ impl Conversation {
             self.draw_afresh(app);
             return;
         }
-        self.add_new(app);
+        let thread = self.thread.read();
+        let requests = OpenRequests::of(&thread);
+        let flowing = |hint: &ThreadChange| match hint {
+            ThreadChange::Item(id) => self.items.item(&thread, *id).is_some_and(|item| self.folding.flows(item)),
+            _ => false,
+        };
+        // Where all that came is more of what is being written, nothing else moves.
+        let only_flowed = hints.iter().all(flowing);
+        if !only_flowed {
+            self.add_new(app);
+        }
         let (mut items, mut cards) = (Vec::new(), Vec::new());
         for hint in hints {
             match hint {
@@ -482,7 +493,12 @@ impl Conversation {
         }
         let (mut drawn, mut carded) = (HashSet::new(), HashSet::new());
         for item in items.into_iter().filter(|item| drawn.insert(*item)) {
-            self.draw(app, item);
+            self.draw_with(app, item, &requests);
+        }
+        if only_flowed {
+            self.draw_activity(app);
+            self.settle_mark(app);
+            return;
         }
         for task in cards.into_iter().filter(|task| carded.insert(*task)) {
             self.draw_card(app, task);
@@ -609,8 +625,13 @@ impl Conversation {
     }
 
     fn draw(&mut self, app: &App, id: ItemId) {
+        let thread = self.thread.read();
+        self.draw_with(app, id, &OpenRequests::of(&thread));
+    }
+
+    fn draw_with(&mut self, app: &App, id: ItemId, requests: &OpenRequests) {
         let id = self.items.drawn_by(id);
-        self.draw_item(app, id);
+        self.draw_item(app, id, requests);
         let head = self.folding.head(id);
         if let Some(head) = head {
             self.draw_run(app, head);
@@ -772,25 +793,33 @@ impl Conversation {
     /// In the order they read.
     fn marks(&self) -> Vec<Mark> {
         let mut marks = Vec::new();
-        self.add_card_marks(None, &mut marks);
+        self.gather_marks(&mut marks, false);
+        marks
+    }
+
+    /// With `any`, only as far as the first item that has one.
+    fn gather_marks(&self, marks: &mut Vec<Mark>, any: bool) {
+        self.add_card_marks(None, marks);
         for item in &self.thread.read().items {
+            if any && !marks.is_empty() {
+                return;
+            }
             match self.folding.placement(item.id) {
                 Placement::Run(steps) => {
                     marks.push(Mark::Run(item.id));
                     marks.extend(steps.iter().copied().map(Mark::Step));
                     marks.extend(self.picture_marks(Hangs::Under(item.id)));
                 }
-                Placement::Item => self.add_item_marks(item, &mut marks),
+                Placement::Item => self.add_item_marks(item, marks),
                 Placement::Hidden => {}
             }
             if self.folding.fold_line(item.id).is_some() {
                 marks.push(Mark::Fold(item.id));
             }
-            self.add_card_marks(Some(item.id), &mut marks);
+            self.add_card_marks(Some(item.id), marks);
         }
         let waiting = self.waiting_messages.iter().map(|row| Hangs::Waiting(row.id));
         marks.extend(waiting.flat_map(|hangs| self.picture_marks(hangs)));
-        marks
     }
 
     fn picture_marks(&self, hangs: Hangs) -> impl Iterator<Item = Mark> + use<> {
@@ -907,9 +936,9 @@ impl Conversation {
 
     fn copy(&mut self, app: &App, mark: Mark) -> Did {
         let text = match mark {
-            Mark::Message(id) => item(&self.thread.read(), id).map(|item| shown_text(item).into_owned()),
+            Mark::Message(id) => self.items.item(&self.thread.read(), id).map(|item| shown_text(item).into_owned()),
             Mark::Code(id, at) => {
-                let read = item(&self.thread.read(), id).map(|item| blocks::read(&item.text).code_blocks);
+                let read = self.items.item(&self.thread.read(), id).map(|item| blocks::read(&item.text).code_blocks);
                 read.and_then(|codes| Some(codes.into_iter().nth(at)?.code))
             }
             _ => None,
@@ -956,7 +985,9 @@ impl Conversation {
     }
 
     pub fn has_steps(&self) -> bool {
-        !self.marks().is_empty()
+        let mut marks = Vec::new();
+        self.gather_marks(&mut marks, true);
+        !marks.is_empty()
     }
 
     /// While choosing among the steps or the links, the command whose key ends it.
@@ -1316,11 +1347,6 @@ fn attachment_text(attachment: &Attachment) -> String {
     }
 }
 
-fn item(thread: &Thread, id: ItemId) -> Option<&Item> {
-    // Searched from the end: almost always one of the newest.
-    thread.items.iter().rev().find(|item| item.id == id)
-}
-
 struct Activity {
     view: View,
     mark: Text,
@@ -1376,7 +1402,7 @@ impl Activity {
 
     fn tick(&self, now: u64) {
         if let Some(start) = self.started {
-            self.time.set_text(words::elapsed(now.saturating_sub(start)));
+            self.time.set_text(activity::time(start, now));
         }
     }
 }

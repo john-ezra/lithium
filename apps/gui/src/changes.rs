@@ -19,7 +19,7 @@ use gpui::{
     MouseButton, ParentElement, Render, SharedString, Styled, Window, div, prelude::FluentBuilder,
 };
 use gpui_component::input::{Copy, Textarea, TextareaState};
-use lithium_client::changes::{self, ChangesRequest, ChangesState, Mutation, Mutations, Room};
+use lithium_client::changes::{ChangesRequest, ChangesState, Mutations, Room};
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
 use lithium_client::comments;
 use lithium_client::diff::{DiffState, Scrolled};
@@ -65,8 +65,7 @@ fn down(cx: &App) -> Option<String> {
 }
 
 fn mutations(at: ThreadAt, cx: &App) -> Option<Mutations> {
-    let snapshot = Daemons::global(cx).snapshot();
-    Mutation::under(at, |at| snapshot.thread(at).map(|of| of.thread()), snapshot.delegated(at))
+    Daemons::global(cx).snapshot().mutations(at)
 }
 
 impl Changes {
@@ -87,7 +86,7 @@ impl Changes {
     /// `quietly` for the changes of the thread shown since it started, read again as they show.
     fn read(&mut self, thread: ThreadAt, quietly: bool, window: &mut Window, cx: &mut Context<Self>) {
         let snapshot = Daemons::global(cx).snapshot();
-        let turns = snapshot.thread(thread).map(|of| changes::ended_turns(&of.thread())).unwrap_or_default();
+        let turns = snapshot.thread(thread).map(|of| of.thread().ended_turns().collect()).unwrap_or_default();
         if !quietly {
             self.close_writing(window, cx);
             if self.state.thread() != Some(thread) {
@@ -95,7 +94,6 @@ impl Changes {
             }
         }
         let turn = self.state.reading(thread, turns, mutations(thread, cx), quietly);
-        self.view.laid_again();
         // The daemon answers only the latest, so an earlier read is no longer waited on.
         self.asked = match Daemons::global(cx).client() {
             Some(client) => Some(Asked { ticket: client.diff_thread(thread, turn), quietly }),
@@ -132,7 +130,6 @@ impl Changes {
                 return;
             }
         }
-        self.view.laid_again();
         self.view.reveal_file(&self.state.diff);
         cx.notify();
         self.refresh(window, cx);
@@ -267,8 +264,17 @@ impl View for Changes {
     fn heard(&mut self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {
         match heard {
             Heard::Notice(Notice::Answered { ticket, outcome, .. }) => self.answered(*ticket, outcome, window, cx),
-            Heard::Notice(Notice::Thread(_) | Notice::Reconnected(_) | Notice::Changed(Part::Machines))
-            | Heard::Link => {
+            // Only what is done in the thread, or under it, changes its files.
+            Heard::Notice(Notice::Thread(at)) => {
+                let of = |thread: ThreadAt| {
+                    let delegated = || Daemons::global(cx).snapshot().delegated(thread);
+                    at.machine == thread.machine && (at.id == thread.id || delegated().contains(&at.id))
+                };
+                if self.state.thread().is_some_and(of) {
+                    self.refresh(window, cx);
+                }
+            }
+            Heard::Notice(Notice::Reconnected(_) | Notice::Changed(Part::Machines)) | Heard::Link => {
                 self.refresh(window, cx);
                 cx.notify();
             }

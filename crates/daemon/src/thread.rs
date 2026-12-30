@@ -3,17 +3,21 @@ use crate::account::Account;
 #[cfg(test)]
 use crate::agent::Agent;
 use crate::agent::{self, CANNOT_REWIND, GoesOn, NotRewound, Turn, TurnFailed, TurnOpener, TurnOutcome, TurnStart};
+use crate::awake::Work;
 use crate::checkpoint::Checkpoints;
 use crate::goal;
 use crate::machines::Standing;
+use crate::search::{self, Message};
 use crate::store::{Activity, RecordFailure, Store, StoredThread};
 use crate::subagents::Natives;
 use crate::usage::Reporting;
+use lithium_protocol::runs::ListedThread;
 use lithium_protocol::{
-    ARCHIVING_WHILE_RUNNING, Action, Answer, At, Attachment, CommandList, DelegatedFrom, Head, ItemId, Joined,
-    OrganizeAction, Project, ProjectId, RememberedChoice, Reply, RuntimeMode, SETTLING_WHILE_RUNNING, Selection,
-    SendId, Settings, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary, Writer,
+    ARCHIVING_WHILE_RUNNING, Action, Answer, At, Attachment, CommandList, ContentHash, DelegatedFrom, Head, ItemId,
+    Joined, OrganizeAction, Project, ProjectId, RememberedChoice, Reply, RuntimeMode, SETTLING_WHILE_RUNNING,
+    Selection, SendId, Settings, Thread as Snapshot, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Writer,
 };
+use std::collections::HashSet;
 use std::io;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
@@ -41,7 +45,7 @@ use branch::{Branch, BranchState};
 use commands::{Commands, CommandsState};
 pub(crate) use fork::{ForkAt, ForkPoint, Forks};
 use fork::{ForkSource, InheritedItems};
-pub(crate) use links::{Issues, PullRequests};
+pub(crate) use links::{Issues, PullRequests, command_of};
 use log::{Log, Shown};
 use seats::{Attendance, Heard, Seats};
 pub(crate) use seats::{Seated, Seating};
@@ -64,6 +68,7 @@ struct Counted {
     sender: broadcast::Sender<ListChange>,
     /// Separate from the workspace subscribers. Publishing to the hub never triggers provider limit queries.
     catalogue: watch::Sender<CatalogueUpdates>,
+    work: watch::Sender<usize>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -80,6 +85,7 @@ impl ListSender {
             count: 0,
             sender: broadcast::channel(backlog).0,
             catalogue: watch::channel(CatalogueUpdates::default()).0,
+            work: watch::channel(0).0,
         })))
     }
 
@@ -107,6 +113,10 @@ impl ListSender {
 
     pub(crate) fn catalogue_updates(&self) -> watch::Receiver<CatalogueUpdates> {
         self.0.lock().expect("the workspace's count is consistent").catalogue.subscribe()
+    }
+
+    pub(crate) fn work_count(&self) -> watch::Sender<usize> {
+        self.0.lock().expect("the workspace's count is consistent").work.clone()
     }
 
     fn usage_changed(&self) {
@@ -189,7 +199,10 @@ pub(crate) enum ListChange {
     /// The agent's name and the folder.
     Commands(String, String, CommandList),
     NewThreads(RuntimeMode, Option<String>),
-    AgentsStartFast(bool),
+    AgentSettings {
+        agents_start_fast: bool,
+        keep_awake: Option<bool>,
+    },
     Accounts,
     Models(String, lithium_protocol::ModelList),
     Writer(Option<Writer>),
@@ -243,7 +256,7 @@ pub struct SentMessage {
     pub selection: Option<Selection>,
     /// The item that opened the running turn this message steers.
     pub steer: Option<ItemId>,
-    /// Already kept by the store.
+    /// Kept by the store already, or to be once it follows the message, as [`lithium_protocol::Following`] says.
     pub attachments: Vec<Attachment>,
     pub unattended: bool,
     /// As [`WaitingMessage::scheduled_task`] says.
@@ -386,6 +399,10 @@ impl Thread {
         Tasks(self)
     }
 
+    pub(crate) fn active_work(&self) -> bool {
+        self.record.peek().work.active()
+    }
+
     pub(crate) fn pull_requests(&self) -> PullRequests<'_> {
         PullRequests(self)
     }
@@ -511,6 +528,30 @@ impl Thread {
         Some(read(state.log.live()?))
     }
 
+    /// Gives `read` the thread and what a search reads of its messages, newest first, under the thread's lock, so it
+    /// should be quick. A conversation set aside is read back only for a thread unarchived since, which keeps its
+    /// messages from then on. Nothing once the thread is deleted.
+    pub(crate) fn search(&self, read: impl FnOnce(&Snapshot, &mut dyn Iterator<Item = Message<&str>>)) {
+        let mut state = self.record.peek();
+        let lacks = state.log.rested().is_some_and(|rested| rested.messages.is_none());
+        if lacks && search::searches(state.log.thread()) {
+            drop(state);
+            state = self.record.lock();
+        }
+        let Some(thread) = state.log.live() else { return };
+        match state.log.rested().and_then(|rested| rested.messages.as_ref()) {
+            Some(kept) => read(thread, &mut kept.iter().rev()),
+            None => read(thread, &mut search::messages(thread).rev()),
+        }
+    }
+
+    /// `None` once the thread is deleted, or while it is archived.
+    pub(crate) fn listed(&self) -> Option<ListedThread> {
+        let state = self.record.peek();
+        state.log.live().filter(|thread| thread.place.archived.is_none())?;
+        Some(state.log.listed())
+    }
+
     /// Nothing, once the thread is deleted.
     pub(crate) fn add_usage(&self, reporting: &mut Reporting) {
         self.record.peek().log.add_usage(reporting);
@@ -521,8 +562,9 @@ impl Thread {
     }
 
     /// `watcher` is told each change from now on, under the thread's lock, so it must be quick and ask the thread
-    /// nothing. It is dropped once the thread is deleted.
-    pub(crate) fn watch(&self, watcher: impl Fn(&ThreadEvent) + Send + 'static) {
+    /// nothing. The thread it is given is as the change left it, its conversation whole where the change is to an item
+    /// and perhaps set aside, as [`Snapshot::rest`] says, where it is not. It is dropped once the thread is deleted.
+    pub(crate) fn watch(&self, watcher: impl Fn(&Snapshot, &ThreadEvent) + Send + 'static) {
         self.record.peek().log.watch(watcher);
     }
 
@@ -696,6 +738,48 @@ impl Thread {
         state.turn.send_now(&state.log, message, turn)
     }
 
+    /// Offers the agent a message a person sent into `turn`, as [`Self::send_now`] does, but after each they sent into
+    /// it before, and not until `kept` ends where its files are still to be kept.
+    pub(crate) fn send_into(
+        self: &Arc<Self>,
+        message: ItemId,
+        turn: ItemId,
+        kept: Option<impl Future<Output = ()> + Send + 'static>,
+    ) {
+        {
+            let state = &mut *self.record.peek();
+            state.turn.send_into(&state.log, message, turn, kept.is_none());
+        }
+        let Some(kept) = kept else { return };
+        let thread = Arc::downgrade(self);
+        tokio::spawn(async move {
+            kept.await;
+            if let Some(thread) = thread.upgrade() {
+                let state = &mut *thread.record.peek();
+                state.turn.kept(&state.log, message);
+            }
+        });
+    }
+
+    /// The size of the file and each name the thread's messages give it, where any of them names it.
+    pub(crate) fn names(&self, file: ContentHash) -> Option<(u64, Vec<String>)> {
+        let state = self.record.lock();
+        let thread = state.log.thread();
+        let waiting = thread.waiting.iter().flat_map(|waiting| &waiting.attachments);
+        let mut named: Option<(u64, Vec<String>)> = None;
+        for attachment in waiting.chain(thread.items.iter().flat_map(|item| &item.attachments)) {
+            if let Attachment::File { name, sha256, size, .. } = attachment
+                && *sha256 == file
+            {
+                let (_, names) = named.get_or_insert((*size, Vec::new()));
+                if !names.contains(name) {
+                    names.push(name.clone());
+                }
+            }
+        }
+        named
+    }
+
     /// Ends the running turn so that `message`, which waits or which the agent's program holds unread, is answered
     /// next: ahead of every other message but a wake and one the agent was handed to open a turn. False, with nothing
     /// changed, where the message is held or no turn runs to be ended.
@@ -806,17 +890,26 @@ async fn answer(
         // The turn begins before its checkpoint is made, so that a stop or a change of the message while the checkpoint
         // is made meets a running turn, and not a message chosen before it.
         let begun = Turn::begin(record.clone(), store.clone(), seats.account(), &opening, handoff);
-        let Some((mut turn, interrupted)) = begun else { return };
+        let Some((mut turn, mut interrupted)) = begun else { return };
         if let Some(checkpoints) = &checkpoints
             && checkpointed != Some(turns)
         {
             Box::pin(checkpoints.before_turn(Path::new(&folder), turns)).await;
         }
+        let files = match &opening {
+            TurnOpener::Message(message) => store.arrived(&message.attachments),
+            TurnOpener::Woke(_) => store.arrived(&[]),
+        };
         // A turn the agent started is its own already, and runs whether or not the file can be written or its folder is
         // there.
         let ending = match (opening.start(), gone.or_else(|| record.refusal(&folder))) {
             (TurnStart::Message(_), Some(refused)) => refused,
-            (start, _) => Box::pin(run(agent::run_turn(seats.agent(), start, &mut turn), interrupted)).await,
+            // The agent is given a message once the files that follow it are kept. The turn runs meanwhile, so that
+            // what a turn holds off is held off, and a stop ends it.
+            (start, _) => match Box::pin(before(files, &mut interrupted)).await {
+                true => Box::pin(run(agent::run_turn(seats.agent(), start, &mut turn), interrupted)).await,
+                false => TurnOutcome::Interrupted(INTERRUPTED.to_owned()),
+            },
         };
         if turn.is_set_aside() {
             continue;
@@ -894,6 +987,16 @@ async fn rewind(
 const NO_CHECKPOINT: &str =
     "The daemon has no checkpoint of the folder from before this message, so its files cannot be reverted.";
 
+/// Whether `awaited` ended before the turn was interrupted.
+async fn before(awaited: impl Future<Output = ()>, interrupted: &mut oneshot::Receiver<()>) -> bool {
+    tokio::select! {
+        // First, so that a turn with nothing to wait for begins as it always did.
+        biased;
+        () = awaited => true,
+        Ok(()) = interrupted => false,
+    }
+}
+
 async fn run(
     running: impl Future<Output = Result<(), TurnFailed>>,
     mut interrupted: oneshot::Receiver<()>,
@@ -962,6 +1065,11 @@ struct Record {
 }
 
 struct State {
+    work: Work,
+    /// Pending checks confirmed by this daemon. A watch read from disk may be days out of date.
+    checking: HashSet<String>,
+    /// Only live reports count. A task kept across a disconnect can wait forever.
+    active_delegates: HashSet<u32>,
     log: Log,
     turn: TurnState,
     commands: CommandsState,
@@ -1052,11 +1160,39 @@ impl State {
         self.turn.running() || self.setup.running() || self.log.followed() || watching
     }
 
-    /// Sets the conversation aside unless something needs it.
+    /// Report changes to live work even when the thread's display status stays the same.
+    /// Then set the conversation aside unless something needs it.
     fn settle(&mut self) {
+        self.checking.retain(|url| self.log.thread().watched().any(|link| link.url == *url));
+        self.work.set(self.log.live().is_some_and(|thread| {
+            self.setup.holds_messages()
+                || thread.awaits_a_command()
+                || !self.checking.is_empty()
+                || !self.active_delegates.is_empty()
+                || self.agent_work(thread)
+        }));
         if !self.needed() {
             self.log.rest();
         }
+    }
+
+    fn agent_work(&self, thread: &Snapshot) -> bool {
+        // Native children relay the provider's work. Its questions are shown on the owning turn.
+        if thread.delegated_from.as_ref().is_some_and(|from| from.native) {
+            return false;
+        }
+        // A turn can be live before the provider accepts it. A native agent can outlive that turn.
+        let summary = self.log.summary();
+        if self.turn.running() && (thread.running_turn.is_none() || summary.state == ThreadState::Working) {
+            return true;
+        }
+        summary.tasks_running > 0
+            && thread.tasks.iter().any(|task| {
+                task.ended.is_none()
+                    && task.native.as_deref().is_some_and(|native| {
+                        summary.state != ThreadState::Asking || !self.turn.awaiting_input(&self.log, native)
+                    })
+            })
     }
 
     fn working(&self) -> bool {
@@ -1180,6 +1316,9 @@ impl Record {
     fn open(stored: StoredThread, list: ListSender) -> Self {
         Self {
             state: Arc::new(Mutex::new(State {
+                work: Work::new(list.work_count()),
+                checking: HashSet::new(),
+                active_delegates: HashSet::new(),
                 log: Log::open(stored, list),
                 turn: TurnState::default(),
                 commands: CommandsState::default(),
@@ -1942,7 +2081,7 @@ mod tests {
         turn_ends(&mut events).await;
 
         assert_eq!(*given.lock().unwrap(), ["First", "Second, edited"]);
-        let texts: Vec<_> = thread.subscribe().unwrap().0.items.into_iter().map(|item| item.text).collect();
+        let texts: Vec<_> = thread.subscribe().unwrap().0.items.into_iter().map(|item| item.text.clone()).collect();
         assert!(
             texts.contains(&"First".to_owned()) && !texts.iter().any(|text| text.starts_with("Third")),
             "{texts:?}"
@@ -2344,6 +2483,60 @@ mod tests {
         reply(&mut third).await;
     }
 
+    /// Writes faster than text is told, pauses, then uses a tool and writes on.
+    struct Streaming(Arc<tokio::sync::Notify>);
+
+    impl Agent for Streaming {
+        fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+            Box::pin(async move {
+                let write = |turn: &mut Turn, pieces: [&str; 4]| {
+                    let reply = turn.start_item(ItemKind::AssistantText, pieces[0]);
+                    pieces[1..].iter().for_each(|piece| turn.append(&reply, piece));
+                    reply
+                };
+                let before = write(turn, ["I ", "will ", "look", "."]);
+                self.0.notified().await;
+                turn.append(&before, " Now");
+                turn.append(&before, ".");
+                turn.say(ItemKind::ToolCall, "ls");
+                let after = write(turn, ["It ", "is ", "all ", "here."]);
+                turn.complete(before);
+                turn.complete(after);
+                Ok(())
+            })
+        }
+    }
+
+    /// Text held back that is never told, or told after what came next, leaves a reply that reads as if it were right.
+    #[tokio::test]
+    async fn a_follower_is_told_the_whole_of_a_reply_as_it_pauses_and_before_whatever_comes_after_it() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let stored = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
+        let go_on = Arc::new(tokio::sync::Notify::new());
+        let agent = Box::new(Streaming(go_on.clone()));
+        let thread = Thread::start(stored, store.clone(), agent, unlisted(), Account::new(false));
+        let (mut held, mut events) = thread.subscribe().unwrap();
+        thread.send(SentMessage::typed("Look".to_owned())).unwrap();
+        let mut until = async |found: &dyn Fn(&Snapshot) -> bool| {
+            while !found(&held) {
+                let event = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
+                held.apply(&event.expect("the follower was left without the rest").unwrap());
+            }
+            held.items.iter().map(|item| item.text.clone()).collect::<Vec<_>>()
+        };
+
+        let paused = until(&|held| held.items.last().is_some_and(|item| item.text.ends_with('.'))).await;
+        assert_eq!(paused, ["Look", "I will look."]);
+
+        go_on.notify_one();
+        let called = until(&|held| held.items.iter().any(|item| item.kind == ItemKind::ToolCall)).await;
+        assert_eq!(called, ["Look", "I will look. Now.", "ls"]);
+
+        let ended = until(&|held| held.turns.len() == held.turn_ends.len() && !held.turns.is_empty()).await;
+        assert_eq!(ended, ["Look", "I will look. Now.", "ls", "It is all here."]);
+    }
+
     /// Set aside while its file lacks a change, or shown before it is read back, a conversation comes up short of
     /// what was said, and nothing tells the user.
     #[tokio::test]
@@ -2480,7 +2673,7 @@ mod tests {
     }
 
     fn shown(thread: &Thread) -> Vec<(ItemKind, String)> {
-        thread.subscribe().unwrap().0.items.into_iter().map(|item| (item.kind, item.text)).collect()
+        thread.subscribe().unwrap().0.items.into_iter().map(|item| (item.kind, item.text.clone())).collect()
     }
 
     #[tokio::test]

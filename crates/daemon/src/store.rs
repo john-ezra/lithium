@@ -8,9 +8,11 @@ mod journal;
 
 pub(crate) use journal::{Journal, RecordFailure, WholeLines};
 
+use crate::search::{self, KeptMessages};
 use crate::usage::{self, Reporting, Usage, Used};
 use content::{Content, sync_directory};
 use journal::{OnDisk, ThreadFile};
+use lithium_protocol::runs::ListedItems;
 use lithium_protocol::{
     Attachment, Bytes, ContentHash, DelegatedFrom, ForkedFrom, Home, Item, ItemId, NotLoadedReason, ProjectId,
     Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadNotLoaded, Upload, decode, encode, make_private,
@@ -21,7 +23,7 @@ use std::collections::HashMap;
 use std::fs::{File, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 
 const FORMAT: &str = "lithium-thread";
@@ -31,6 +33,10 @@ pub(crate) const PROJECTS: &str = "projects.json";
 pub(crate) const SCHEDULES: &str = "schedules.json";
 pub(crate) const LAST_THREAD: &str = "last-thread";
 const LOCK: &str = "lock";
+
+/// Each loader works in memory of its own, not all of which [`return_freed_memory`] can give back, so each one past
+/// these costs more memory than the time it saves is worth.
+const MAX_LOADERS: usize = 8;
 
 /// Raise it for any change this daemon's readers would misread, including to how the protocol writes a `ThreadEvent`. A
 /// member a reader of the same version can do without raises nothing, since readers pass over what they do not know of
@@ -90,7 +96,7 @@ pub(crate) struct LoadedThread {
     pub activity: Activity,
     pub usage: Usage,
     /// As [`StoredThread::rested`] says.
-    pub rested: bool,
+    pub rested: Option<Rested>,
     file: ThreadFile,
 }
 
@@ -111,8 +117,22 @@ pub(crate) struct StoredThread {
     pub activity: Activity,
     pub usage: Usage,
     /// Its conversation was set aside, as [`Thread::rest`] does, and [`Store::conversation`] reads it back.
-    pub rested: bool,
+    pub rested: Option<Rested>,
     pub journal: Journal,
+}
+
+/// What stays in memory of a conversation set aside, so that listing and searching the thread read nothing back.
+pub(crate) struct Rested {
+    pub listed: ListedItems,
+    /// `None` for a thread no search looks at, as its conversation was set aside or since.
+    pub messages: Option<KeptMessages>,
+}
+
+impl Rested {
+    pub(crate) fn of(whole: &Thread) -> Self {
+        let messages = search::searches(whole).then(|| KeptMessages::of(whole));
+        Self { listed: whole.listed_items(), messages }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -401,31 +421,49 @@ impl Store {
 
     /// Must be called before any thread is deleted, since it ends by removing content no thread file refers to. A file
     /// this daemon cannot load, as one of a later version, still keeps what it refers to, and one it cannot read keeps
-    /// all content. Each thread comes with its conversation set aside where nothing works in it, so that no more than
-    /// one is held whole at a time. Blocks on the disk.
+    /// all content. Each thread comes in the order of its id, with its conversation set aside where nothing works in
+    /// it, so that each worker holds no more than one whole at a time. Blocks on the disk.
     pub(crate) fn load_threads(&self, mut each: impl FnMut(Result<LoadedThread, LoadError>)) -> io::Result<()> {
-        for id in thread_ids(&self.0.threads)? {
+        let ids = thread_ids(&self.0.threads)?;
+        let load = |id| {
             let path = self.thread_path(id);
             let read = self.read(&path);
             // A crash during creation can leave the empty reservation and its unfinished replacement.
             if read.as_ref().is_ok_and(Vec::is_empty) && incoming(&path).is_file() {
                 let _ = std::fs::remove_file(incoming(&path));
                 let _ = std::fs::remove_file(&path);
-                continue;
+                return None;
             }
-            self.0.content.note(id, read.as_deref().ok().map(content::mentions));
+            let mentions = read.as_deref().ok().map(content::mentions);
             let loaded = match read {
                 Ok(bytes) => Self::loaded(id, path, bytes),
                 Err(error) => Err(LoadError { path, refusal: error.to_string().into() }),
             };
-            each(loaded.map(|mut loaded| {
-                loaded.rested = loaded.thread.rest();
+            let loaded = loaded.map(|mut loaded| {
+                loaded.rested = loaded.thread.rest(Rested::of);
                 loaded
-            }));
+            });
+            Some((id, mentions, loaded))
+        };
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let taken = std::iter::from_fn(|| ids.get(next.fetch_add(1, Ordering::Relaxed)));
+            taken.filter_map(|id| load(*id)).collect::<Vec<_>>()
+        };
+        let workers = std::thread::available_parallelism().map_or(1, usize::from).min(MAX_LOADERS);
+        let mut threads = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..workers).map(|_| scope.spawn(work)).collect();
+            workers.into_iter().flat_map(|worker| worker.join().expect("a loader panicked")).collect::<Vec<_>>()
+        });
+        threads.sort_unstable_by_key(|(id, ..)| id.0);
+        for (id, mentions, loaded) in threads {
+            self.0.content.note(id, mentions);
+            each(loaded);
         }
         if let Err(error) = self.sweep() {
             eprintln!("lithiumd: cannot remove the stored content no thread refers to: {error}");
         }
+        return_freed_memory();
         Ok(())
     }
 
@@ -582,7 +620,7 @@ impl Store {
             handed: None,
             activity,
             usage: Usage::default(),
-            rested: false,
+            rested: None,
             journal: self.journal(open, file),
         })
     }
@@ -611,7 +649,7 @@ impl Store {
             replay(id, &contents).map_err(refuse)?;
         let (length, whole) = (contents.len() as u64, whole as u64);
         let file = ThreadFile { path, target: Arc::new(OnDisk), length, whole };
-        Ok(LoadedThread { thread, next_item, kept, origin, handed, activity, usage, rested: false, file })
+        Ok(LoadedThread { thread, next_item, kept, origin, handed, activity, usage, rested: None, file })
     }
 
     /// The items of a thread whose conversation was set aside, read back from its file. The error, which holds
@@ -643,19 +681,71 @@ impl Store {
         self.0.content.keep_upload(thread, upload)
     }
 
+    /// Whether the file, which a message of the thread gives `name` and which is to follow it as
+    /// [`lithium_protocol::Following`] says, is kept already. Blocks on the disk.
+    pub(crate) fn refer(&self, thread: ThreadId, sha256: ContentHash, name: &str) -> io::Result<bool> {
+        let _open = self.writing()?;
+        self.0.content.refer(thread, sha256, name)
+    }
+
+    /// A file that followed its message, whole, under each of the `names` the thread's messages gave it. Blocks on the
+    /// disk.
+    pub(crate) fn keep_followed(
+        &self,
+        thread: ThreadId,
+        sha256: ContentHash,
+        names: &[String],
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        let _open = self.writing()?;
+        self.0.content.keep_followed(thread, sha256, names, bytes)
+    }
+
+    /// Ends once every file among `attachments` is kept, as one that follows its message is once all of it has come,
+    /// which is never where nobody sends it.
+    pub(crate) fn arrived(&self, attachments: &[Attachment]) -> impl Future<Output = ()> + Send + 'static {
+        let paths: Vec<PathBuf> = attachments.iter().filter_map(|attachment| self.path_of(attachment)).collect();
+        // Not the store itself, which another daemon may open only once every clone of it is gone.
+        let mut followed = self.0.content.followed();
+        async move {
+            loop {
+                // Seen before the files are looked for, so that one kept meanwhile is looked for again.
+                followed.borrow_and_update();
+                if paths.iter().all(|path| path.exists()) || followed.changed().await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Where the file is kept, or will be once it has followed its message.
     pub(crate) fn path_of(&self, attachment: &Attachment) -> Option<PathBuf> {
         self.0.content.path(attachment)
     }
 
-    /// What it keeps of `hash`. The error is for the user.
+    /// What it keeps of `hash`, once it has come where a message names it and it is yet to follow. The error is for
+    /// the user.
     pub(crate) fn content_of(&self, hash: ContentHash) -> impl Future<Output = Result<Bytes, String>> + Send + 'static {
-        let store = self.clone();
+        // Not the store itself while it waits, since another daemon may open the directory only once every clone of
+        // the store is gone.
+        let (store, mut followed) = (Arc::downgrade(&self.0), self.0.content.followed());
         async move {
-            match tokio::task::spawn_blocking(move || store.kept(&hash)).await {
-                Ok(Ok(bytes)) => Ok(Bytes(bytes)),
-                Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => Err("it is no longer kept".to_owned()),
-                Ok(Err(error)) => Err(format!("the daemon could not read it: {error}")),
-                Err(_) => Err("the daemon failed in reading it".to_owned()),
+            let unkept = || "it is no longer kept".to_owned();
+            loop {
+                let store = store.upgrade().map(Store).ok_or_else(unkept)?;
+                // Both before the read, so that a file kept during it is read again.
+                followed.borrow_and_update();
+                let awaited = store.0.content.awaits(&hash);
+                match tokio::task::spawn_blocking(move || store.kept(&hash)).await {
+                    Ok(Ok(bytes)) => return Ok(Bytes(bytes)),
+                    Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {
+                        if !awaited || followed.changed().await.is_err() {
+                            return Err(unkept());
+                        }
+                    }
+                    Ok(Err(error)) => return Err(format!("the daemon could not read it: {error}")),
+                    Err(_) => return Err("the daemon failed in reading it".to_owned()),
+                }
             }
         }
     }
@@ -907,6 +997,18 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
     Ok(ReplayedThread { thread, next_item, kept, origin, handed, activity, usage, whole })
 }
 
+/// Gives back to the system what the loaders freed. glibc keeps what a thread frees in that thread's own arena, and the
+/// loaders have ended, so most of it would otherwise stay with the daemon, unused, for as long as it runs.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn return_freed_memory() {
+    // SAFETY: malloc_trim only gives free memory back to the system, and may be called at any time.
+    unsafe { libc::malloc_trim(0) };
+}
+
+/// No other C library Lithium is built with has the call.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn return_freed_memory() {}
+
 fn thread_ids(threads: &Path) -> io::Result<Vec<ThreadId>> {
     let mut ids = Vec::new();
     for entry in std::fs::read_dir(threads)? {
@@ -920,7 +1022,7 @@ fn thread_ids(threads: &Path) -> io::Result<Vec<ThreadId>> {
 pub(crate) mod tests {
     pub(crate) use super::journal::tests::{Fault, Faults, failing_thread};
     use super::*;
-    use lithium_protocol::{Item, ItemId, ItemKind, ItemState, TurnEnd};
+    use lithium_protocol::{ItemData, ItemId, ItemKind, ItemState, TurnEnd};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
@@ -1007,7 +1109,7 @@ pub(crate) mod tests {
             watch_wakes: Vec::new(),
             question_wakes: Vec::new(),
             items: vec![
-                Item {
+                ItemData {
                     switch: None,
                     id: ItemId(0),
                     kind: ItemKind::UserMessage,
@@ -1022,8 +1124,9 @@ pub(crate) mod tests {
                     scheduled_task: None,
                     started: Some(1764547200000),
                     ended: Some(1764547200000),
-                },
-                Item {
+                }
+                .into(),
+                ItemData {
                     switch: None,
                     id: ItemId(1),
                     kind: ItemKind::AssistantText,
@@ -1038,7 +1141,8 @@ pub(crate) mod tests {
                     scheduled_task: None,
                     started: Some(1764547201500),
                     ended: Some(1764547204000),
-                },
+                }
+                .into(),
             ],
             waiting: Vec::new(),
             running_turn: None,

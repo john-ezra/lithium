@@ -1,6 +1,6 @@
 # Sources
 
-The desktop app's face for prose and chrome is Inter, carried in the program so that every machine draws the same look. `../../src/fonts.rs` names it and takes these files in.
+The desktop and iPhone apps built from a public checkout carry the five Inter files listed in [inter.txt](../inter.txt). Official builds point `LITHIUM_THE_FUTURE_DIR` at a private directory containing the five licensed files of The Future listed in [the-future.txt](../the-future.txt). Both apps require the entire set when that variable is set or the ignored directory `apps/gui/fonts/the-future/` exists.
 
 ## Inter
 
@@ -17,8 +17,8 @@ The desktop app's face for prose and chrome is Inter, carried in the program so 
 
 ## Why these files
 
-The look sets text at three weights, 400, 500 and 600, and prose in a reply is set upright, in italic, strong, and both at once. These five draw all of that: a weight heavier than 600 is drawn at 600, and an italic between the two at 400.
+Inter uses weights 400, 500 and 600. Regular and semibold also have italic faces, so a reply can set strong text in italics. The Future uses Regular (400) for text, Medium (500) for the interface and Bold (700) for headlines and strong emphasis. Regular and Bold have matching italics.
 
 The release also carries Inter as one variable font for each of upright and italic. GPUI's text system on Linux loads a variable font at its regular weight alone, so every weight asked of it is drawn the same, which is why the app carries the static files instead.
 
-The license asks that its notice travel with the font. `bin/package-gui` puts `LICENSE` in the app's package as `lib/lithium-gui/licenses/Inter`.
+Each package includes the notice for the family it carries. The desktop package keeps it in `licenses/` and the iPhone bundle in `Notices/licenses/`. Builds with Inter include its [license](LICENSE). Builds with The Future include [Klim Type Foundry’s notice](../THE-FUTURE-NOTICE) from the supplied files.

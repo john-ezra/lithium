@@ -14,9 +14,7 @@ use crate::preferences;
 use crate::shown::Showing;
 use gpui::{App, Context, EventEmitter, IntoElement, ParentElement, Render, Styled, Task, Window, div};
 use lithium_client::client::{Notice, Part};
-use lithium_client::conversation::activity::{self, Activity as Now, Seen};
-use lithium_client::conversation::steps;
-use lithium_client::conversation::words::elapsed;
+use lithium_client::conversation::activity::{self, Activity as Now};
 use lithium_client::machine::ThreadAt;
 use std::time::Duration;
 
@@ -49,18 +47,7 @@ impl Activity {
     /// What the line says of its thread now.
     fn follow(&mut self, cx: &mut Context<Self>) {
         let of = self.thread(cx).and_then(|at| Daemons::global(cx).snapshot().thread(at));
-        let now = of.and_then(|of| {
-            let thread = of.thread();
-            let visibility = tool_calls(cx);
-            let left_out = steps::left_out_by(&thread, visibility);
-            let seen = Seen {
-                reachable: of.follows(),
-                submitting_compaction: of.submitting_compaction(),
-                visibility,
-                left_out: &left_out,
-            };
-            activity::now(&thread, &seen)
-        });
+        let now = of.and_then(|of| of.activity(tool_calls(cx)));
         if now == self.now {
             return;
         }
@@ -86,8 +73,7 @@ impl Activity {
     /// How long until the time the line says changes: to the end of the second the turn is in.
     fn until_next_second(&self) -> Duration {
         let since = self.now.as_ref().and_then(|now| now.since);
-        let into = since.map_or(0, |since| now_ms().saturating_sub(since) % 1000);
-        Duration::from_millis(1000 - into)
+        Duration::from_millis(activity::until_next_second(since, now_ms()))
     }
 }
 
@@ -124,7 +110,7 @@ impl Render for Activity {
             div().flex().gap(UNIT * 2.).child(thought).child(opening)
         });
         let line = self.now.as_ref().map(|now| {
-            let time = now.since.map(|since| elapsed(now_ms().saturating_sub(since)));
+            let time = now.since.map(|since| activity::time(since, now_ms()));
             let between =
                 (now.said.is_some() && time.is_some()).then(|| div().flex_none().text_color(quiet).child("·"));
             let time = time.map(|time| div().flex_none().font_features(look::tabular()).text_color(quiet).child(time));

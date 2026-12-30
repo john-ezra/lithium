@@ -12,7 +12,7 @@ use crate::pairing::PairingLink;
 use crate::revision::Revision;
 use crate::skills::Destination;
 use lithium_protocol::Task;
-use lithium_protocol::machines::{MachineKind, ReachableBy};
+use lithium_protocol::machines::{MachineKind, Phones, ReachableBy};
 use std::sync::Arc;
 
 /// The commands, each as [`Daemons`]' own says.
@@ -61,8 +61,20 @@ impl Client {
         self.ask(move |daemons| daemons.approve_pairing(id, kind))
     }
 
-    pub fn revoke_pairing_code(&self, code: u64) -> Ticket {
-        self.ask(move |daemons| daemons.revoke_pairing_code(code))
+    pub fn revoke_pairing_code(&self, machine: Option<String>, code: u64) -> Ticket {
+        self.ask(move |daemons| daemons.revoke_pairing_code(machine, code))
+    }
+
+    pub fn phones(&self, machine: Option<String>, known: Option<Phones>) -> Ticket {
+        self.ask(move |daemons| daemons.phones(machine, known))
+    }
+
+    pub fn make_phone_code(&self, machine: Option<String>, name: Option<String>) -> Ticket {
+        self.ask(move |daemons| daemons.make_phone_code(machine, name))
+    }
+
+    pub fn forget_phone(&self, machine: Option<String>, name: String) -> Ticket {
+        self.ask(move |daemons| daemons.forget_phone(machine, name))
     }
 
     pub fn pair_machine(&self, name: String, link: PairingLink) -> Ticket {

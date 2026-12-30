@@ -1,8 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["apps/tui", "crates/update", "crates/protocol", "crates/local", "crates/daemon", "crates/client", "crates/reach", "crates/testing"]
-# The desktop app is a workspace of its own, built with a newer Rust: see apps/gui.
-exclude = ["apps/gui"]
+members = ["apps/tui", "crates/update", "crates/protocol", "crates/local", "crates/remote", "crates/daemon", "crates/client", "crates/reach", "crates/testing"]
+# The desktop app is a workspace of its own, built with a newer Rust: see apps/gui. The iPhone app is one too, so that
+# UniFFI never enters this build: see apps/ios.
+exclude = ["apps/gui", "apps/ios"]
 
 [workspace.metadata]
 # The previous release workflow on main still reads this from dev until the first promotion.
@@ -10,9 +11,9 @@ release-line = "0.28"
 
 [workspace.metadata.release-lines]
 # Use the current Stable minor for fixes or the next minor for features. Keep that line until Stable ships.
-lithiumd = "0.32"
-lithium = "0.31"
-lithium-gui = "0.31"
+lithiumd = "0.33"
+lithium = "0.32"
+lithium-gui = "0.32"
 
 [workspace.package]
 # Each release build sets LITHIUM_PACKAGE_VERSION for its own package.
@@ -31,6 +32,7 @@ libc = "0.2.191"
 lithium-client = { path = "crates/client" }
 lithium-local = { path = "crates/local" }
 lithium-protocol = { path = "crates/protocol" }
+lithium-remote = { path = "crates/remote" }
 lithium-testing = { path = "crates/testing" }
 lithium-update = { path = "crates/update" }
 # Without the default `static` feature, the interface links OpenTUI's shared library, which carries FFmpeg under the
@@ -38,6 +40,8 @@ lithium-update = { path = "crates/update" }
 opentui = { version = "=0.9.9", default-features = false, features = ["tokio", "tree-sitter"] }
 # Finds the code blocks of a reply, which OpenTUI's Markdown draws but does not name.
 pulldown-cmark = { version = "0.13.6", default-features = false }
+# Draws a pairing link as a QR code. Every feature left out writes image formats Lithium does not use.
+qrcode = { version = "0.15.0", default-features = false }
 rustix = { version = "1.1.6", features = ["fs"] }
 semver = "1.0.28"
 serde = { version = "1", features = ["derive"] }
@@ -70,6 +74,8 @@ unicode-segmentation = "1.13.3"
 # buffer of fixed size. With it that buffer grows with all a terminal writes until the string ends, and is never freed.
 vt100 = { version = "=0.18.1", default-features = false }
 windows-sys = "0.61.2"
+# Compresses the whole of a thread or the workspace for a reader over the network.
+zlib-rs = { version = "0.6.10", default-features = false, features = ["std"] }
 
 # Trim DWARF debuginfo for faster dev/test builds and smaller artifacts while keeping file and line numbers in panics.
 [profile.dev]

@@ -1,0 +1,149 @@
+#!/bin/sh
+# Installs the iPhone app on an iPhone this Mac is paired with, over the network they share or a cable: checks that the
+# phone can take it, builds the bridge and the app for it, signed for development under the Apple team LITHIUM_IOS_TEAM
+# names, and installs it. A phone new to this Mac is plugged in once, to be paired. It opens no window. Xcode has to be
+# signed in to an Apple Account of that team, under Settings > Accounts. Signing acts on that account: it registers the
+# phone with Apple and makes the certificate and the profile a development install needs. Where more than one iPhone is
+# in reach, name the one to install on, by its name or its identifier.
+# LITHIUM_IOS_TEAM=ABCDE12345 bin/ios-install [<iPhone>]
+set -eu
+cd "$(dirname "$0")/.."
+root=$PWD
+cd apps/ios
+
+stop() {
+    echo "bin/ios-install: $*" >&2
+    exit 1
+}
+
+wanted=${1:-}
+team=${LITHIUM_IOS_TEAM:-}
+where="It is under Membership details at developer.apple.com/account"
+[ -n "$team" ] || stop "set LITHIUM_IOS_TEAM to your Apple team's identifier, ten letters and digits. $where."
+case $team in
+*[!A-Z0-9]*) valid= ;;
+*) valid=${#team} ;;
+esac
+[ "$valid" = 10 ] || stop "LITHIUM_IOS_TEAM is '$team', and a team's identifier is ten capital letters and digits. $where."
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# What devicectl says of the device at $1, by the name its newest JSON gives a thing, and else by the one it is dropping.
+told() {
+    plutil -extract "result.devices.$1.properties.$2" raw "$work/devices" 2> /dev/null ||
+        plutil -extract "result.devices.$1.$3" raw "$work/devices" 2> /dev/null || true
+}
+# iOS names a phone with a curly apostrophe, which nobody types.
+typed() {
+    printf '%s\n' "$1" | sed "s/’/'/g"
+}
+# Whether this Mac can use the phone it was last told of. One it is paired with is in reach unless devicectl says its
+# connection is unavailable: "disconnected" is a phone in reach that nothing is using. Pairing takes a cable.
+in_reach() {
+    if [ "$pairing" != paired ]; then
+        [ "$(told $this connection.transportType connectionProperties.transportType)" = wired ]
+        return
+    fi
+    case $(told $this connection.state connectionProperties.tunnelState) in
+    connected | connecting | disconnected) ;;
+    *) return 1 ;;
+    esac
+}
+# Finds the one iPhone to install on, among every device this Mac knows, in reach or not, and its simulators.
+find_phone() {
+    count=0 away='' new='' names='' at=0
+    xcrun devicectl list devices --json-output "$work/devices" > "$work/listing" 2>&1 || {
+        cat "$work/listing" >&2
+        stop "Xcode's devicectl could not list the devices, as it says above."
+    }
+    listed=$(plutil -extract result.devices raw "$work/devices")
+    while [ "$at" -lt "$listed" ]; do
+        this=$at at=$((at + 1))
+        [ "$(told $this hardware.productFamily hardwareProperties.deviceType)" = iPhone ] || continue
+        [ "$(told $this hardware.fidelity hardwareProperties.reality)" = physical ] || continue
+        name=$(told $this state.name deviceProperties.name)
+        udid=$(told $this hardware.udid hardwareProperties.udid)
+        case $wanted in '' | "$udid") ;; *) [ "$(typed "$wanted")" = "$(typed "$name")" ] || continue ;; esac
+        pairing=$(told $this connection.pairingState connectionProperties.pairingState)
+        if ! in_reach; then
+            if [ "$pairing" = paired ]; then away="$away${away:+ or }$name"; else new=$name; fi
+            continue
+        fi
+        # One phone, however many ways it is reached.
+        case $names in *"  $udid"*) continue ;; esac
+        count=$((count + 1)) phone=$name id=$udid paired=$pairing
+        developer=$(told $this state.developerModeStatus deviceProperties.developerModeStatus)
+        names="$names
+  $name  $udid"
+    done
+    [ "$count" -le 1 ] ||
+        stop "more than one iPhone is in reach, so run this again with the name or the identifier of one:$names"
+    [ "$count" = 0 ] || return 0
+    [ -z "$away" ] || stop "this Mac cannot reach $away now: unlock the phone on the same network as this Mac, or plug" \
+        "it in with a cable, and run this again."
+    once="with a cable this once, unlock it, and run this again."
+    [ -z "$new" ] || stop "$new is not paired with this Mac yet: plug it in $once"
+    [ -z "$wanted" ] || stop "this Mac knows no iPhone called '$wanted': check the name, or if the phone is new to this" \
+        "Mac, plug it in $once"
+    stop "this Mac is not paired with an iPhone yet: plug yours in $once"
+}
+find_phone
+
+# iOS lists Developer Mode in its Settings only once a Mac has asked to pair with the phone, as this does.
+if [ "$paired" != paired ]; then
+    echo "bin/ios-install: pairing with $phone. Unlock it, tap Trust, and enter its passcode."
+    xcrun devicectl manage pair --device "$id" --timeout 120 > "$work/pairing" 2>&1 || {
+        cat "$work/pairing" >&2
+        stop "$phone did not pair with this Mac, as said above. Unlock it, tap Trust when it asks, and run this again."
+    }
+    wanted=$id
+    find_phone
+fi
+[ "$developer" = enabled ] || stop "Developer Mode is off on $phone. On the phone, turn it on in Settings >" \
+    "Privacy & Security > Developer Mode, let it restart, unlock it, tap Enable, and run this again."
+unlocked() {
+    xcrun devicectl device info lockState --device "$id" --timeout 20 --json-output "$work/lock" > /dev/null 2>&1 || return 0
+    [ "$(plutil -extract result.passcodeRequired raw "$work/lock" 2> /dev/null)" != true ]
+}
+unlocked || stop "$phone is locked. Unlock it, keep it unlocked until this is done, and run this again."
+# A phone left alone locks itself long before the app is built.
+await_unlocked() {
+    asked=
+    until unlocked; do
+        [ -n "$asked" ] || echo "bin/ios-install: $phone has locked itself. Unlock it, and this goes on."
+        asked=yes
+        sleep 2
+    done
+}
+# Said after what went wrong, which the lock may or may not have caused.
+if_locked() {
+    unlocked || echo " $phone is locked now too, so unlock it before you run this again."
+}
+
+echo "bin/ios-install: building Lithium for $phone, which takes a few minutes the first time"
+"$root/bin/ios-bridge"
+await_unlocked
+echo "bin/ios-install: signing for team $team. On its Apple Account, this registers $phone with Apple and makes the" \
+    "development certificate and profile it needs, where there are none"
+xcodebuild -quiet -project Lithium.xcodeproj -scheme Lithium -configuration Release -derivedDataPath target/xcode \
+    -destination "platform=iOS,id=$id" -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
+    DEVELOPMENT_TEAM="$team" build > "$work/build" 2>&1 || {
+    if grep -Eq 'error: No Accounts?( for Team|:)' "$work/build"; then
+        stop "Xcode on this Mac is signed in to no Apple Account of team $team. Open Xcode, choose Xcode > Settings," \
+            "click Accounts, add your Apple Account, and run this again."
+    fi
+    grep 'error:' "$work/build" >&2 || cat "$work/build" >&2
+    stop "Xcode could not build or sign the app, as it says above.$(if_locked)"
+}
+app=target/xcode/Build/Products/Release-iphoneos/Lithium.app
+await_unlocked
+xcrun devicectl device install app --device "$id" "$app" > "$work/install" 2>&1 || {
+    cat "$work/install" >&2
+    stop "$phone did not take the app, as said above.$(if_locked)"
+}
+version=$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist")
+# A development profile runs out, a week from now on a free account and a year on a paid one, and the app with it.
+until=$(security cms -D -i "$app/embedded.mobileprovision" 2> /dev/null | plutil -extract ExpirationDate raw - \
+    2> /dev/null) || until=
+echo "bin/ios-install: Lithium $version is on $phone.${until:+ It opens until ${until%T*}. Run this again then to renew it.}"

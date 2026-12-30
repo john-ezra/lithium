@@ -19,6 +19,23 @@ async fn models(client: &mut Client, agent: &str) -> ModelList {
 }
 
 #[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn opting_out_of_keeping_awake_survives_other_settings_and_a_restart() {
+    let path = SocketPath::new();
+    let run = Run::start(&path, agents());
+    run.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        assert_eq!(client.workspace().await.keep_awake, Some(true));
+        client.call(request::SetKeepAwake { enabled: false }).await.unwrap();
+        client.call(request::LetAgentsStartFast { allowed: true }).await.unwrap();
+    });
+    run.stop();
+    let restarted = Run::start(&path, agents());
+    let saved = restarted.block_on(async { Client::join(&path.0).await.workspace().await.keep_awake });
+    assert_eq!(saved, Some(false));
+}
+
+#[test]
 fn a_failed_permission_save_must_be_retried_before_setup_can_finish() {
     let path = SocketPath::new();
     let run = Run::start(&path, agents());

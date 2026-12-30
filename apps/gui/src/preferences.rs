@@ -15,7 +15,7 @@ use lithium_client::client::{Notice, Part};
 use lithium_client::daemons::Page;
 use lithium_client::data::{ToolCalls, Values};
 use lithium_client::home::LastProject;
-use lithium_client::machine::{Machine, ProjectAt};
+use lithium_client::machine::Machine;
 use lithium_client::settings::{self, Kept, Scope, StoredToolCalls};
 use lithium_client::welcome::Setup;
 use std::path::Path;
@@ -82,18 +82,18 @@ pub fn read_again(cx: &mut App) {
     cx.global_mut::<Preferences>().kept.read_again();
 }
 
-/// Which machines are checked for updates as an interface opens, none where it checks nothing.
-pub fn startup_check(cx: &App) -> Option<Scope> {
+/// Which machines are checked for updates as an interface opens.
+pub fn startup_check(cx: &App) -> Scope {
     cx.global::<Preferences>().kept.startup_check()
 }
 
 /// The same, read again, as another app may have changed it since.
-pub fn refresh_startup_check(cx: &mut App) -> Option<Scope> {
+pub fn refresh_startup_check(cx: &mut App) -> Scope {
     cx.global_mut::<Preferences>().kept.refresh_startup_check()
 }
 
 /// Whether the choice was written.
-pub fn set_startup_check(scope: Option<Scope>, cx: &mut App) -> bool {
+pub fn set_startup_check(scope: Scope, cx: &mut App) -> bool {
     cx.global_mut::<Preferences>().kept.set_startup_check(scope)
 }
 
@@ -119,28 +119,11 @@ pub fn last_project(cx: &App) -> Option<LastProject> {
     cx.global::<Preferences>().kept.last_project().cloned()
 }
 
-/// The project of the page is the one last used, where it is a project: a thread without one is in none to come back
-/// to. Kept as a message goes from the page.
+/// The project of the page is the one last used, kept as a message goes from the page.
 pub fn use_page_project(cx: &mut App) {
-    let (showing, snapshot) = (Showing::global(cx), Daemons::global(cx).snapshot());
-    let machine = showing.machine();
-    let folder = match showing.page() {
-        Page::New(_) => snapshot.new_thread().choices.folder,
-        Page::Thread(at) => {
-            let Some(of) = snapshot.thread(at) else { return };
-            let project = ProjectAt::new(at.machine, of.thread().project);
-            let Some(project) = snapshot.list().projects.get(&project).map(|project| project.folder.clone()) else {
-                return;
-            };
-            project
-        }
-    };
-    let scratch = snapshot.offer(machine).and_then(|offer| offer.scratch);
-    if folder.is_empty() || scratch.as_ref() == Some(&folder) {
-        return;
+    if let Some(used) = Daemons::global(cx).snapshot().used_project(Showing::global(cx).page()) {
+        cx.global_mut::<Preferences>().kept.use_project(used);
     }
-    let used = LastProject { machine: snapshot.roster().paired_name(machine), folder };
-    cx.global_mut::<Preferences>().kept.use_project(used);
 }
 
 pub fn permissions_due(cx: &App) -> bool {

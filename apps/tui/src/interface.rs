@@ -3,7 +3,7 @@
 //! keeps them for every app. `last_threads` stores one start ID per project visited, like the keys in `panes`. It also
 //! holds the preferences every app on the machine keeps, and the project the user last sent a message in, which
 //! [`Kept`] reads and writes. A file that is missing, cannot be read, or is not that shape means none of those. The
-//! interface reads it on launch and rechecks permission when Settings opens and before a startup lookup.
+//! interface reads it on launch and rereads the update scope when Settings opens and before a startup lookup.
 //! A write changes one key, or one thread's panes, and keeps every other as it was, including keys the interface does
 //! not know, so that of two interfaces each writes what it last changed.
 
@@ -117,15 +117,15 @@ impl Interface {
         self.preferences.update_channel()
     }
 
-    pub fn startup_check(&self) -> Option<Scope> {
+    pub fn startup_check(&self) -> Scope {
         self.preferences.startup_check()
     }
 
-    pub fn refresh_startup_check(&mut self) -> Option<Scope> {
+    pub fn refresh_startup_check(&mut self) -> Scope {
         self.preferences.refresh_startup_check()
     }
 
-    pub fn set_startup_check(&mut self, scope: Option<Scope>) -> bool {
+    pub fn set_startup_check(&mut self, scope: Scope) -> bool {
         self.preferences.set_startup_check(scope)
     }
 

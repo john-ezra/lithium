@@ -120,11 +120,7 @@ impl Request {
         let Some((at, review)) = &mut self.review else { return cx.notify() };
         let snapshot = Daemons::global(cx).snapshot();
         if let Some(of) = snapshot.thread(*at) {
-            let children = snapshot.delegated(*at).into_iter().filter_map(|id| {
-                let child = snapshot.thread(ThreadAt::new(at.machine, id))?;
-                child.follows().then(|| child.thread())
-            });
-            let (delegated, private) = review::delegated(children);
+            let (delegated, private) = snapshot.asks_under(*at);
             review.set_delegated(delegated, private);
             if review.follow(&of.thread(), &written).renewed {
                 self.details.reset();
@@ -175,10 +171,8 @@ impl Request {
     fn carry(&mut self, reviewed: Reviewed, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some((at, _)) = &self.review else { return false };
         let machine = at.machine;
-        let client = Daemons::global(cx).client();
         match reviewed {
             Reviewed::Passed => return false,
-            Reviewed::Taken => {}
             Reviewed::Pages { on } => {
                 if let Some(of) = self.thread(cx)
                     && let Some((_, review)) = &self.review
@@ -190,19 +184,9 @@ impl Request {
                 return true;
             }
             Reviewed::Writes(words) => self.set_line(words, window, cx),
-            Reviewed::Answers { thread, item, answer } => {
-                if let Some(client) = client {
-                    client.answer_request(ThreadAt::new(machine, thread), item, answer);
-                }
-            }
-            Reviewed::Replies { thread, item, first, replies } => {
-                if let Some(client) = client {
-                    client.reply_to_questions(ThreadAt::new(machine, thread), item, first, replies);
-                }
-            }
-            Reviewed::Interrupts { thread, turn } => {
-                if let Some(client) = client {
-                    client.interrupt_turn(ThreadAt::new(machine, thread), turn);
+            reviewed => {
+                if let Some(client) = Daemons::global(cx).client() {
+                    reviewed.send(client, machine);
                 }
             }
         }
@@ -240,7 +224,7 @@ impl Request {
 pub fn answering(cx: &App) -> Vec<ThreadAt> {
     let Some(begun) = cx.try_global::<Begun>() else { return Vec::new() };
     let snapshot = Daemons::global(cx).snapshot();
-    begun.0.owners(|at| snapshot.thread(at).map(|of| of.thread()))
+    begun.0.owners(|at, item| snapshot.asked(at, item))
 }
 
 impl View for Request {

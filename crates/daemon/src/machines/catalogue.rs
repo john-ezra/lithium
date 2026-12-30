@@ -2,11 +2,14 @@
 //! the ones it lacks. Replacing a listing retires deleted threads and their counts together. Hourly totals
 //! already include anonymous usage and never have to be added to an earlier copy of the same owner's.
 
+mod change;
+
 use super::{Machines, PublicKey, Roster, files, lock, said};
 use crate::{daemon::Daemon, projects::now, usage::Reporting};
+use change::{Held, Sent};
 use lithium_protocol::{
-    CachedListing, CachedUsage, ItemId, Project, ProjectRepository, RemoteChild, ThreadId, ThreadSummary, UsageReport,
-    encode,
+    CachedListing, CachedUsage, ItemId, Keyed, Project, ProjectRepository, RemoteChild, ThreadId, ThreadSummary,
+    UsageReport, encode,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -16,11 +19,12 @@ use std::time::Duration;
 use tokio::sync::{Notify, watch};
 
 const FORMAT: &str = "lithium-catalogue";
+const VERSION: u32 = 1;
 
 pub(super) struct Catalogue {
     /// Serialize project registration with its listing, including when two exchanges overlap.
     accepting: Mutex<()>,
-    owners: Mutex<BTreeMap<PublicKey, Record>>,
+    owners: Mutex<BTreeMap<PublicKey, Held>>,
     collected: watch::Sender<Option<u64>>,
     subscribers: Mutex<BTreeMap<PublicKey, Subscriber>>,
     via_hub: Mutex<Option<HubReport>>,
@@ -60,11 +64,23 @@ struct Record {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Snapshot {
     threads: Vec<ThreadSummary>,
-    children: Vec<(ThreadId, PublicKey, ThreadId)>,
+    children: Vec<Child>,
     projects: Vec<Project>,
     repositories: Vec<ProjectRepository>,
     scratch: Option<String>,
     hourly: UsageReport,
+}
+
+/// A thread, and the member and thread it delegated a task to.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct Child(ThreadId, PublicKey, ThreadId);
+
+impl Keyed for Child {
+    type Key = Self;
+
+    fn key(&self) -> Self {
+        self.clone()
+    }
 }
 
 impl Snapshot {
@@ -87,7 +103,10 @@ pub(super) struct Packet {
     known: BTreeMap<PublicKey, u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     requests: BTreeMap<PublicKey, Vec<(ThreadId, ItemId)>>,
-    next: Option<(PublicKey, Record)>,
+    /// Whether the sender can take a change to a listing it holds. An earlier Lithium cannot, and does not say so.
+    #[serde(default)]
+    changes: bool,
+    next: Option<(PublicKey, Sent)>,
 }
 
 impl Packet {
@@ -126,7 +145,7 @@ fn metadata(thread: &ThreadSummary) -> ThreadSummary {
 }
 
 fn filename(owner: PublicKey) -> String {
-    format!("catalogue-{}.json", files::hex(&owner.0))
+    format!("catalogue-{}.json", super::noise::hex(&owner.0))
 }
 
 impl Catalogue {
@@ -148,13 +167,24 @@ impl Catalogue {
         for owner in roster.member_keys().into_iter().chain([key.public()]) {
             match files::read::<Record>(directory, &filename(owner), FORMAT) {
                 Ok(Some(record)) if record.group == group => {
-                    lock(&catalogue.owners).insert(owner, record);
+                    lock(&catalogue.owners).insert(owner, record.into());
                 }
                 Ok(_) => {}
                 Err(error) => eprintln!("lithiumd: could not read a catalogue listing: {error}"),
             }
         }
         catalogue
+    }
+
+    /// The whole that `sent` comes to, or `None` for a change that this copy cannot take. The revision the reply says
+    /// this machine holds then has the sender go on from there, as where another exchange got here first.
+    fn received(&self, group: [u8; 16], owner: PublicKey, sent: Sent) -> Option<Record> {
+        match sent {
+            Sent::Whole(record) => Some(record),
+            Sent::Change(change) => {
+                lock(&self.owners).get_mut(&owner).filter(|held| held.group == group)?.changed(change)
+            }
+        }
     }
 
     pub(super) fn forget(&self, directory: &Path, owner: PublicKey) {
@@ -270,7 +300,7 @@ impl Machines {
                         threads[at].activity.input_item = Some(item);
                     }
                 }
-                for &(parent, member, thread) in &snapshot.children {
+                for &Child(parent, member, thread) in &snapshot.children {
                     let machine = if member == own {
                         String::new()
                     } else if let Some(name) = roster.of(&member).and_then(|stored| stored.here.as_ref()) {
@@ -318,15 +348,14 @@ impl Machines {
     pub(crate) fn cached_usage(&self, starts: &[u64]) -> Result<Vec<CachedUsage>, String> {
         let roster = self.roster()?;
         let Some(group) = roster.group_id() else { return Ok(Vec::new()) };
-        if !roster.full(self.key()?.public()) {
-            return Ok(Vec::new());
-        }
+        // A Worker is sent no other member's figures, so it names each as one it has none of.
+        let full = roster.full(self.key()?.public());
         let owners = lock(&self.catalogue.owners);
         Ok(roster
             .members()
             .filter(|(_, local)| !local.off)
             .map(|(entry, local)| {
-                let source = owners.get(&entry.key).filter(|record| record.group == group);
+                let source = owners.get(&entry.key).filter(|record| full && record.group == group);
                 let report =
                     source.map(|record| Reporting::from_hours(starts, &record.snapshot.hourly)).unwrap_or_default();
                 CachedUsage {
@@ -436,9 +465,9 @@ impl Machines {
             let projects: Vec<_> = lock(&self.catalogue.owners)
                 .iter_mut()
                 .filter(|(key, record)| (**key == own || roster.enabled(**key)) && record.group == group)
-                .map(|(key, record)| {
-                    record.snapshot.restrict_projects(&roster, *key);
-                    (*key, record.snapshot.projects.clone(), record.snapshot.repositories.clone())
+                .map(|(key, held)| {
+                    held.record.snapshot.restrict_projects(&roster, *key);
+                    (*key, held.snapshot.projects.clone(), held.snapshot.repositories.clone())
                 })
                 .collect();
             for (owner, projects, repositories) in projects {
@@ -462,11 +491,14 @@ impl Machines {
                     None => roster.member(&child.machine).map(|(entry, _)| entry.key),
                 };
                 if let Some(key) = owner {
-                    children.push((summary.id, key, child.thread));
+                    children.push(Child(summary.id, key, child.thread));
                 }
             }
             threads.push(metadata(summary));
         }
+        // A task followed up in the thread it began names the same one again.
+        children.sort_unstable();
+        children.dedup();
         let projects = daemon.projects().local_listing();
         let (folders, hours) = {
             let owners = lock(&self.catalogue.owners);
@@ -495,7 +527,9 @@ impl Machines {
             Some(hours) => hours,
             None => daemon.usage(None).await?,
         };
-        let snapshot = Snapshot { threads, children, projects, repositories, scratch, hourly };
+        let mut snapshot = Snapshot { threads, children, projects, repositories, scratch, hourly };
+        // As every member that takes it will, so that one revision is the same listing on each of them.
+        snapshot.restrict_projects(&roster, own);
         let confirmed = now();
         let mut revision = confirmed.max(1);
         if let Some(previous) = lock(&self.catalogue.owners).get(&own).filter(|held| held.group == group) {
@@ -504,7 +538,7 @@ impl Machines {
             }
             revision = revision.max(previous.revision.saturating_add(1));
         }
-        let record = Record { format: FORMAT.into(), version: 1, group, revision, confirmed, snapshot, requests };
+        let record = Record { format: FORMAT.into(), version: VERSION, group, revision, confirmed, snapshot, requests };
         self.keep_listing(own, own, own, record)
     }
 
@@ -529,11 +563,10 @@ impl Machines {
         if owner != own {
             record.snapshot.restrict_projects(&roster, owner);
         }
-        let current = |held: &Record| held.group == record.group && held.revision >= record.revision;
         let project_change = {
             let owners = lock(&self.catalogue.owners);
             let previous = owners.get(&owner).filter(|held| held.group == record.group);
-            if previous.is_some_and(current) {
+            if previous.is_some_and(|held| held.known() >= record.revision) {
                 return Ok(());
             }
             previous.is_none_or(|held| {
@@ -557,7 +590,10 @@ impl Machines {
             }
             let mut owners = lock(&self.catalogue.owners);
             crate::store::replace(&self.directory.join(filename(owner)), &encode(&record)).map_err(said)?;
-            owners.insert(owner, record);
+            match owners.get_mut(&owner).filter(|held| held.group == record.group) {
+                Some(held) => held.replace(record),
+                None => _ = owners.insert(owner, record.into()),
+            }
             if own == hub {
                 self.catalogue.published.send_modify(|revision| *revision += 1);
             } else if owner == own {
@@ -578,15 +614,17 @@ impl Machines {
         let own = self.key()?.public();
         let group = roster.group_id().ok_or("The group has no hub.")?;
         let hub = roster.hub().ok_or("The group has no hub.")?;
-        let (theirs, mut pending) = if let Some(mut packet) = incoming {
+        let (theirs, mut pending, takes_changes) = if let Some(mut packet) = incoming {
             if packet.group != group {
                 return Err("The catalogue belongs to another group.".into());
             }
-            if let Some((owner, mut record)) = packet.next {
-                record.requests = packet.requests.remove(&owner).unwrap_or_default();
-                self.keep_listing(own, peer, owner, record)?;
+            if let Some((owner, sent)) = packet.next {
+                let requests = packet.requests.remove(&owner).unwrap_or_default();
+                if let Some(record) = self.catalogue.received(group, owner, sent) {
+                    self.keep_listing(own, peer, owner, Record { requests, ..record })?;
+                }
             }
-            (packet.known, packet.requests)
+            (packet.known, packet.requests, packet.changes)
         } else {
             Default::default()
         };
@@ -605,8 +643,8 @@ impl Machines {
             if !roster.full(peer) && owner != peer || !roster.full(own) && owner != own {
                 continue;
             }
-            let record = owners.get_mut(&owner).filter(|record| record.group == group);
-            let Some(record) = record else {
+            let held = owners.get_mut(&owner).filter(|held| held.group == group);
+            let Some(held) = held else {
                 known.insert(owner, 0);
                 continue;
             };
@@ -614,27 +652,30 @@ impl Machines {
             // the request numbers from the same revision, and only from its authority.
             if owner != own
                 && (peer == hub || peer == owner)
-                && record.requests.is_empty()
-                && theirs.get(&owner) == Some(&record.revision)
+                && held.requests.is_empty()
+                && theirs.get(&owner) == Some(&held.revision)
                 && let Some(input) = pending.remove(&owner)
             {
-                record.requests = input;
+                held.record.requests = input;
                 self.catalogue.changed.send_replace(());
             }
-            known.insert(owner, record.revision);
+            known.insert(owner, held.known());
             if owner == peer || (own != hub && owner != own) {
                 continue;
             }
             // A member sends its own request numbers on the first round. The hub
             // replies only for owners the recipient included in its catalogue.
-            if (own != hub || theirs.contains_key(&owner)) && !record.requests.is_empty() {
-                requests.insert(owner, record.requests.clone());
+            if (own != hub || theirs.contains_key(&owner)) && !held.requests.is_empty() {
+                requests.insert(owner, held.requests.clone());
             }
-            if next.is_none() && theirs.get(&owner).is_some_and(|revision| *revision < record.revision) {
-                next = Some((owner, record.clone()));
+            if next.is_none()
+                && let Some(&revision) = theirs.get(&owner)
+                && revision < held.revision
+            {
+                next = Some((owner, held.sent_since(revision, takes_changes)));
             }
         }
-        Ok(Packet { group, known, requests, next })
+        Ok(Packet { group, known, requests, changes: true, next })
     }
 }
 
@@ -653,7 +694,7 @@ mod tests {
             scratch: Some("private folder".into()),
             hourly: UsageReport::default(),
         };
-        Record { format: FORMAT.into(), version: 1, group, revision: 1, confirmed: 1, snapshot, requests: vec![] }
+        Record { format: FORMAT.into(), version: VERSION, group, revision: 1, confirmed: 1, snapshot, requests: vec![] }
     }
 
     #[tokio::test]
@@ -664,7 +705,7 @@ mod tests {
         let group = hub.machines.roster().unwrap().group_id().unwrap();
         hub.machines.keep_listing(own, own, own, listing(group, vec![])).unwrap();
         let known = [(own, 0), (peer.public(), 0)].into();
-        let packet = Packet { group, known, requests: Default::default(), next: None };
+        let packet = Packet { group, known, requests: Default::default(), changes: true, next: None };
         let request = Request::Catalogue { packet: Box::new(packet) };
         let ask = async || {
             let Ok(Answer::Catalogue { packet }) = ask_direct(&peer, &own, vec![address], &request).await else {

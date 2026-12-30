@@ -5,9 +5,10 @@ use crate::machines::Standing;
 use crate::terminal::{Feed, TerminalFollower, TerminalOpening};
 use crate::thread::{ListChange, ListChanges};
 use lithium_protocol::{
-    Ended, Failure, GroupUpdate, RequestId, ScheduleList, Streamed, Subscription, TerminalEvent, TerminalNumber,
-    ThreadId, Workspace, WorkspaceUpdate,
+    CachedListing, Ended, Failure, GroupUpdate, RequestId, ScheduleList, Streamed, Subscription, TerminalEvent,
+    TerminalNumber, ThreadId, Workspace, WorkspaceUpdate,
 };
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
@@ -33,7 +34,7 @@ impl<W> Connection<'_, W> {
             Some(TerminalOpening::Failed(reason)) => Err(Failure::failed(reason)),
             None => Err(Failure::not_found(no_such_thread(at.0))),
         };
-        Replying::Now(self.open_stream(asked.replier(request), asked.streamer(request), source))
+        self.open_stream(asked.replier(request), asked.streamer(request), source)
     }
 
     pub(super) fn followed_terminal(&self, at: (ThreadId, TerminalNumber)) -> Result<&TerminalFollower, Failure> {
@@ -84,9 +85,10 @@ impl Source<(u64, WorkspaceUpdate), ()> for WorkspaceFeed {
                 self.changes = Some(changes);
                 // After `whole`, so its Git check for scratch never waits behind reading every folder's head.
                 self.daemon.read_heads();
-                // Only now, since the limits are asked for only while the workspace is followed.
+                // Only now, since the limits are asked for, and the models ahead, only while the workspace is followed.
                 self.daemon.accounts().subscriptions().asking().look();
                 self.daemon.proxies().look();
+                self.daemon.agents().look();
                 return Streamed::Item((at, WorkspaceUpdate::Snapshot { workspace: Box::new(workspace) }));
             };
             match changes.numbered().await {
@@ -110,6 +112,7 @@ impl Source<(u64, WorkspaceUpdate), ()> for WorkspaceFeed {
 async fn whole(daemon: &Daemon, addresses: bool) -> (u64, Workspace, ListChanges) {
     let (threads, changes, projects) = daemon.list();
     let (agents, remembered) = (daemon.agents(), daemon.remembered());
+    let defaults = *remembered.follow_defaults().borrow();
     let workspace = Workspace {
         favorites: daemon.machines.favorites(),
         agents: agents.offered(),
@@ -119,8 +122,9 @@ async fn whole(daemon: &Daemon, addresses: bool) -> (u64, Workspace, ListChanges
         projects,
         remembered: remembered.choices(),
         threads,
-        default_mode: remembered.default_mode(),
-        agents_start_fast: remembered.agents_start_fast(),
+        default_mode: defaults.mode,
+        agents_start_fast: defaults.agents_start_fast,
+        keep_awake: defaults.offered_keep_awake(),
         last_agent: remembered.last_agent(),
         writer: remembered.writer(),
         writers: agents.writers(),
@@ -151,7 +155,9 @@ fn update(daemon: &Daemon, change: ListChange, addresses: bool) -> WorkspaceUpda
         ListChange::ConfigurationChanged => WorkspaceUpdate::ConfigurationChanged,
         ListChange::Commands(agent, folder, commands) => WorkspaceUpdate::Commands { agent, folder, commands },
         ListChange::NewThreads(mode, agent) => WorkspaceUpdate::NewThreads { mode, agent },
-        ListChange::AgentsStartFast(allowed) => WorkspaceUpdate::AgentsStartFast { allowed },
+        ListChange::AgentSettings { agents_start_fast, keep_awake } => {
+            WorkspaceUpdate::AgentSettings { agents_start_fast, keep_awake }
+        }
         ListChange::LinearChanged => WorkspaceUpdate::LinearChanged,
         ListChange::Favorites(favorites) => WorkspaceUpdate::Favorites { favorites },
         ListChange::Writer(writer) => WorkspaceUpdate::Writer { writer, writers: daemon.agents().writers() },
@@ -159,22 +165,43 @@ fn update(daemon: &Daemon, change: ListChange, addresses: bool) -> WorkspaceUpda
 }
 
 /// What the group's stream says: the machines, unless they cannot be read, and how the daemon may be reached, then each
-/// time either changes.
+/// time either changes, and what the other machines list as that does.
 pub(super) struct GroupFeed {
     daemon: Arc<Daemon>,
+    /// Whether an app of this machine follows, which alone is told of the machine's phones: a phone administers
+    /// nothing, and has no use for the others' names.
+    local: bool,
+    /// The other machines' listings as the client's copy has them, where it asked for their changes.
+    told: Option<BTreeMap<String, CachedListing>>,
     machines: watch::Receiver<()>,
     catalogue: watch::Receiver<()>,
     reachability: watch::Receiver<Standing>,
 }
 
 impl GroupFeed {
-    pub(super) fn of(daemon: Arc<Daemon>) -> Self {
+    pub(super) fn of(daemon: Arc<Daemon>, changes: bool, local: bool) -> Self {
         let mut machines = daemon.machines.follow();
         let mut reachability = daemon.machines.follow_reachability();
         machines.mark_changed();
         reachability.mark_changed();
         let catalogue = daemon.machines.follow_catalogue();
-        Self { daemon, machines, catalogue, reachability }
+        Self { daemon, local, told: changes.then(BTreeMap::new), machines, catalogue, reachability }
+    }
+
+    /// `None` where the client has nothing to be told of them.
+    fn listings(&mut self) -> Option<GroupUpdate> {
+        let listings = self.daemon.machines.cached_listings().ok()?;
+        let Some(told) = &mut self.told else {
+            return (!listings.is_empty()).then_some(GroupUpdate::Catalogue { listings });
+        };
+        let mut before = std::mem::take(told);
+        let mut changed = Vec::new();
+        for listing in listings {
+            changed.extend(listing.since(before.remove(&listing.machine).as_ref()));
+            told.insert(listing.machine.clone(), listing);
+        }
+        let gone: Vec<_> = before.into_keys().collect();
+        (!changed.is_empty() || !gone.is_empty()).then_some(GroupUpdate::Listings { changed, gone })
     }
 }
 
@@ -187,18 +214,18 @@ impl Source<GroupUpdate, ()> for GroupFeed {
                 changed = self.reachability.changed() => changed.map(|()| false),
                 changed = self.catalogue.changed() => {
                     if changed.is_err() { return Streamed::End(Ended::Failed(stopping())) }
-                    if let Ok(listings) = self.daemon.machines.cached_listings()
-                        && !listings.is_empty() {
-                        return Streamed::Item(GroupUpdate::Catalogue { listings });
+                    match self.listings() {
+                        Some(update) => return Streamed::Item(update),
+                        None => continue,
                     }
-                    continue;
                 }
             };
             match machines {
                 Err(_) => return Streamed::End(Ended::Failed(stopping())),
                 // A roster that cannot be read is not sent; the next change sends it.
                 Ok(true) => match self.daemon.machines.list() {
-                    Ok(list) => {
+                    Ok(mut list) => {
+                        list.phones = self.local.then(|| self.daemon.machines.told_phones());
                         // The catalogue is addressed by the names in this roster, and projects can change with it.
                         self.catalogue.mark_changed();
                         return Streamed::Item(GroupUpdate::Machines(Box::new(list)));

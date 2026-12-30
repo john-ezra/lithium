@@ -1,8 +1,8 @@
 use crate::client::{Client, HUNG, Run, SocketPath};
 use lithium_protocol::{
-    Bytes, Change, ClientLine, ClientMessage, DaemonLine, Deleted, End, Ended, Hello, RequestId, SendId, StreamLine,
-    Streamed, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, ThreadEvent, ThreadId, ThreadUpdate, decode,
-    encode, request,
+    Bytes, Change, ClientLine, ClientMessage, DaemonLine, Deleted, End, Ended, Hello, Incoming, RequestId, SendId,
+    StreamLine, Streamed, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, ThreadEvent, ThreadId, ThreadUpdate,
+    decode, encode, request,
 };
 use lithiumd::{Agents, TestAgent};
 #[cfg(windows)]
@@ -146,12 +146,13 @@ fn runs(pid: u32) -> bool {
 #[cfg(windows)]
 use lithium_testing::running as runs;
 
-/// Writes first more than the socket and the messages waiting for it hold, which leaves the daemon waiting on the
-/// client; then more lines than a terminal keeps for a follower, each written alone and so each its own message however
-/// fast the terminal is read.
+/// Writes more bytes than the socket, the connection's in-flight messages, and a terminal's output ring hold, which
+/// leaves the daemon waiting on the client until it falls behind and must be sent the screen as it stands; then prints
+/// lines whose end confirms the resynced screen caught up.
 fn falling_behind(then: &str) -> String {
-    let lines = "i=0; while [ $i -lt 120 ]; do echo \"line $i\"; sleep 0.005; i=$((i+1)); done";
-    format!("yes | head -c 1000000; {lines}; {then}\r")
+    let row = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde";
+    let lines = "i=0; while [ $i -lt 120 ]; do echo \"line $i\"; i=$((i+1)); done";
+    format!("yes {row} | head -c 3000000; {lines}; {then}\r")
 }
 
 async fn type_in(client: &mut Client, thread: ThreadId, text: &str) {
@@ -603,6 +604,7 @@ impl Drop for Spawned {
 
 struct Connection {
     lines: io::BufReader<Stream>,
+    parts: Incoming,
     writer: Stream,
     asked: u64,
 }
@@ -611,7 +613,8 @@ impl Connection {
     fn new(stream: Stream) -> Self {
         #[cfg(unix)]
         stream.set_read_timeout(Some(HUNG)).unwrap();
-        let mut connection = Self { writer: stream.try_clone().unwrap(), lines: io::BufReader::new(stream), asked: 0 };
+        let (writer, parts) = (stream.try_clone().unwrap(), Incoming::default());
+        let mut connection = Self { writer, lines: io::BufReader::new(stream), parts, asked: 0 };
         let mut hello = String::new();
         connection.lines.read_line(&mut hello).unwrap();
         connection.writer.write_all(&encode(&Hello::current())).unwrap();
@@ -630,10 +633,11 @@ impl Connection {
     }
 
     fn line(&mut self) -> Option<DaemonLine> {
-        let mut line = String::new();
-        match self.lines.read_line(&mut line).unwrap() {
-            0 => None,
-            _ => Some(decode::<DaemonLine>(&line).unwrap()),
+        loop {
+            let line = (&mut self.lines).lines().next()?.unwrap();
+            if let Some(line) = self.parts.take(line) {
+                return Some(decode::<DaemonLine>(&line).unwrap());
+            }
         }
     }
 

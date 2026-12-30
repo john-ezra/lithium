@@ -2,7 +2,7 @@
 //! make, or to start the new thread's worktree from. What it lists and what a choice takes are the client library's,
 //! in [`lithium_client::branches`]; this holds the field typed in, draws the rows, and asks for what was chosen.
 
-use super::chooser::Page;
+use super::chooser::page;
 use crate::choices::{self, Line};
 use crate::daemons::Daemons;
 use crate::dialog;
@@ -37,7 +37,7 @@ pub struct BranchPicker {
 impl BranchPicker {
     /// What the row under the cursor takes is asked for, and the picker goes.
     fn choose(&mut self, cx: &mut Context<Self>) {
-        let page = Page::of(None, cx);
+        let page = page(None, cx);
         let Some(chosen) = self.picking.choose(branches::listed(&page).as_ref()) else { return };
         let folder = branches::folder(&page);
         let on = page.on();
@@ -62,7 +62,7 @@ impl View for BranchPicker {
     const OWNERS: &[Owner] = &[Owner::Dialog(DialogKind::Branches)];
 
     fn available(&self, _command: Command, cx: &App) -> bool {
-        branches::available(&Page::of(None, cx))
+        branches::available(&page(None, cx))
     }
 
     fn run(&mut self, _command: Command, _window: &mut Window, cx: &mut Context<Self>) {
@@ -76,7 +76,7 @@ impl View for BranchPicker {
         match keystroke.key.as_str() {
             "escape" => cx.emit(Ask::Close),
             "up" | "down" => {
-                let listed = branches::listed(&Page::of(None, cx));
+                let listed = branches::listed(&page(None, cx));
                 self.picking.step(listed.as_ref(), keystroke.key == "down");
                 self.follow = true;
                 cx.notify();
@@ -112,7 +112,7 @@ impl View for BranchPicker {
             Notice::Answered { ticket, outcome, .. } if self.switching.contains_key(ticket) => {
                 let (machine, switched) = self.switching.remove(ticket).expect("held, as asked above");
                 let Outcome::Response(Response::Git(GitResponse::Switched(done))) = outcome else { return };
-                if !branches::still_shows(&Page::of(None, cx), machine, &switched) {
+                if !branches::still_shows(&page(None, cx), machine, &switched) {
                     return;
                 }
                 if let Some(client) = Daemons::global(cx).client() {
@@ -127,7 +127,7 @@ impl View for BranchPicker {
     }
 
     fn opened(&mut self, _opening: &Opening, window: &mut Window, cx: &mut Context<Self>) {
-        let page = Page::of(None, cx);
+        let page = page(None, cx);
         self.picking = Branches::open(&page);
         let (on, folder) = (page.on(), page.new_thread().folder.clone());
         self.input.update(cx, |input, cx| input.set_value("", window, cx));
@@ -164,7 +164,7 @@ impl Feature for BranchPicker {
 
 impl Render for BranchPicker {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let listed = branches::listed(&Page::of(None, cx));
+        let listed = branches::listed(&page(None, cx));
         let listed = listed.as_ref();
         let rows = self.picking.rows(listed);
         let at = self.picking.at(&rows);
@@ -180,7 +180,7 @@ impl Render for BranchPicker {
         }));
         let follow = std::mem::take(&mut self.follow);
         let clicked = move |picker: &mut Self, number: usize, _: &mut Window, cx: &mut Context<Self>| {
-            let listed = branches::listed(&Page::of(None, cx));
+            let listed = branches::listed(&page(None, cx));
             let Some(row) = picker.picking.rows(listed.as_ref()).into_iter().nth(number) else { return };
             picker.picking.point(row);
             picker.choose(cx);

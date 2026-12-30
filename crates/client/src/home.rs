@@ -3,10 +3,12 @@
 //! most lately at work, of those on a machine a new thread goes to unasked; with no project, among the threads without
 //! one. Only a new thread nothing has placed yet is placed here, and one the user placed stays where they put it.
 
+use crate::client::Snapshot;
 use crate::daemons::MachinesListed;
-use crate::group::Group;
+use crate::group::{Group, GroupKey};
 use crate::keys::Command;
 use crate::machine::{Machine, ProjectAt, Roster};
+use crate::unsent::DraftOf;
 use serde::{Deserialize, Serialize};
 
 /// The project the user last sent a message in, as `interface.json` keeps it for every app on the machine. `machine`
@@ -88,6 +90,119 @@ impl Finding<'_> {
                 home(self.groups, self.last, None, self.avoided).or_else(|| self.alone.clone().filter(|_| !self.placed))
             }
         }
+    }
+}
+
+/// Home chooses a destination until the user does or the default is known. Removing the selected project gives
+/// home another choice.
+#[derive(Debug, Default)]
+pub struct Placing {
+    seeking: Seeking,
+    /// Where home last placed it, by which a place the user chose is told from home's own.
+    placed: Option<(Machine, String)>,
+    /// An explicit choice can be a folder outside the project list. Remember when it was a project.
+    within: Option<(Machine, String)>,
+    only_in_projects: bool,
+}
+
+#[derive(Debug, Default, PartialEq)]
+enum Seeking {
+    #[default]
+    Home,
+    /// The saved machine's catalogue may arrive after we have offered a local project.
+    LastProject,
+    Settled,
+}
+
+impl Placing {
+    /// In an app that starts no thread without a project, as a phone's does not: never among those without one, however
+    /// lately one of them was at work.
+    pub fn only_in_projects() -> Self {
+        Self { only_in_projects: true, ..Self::default() }
+    }
+
+    /// Whether the new thread is home's to place.
+    pub fn homing(&self) -> bool {
+        self.seeking != Seeking::Settled
+    }
+
+    /// Where to move the new thread shown on `machine`. A user request or unfinished setup holds the destination
+    /// even while the snapshot still shows the previous one.
+    pub fn place(
+        &mut self,
+        snapshot: &Snapshot,
+        machine: Machine,
+        last: Option<&LastProject>,
+        held: bool,
+    ) -> Option<(Machine, String)> {
+        let new = snapshot.new_thread();
+        if new.machine != machine || new.starting {
+            return None;
+        }
+        let list = snapshot.list();
+        let here = (machine, new.choices.folder);
+        let scratch = |machine| snapshot.offer(machine).and_then(|offer| offer.scratch);
+        let in_project = |(on, folder): &(Machine, String)| !folder.is_empty() && scratch(*on).as_ref() != Some(folder);
+        let listed = list.project_in(machine, &here.1).is_some();
+        let current = list.activity_current(machine);
+        // The page replacing a deleted conversation can inherit its folder after the project has already gone.
+        let inherited = !held && self.placed.is_none() && in_project(&here);
+        let gone = current && !listed && (self.within.as_ref() == Some(&here) || inherited);
+        if listed || current {
+            self.within = listed.then(|| here.clone());
+        }
+        if gone {
+            self.seeking = Seeking::Home;
+            self.placed = None;
+        } else if !here.1.is_empty() && self.placed.as_ref() != Some(&here) {
+            self.seeking = Seeking::Settled;
+        }
+        // Whether a machine is one a new thread goes to is not known until its daemon has said its kind.
+        if !self.homing() || snapshot.reachability().is_none() {
+            return None;
+        }
+        if !gone && (held || !snapshot.draft(DraftOf::New).is_empty()) {
+            return None;
+        }
+        let (mut groups, roster, avoided) = (snapshot.groups(&list), snapshot.roster(), snapshot.avoided());
+        let last = last.and_then(|last| last.at(&roster));
+        let mut alone = new.starts_alone;
+        if self.only_in_projects {
+            groups.retain(|group| group.key != GroupKey::NoProject);
+            alone = None;
+        }
+        // The library moves the new thread on its own thread, so the snapshot may not show it moved yet.
+        let changed = |found: &(Machine, String)| *found != here && self.placed.as_ref() != Some(found);
+        let waiting = last.is_some_and(|(on, _)| !avoided.contains(&on) && !list.activity_current(on));
+        if self.seeking == Seeking::LastProject {
+            // A fallback is usable even if the saved machine never reports. Only the saved project can replace it.
+            let saved = last_used(&groups, last, None, &avoided);
+            if saved.is_some() || !waiting {
+                self.seeking = Seeking::Settled;
+            }
+            return saved.filter(changed);
+        }
+        let finding = Finding {
+            groups: &groups,
+            last,
+            avoided: &avoided,
+            // A removed project needs a destination for its draft now, even if other machines are still listing.
+            unlisted: !gone && snapshot.unlisted(),
+            alone: alone.and_then(|machine| Some((machine, scratch(machine)?))),
+            placed: !gone && !here.1.is_empty() && !avoided.contains(&machine),
+        };
+        // A new thread whose project went goes home, or else to no folder at all.
+        let found = finding.found().or_else(|| gone.then(|| (Machine::HERE, String::new())));
+        let found = found.filter(changed)?;
+        self.seeking = if !in_project(&found) {
+            Seeking::Home
+        } else if waiting {
+            Seeking::LastProject
+        } else {
+            Seeking::Settled
+        };
+        self.placed = Some(found.clone());
+        Some(found)
     }
 }
 

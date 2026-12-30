@@ -9,6 +9,7 @@ mod details;
 mod fork;
 mod git_actions;
 mod goal;
+mod help;
 mod issues;
 mod large;
 mod machines;
@@ -36,7 +37,7 @@ use crate::feature::{Asked, Features};
 use gpui::{Context, Window};
 
 /// What the page shows, as the pickers' rules and a new thread asked from it read it.
-pub(crate) use chooser::Page as ChooserPage;
+pub(crate) use chooser::page as chooser_page;
 
 pub fn register<S: Asked>(features: &mut Features, window: &mut Window, cx: &mut Context<S>) {
     features.add::<threads::Threads, S>(window, cx);
@@ -46,6 +47,7 @@ pub fn register<S: Asked>(features: &mut Features, window: &mut Window, cx: &mut
     features.add::<message_box::MessageBox, S>(window, cx);
     features.add::<details::Details, S>(window, cx);
     features.add::<settings::Settings, S>(window, cx);
+    features.add::<help::Help, S>(window, cx);
     features.add::<usage::Usage, S>(window, cx);
     features.add::<schedules::Schedules, S>(window, cx);
     features.add::<issues::Issues, S>(window, cx);

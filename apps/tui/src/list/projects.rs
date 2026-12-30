@@ -7,7 +7,7 @@ use lithium_client::home::{self, Finding, LastProject};
 use lithium_client::listing::{self, Row, cycle};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::search::Listing;
-use lithium_client::settings::projects;
+use lithium_client::settings::{self, projects};
 use lithium_client::thread_list::ThreadList;
 use opentui::prelude::{App, Color, Theme};
 use std::sync::Arc;
@@ -21,7 +21,7 @@ impl Listing for OnMachine<'_> {
     }
 
     fn summary(&self, at: ThreadAt) -> Option<&ThreadSummary> {
-        self.copy.threads.get(&at)
+        self.copy.threads.get(&at).map(Arc::as_ref)
     }
 
     fn listed(&self) -> Vec<(ThreadAt, &ThreadSummary)> {
@@ -59,11 +59,11 @@ impl OnMachine<'_> {
     }
 
     pub fn summary(&self, id: ThreadId) -> Option<&ThreadSummary> {
-        self.copy.threads.get(&ThreadAt::new(self.machine, id))
+        self.copy.threads.get(&ThreadAt::new(self.machine, id)).map(Arc::as_ref)
     }
 
     pub fn project(&self, id: ProjectId) -> Option<&Project> {
-        self.copy.projects.get(&ProjectAt::new(self.machine, id))
+        self.copy.projects.get(&ProjectAt::new(self.machine, id)).map(Arc::as_ref)
     }
 
     /// The name of the project the folder is or is a checkout of, as its home has it.
@@ -106,6 +106,11 @@ impl List {
 
     pub(super) fn groups<'a>(&self, list: &'a ThreadList) -> Vec<Group<'a>> {
         group::groups(&list.projects, |at, project| self.grouping.key_of(at, &project.folder))
+    }
+
+    pub fn archive<A: From<settings::Choice>>(&self, fit: &dyn settings::Fit) -> Vec<settings::Line<A>> {
+        let list = self.copy.read();
+        settings::archive(&list, &self.family(), self.groups(&list), &self.machines.read(), fit)
     }
 
     pub(super) fn placed(&self, group: &Group) -> String {

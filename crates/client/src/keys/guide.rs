@@ -4,7 +4,7 @@
 //! pause, draws the rows, and carries out the key chosen.
 
 use super::map::{self, About};
-use super::route::{Shown, key_runs, led};
+use super::route::{Shown, led};
 use super::table::Command;
 use super::{Hint, Key, KeyCode, KeyResolution, Keys, Modifiers, Shortcut};
 use crate::search::capitalized;
@@ -94,30 +94,6 @@ pub fn choices<P: Copy + PartialEq>(
             None => choices.push(choice),
         }
     }
-    if after.is_empty() {
-        // A direct key is useful here only if it works on its own, and never takes a key from the list.
-        for (command, label) in [(Command::Commands, "Command palette"), (Command::Palette, "Search everything")] {
-            let works = |shortcut| {
-                let Shortcut::Key(key) = shortcut else { return false };
-                !matches!(key.code(), KeyCode::Escape | KeyCode::Tab)
-                    && !choices.iter().any(|choice| choice.key == key)
-                    && key_runs(keys, shortcut, command, shown)
-            };
-            if let Some(Shortcut::Key(key)) = keys.effective(command, works) {
-                let title = match command {
-                    Command::Commands if from_commands => "Close commands",
-                    _ if closes == Some(command) => "Close search",
-                    _ => label,
-                };
-                choices.push(Choice {
-                    key,
-                    title: title.to_owned(),
-                    does: Does::Runs(Shortcut::Key(key), command),
-                    works: true,
-                });
-            }
-        }
-    }
     choices
 }
 
@@ -197,9 +173,9 @@ pub fn columns(rows: usize, most: usize, fits: usize) -> usize {
     rows.div_ceil(most.clamp(1, TALLEST)).clamp(1, fits.clamp(1, MOST_COLUMNS))
 }
 
-/// The keys pressed, as a list's heading starts with them: `ctrl+space t`.
-pub fn pressed(leader: Key, after: &[Key]) -> String {
-    after.iter().fold(leader.to_string(), |keys, key| format!("{keys} {key}"))
+/// The keys since the leader, shown before a submenu's title. The first list has just its title.
+pub fn pressed(after: &[Key]) -> Option<String> {
+    after.iter().map(Key::to_string).reduce(|keys, key| format!("{keys} {key}"))
 }
 
 /// What the list those keys have opened is called, with what its actions act on: `Thread · Plan the next release`.

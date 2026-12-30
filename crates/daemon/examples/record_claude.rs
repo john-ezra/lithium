@@ -113,8 +113,15 @@ async fn converse(directory: &Path, recording: &Path, session: Session<'_>) -> R
     let socket = directory.join("lithiumd.sock");
     let store = Store::open(&directory.join("home")).map_err(|error| error.to_string())?;
     let listening = LocalSocket::bind(&socket).map_err(|error| error.to_string())?;
-    let served =
-        tokio::spawn(serve(listening, store.clone(), agents, Git::installed(), Terminals::login(), Vec::new()));
+    let served = tokio::spawn(serve(
+        listening,
+        store.clone(),
+        agents,
+        Git::installed(),
+        Terminals::login(),
+        Vec::new(),
+        lithiumd::SleepRequests::Disabled,
+    ));
     let outcome = talk(&socket, session).await;
     served.abort();
     store.close();
@@ -129,7 +136,8 @@ async fn talk(socket: &Path, session: Session<'_>) -> Result<(), String> {
     let mut lines = BufReader::new(reader).lines();
     let hello = lines.next_line().await.map_err(failed)?.ok_or("the daemon closed")?;
     decode::<Hello>(&hello).map_err(|error| error.to_string())?;
-    writer.write_all(&encode(&Hello::current())).await.map_err(failed)?;
+    // Offering nothing, so that every line comes whole.
+    writer.write_all(&encode(&Hello { capabilities: Vec::new(), ..Hello::current() })).await.map_err(failed)?;
     let mut asked = 0;
     let mut asking = |message: ClientMessage| {
         asked += 1;
@@ -181,6 +189,7 @@ async fn talk(socket: &Path, session: Session<'_>) -> Result<(), String> {
         };
         match update {
             ThreadUpdate::Snapshot { thread: whole } if thread.is_some() => thread = Some(*whole),
+            ThreadUpdate::Resumed { .. } => return Err("the daemon left out what was never said to be held".to_owned()),
             ThreadUpdate::Snapshot { thread: opened } => {
                 let send = ClientMessage::Send(request::Send {
                     agent: None,

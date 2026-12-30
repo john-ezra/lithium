@@ -9,6 +9,7 @@ pub mod menu;
 pub mod not_taken;
 pub mod recall;
 pub mod slash;
+pub mod typing;
 
 use crate::chooser::{Facts, PLAN, mode_name};
 use crate::daemons::{self, NextMessage};

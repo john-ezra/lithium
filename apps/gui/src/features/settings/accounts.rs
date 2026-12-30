@@ -11,8 +11,8 @@ use crate::look::{self, UNIT};
 use crate::measure::Shaped;
 use crate::parts::Lit;
 use gpui::{
-    App, Context, Div, FocusHandle, FontWeight, HighlightStyle, Keystroke, ParentElement, Pixels, Styled, StyledText,
-    Window, canvas, div, px,
+    App, Context, Div, FocusHandle, HighlightStyle, Keystroke, ParentElement, Pixels, Styled, StyledText, Window,
+    canvas, div, px,
 };
 use lithium_client::client::{Outcome, Ticket};
 use lithium_client::data::{Account, AccountChange};
@@ -75,7 +75,7 @@ impl Accounts {
     /// whole name, at the row's right, in the client library's order of forms, as the terminal interface's row says it.
     fn account(&self, at: usize, name: &str, window: &Window, cx: &Context<Settings>) -> Div {
         let gap = UNIT * 4.;
-        let measure = Shaped::new(FontWeight::NORMAL, window, cx);
+        let measure = Shaped::new(look::INTERFACE, window, cx);
         let room = f32::from(self.room.get() - gap).max(0.) as usize;
         let name = look::one_line(name);
         let offer = Daemons::global(cx).snapshot().offer(self.machine);

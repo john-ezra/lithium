@@ -25,6 +25,7 @@ mod focus;
 mod fork;
 mod frame;
 mod handoff;
+mod help;
 mod highlight;
 mod home;
 mod interface;
@@ -63,6 +64,7 @@ mod selecting;
 mod settings;
 mod setup;
 mod shown;
+mod sidebar;
 mod slash;
 mod startup;
 mod terminal;
@@ -75,6 +77,7 @@ mod todos;
 mod tray;
 mod update;
 mod usage;
+mod usage_command;
 mod viewer;
 mod waker;
 mod welcome;
@@ -121,6 +124,7 @@ Commands:
   pair            Manage linked machines
   preferences     Manage group defaults, presets and local overrides
   thread          Send a message or read a thread
+  usage           Print tokens and estimated cost by model
   doctor          Check this installation and suggest repairs
   service         Manage the daemon's login service
   serve           Run the daemon in this terminal
@@ -169,6 +173,9 @@ fn main() -> ExitCode {
         }
         ["thread", rest @ ..] => invoke("lithium thread", thread_command::HELP, rest, thread_command::command, thread),
         ["update", rest @ ..] => invoke("lithium update", update::HELP, rest, update::command, update),
+        ["usage", rest @ ..] => invoke("lithium usage", usage_command::HELP, rest, usage_command::command, |command| {
+            machine_command(usage_command::run(command, &local_socket_path(), unix_now()))
+        }),
         ["doctor" | "serve" | "service" | "uninstall", ..] => daemon_command(&args),
         _ => invoke("lithium", HELP, &args, Request::from_args, open),
     }
@@ -345,7 +352,7 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     let path = local_socket_path();
     let state = Home::of_this_user().ok().map(|home| home.userdata());
     let mut link = startup::connect(&runtime, &path, on.as_deref())?;
-    let machines = runtime.block_on(Machines::of_group(&path))?;
+    let machines = runtime.block_on(Machines::of_group(&(&path).into()))?;
     let named = match &on {
         Some(name) => machines.member(name)?,
         None => Machine::HERE,
@@ -497,7 +504,7 @@ fn show(
     UserPlaces { home, state, interface, left }: UserPlaces,
 ) {
     let inbox = Inbox::new(Arc::new(AppWaker(app.proxy())));
-    let mut links = Links::new(runtime, path, Arc::new(inbox.clone()));
+    let mut links = Links::new(runtime, (&path).into(), Arc::new(inbox.clone()));
     for (machine, link) in made {
         links.carry(machine, link);
     }

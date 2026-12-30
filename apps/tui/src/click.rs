@@ -23,8 +23,8 @@ pub enum Click {
     Link(Target, Option<ThreadAt>),
 }
 
-/// `at` counts from the first row drawn; `among` names the window's set of rows, so a press on a row of one set and a
-/// release on a row of another is no click.
+/// `at` names what the row stands for, not where it shows, so that a press on one row and a release on another is no
+/// click, though the first has moved from under the pointer between them; `among` names the window's set of rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowClick {
     pub among: u64,

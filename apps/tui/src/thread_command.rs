@@ -1,6 +1,6 @@
 //! Scripts rely on exact output, so only plain text going to a terminal is cleaned for display.
 
-use crate::fit::printable;
+use crate::fit::plain_text;
 use lithium_client::data::runs::{Run, RunStatus, is_message};
 use lithium_client::data::{ItemId, ItemKind, SendId, Thread, ThreadId};
 use lithium_client::link::{Followed, Link, Opened};
@@ -103,10 +103,6 @@ pub async fn run(command: ThreadCommand, path: &Path, on: Option<&str>) -> Outco
             show((path, on), thread, messages, json).await.unwrap_or_else(Outcome::failed)
         }
     }
-}
-
-fn plain_text(text: String) -> String {
-    if std::io::stdout().is_terminal() { printable(&text) } else { text }
 }
 
 fn read_message(given: String) -> Result<String, String> {
@@ -357,7 +353,15 @@ mod tests {
         let listening = runtime.block_on(async { LocalSocket::bind(&socket) }).unwrap();
         let agents = Agents::new().register("test", |_, _| Box::new(Asks(TestAgent::new(std::time::Duration::ZERO))));
         let terminals = Terminals::with_shell(["/bin/false"]);
-        runtime.spawn(serve(listening, store, agents, Git::with_settings("/dev/null"), terminals, Vec::new()));
+        runtime.spawn(serve(
+            listening,
+            store,
+            agents,
+            Git::with_settings("/dev/null"),
+            terminals,
+            Vec::new(),
+            lithiumd::SleepRequests::Disabled,
+        ));
         let thread = runtime.block_on(async {
             let mut link = Link::connect(&socket).await.unwrap();
             let folder = folder.into_os_string().into_string().unwrap();

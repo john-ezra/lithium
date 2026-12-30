@@ -186,7 +186,6 @@ impl PullRequest {
             None => {
                 (self.changes_asked, self.more_asked) = (ticket, None);
                 self.state.reading_changes();
-                self.changes.laid_again();
                 if ticket.is_none() {
                     self.changes_unanswered(why);
                 }
@@ -243,9 +242,6 @@ impl PullRequest {
                     let said = said.as_ref().map(|DiffPage { diff, more }| (diff, *more)).map_err(String::as_str);
                     if self.state.changes_answered(read, said, diff_view::one_line) {
                         self.more_asked = None;
-                        if read == ChangesRead::First {
-                            self.changes.laid_again();
-                        }
                         self.read_more(cx);
                     }
                 }

@@ -1,5 +1,6 @@
-//! A connection carries one JSON message per line in each direction ([`encode`], [`decode`]). The daemon reads a line
-//! only once its newline has come, so a line cut short asks nothing. Each side's first line is a [`Hello`], and a side
+//! A connection carries one JSON message per line in each direction ([`encode`], [`decode`]), except that a daemon sends
+//! a long one in parts to a client that offers [`PARTS`] ([`Outgoing`], [`Incoming`]). The daemon reads a line only once
+//! its newline has come, so a line cut short asks nothing. Each side's first line is a [`Hello`], and a side
 //! that cannot speak the other's version closes the connection. A client that opens with a [`tools::ToolsHello`]
 //! instead speaks the [`tools`] protocol for good, and one that pairs this machine with another speaks the [`machines`]
 //! protocol, as its first line says.
@@ -30,15 +31,19 @@ mod diff;
 pub mod environment;
 mod frame;
 mod git;
+mod held;
 mod hex;
 mod input;
 mod linear;
+mod listing;
 mod local;
 mod log;
 mod login;
 pub mod machines;
 pub mod matching;
 mod model_id;
+mod outline;
+mod packed;
 mod places;
 pub mod preferences;
 mod proxy;
@@ -58,23 +63,26 @@ pub use account::{
     Account, AccountChange, AccountPreference, PreferenceEdit, PreferenceSource, ProviderSetting, SignIn,
 };
 pub use allows::{ARCHIVING_WHILE_RUNNING, Action, SETTLING_WHILE_RUNNING};
-pub use attachment::{Attachment, ContentHash, Upload};
+pub use attachment::{Attachment, ContentHash, Following, SentFile, Upload};
 pub use browse::{Folder, FolderListing};
 pub use choice::{Favorites, ModelOption, OptionValue, Options, RememberedChoice, Writer};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
-pub use frame::{DecodeError, decode, encode};
+pub use frame::{DecodeError, Incoming, Outgoing, PART, decode, encode};
 pub use git::{Branch, BranchList, ChangedFile, GitAct, GitAction, GitDone, GitStatus};
+pub use held::{Held, LeftOut};
 pub use input::Input;
 pub use linear::{
     Binding, IssueLink, IssueLinkSource, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, Team,
     TeamIssues,
 };
+pub use listing::{CachedListing, Edits, Keyed, ListingChange};
 pub use local::{
     Home, LONGEST_SOCKET_PATH, LoginService, ON_OPEN, RESTART_PENDING, edit_interface, lock_userdata,
     refuse_unread_settings, started_as, temporary_path_for_sockets,
 };
 pub use log::log_panics_by_place_only;
 pub use login::{LoginScreen, LoginStatus};
+pub use outline::{Mutation, TaskOutcome, ThreadOutline};
 use places::{HOME, private_home};
 pub use places::{
     canonical, check_program, home, make_private, os_string, private_file, private_folder, program_in, program_named,
@@ -108,7 +116,8 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
-use std::ops::Deref;
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 /// A distribution build compiles one program at a time, including the libraries it identifies itself through.
 pub const PACKAGE_VERSION: &str = match option_env!("LITHIUM_PACKAGE_VERSION") {
@@ -122,7 +131,7 @@ pub fn package_info(name: &str) -> String {
 }
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 124;
+pub const PROTOCOL_VERSION: u32 = 125;
 
 pub const PROVIDER_PROFILES: &str = "provider_profiles";
 pub const PROVIDER_PREFERENCES: &str = "provider_preferences";
@@ -135,9 +144,20 @@ pub const ADD_CHECKOUT: &str = "add_checkout";
 pub const ASSIGN_CHECKOUT: &str = "assign_checkout";
 
 pub const ARCHIVE_SUBAGENTS: &str = "archive_subagents";
+pub const KEEP_AWAKE: &str = "keep_awake";
 
 pub const PROXIES: &str = "proxies";
 pub const PROXY_ROUTING: &str = "proxy_routing";
+
+/// Reads a daemon's long lines in the parts [`Outgoing`] cuts them into, which let shorter ones go between.
+pub const PARTS: &str = "parts";
+
+/// Takes a message's files after the message, as [`Following`] says.
+pub const FILES_FOLLOW: &str = "files_follow";
+
+/// Offered by a reader, not a daemon: the whole of what a stream follows may come compressed, as may any item of the
+/// group's stream.
+pub const PACKED_WHOLES: &str = "packed_wholes";
 
 /// The version field never changes shape. An older peer offers no optional features.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,14 +179,29 @@ impl Hello {
                 ADD_CHECKOUT.into(),
                 ASSIGN_CHECKOUT.into(),
                 ARCHIVE_SUBAGENTS.into(),
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                KEEP_AWAKE.into(),
                 PROXIES.into(),
                 PROXY_ROUTING.into(),
+                PARTS.into(),
+                FILES_FOLLOW.into(),
             ],
         }
     }
 
+    /// Of a reader the daemon's lines reach over a network. On one machine, compressing takes longer than it saves.
+    pub fn over_network() -> Self {
+        let mut hello = Self::current();
+        hello.capabilities.push(PACKED_WHOLES.into());
+        hello
+    }
+
     pub fn is_compatible(&self) -> bool {
         self.protocol == PROTOCOL_VERSION
+    }
+
+    pub fn offers(&self, name: &str) -> bool {
+        self.capabilities.iter().any(|offered| offered == name)
     }
 }
 
@@ -184,7 +219,8 @@ pub struct ClientLine {
 }
 
 /// Each line a daemon sends a threads client after its hello. A reply may come after those to later requests, and a
-/// stream's lines interleave with every other's.
+/// stream's lines interleave with every other's, but those that answer one request, its reply and then its stream, come
+/// in order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DaemonLine {
@@ -291,6 +327,7 @@ requests! {
         RemoveProject => (),
         SetDefaultMode => (),
         LetAgentsStartFast => (),
+        SetKeepAwake => (),
         SetWriter => (),
         MergeFavorites => (),
         ChangeAccount => (),
@@ -316,6 +353,7 @@ requests! {
         Diff => Diff,
         PullRequestDiff => DiffPage,
         Content => Bytes,
+        Piece => u64,
         File => String,
         Picture => Bytes,
         CloseTerminal => (),
@@ -333,6 +371,8 @@ requests! {
         Start => (ThreadUpdate, ()),
         StartTask => (ThreadUpdate, ()),
         Open => (ThreadUpdate, ()),
+        Outline => (ThreadOutline, ()),
+        FollowTask => (ThreadOutline, TaskOutcome),
         Handoff => (ThreadUpdate, ()),
         Fork => (ThreadUpdate, ()),
         SideChat => (ThreadUpdate, ()),
@@ -499,6 +539,9 @@ pub struct Workspace {
     /// Whether an agent may start others in fast mode, which uses up an account's limits sooner.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub agents_start_fast: bool,
+    /// Ask to postpone idle sleep while agents work here. Absent on daemons without this choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_awake: Option<bool>,
     /// The agent the user last sent a message on, if the daemon remembers one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_agent: Option<String>,
@@ -557,9 +600,13 @@ pub enum WorkspaceUpdate {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent: Option<String>,
     },
-    /// As [`Workspace::agents_start_fast`].
-    AgentsStartFast {
-        allowed: bool,
+    /// Keep the original wire names so older readers can follow every numbered change.
+    #[serde(rename = "agents_start_fast")]
+    AgentSettings {
+        #[serde(rename = "allowed")]
+        agents_start_fast: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_awake: Option<bool>,
     },
     Writer {
         writer: Option<Writer>,
@@ -631,33 +678,30 @@ pub struct MachinesListed {
     pub codes: Vec<machines::UnusedCode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pairing_requests: Vec<machines::PairingRequest>,
+    /// This machine's phones, which are no part of the group. Only on the local group stream, to an app of this
+    /// machine and never to a phone. `None` from a daemon that does not tell them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phones: Option<machines::Phones>,
 }
 
-/// A member's last listing. It can identify an open request but carries no request text or authority to act.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CachedListing {
-    pub machine: String,
-    pub confirmed: u64,
-    /// The owner has confirmed this listing over the current hub subscription. Older daemons
-    /// provide only cached contents. Even a current listing cannot authorize a thread action.
-    #[serde(default)]
-    pub current: bool,
-    pub projects: Vec<Project>,
-    pub repositories: Vec<ProjectRepository>,
-    pub scratch: Option<String>,
-    pub threads: Vec<ThreadSummary>,
-}
-
-/// An item of the group's stream: each replaces what the client was told of the same before.
+/// An item of the group's stream: each but [`GroupUpdate::Listings`] replaces what the client was told of the same
+/// before.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum GroupUpdate {
-    /// Whenever a member comes, goes, or changes, a known link in the group starts or ends, or a code is made, used, or
-    /// revoked. A code running out sends nothing: `codes` says when each does. A roster the daemon cannot read is
-    /// not sent, and the next change sends it.
+    /// Whenever a member comes, goes, or changes, a known link in the group starts or ends, a code is made, used, or
+    /// revoked, or a phone is paired or removed. A code running out sends nothing: `codes` says when each does. A
+    /// roster the daemon cannot read is not sent, and the next change sends it.
     Machines(Box<MachinesListed>),
-    Catalogue {
-        listings: Vec<CachedListing>,
+    /// What every other member lists, whenever any of it changes.
+    Catalogue { listings: Vec<CachedListing> },
+    /// In place of [`GroupUpdate::Catalogue`], to a client that asked for [`request::Group::changes`]: what changed of
+    /// the listings the stream has told of so far, which are none as it opens, and the machines no longer listed.
+    Listings {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        changed: Vec<ListingChange>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        gone: Vec<String>,
     },
     /// Whenever this machine's kind or how it is paired with is set, or the daemon listens at another address. Each is
     /// as [`machines::MachinesAnswer::Reachability`] gives it.
@@ -938,6 +982,12 @@ pub enum ThreadUpdate {
     Snapshot {
         thread: Box<Thread>,
     },
+    /// The first item in place of [`Self::Snapshot`] where the client said what it held as it asked, and the daemon has
+    /// some of that still: the same thread but for what was left out, which the client puts back from its copy.
+    Resumed {
+        thread: Box<Thread>,
+        left_out: LeftOut,
+    },
     Event {
         event: ThreadEvent,
     },
@@ -945,7 +995,7 @@ pub enum ThreadUpdate {
 
 impl Sourced for ThreadUpdate {
     fn whole(&self) -> bool {
-        matches!(self, Self::Snapshot { .. })
+        !matches!(self, Self::Event { .. })
     }
 }
 
@@ -1470,7 +1520,7 @@ impl ForkedFrom {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ThreadId(pub u64);
 
@@ -1515,7 +1565,7 @@ pub struct Thread {
     /// The [`ItemKind::Switched`] that joins the conversation as the next turn starts, where the last one ran on another
     /// agent: a thread back on that agent by then marks nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub switching: Option<Box<Item>>,
+    pub switching: Option<Item>,
     /// At first the project of the folder it was started in, or for a delegated thread its parent's, until
     /// [`ThreadEvent::ProjectChanged`] moves it.
     pub project: ProjectId,
@@ -2238,8 +2288,48 @@ impl WaitingMessage {
     }
 }
 
+/// One entry of a thread's conversation. Clones share it until one of them is changed, so that cloning a thread, as a
+/// change to one still being read does, copies none of the conversation but the item the change is to.
+#[derive(Clone, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Item(Arc<ItemData>);
+
+impl From<ItemData> for Item {
+    fn from(data: ItemData) -> Self {
+        Self(Arc::new(data))
+    }
+}
+
+impl Deref for Item {
+    type Target = ItemData;
+
+    fn deref(&self) -> &ItemData {
+        &self.0
+    }
+}
+
+/// Copies the item first where another clone shares it.
+impl DerefMut for Item {
+    fn deref_mut(&mut self) -> &mut ItemData {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+/// Two that share one item are equal without reading it.
+impl PartialEq for Item {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+impl std::fmt::Debug for Item {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Item {
+pub struct ItemData {
     pub id: ItemId,
     pub kind: ItemKind,
     /// Complete or as far as it has streamed, in the form its [`ItemKind`] gives.
@@ -2276,7 +2366,7 @@ pub struct Item {
     pub ended: Option<u64>,
 }
 
-impl Item {
+impl ItemData {
     pub fn requests_compaction(&self) -> bool {
         self.kind == ItemKind::UserMessage && is_compact_command(&self.text, &self.attachments)
     }
@@ -2557,6 +2647,17 @@ impl Thread {
         }
     }
 
+    /// Folds in what the thread's stream says next. Fails, and leaves the thread as it was, only where an update left
+    /// out more than the thread holds, which none does that was asked for with this copy.
+    pub fn take(&mut self, update: ThreadUpdate) -> Result<(), Failure> {
+        match update {
+            ThreadUpdate::Event { event } => self.apply(&event),
+            ThreadUpdate::Snapshot { thread } => *self = *thread,
+            ThreadUpdate::Resumed { thread, left_out } => *self = *left_out.put_back(thread, Some(self))?,
+        }
+        Ok(())
+    }
+
     /// An event naming an item the thread lacks changes nothing, except a turn that starts for a message that is not
     /// waiting, which still runs.
     pub fn apply(&mut self, event: &ThreadEvent) {
@@ -2644,7 +2745,8 @@ impl Thread {
             }
             ThreadEvent::PullRequestFound { found } => self.branch_pull_request = found.as_deref().cloned(),
             ThreadEvent::Cleared { item, at } => {
-                self.items.push(Item::new(*item, ItemKind::Cleared, String::new(), ItemState::Complete, *at));
+                self.items
+                    .push(ItemData::new(*item, ItemKind::Cleared, String::new(), ItemState::Complete, *at).into());
                 self.context = None;
                 self.goal = None;
             }
@@ -2657,7 +2759,7 @@ impl Thread {
                 self.mark_switch();
                 self.running_turn = Some(*item);
                 self.turns.push(*item);
-                self.items.push(Item::new(*item, ItemKind::Wake, text.clone(), ItemState::Complete, *at));
+                self.items.push(ItemData::new(*item, ItemKind::Wake, text.clone(), ItemState::Complete, *at).into());
             }
             ThreadEvent::PrivateRequest { request } => self.private_request.clone_from(request),
             ThreadEvent::TurnCompleted { at } => {
@@ -2681,7 +2783,7 @@ impl Thread {
                     self.items.truncate(at);
                 }
                 if let Some(switched) = self.items.pop_if(|last| last.kind == ItemKind::Switched) {
-                    self.switching = Some(Box::new(switched));
+                    self.switching = Some(switched);
                 }
                 // The user, who rewound, has seen where the thread now ends.
                 if self.ended.is_some_and(|ended| !self.turns.contains(&ended)) {
@@ -2770,14 +2872,14 @@ impl Thread {
                 }
             }
             ThreadEvent::ItemStarted { item, kind, text, at } => {
-                self.items.push(Item::new(*item, *kind, text.clone(), ItemState::Open, *at));
+                self.items.push(ItemData::new(*item, *kind, text.clone(), ItemState::Open, *at).into());
             }
             ThreadEvent::Asked { item, text, call, input, takes, at } => {
-                self.items.push(Item {
+                self.items.push(Item::from(ItemData {
                     attachments: input.iter().cloned().collect(),
                     request: Some(Request { call: *call, answer: None, takes: *takes }),
-                    ..Item::new(*item, ItemKind::PermissionRequest, text.clone(), ItemState::Open, *at)
-                });
+                    ..ItemData::new(*item, ItemKind::PermissionRequest, text.clone(), ItemState::Open, *at)
+                }));
             }
             ThreadEvent::TextAppended { item, text } => {
                 if let Some(item) = self.item_mut(*item) {
@@ -2825,10 +2927,10 @@ impl Thread {
                 }
             }
             ThreadEvent::Questioned { item, questions, at } => {
-                self.items.push(Item {
+                self.items.push(Item::from(ItemData {
                     questions: Some(Questions { asked: questions.clone(), replies: Vec::new() }),
-                    ..Item::new(*item, ItemKind::Question, String::new(), ItemState::Open, *at)
-                });
+                    ..ItemData::new(*item, ItemKind::Question, String::new(), ItemState::Open, *at)
+                }));
             }
             ThreadEvent::Replied { item, reply, at } => {
                 if let Some(item) = self.item_mut(*item)
@@ -2845,21 +2947,22 @@ impl Thread {
 
     fn switch(&mut self, item: ItemId, agent: &str, at: Option<u64>) {
         let left = std::mem::replace(&mut self.agent, agent.to_owned());
-        let from = self.switching.take().and_then(|switching| switching.switch).map_or(left, |switch| switch.from);
+        let from =
+            self.switching.take().and_then(|switching| switching.switch.clone()).map_or(left, |switch| switch.from);
         self.switching = (from != agent).then(|| {
             let switch = Some(Switch { from, to: agent.to_owned() });
-            let switched = Item::new(item, ItemKind::Switched, String::new(), ItemState::Complete, at);
-            Box::new(Item { switch, ..switched })
+            let switched = ItemData::new(item, ItemKind::Switched, String::new(), ItemState::Complete, at);
+            ItemData { switch, ..switched }.into()
         });
     }
 
     fn mark_switch(&mut self) {
-        self.items.extend(self.switching.take().map(|switched| *switched));
+        self.items.extend(self.switching.take());
     }
 
     /// The thread's own items, each with the agent its turn ran on.
     pub fn items_by_agent(&self) -> impl Iterator<Item = (&Item, &str)> {
-        let switched = self.items.iter().chain(self.switching.as_deref()).find_map(|item| item.switch.as_ref());
+        let switched = self.items.iter().chain(&self.switching).find_map(|item| item.switch.as_ref());
         let first = switched.map_or(self.agent.as_str(), |switch| switch.from.as_str());
         self.items.iter().scan(first, |agent, item| {
             if let Some(switch) = &item.switch {
@@ -2872,8 +2975,8 @@ impl Thread {
     fn join(&mut self, message: ItemId, at: Option<u64>) {
         let Some(position) = self.waiting.iter().position(|waiting| waiting.id == message) else { return };
         let WaitingMessage { id, text, send_id, attachments, scheduled_task, .. } = self.waiting.remove(position);
-        let joined = Item::new(id, ItemKind::UserMessage, text, ItemState::Complete, at);
-        self.items.push(Item { attachments, send_id, scheduled_task, ..joined });
+        let joined = ItemData::new(id, ItemKind::UserMessage, text, ItemState::Complete, at);
+        self.items.push(ItemData { attachments, send_id, scheduled_task, ..joined }.into());
     }
 
     fn hold(&mut self, items: &[ItemId], held: bool) {
@@ -3054,19 +3157,21 @@ impl Thread {
     /// nothing holds it waiting. Its items are then cut to what [`Self::summary`] reads of them, the opening line of
     /// the user's first message and the kind of the last item, so the thread goes on saying of itself what it said
     /// whole, and every change but one to an item applies as before. Whoever holds it so puts the items back before
-    /// reading them or applying a change to one. Returns whether it was set aside.
-    pub fn rest(&mut self) -> bool {
+    /// reading them or applying a change to one. Returns what `keep` takes of the whole thread, or `None` where it was
+    /// not set aside.
+    pub fn rest<K>(&mut self, keep: impl FnOnce(&Self) -> K) -> Option<K> {
         let idle = matches!(self.state(), ThreadState::Idle | ThreadState::Failed) && self.waiting.is_empty();
         if !idle || self.items.iter().any(|item| item.state == ItemState::Open) {
-            return false;
+            return None;
         }
-        let bare = |item: &Item, text: String| Item::new(item.id, item.kind, text, item.state, item.started);
+        let kept = keep(self);
+        let bare = |item: &Item, text: String| ItemData::new(item.id, item.kind, text, item.state, item.started).into();
         let first = self.items.iter().position(|item| item.kind == ItemKind::UserMessage);
         let first = first.map(|at| (at, bare(&self.items[at], opening_line(&self.items[at].text).into_owned())));
         let last = self.items.last().map(|last| bare(last, String::new()));
         let last = last.filter(|_| first.as_ref().is_none_or(|(at, _)| at + 1 < self.items.len()));
         self.items = first.map(|(_, first)| first).into_iter().chain(last).collect();
-        true
+        Some(kept)
     }
 
     /// A request, a question, or a call is open only while its turn runs, so only that turn's items are looked at, and
@@ -3314,7 +3419,7 @@ mod tests {
         ];
         for mut whole in wholes {
             let mut aside = whole.clone();
-            assert!(aside.rest(), "a thread nothing works in was not set aside: {whole:?}");
+            assert!(aside.rest(|_| ()).is_some(), "a thread nothing works in was not set aside: {whole:?}");
             assert!(
                 aside.items.len() <= 2 && aside.items.iter().all(|item| item.text.chars().count() <= TITLE_LIMIT + 1)
             );
@@ -3332,7 +3437,8 @@ mod tests {
         let mut open = thread(&[started(0, ItemKind::Setup)]);
         for working in [&mut running, &mut waiting, &mut open] {
             let whole = working.clone();
-            assert!(!working.rest() && *working == whole, "a thread something works in was set aside: {whole:?}");
+            assert_eq!(working.rest(|_| ()), None, "a thread something works in was set aside: {whole:?}");
+            assert_eq!(*working, whole);
         }
     }
 

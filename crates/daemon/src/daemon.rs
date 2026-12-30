@@ -1189,6 +1189,11 @@ impl Daemon {
         self.list.followed()
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn follow_work(&self) -> watch::Receiver<usize> {
+        self.list.work_count().subscribe()
+    }
+
     pub(crate) fn agents(&self) -> &Agents {
         &self.agents
     }
@@ -1272,8 +1277,7 @@ impl Daemon {
         }
         let mut threads = self.threads();
         threads.retain(|thread| project.is_none_or(|project| thread.project() == project));
-        let listed = |thread: &lithium_protocol::Thread| thread.place.archived.is_none().then(|| thread.listed());
-        Some(threads.iter().rev().filter_map(|thread| thread.read(listed)?).collect())
+        Some(threads.iter().rev().filter_map(|thread| thread.listed()).collect())
     }
 
     pub(crate) fn project(&self, id: ProjectId) -> Option<Project> {
@@ -1870,5 +1874,35 @@ mod tests {
         ];
         assert_eq!(stands, BTreeMap::from(reviewers));
         assert_eq!(checks_standing(&read.checks), Some(ChecksStanding::Failing(1)));
+    }
+
+    /// A thread missing from the results, or found by words it no longer holds, looks like an answer.
+    #[test]
+    fn a_search_finds_what_a_thread_says_after_a_rewind_and_after_it_is_unarchived() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let (daemon, _store, folder) = testing(&directory, || Box::new(TestAgent::new(Duration::ZERO)));
+        let thread = runtime.block_on(daemon.start(SendId::new().unwrap(), None, &folder, None, None)).unwrap();
+        let say = |text: &str| {
+            let sent = thread.send(SentMessage::typed(text)).unwrap().unwrap();
+            until("the end of the turn", &|| !thread.working());
+            sent.message
+        };
+        let finds = |query: &str| {
+            let (_asker, overtaken) = tokio::sync::oneshot::channel();
+            let found = crate::search::search(daemon.threads(), Vec::new(), query.to_owned(), overtaken);
+            !runtime.block_on(found).unwrap().messages.is_empty()
+        };
+
+        say("Opening line\nabout walnuts");
+        let second = say("Then about chestnuts");
+        assert!(finds("walnuts") && finds("chestnuts"));
+        runtime.block_on(daemon.rewind(thread.id(), second, false)).unwrap();
+        assert!(finds("walnuts") && !finds("chestnuts"));
+        daemon.organize(thread.id(), OrganizeAction::Archive).unwrap();
+        assert!(!finds("walnuts"));
+        daemon.organize(thread.id(), OrganizeAction::Unarchive).unwrap();
+        assert!(finds("walnuts"));
     }
 }

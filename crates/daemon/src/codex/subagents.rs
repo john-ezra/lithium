@@ -68,6 +68,14 @@ impl Natives {
         self.agents.contains_key(conversation)
     }
 
+    /// A nested request appears in the root conversation, which lists only its direct children.
+    pub(super) fn direct_child<'a>(&'a self, mut conversation: &'a str) -> Option<&'a str> {
+        while let Some(parent) = &self.agents.get(conversation)?.within {
+            conversation = parent;
+        }
+        Some(conversation)
+    }
+
     /// Whether any of them still runs.
     pub(super) fn run(&self) -> bool {
         self.agents.values().any(|native| native.running)

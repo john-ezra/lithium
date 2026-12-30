@@ -168,6 +168,7 @@ impl Screen {
         message.on_paste(move |cx, text| {
             let Some(screen) = screen.upgrade() else { return };
             let mut screen = screen.borrow_mut();
+            screen.flush_pending(cx.app());
             screen.guide.dismiss(cx.app());
             if screen.held() || screen.paste(cx.app(), chat, text) {
                 cx.prevent_default();

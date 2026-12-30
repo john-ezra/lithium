@@ -1,0 +1,51 @@
+#!/usr/bin/swift
+// Builds the iPhone app's icon, apps/ios/Lithium/Assets.xcassets/AppIcon.appiconset/Lithium.png, from the desktop app's
+// master drawing, apps/gui/macos/Lithium.svg. The Mac draws its tile with a margin and its own corners, and an iPhone
+// takes a square that fills the icon and rounds it itself, so the tile is drawn to fill the square, in its own color,
+// and kept opaque as an iPhone icon must be. macOS draws the SVG itself, so this needs nothing but Xcode's tools.
+// bin/ios-icon
+import AppKit
+
+let apps = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+    .appendingPathComponent("../apps").standardizedFileURL
+let masterFile = apps.appendingPathComponent("gui/macos/Lithium.svg")
+guard let svg = try? String(contentsOf: masterFile, encoding: .utf8), let master = NSImage(contentsOf: masterFile) else {
+    fatalError("ios-icon: could not read Lithium.svg")
+}
+
+// The tile is the drawing's one rect: where it stands on the canvas, and its color.
+func attribute(_ name: String) -> String? {
+    guard let rect = svg.range(of: "<rect[^>]*>", options: .regularExpression),
+        let found = svg[rect].range(of: " \(name)=\"[^\"]*\"", options: .regularExpression)
+    else { return nil }
+    return String(svg[found].dropFirst(name.count + 3).dropLast())
+}
+guard let x = attribute("x").flatMap(Double.init), let y = attribute("y").flatMap(Double.init),
+    let width = attribute("width").flatMap(Double.init), let fill = attribute("fill"), fill.count == 7,
+    let rgb = UInt32(fill.dropFirst(), radix: 16)
+else { fatalError("ios-icon: Lithium.svg has no tile to draw from") }
+let canvas = master.size.width
+
+let side = 1024
+let space = CGColorSpace(name: CGColorSpace.sRGB)!
+let context = CGContext(
+    data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+    bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+context.setFillColor(
+    CGColor(
+        srgbRed: CGFloat(rgb >> 16 & 0xff) / 255, green: CGFloat(rgb >> 8 & 0xff) / 255,
+        blue: CGFloat(rgb & 0xff) / 255, alpha: 1))
+context.fill(CGRect(x: 0, y: 0, width: side, height: side))
+NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+let scale = Double(side) / width
+// The drawing's y runs down and the context's up; the tile is square, so its margin is the same from either edge.
+let bottom = canvas - y - width
+master.draw(in: NSRect(x: -x * scale, y: -bottom * scale, width: canvas * scale, height: canvas * scale))
+NSGraphicsContext.current = nil
+
+let file = apps.appendingPathComponent("ios/Lithium/Assets.xcassets/AppIcon.appiconset/Lithium.png")
+guard let destination = CGImageDestinationCreateWithURL(file as CFURL, "public.png" as CFString, 1, nil) else {
+    fatalError("ios-icon: could not write \(file.path)")
+}
+CGImageDestinationAddImage(destination, context.makeImage()!, nil)
+guard CGImageDestinationFinalize(destination) else { fatalError("ios-icon: could not write \(file.path)") }

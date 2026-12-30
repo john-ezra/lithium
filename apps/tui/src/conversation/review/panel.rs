@@ -3,7 +3,7 @@ use super::*;
 use crate::keys_line::{self, NamedKeys};
 use crate::theme::BLOCK_SIDES;
 use lithium_client::review::question::{self, PICKED, TICKED, UNTICKED};
-use lithium_client::review::{Call, NOT_ANSWERED, OWN_ANSWER, PRIVATE_REQUEST, SUBMIT, WHY_DENY, unanswered};
+use lithium_client::review::{Call, NOT_ANSWERED, OWN_ANSWER, SUBMIT, WHY_DENY, unanswered};
 use opentui::widget::Input as Field;
 
 pub(super) struct Panel {
@@ -18,7 +18,8 @@ pub(super) struct Panel {
     own_label: View,
     /// Where the user's own answer is written. Kept as other rows are drawn afresh, so that it keeps the keyboard.
     pub(super) own_line: Field,
-    pub(super) rows: Window<usize>,
+    /// Each choice with the request it answers, so that a click made on one request never answers the next.
+    pub(super) rows: Window<(ThreadId, ItemId, usize)>,
     keys: Text,
     named: NamedKeys,
 }
@@ -51,10 +52,6 @@ impl Panel {
 impl Review {
     fn panel_room(&self) -> usize {
         usize::from(self.room.width().saturating_sub(BLOCK_SIDES))
-    }
-
-    fn summary_title(&self, app: &App, request: &Open) -> String {
-        self.core.summary(request, |text| one_line(app, text))
     }
 
     fn summary(&self, app: &App, reachable: bool, title: &str, room: usize) -> Vec<Span<'static>> {
@@ -138,10 +135,7 @@ impl Review {
     pub(super) fn wrap_approval(&mut self, app: &App, contents: &HashMap<ContentHash, FetchState>) {
         let room = self.panel_room();
         let Some(asking @ Open { answering: Answering::Approval(_), shown, .. }) = self.core.asking() else { return };
-        let title = match self.core.asker(asking) {
-            Some(asker) => format!("{}: {}", one_line(app, &asker), shown.text),
-            None => shown.text.clone(),
-        };
+        let title = self.core.asks(asking, |text| one_line(app, text));
         self.glance = Glance::new(app, shown, &title, contents, room);
     }
 
@@ -161,13 +155,10 @@ impl Review {
             panel.named.show(Vec::new());
             panel.answers.visible(false);
             panel.lines.under.visible(false);
-            let title = match (current, self.core.private(&requests.thread)) {
-                (Some((asking, _)), _) => self.summary_title(app, asking),
-                (_, Some((_, _, title))) => format!("{PRIVATE_REQUEST} · {}", one_line(app, title)),
-                _ => {
-                    panel.view.visible(false);
-                    return;
-                }
+            let asking = current.map(|(asking, _)| asking);
+            let Some(title) = self.core.waits(asking, &requests.thread, |text| one_line(app, text)) else {
+                panel.view.visible(false);
+                return;
             };
             panel.lines.line.set_text(self.summary(app, requests.reachable, &title, room)).height(1);
             panel.block.border_color(theme.warning).bg(theme.surface).padding_y(0);
@@ -201,19 +192,19 @@ impl Review {
                 for (at, choice) in shown.into_iter().filter(|_| answers) {
                     let choice = Text::new(app, choice).wrap(WrapMode::None);
                     if question.is_some() {
-                        panel.rows.row(&choice, at);
+                        panel.rows.row(&choice, (asking.thread, asking.item, at));
                     }
                     panel.choices.add(&choice);
                 }
                 match question {
-                    Some(question) => self.draw_own(app, room, question, call, mark, answers),
+                    Some(question) => self.draw_own(app, room, question, asking, call, answers),
                     None => _ = panel.own.visible(false),
                 }
                 let padding = if answers { QUESTION_PADDING } else { 0 };
                 (line, Vec::new(), question::hints(call, questions), padding)
             }
         };
-        let buttons = buttons.into_iter().map(|row| row.line(|at| panel.rows.click(at)));
+        let buttons = buttons.into_iter().map(|row| row.line(|at| panel.rows.click((asking.thread, asking.item, at))));
         let controls = keys_line::controls(app, &hints, room, 0);
         let (spans, lines) = buttons.chain(controls.rows).unzip();
         let keys = keys_line::stacked(spans);
@@ -232,11 +223,11 @@ impl Review {
 
     /// The row of the user's own answer: the line it is written in while it is, and else what was written, or what the
     /// row is for.
-    fn draw_own(&self, app: &App, room: usize, question: &Question, call: &Call, mark: Option<usize>, shows: bool) {
+    fn draw_own(&self, app: &App, room: usize, question: &Question, asking: &Open, call: &Call, shows: bool) {
         let (panel, theme) = (&self.panel, theme::in_room(app.theme(), &self.room));
         panel.own.visible(shows);
         let at = question.choices.len();
-        let marked = mark == Some(at);
+        let marked = call.mark() == Some(at);
         let (written, wrote) = call.words();
         let tick = match (question.several, wrote) {
             (false, _) => "",
@@ -264,10 +255,10 @@ impl Review {
             };
             let chosen = if chose { PICKED } else { "" }.fg(theme.foreground);
             let words = Text::new(app, vec![words, chosen]).wrap(WrapMode::None);
-            panel.rows.row(&words, at);
+            panel.rows.row(&words, (asking.thread, asking.item, at));
             panel.own_label.add(&words);
         }
-        panel.rows.row(&number, at);
+        panel.rows.row(&number, (asking.thread, asking.item, at));
     }
 }
 
@@ -283,15 +274,14 @@ fn question_heading(
     theme: &Theme,
 ) -> Vec<Span<'static>> {
     let room = room.saturating_sub(2);
-    let asker = asker.map(|asker| one_line(app, asker)).filter(|asker| !asker.is_empty());
     if question::single(questions) {
-        let header = questions.first().map(|question| one_line(app, &question.header));
-        let parts: Vec<String> = [asker, header].into_iter().flatten().filter(|part| !part.is_empty()).collect();
-        return match parts.is_empty() {
+        let said = question::heading(asker, &questions[0], |text| one_line(app, text));
+        return match said.is_empty() {
             true => Vec::new(),
-            false => vec![cut_end(app, &parts.join(" · "), room).fg(theme.muted)],
+            false => vec![cut_end(app, &said, room).fg(theme.muted)],
         };
     }
+    let asker = asker.map(|asker| one_line(app, asker)).filter(|asker| !asker.is_empty());
     let lead = asker.map(|asker| format!("{asker} · ")).unwrap_or_default();
     let label = |at: usize, question: &Question| {
         cut_end(app, &question::tab_name(at, &one_line(app, &question.header)), TAB_MOST)

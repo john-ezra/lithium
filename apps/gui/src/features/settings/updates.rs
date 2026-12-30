@@ -2,23 +2,23 @@
 //! version and release channel, switched here, a check for a newer release, and installing it, asked first, after
 //! which the app replaces itself with the one installed here, as the terminal interface does.
 
-use super::{DesktopFit, Line};
+use super::{Ask, DesktopFit, Line, Settings, Word};
 use crate::daemons::Daemons;
 use crate::feature::Confirmation;
 use crate::preferences;
-use gpui::App;
+use gpui::{App, Context};
 use lithium_client::client::{Client, Outcome, Snapshot, Ticket};
 use lithium_client::daemons::MachinesListed;
 use lithium_client::data::ReleaseAction;
 use lithium_client::link::Outage;
 use lithium_client::revision::Revision;
-use lithium_client::settings::{Manage, Releases, Scope, UpdateTarget};
+use lithium_client::settings::{Manage, Releases, Scope};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
     Manage(Manage),
-    /// Which machines are checked for updates as the app opens, none where it checks nothing.
-    StartupCheck(Option<Scope>),
+    /// Which machines are checked for updates as the app opens.
+    StartupCheck(Scope),
 }
 
 impl From<Manage> for super::Act {
@@ -63,10 +63,6 @@ impl Releases for Releasing<'_> {
 
     fn list_machines(&mut self) -> Ticket {
         self.client.list_machines()
-    }
-
-    fn stop_hearing(&mut self, ticket: Ticket) {
-        self.client.stop_hearing(ticket);
     }
 
     fn reopen(&mut self) {
@@ -139,8 +135,8 @@ impl Updates {
     }
 
     /// The shortcut runs a fresh check unless there is already an update to review.
-    pub fn open(&mut self, target: UpdateTarget, check: bool, cx: &App) -> Option<Manage> {
-        let marked = self.model.review(target);
+    pub fn open(&mut self, check: bool, cx: &mut Context<Settings>) -> Option<Manage> {
+        let marked = self.model.review();
         self.with(cx, |model, releasing| {
             if check && marked.is_none() {
                 model.look(releasing);
@@ -148,23 +144,30 @@ impl Updates {
                 model.run(Manage::Enter, releasing);
             }
         });
+        self.tell_page(cx);
         marked
     }
 
-    /// As the app opened: the machines the user chose are checked for a newer release, where they chose any.
     pub fn check_on_startup(&mut self, cx: &mut App) {
-        if let Some(scope) = preferences::refresh_startup_check(cx) {
-            self.with(cx, |model, releasing| model.check_on_startup(scope, releasing));
-        }
+        let scope = preferences::refresh_startup_check(cx);
+        self.with(cx, |model, releasing| model.check_on_startup(scope, releasing));
     }
 
-    /// How many machines the check as the app opened found an update for, where that moved since it was last told.
-    pub fn found_moved(&mut self) -> Option<usize> {
+    pub fn has_notice(&self) -> bool {
+        self.told > 0
+    }
+
+    pub fn dismiss_notice(&mut self, cx: &mut Context<Settings>) {
+        self.model.dismiss_notice();
+        self.tell_page(cx);
+    }
+
+    pub fn tell_page(&mut self, cx: &mut Context<Settings>) {
         let found = self.model.unseen();
-        (found != self.told).then(|| {
+        if found != self.told {
             self.told = found;
-            found
-        })
+            cx.emit(Ask::Say(Word::UpdatesFound(found)));
+        }
     }
 
     pub fn act(&mut self, act: Act, cx: &mut App) -> Option<String> {

@@ -12,7 +12,7 @@ use lithium_protocol::{
     ItemState, Limits, PoolRecovery, Question, Reply, Selection, Settings, Task, ThreadEvent, ThreadId, WaitingMessage,
     since_cleared,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Weak};
 use tokio::sync::{mpsc, oneshot};
@@ -36,6 +36,8 @@ pub(super) struct TurnState {
 /// nothing the record refused.
 struct LiveTurn {
     private: super::private_prompt::Pending,
+    /// The provider shows its children's prompts here, even while other children continue working.
+    native_prompts: Vec<(ItemId, String)>,
     to_agent: mpsc::UnboundedSender<FromUser>,
     /// `None` once the user has interrupted.
     interrupt: Option<oneshot::Sender<()>>,
@@ -43,6 +45,9 @@ struct LiveTurn {
     pending: Option<ItemId>,
     /// The daemon's own messages that [`TurnState::lapse`] found in the hands of the agent's program.
     lapsed: Vec<ItemId>,
+    /// Messages a person sent into the turn that the agent is yet to be offered, in the order sent, each with whether
+    /// its files are kept.
+    put_off: VecDeque<(ItemId, bool)>,
 }
 
 /// What one of the daemon's own messages tells the agent of.
@@ -66,6 +71,14 @@ impl TurnState {
     /// From when a message is to be handed to the agent, before the agent takes it up, until the turn ends.
     pub(super) fn running(&self) -> bool {
         self.live.is_some()
+    }
+
+    pub(super) fn awaiting_input(&self, log: &Log, native: &str) -> bool {
+        self.live.as_ref().is_some_and(|turn| {
+            turn.native_prompts
+                .iter()
+                .any(|(item, asker)| asker == native && log.thread().asks().any(|request| request.id == *item))
+        })
     }
 
     /// The turn that runs, once the agent has taken up its message and until an interrupt comes: only then does its
@@ -117,7 +130,15 @@ impl TurnState {
         log.show_recovery(None);
         let ((to_agent, from_user), (interrupt, interrupted)) = (mpsc::unbounded_channel(), oneshot::channel());
         let (private, lapsed) = (Default::default(), Vec::new());
-        self.live = Some(LiveTurn { to_agent, interrupt: Some(interrupt), pending, private, lapsed });
+        self.live = Some(LiveTurn {
+            to_agent,
+            interrupt: Some(interrupt),
+            pending,
+            private,
+            lapsed,
+            native_prompts: Vec::new(),
+            put_off: VecDeque::new(),
+        });
         Some((item, from_user, interrupted, chosen))
     }
 
@@ -392,10 +413,41 @@ impl TurnState {
             let _ = running.to_agent.send(FromUser::ReadNow(message));
             return false;
         }
-        let Some(waiting) = self.users_waiting(log, message) else { return false };
+        self.offer_waiting(log, message)
+    }
+
+    /// Whether the agent of the turn that runs was offered the message, which waits.
+    fn offer_waiting(&self, log: &Log, message: ItemId) -> bool {
+        let (Some(running), Some(waiting)) = (self.taking(), self.users_waiting(log, message)) else { return false };
         log.thread().can_steer(waiting)
             && !super::is_command(&waiting.text)
             && running.to_agent.send(FromUser::Steer(message)).is_ok()
+    }
+
+    /// As [`Self::send_now`] of a message a person sent into `turn`, but in the order they sent such messages: one
+    /// whose files are not `kept` is put off until [`Self::kept`] says they are, and so is each sent after it, so that
+    /// the agent hears them as they were sent.
+    pub(super) fn send_into(&mut self, log: &Log, message: ItemId, turn: ItemId, kept: bool) {
+        let Some(live) = self.live.as_mut().filter(|_| log.thread().running_turn == Some(turn)) else { return };
+        if kept && live.put_off.is_empty() {
+            self.send_now(log, message, turn);
+        } else {
+            live.put_off.push_back((message, kept));
+        }
+    }
+
+    /// The files of `message` are kept: the agent is offered each message put off, as far as the first whose files are
+    /// not. One that no longer waits, as one the user has since sent now, is passed over.
+    pub(super) fn kept(&mut self, log: &Log, message: ItemId) {
+        let Some(live) = &mut self.live else { return };
+        if let Some((_, kept)) = live.put_off.iter_mut().find(|(put_off, _)| *put_off == message) {
+            *kept = true;
+        }
+        let ready = live.put_off.iter().take_while(|(_, kept)| *kept).count();
+        let ready: Vec<ItemId> = live.put_off.drain(..ready).map(|(message, _)| message).collect();
+        for message in ready {
+            self.offer_waiting(log, message);
+        }
     }
 
     /// As [`super::Thread::restart_with`] says.
@@ -618,21 +670,25 @@ impl TurnRecord {
 
     pub(crate) fn ask(
         &self,
+        native: Option<&str>,
         text: String,
         call: Option<ItemId>,
         input: Option<Attachment>,
         takes: AcceptedAnswers,
     ) -> ItemId {
-        self.asked(|item| ThreadEvent::Asked { item, text, call, input, takes, at: None })
+        self.asked(native, |item| ThreadEvent::Asked { item, text, call, input, takes, at: None })
     }
 
-    pub(crate) fn ask_questions(&self, questions: Vec<Question>) -> ItemId {
-        self.asked(|item| ThreadEvent::Questioned { item, questions, at: None })
+    pub(crate) fn ask_questions(&self, native: Option<&str>, questions: Vec<Question>) -> ItemId {
+        self.asked(native, |item| ThreadEvent::Questioned { item, questions, at: None })
     }
 
-    fn asked(&self, asked: impl FnOnce(ItemId) -> ThreadEvent) -> ItemId {
+    fn asked(&self, native: Option<&str>, asked: impl FnOnce(ItemId) -> ThreadEvent) -> ItemId {
         let state = &mut *self.0.lock();
         let item = state.log.next_id();
+        if let (Some(turn), Some(native)) = (&mut state.turn.live, native) {
+            turn.native_prompts.push((item, native.to_owned()));
+        }
         state.log.publish(asked(item));
         state.turn.fail_if_interrupted(&mut state.log, item);
         item
@@ -663,6 +719,18 @@ impl TurnRecord {
     /// Returns whether it was recorded, which it is unless the store has closed.
     pub(crate) fn publish(&self, event: ThreadEvent) -> bool {
         self.0.lock().log.publish(event)
+    }
+
+    /// Followers are told of the text as [`Log::append`] says.
+    pub(crate) fn append(&self, item: ItemId, text: &str) {
+        let Some(due) = self.0.lock().log.append(item, text) else { return };
+        let record = Arc::downgrade(&self.0);
+        tokio::spawn(async move {
+            tokio::time::sleep_until(due).await;
+            if let Some(record) = record.upgrade() {
+                record.peek().log.tell_text();
+            }
+        });
     }
 
     pub(crate) fn end(&self, item: ItemId, event: ThreadEvent) {

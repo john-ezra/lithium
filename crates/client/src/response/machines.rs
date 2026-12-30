@@ -3,7 +3,7 @@
 
 use super::Response;
 use lithium_protocol::machines::{
-    GroupTrust, MachineKind, MachinesAnswer, Member, PairingCode, PairingPreview, ReachableBy, TailnetDevice,
+    GroupTrust, MachineKind, MachinesAnswer, Member, PairingCode, PairingPreview, Phones, ReachableBy, TailnetDevice,
     UnusedCode,
 };
 use std::net::SocketAddr;
@@ -67,6 +67,9 @@ pub enum MachinesResponse {
         machine: Option<String>,
         kind: MachineKind,
     },
+    /// The phones that work through the daemon of the machine asked, in the order they were paired, and its codes for
+    /// a phone still good.
+    Phones(Phones),
     Done,
     /// Nothing answered, which may change: this machine's daemon could not be reached, the connection ended before it
     /// answered, or the machine it asked did not answer. In words for the user.
@@ -102,6 +105,7 @@ pub(crate) fn read(answer: Result<MachinesAnswer, String>) -> Response {
             MachinesResponse::Reachability { needs_kind, kind, by, lan, listening }
         }
         Ok(MachinesAnswer::Kind { machine, kind }) => MachinesResponse::Kind { machine, kind },
+        Ok(MachinesAnswer::Phones { phones, codes }) => MachinesResponse::Phones(Phones { paired: phones, codes }),
         Ok(MachinesAnswer::Done) => MachinesResponse::Done,
         Ok(MachinesAnswer::Unreachable { reason }) | Err(reason) => MachinesResponse::Unanswered(reason),
         // Only `lithiumd uninstall` asks a daemon to stop.

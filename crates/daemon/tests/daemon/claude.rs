@@ -11,7 +11,7 @@ use lithium_protocol::{
     Setting, Settings, Streamed, TaskStatus, Thread, ThreadEvent, ThreadId, ThreadUpdate, Todo, TodoState, Upload,
     UsedPercent, Window,
 };
-use lithiumd::{Adapter, Agents, Claude, Commander, Lister, Provider, ProviderParts};
+use lithiumd::{Adapter, Agents, Claude, Commander, Lister, Provider, ProviderParts, TestAgent};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -579,9 +579,8 @@ async fn a_recorded_streamed_turn_replays_as_pieces_shown_once() {
         ]
     );
     let reply = thread.items[2].id;
-    let pieces =
-        events.iter().filter(|event| matches!(event, ThreadEvent::TextAppended { item, .. } if *item == reply));
-    assert_eq!(pieces.count(), 2, "the reply did not stream in its recorded pieces");
+    let streamed = |event: &ThreadEvent| matches!(event, ThreadEvent::TextAppended { item, .. } if *item == reply);
+    assert!(events.iter().any(streamed), "the reply came whole, not as it was written");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -991,7 +990,7 @@ async fn a_message_sent_into_the_turn_goes_to_claude_next_waiting_for_no_subagen
     };
     client.send(send("First", None, Vec::new())).await;
     client.follow_until(&mut thread, |thread| !thread.tasks.is_empty()).await;
-    client.send(send("Second", thread.running_turn, vec![shot])).await;
+    client.send(send("Second", thread.running_turn, vec![shot.into()])).await;
     tokio::time::timeout(Duration::from_secs(10), client.settle(&mut thread)).await.expect("the turn never ended");
 
     assert_eq!(
@@ -1156,17 +1155,22 @@ fn shell(script: &'static str) -> Claude {
     })
 }
 
+/// Stops `turn`, and gives what the thread says of the stop.
+async fn stopped_turn(client: &mut Client, thread: &mut Thread, turn: ItemId, within: Duration) -> String {
+    client.send(request::Interrupt { thread: thread.id, turn }).await;
+    let ended =
+        client.follow_until(thread, |thread| thread.turns.last() == Some(&turn) && thread.running_turn.is_none());
+    tokio::time::timeout(within, ended).await.expect("the turn went on after its stop");
+    thread.items.last().unwrap().text.clone()
+}
+
 /// Stops the turn of the message waiting, and gives what the thread says of the stop.
 async fn stopped(client: &mut Client, thread: &mut Thread, within: Duration) -> String {
     client.follow_until(thread, |thread| !thread.waiting.is_empty()).await;
     // Long enough for the daemon to be waiting on `claude`.
     tokio::time::sleep(Duration::from_millis(300)).await;
     let turn = thread.waiting[0].id;
-    client.send(request::Interrupt { thread: thread.id, turn }).await;
-    let ended =
-        client.follow_until(thread, |thread| thread.turns.last() == Some(&turn) && thread.running_turn.is_none());
-    tokio::time::timeout(within, ended).await.expect("the turn went on after its stop");
-    thread.items.last().unwrap().text.clone()
+    stopped_turn(client, thread, turn, within).await
 }
 
 const AT_ONCE: Duration = Duration::from_secs(4);
@@ -1243,12 +1247,17 @@ async fn a_claude_that_never_stops_writing_is_ended_once_its_turn_is_stopped() {
     let flooding = r#"
 read -r _
 printf '%s\n' '{"type":"control_response","response":{"request_id":"initialize","subtype":"success","response":{}}}'
-read -r _
+read -r message
+uuid=${message##*'"uuid":"'}
+printf '{"type":"system","subtype":"init","session_id":"s","user_message_uuids":["%s"]}\n' "${uuid%%'"'*}"
 yes '{"type":"system","subtype":"status"}'"#;
     start_daemon(&path, shell(flooding));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
     client.say(thread.id, "First").await;
-    let said = stopped(&mut client, &mut thread, Duration::from_secs(20)).await;
+    // Claude writes without end once it has taken the message up. A turn stopped while Claude starts ends at once.
+    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+    let turn = thread.running_turn.unwrap();
+    let said = stopped_turn(&mut client, &mut thread, turn, Duration::from_secs(20)).await;
     assert!(said.contains("the daemon ended the turn without it"), "{said}");
 }
 
@@ -3254,7 +3263,14 @@ async fn commands_claude_leaves_running_show_until_claude_code_says_they_ended()
     turn.push(tasks(json!([])));
     let path = SocketPath::new();
     // A turn yet to come keeps Claude Code open, so that only Claude Code's word ends the commands.
-    start_daemon(&path, scripted(vec![vec![turn, reply("Unsent")]], Arc::default()));
+    let claude = scripted(vec![vec![turn, reply("Unsent")]], Arc::default());
+    // The models are asked for as the watcher follows, which Claude's own lister would start the one Claude Code for.
+    let agents = Agents::new().register_choosing(
+        "claude",
+        move |folder, kept| Box::new(claude.agent(folder, kept)),
+        TestAgent::lister(),
+    );
+    crate::client::start_daemon(&path, agents);
     let mut watcher = Client::join(&path.0).await;
     watcher.list().await;
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;

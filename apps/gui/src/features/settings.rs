@@ -17,7 +17,8 @@ mod updates;
 
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, SaidIn, View, Word};
-use crate::keys::{Command, DialogKind, Hint, Owner};
+use crate::keys::{Command, DialogKind, Hint, Owner, entry_of};
+use crate::listing::Listed;
 use crate::look::{self, Look};
 use crate::notify;
 use crate::parts;
@@ -32,7 +33,7 @@ use gpui::{
 use gpui_component::input::{InputEvent, InputState};
 use lithium_client::client::{Notice, Part, Ticket};
 use lithium_client::data::MachineKind;
-use lithium_client::machine::Machine;
+use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::settings::adding::Add;
 use lithium_client::settings::configuration::Action as ConfigAction;
 use lithium_client::settings::environment::Edit;
@@ -119,6 +120,8 @@ pub struct Settings {
     at: Option<Mark>,
     /// The row marked on a page: none for the first, or the one a search found.
     cursor: Option<Act>,
+    /// The previous order lets the cursor stay near a thread that has left the archive.
+    archive_stops: Vec<settings::Stop<Act>>,
     /// Only remote pages have a target here. Switching chats never changes it.
     remote: Option<Machine>,
     menu: Option<Menu>,
@@ -218,7 +221,7 @@ impl Settings {
                 settings::general(page, &DesktopFit)
             }
             Section::Threads => match snapshot.offer(on) {
-                Some(offer) => settings::threads(offer.default_mode, offer.agents_start_fast),
+                Some(offer) => settings::threads(offer.default_mode, offer.agents_start_fast, offer.keep_awake),
                 None => vec![Line::Said("Asking the daemon…".to_owned())],
             },
             Section::AllAccounts => self.logins.overview(&hosts(cx), &DesktopFit),
@@ -240,12 +243,15 @@ impl Settings {
                 };
                 settings::providers(&page, &DesktopFit)
             }
-            Section::Updates | Section::GroupUpdates => self.updates.lines(cx),
+            Section::Updates => self.updates.lines(cx),
             Section::Configuration | Section::Library => self.configuration.lines(&hosts(cx)),
             Section::Projects => projects::page(cx),
+            Section::Archive => {
+                let read = Listed::of(cx);
+                settings::archive(read.list(), read.family(), read.groups(), &read.snapshot().roster(), &DesktopFit)
+            }
             // Put up in Settings' place as the page opens.
             Section::Keybindings
-            | Section::Archive
             | Section::Environments
             | Section::Connection
             | Section::ScheduledTasks
@@ -257,6 +263,11 @@ impl Settings {
         self.forget_asked();
         match act {
             Act::Chose(Choice::Open(section)) => self.enter(section, window, cx),
+            Act::Chose(Choice::Archived(at, command)) => {
+                self.menu = None;
+                self.said = None;
+                cx.emit(Ask::Say(Word::Archived(at, command)));
+            }
             Act::Chose(Choice::Remote(machine)) => self.switch_to(machine, window, cx),
             Act::Chose(Choice::On(machine, section)) => {
                 self.from_accounts = self.page == Some(Section::AllAccounts);
@@ -357,6 +368,11 @@ impl Settings {
         self.scroll.scroll_to_item(0);
     }
 
+    fn archived(&self) -> Option<ThreadAt> {
+        let Act::Chose(Choice::Archived(at, _)) = self.cursor? else { return None };
+        (self.visible && self.page == Some(Section::Archive)).then_some(at)
+    }
+
     /// What the row marked now does, where it is a page's.
     fn marked_act(&self, cx: &App) -> Option<Act> {
         match self.marked(&self.lines(cx)) {
@@ -376,10 +392,6 @@ impl Settings {
 /// A row's `name` with a switch at the row's right, `on` or off: a setting that the row itself turns.
 fn switched(name: Div, on: bool, cx: &App) -> Div {
     div().flex().items_center().gap(look::UNIT * 4.).child(name.flex_1().min_w_0()).child(parts::switch(on, cx))
-}
-
-pub(super) fn group_updates(cx: &App) -> bool {
-    Daemons::global(cx).snapshot().machines_listed().as_ref().is_some_and(|group| !lithium_client::home::joining(group))
 }
 
 /// Only opening a page which needs agent data starts a dormant work connection. Search and machine lists read the snapshot.
@@ -424,12 +436,32 @@ impl View for Settings {
     const OWNERS: &[Owner] = &[Owner::Dialog(DialogKind::Settings)];
 
     fn available(&self, command: Command, cx: &App) -> bool {
-        matches!(command, Command::Settings | Command::Updates)
-            || command == Command::SignIn && logins::agent(cx).is_some()
+        match command {
+            Command::Settings | Command::Updates => true,
+            Command::Archive | Command::Delete => self
+                .archived()
+                .is_some_and(|at| settings::archive_allows(&Daemons::global(cx).snapshot().list(), at, command)),
+            Command::DismissUpdate => self.updates.has_notice(),
+            Command::SignIn => logins::agent(cx).is_some(),
+            _ => false,
+        }
     }
 
-    fn run(&mut self, command: Command, _window: &mut Window, cx: &mut Context<Self>) {
+    fn title(&self, command: Command, _cx: &App) -> &'static str {
+        if self.page == Some(Section::Archive) { settings::archive_title(command) } else { entry_of(command).title }
+    }
+
+    fn acts_on(&self, _command: Command, cx: &App) -> Option<String> {
+        Some(Daemons::global(cx).snapshot().list().threads.get(&self.archived()?)?.title.clone())
+    }
+
+    fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         match command {
+            Command::Archive | Command::Delete => {
+                if let Some(at) = self.archived() {
+                    self.act(Choice::Archived(at, command).into(), window, cx);
+                }
+            }
             Command::SignIn => {
                 if let Some((machine, agent)) = logins::agent(cx) {
                     cx.emit(Ask::PutUp(Opening::SignIn(machine, agent)));
@@ -437,6 +469,7 @@ impl View for Settings {
             }
             Command::Settings => cx.emit(Ask::PutUp(Opening::Settings(Section::Local))),
             Command::Updates => cx.emit(Ask::PutUp(Opening::CheckUpdates)),
+            Command::DismissUpdate => self.updates.dismiss_notice(cx),
             _ => {}
         }
     }
@@ -464,13 +497,8 @@ impl View for Settings {
         self.at = None;
         self.sidebar.scroll_to_item(0);
         if *opening == Opening::CheckUpdates {
-            let (section, target) = if group_updates(cx) {
-                (Section::GroupUpdates, settings::UpdateTarget::Group)
-            } else {
-                (Section::Updates, settings::UpdateTarget::Local)
-            };
-            self.page = Some(section);
-            self.cursor = self.updates.open(target, true, cx).map(Act::from);
+            self.page = Some(Section::Updates);
+            self.cursor = self.updates.open(true, cx).map(Act::from);
         }
         if let Opening::Settings(section) = opening
             && *section != Section::Local
@@ -555,12 +583,15 @@ impl View for Settings {
             return false;
         }
         let taken = match keystroke.key.as_str() {
-            "up" => {
-                self.step(-1, cx);
+            "up" | "down" => {
+                self.step(&self.lines(cx), if keystroke.key == "up" { -1 } else { 1 }, cx);
                 true
             }
-            "down" => {
-                self.step(1, cx);
+            "pageup" | "pagedown" if self.page == Some(Section::Archive) => {
+                let lines = self.lines(cx);
+                let visible = self.scroll.top_item()..self.scroll.bottom_item();
+                let count = Line::stops(lines.get(visible).unwrap_or_default()).len().max(1) as isize;
+                self.step(&lines, if keystroke.key == "pageup" { -count } else { count }, cx);
                 true
             }
             "tab" if self.page.is_some() && !self.editing(cx) => {
@@ -604,6 +635,7 @@ impl View for Settings {
     /// The machine page and the checkout's environment can both hold unsaved secrets.
     fn put_away(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.visible = false;
+        self.archive_stops.clear();
         self.forget_asked();
         self.configuration.put_away();
         self.asked.sign_ins.hide();
@@ -656,7 +688,10 @@ impl View for Settings {
             None if !self.search.read(cx).value().is_empty() => Hint::own("esc", "clear"),
             None => Hint::own("esc", "close"),
         };
-        let own = self.within.as_ref().map(|page| page.hints(act, cx)).unwrap_or_default();
+        let mut own = self.within.as_ref().map(|page| page.hints(act, cx)).unwrap_or_default();
+        if self.page == Some(Section::Archive) {
+            own.push(Hint::own("pgup pgdn", "scroll"));
+        }
         let sidebar = self.page.map(|_| Hint::own("tab", "sections"));
         self.menu_hints(enter.into_iter().chain(own).chain([escape, Hint::own("↑↓", "move")]).chain(sidebar).collect())
     }
@@ -689,7 +724,7 @@ impl View for Settings {
     }
 
     fn lets_reopen(&self, _cx: &App) -> bool {
-        self.page.is_some_and(Section::is_updates)
+        self.page == Some(Section::Updates)
     }
 
     fn left_notes(&self, _cx: &App) -> Vec<String> {
@@ -732,7 +767,7 @@ impl View for Settings {
             Heard::Notice(Notice::Changed(Part::Group | Part::Offers | Part::Machines | Part::Models | Part::List))
             | Heard::Link
             | Heard::Word(Word::Preferences) => {
-                self.updates.followed(self.visible && self.page.is_some_and(Section::is_updates), cx);
+                self.updates.followed(self.visible && self.page == Some(Section::Updates), cx);
                 self.follow_logins(cx);
                 if self.visible
                     && matches!(self.page, Some(Section::Providers | Section::Accounts | Section::AllAccounts))
@@ -770,9 +805,7 @@ impl View for Settings {
             }
             _ => {}
         }
-        if let Some(found) = self.updates.found_moved() {
-            cx.emit(Ask::Say(Word::UpdatesFound(found)));
-        }
+        self.updates.tell_page(cx);
     }
 }
 
@@ -791,7 +824,7 @@ impl Feature for Settings {
             }
         });
         // An app that takes the place of one an update replaced has just been updated, as the terminal interface's has.
-        if preferences::startup_check(cx).is_some() && !crate::reopen::resumes(cx) {
+        if !crate::reopen::resumes(cx) {
             cx.spawn(async move |settings, cx| {
                 cx.background_executor().timer(STARTUP_CHECK_AFTER).await;
                 _ = settings.update(cx, |settings, cx| settings.updates.check_on_startup(cx));
@@ -805,6 +838,7 @@ impl Feature for Settings {
             visible: false,
             at: None,
             cursor: None,
+            archive_stops: Vec::new(),
             remote: None,
             menu: None,
             from_accounts: false,

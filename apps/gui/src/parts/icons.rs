@@ -1,6 +1,5 @@
-//! The icons: line drawings sixteen pixels square, each named here by its job in the app. All but a few are Lucide's,
-//! taken at build time from the files the kit's assets crate carries, so that only those named below are in the
-//! program; the marks of how a thread stands that Lucide has no drawing for are Lithium's own, written out here.
+//! The icons, each named here by its job in the app. Most are Lucide's, taken at build time from the files the kit's
+//! assets crate carries. Lithium supplies its logo and the thread marks that Lucide has no drawing for.
 //!
 //! GPUI draws a drawing by the path its asset source knows it by, and keeps what it has drawn by that path, so the
 //! icons are the app's asset source ([`Icons`]). Their paths are in a folder of their own: the kit asks the same
@@ -17,16 +16,11 @@ macro_rules! lucide {
     };
 }
 
-/// A drawing of Lithium's own: lines of an icon's weight on a square of sixteen.
+/// A drawing of Lithium's own, by the name of its file in `own`: lines of an icon's weight on a square of sixteen. The
+/// iPhone app draws its marks from the same files.
 macro_rules! own {
-    ($drawn:literal) => {
-        concat!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" "#,
-            r#"stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">"#,
-            $drawn,
-            "</svg>"
-        )
-        .as_bytes()
+    ($file:literal) => {
+        include_bytes!(concat!("own/", $file, ".svg"))
     };
 }
 
@@ -60,10 +54,8 @@ macro_rules! icons {
 icons! {
     /// The section of Settings that signs in to providers.
     Accounts = lucide!("circle-user"),
-    /// What a thread has running under it: its subagents.
-    Agents = lucide!("corner-down-right"),
     /// The arc that turns while a thread works: a quarter of [`Icon::Ring`].
-    Arc = own!(r#"<path d="M8 2.75A5.25 5.25 0 0 1 13.25 8"/>"#),
+    Arc = own!("arc"),
     /// The section of Settings that shows the archived threads.
     Archive = lucide!("archive"),
     /// A thread that asks, a request while it does, and a check that waits on someone.
@@ -89,9 +81,7 @@ icons! {
     /// A thread being deleted.
     Deleting = lucide!("trash"),
     /// The task being done: [`Icon::Ring`] with a dot in it.
-    Doing = own!(
-        r#"<circle cx="8" cy="8" r="5.25"/><circle cx="8" cy="8" r="2.25" fill="currentColor" stroke="none"/>"#
-    ),
+    Doing = own!("doing"),
     /// A new thread not yet started.
     Draft = lucide!("square-pen"),
     /// Beside a value the keys turn through those it can take: toward the one before it. [`Icon::Later`] is its pair.
@@ -117,6 +107,7 @@ icons! {
     /// The value in force, among those a setting can take.
     InForce = lucide!("check"),
     Group = lucide!("network"),
+    Help = lucide!("circle-question-mark"),
     /// The section of Settings for how the app looks and tells of things.
     Interface = lucide!("palette"),
     /// A linked issue.
@@ -129,6 +120,8 @@ icons! {
     Library = lucide!("library"),
     /// The agent's list of its work.
     List = lucide!("list-todo"),
+    /// The launcher mark without its tile, fitted to a 26-pixel grid to keep the dots even.
+    Lithium = include_bytes!("lithium.svg"),
     /// The section of Settings for the group's machines.
     Machines = lucide!("monitor"),
     /// A pull request that was merged.
@@ -157,7 +150,7 @@ icons! {
     /// The message box's button, where it has the daemon go on with the messages it holds.
     Resume = lucide!("play"),
     /// The ring a working thread's arc turns on, and a task yet to start.
-    Ring = own!(r#"<circle cx="8" cy="8" r="5.25"/>"#),
+    Ring = own!("ring"),
     /// The message box's button, where it saves the edit of a waiting message.
     Save = lucide!("check"),
     /// The section of Settings for the tasks that run on a schedule.
@@ -175,7 +168,7 @@ icons! {
     /// The row that opens a new pane.
     Split = lucide!("columns-2"),
     /// The message box's button, where it stops the turn.
-    Stop = own!(r#"<rect x="4.5" y="4.5" width="7" height="7" rx="1.5" fill="currentColor" stroke="none"/>"#),
+    Stop = own!("stop"),
     /// A terminal's pane, and a thread whose terminal is open.
     Terminal = lucide!("square-terminal"),
     /// A step the agent thought in.
@@ -191,7 +184,7 @@ icons! {
     /// A thread whose standing is not known.
     Unknown = lucide!("circle-question-mark"),
     /// A thread with a reply not yet read.
-    Unread = own!(r#"<circle cx="8" cy="8" r="3" fill="currentColor" stroke="none"/>"#),
+    Unread = own!("unread"),
     /// A choice not ticked, of a question that takes several, and a file a commit leaves out.
     Unticked = lucide!("square"),
     /// The section of Settings for Lithium's versions.

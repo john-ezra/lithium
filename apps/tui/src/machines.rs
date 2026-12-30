@@ -2,14 +2,17 @@
 //! machines page.
 
 use crate::fit::printable_line;
-use lithium_client::data::{HubAction, MachineKind, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode};
+use lithium_client::data::{
+    HubAction, MachineKind, Member, PairedPhone, PairingCode, ReachableBy, TailnetDevice, UnusedCode,
+};
 use lithium_client::link::Link;
 use lithium_client::pairing::{
-    ADDRESS_FAULT, NOT_ASKED, PairingLink, a_kind, answered, availability, connections, forgot, kind_set, lasting,
-    paired, pairing_link, read_pairing_link, revoked, switched,
+    ADDRESS_FAULT, NOT_ASKED, PairingLink, a_kind, answered, availability, connections, forgot, forgot_phone, kind_set,
+    lasting, paired, pairing_link, phone_invitation, read_pairing_link, revoked, switched,
 };
 use lithium_client::response::Response;
 use lithium_client::response::machines::MachinesResponse;
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -49,6 +52,14 @@ Manage machines:
   --switch-on <name>           Reconnect locally
   --forget <name>              Remove a machine from the whole group
 
+Manage phones:
+  --phone [<name>]             Show a one-use, five-minute link and its QR code
+  --phones                     List paired phones
+  --forget-phone <name>        Remove a phone and end its connection
+
+Without a name, a phone is listed under its own.
+A phone reads and starts threads as you do here. It changes no settings.
+
 Kinds: controller (send), worker (receive), both
 Modes: code, tailscale
 Use --lan on for links on a trusted network without Tailscale.
@@ -70,6 +81,10 @@ pub enum PairCommand {
         on: bool,
     },
     Revoke(u64),
+    /// Without a name, the phone is kept under its own for itself.
+    Phone(Option<String>),
+    Phones,
+    ForgetPhone(String),
     Tailnet,
     PairTailnet {
         device: String,
@@ -96,6 +111,9 @@ impl PairCommand {
             Self::Forget(name) => link.forget_machine(name).await,
             Self::Switch { name, on } => link.switch_machine(name, on).await,
             Self::Revoke(code) => link.revoke_pairing_code(code).await,
+            Self::Phone(name) => link.make_phone_code(name).await,
+            Self::Phones => link.list_phones().await,
+            Self::ForgetPhone(name) => link.forget_phone(name).await,
             Self::Tailnet => link.list_tailnet().await,
             Self::PairTailnet { device, name, port } => link.pair_tailnet_device(device, name, port, kind).await,
             Self::SetLan(on) => link.set_lan(on).await,
@@ -110,10 +128,13 @@ impl PairCommand {
             Self::Pair { name, .. } => Some(paired(&printable_line(name))),
             Self::Forget(name) => Some(forgot(&printable_line(name))),
             Self::Revoke(code) => Some(revoked(*code)),
+            Self::ForgetPhone(name) => Some(forgot_phone(&printable_line(name), None)),
             _ => None,
         }
     }
 }
+
+const NO_ADDRESS: &str = "No address to share. Start Tailscale or use lithium pair --lan on for a trusted local network, then create a new link.";
 
 /// Follows the member's name. For a member with no known address.
 const CANNOT_BE_DIALED: &str = "cannot be dialed";
@@ -170,6 +191,10 @@ fn parse(args: &[&str]) -> Result<PairCommand, String> {
             let code = number.parse().map_err(|_| "lithium pair --revoke takes a code's number, as --list shows it")?;
             Ok(PairCommand::Revoke(code))
         }
+        ["--phone"] => Ok(PairCommand::Phone(None)),
+        ["--phone", name] => Ok(PairCommand::Phone(Some(name.to_owned()))),
+        ["--phones"] => Ok(PairCommand::Phones),
+        ["--forget-phone", name] => Ok(PairCommand::ForgetPhone(name.to_owned())),
         ["--tailscale"] => Ok(PairCommand::Tailnet),
         ["--tailscale", ref rest @ ..] => tailnet_pairing(rest),
         [reached, address, code] if !reached.starts_with('-') => {
@@ -182,7 +207,7 @@ fn parse(args: &[&str]) -> Result<PairCommand, String> {
             Ok(PairCommand::Pair { name: reached.to_owned(), link: read_pairing_link(link)? })
         }
         [] => Err("choose a pairing action".to_owned()),
-        [action @ ("--allow" | "--forget" | "--switch-off" | "--switch-on")] => {
+        [action @ ("--allow" | "--forget" | "--switch-off" | "--switch-on" | "--forget-phone")] => {
             Err(format!("{action} requires a name. Try 'lithium pair {action} <name>'."))
         }
         ["--revoke"] => Err("--revoke requires a code number from 'lithium pair --list'".to_owned()),
@@ -263,7 +288,7 @@ pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Pat
                 code.written()
             );
             if listening.is_empty() {
-                said += "No address to share. Start Tailscale or use lithium pair --lan on for a trusted local network, then create a new link.";
+                said += NO_ADDRESS;
             } else {
                 let addresses: Vec<_> = listening.iter().map(SocketAddr::to_string).collect();
                 said += &format!(
@@ -277,6 +302,17 @@ pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Pat
             said += &format!("\nlithium pair --revoke {id} takes the code back before it is used.");
             Ok(said)
         }
+        (PairCommand::Phone(name), MachinesResponse::Code { id, code, seconds, listening }) => {
+            let phone = name.map_or_else(|| "a phone".to_owned(), |name| printable_line(&name));
+            let made = format!("Code {id} for {phone}, good once and for {} minutes", seconds / 60);
+            let invited = if listening.is_empty() {
+                NO_ADDRESS.to_owned()
+            } else {
+                phone_invitation(&code.phone_link(&listening), std::io::stdout().is_terminal())
+            };
+            Ok(format!("{made}\n\n{invited}\nlithium pair --revoke {id} takes the code back before it is used."))
+        }
+        (PairCommand::Phones, MachinesResponse::Phones(phones)) => Ok(phones_listed(&phones.paired)),
         (command, MachinesResponse::Done) if let Some(said) = command.done() => {
             Ok(if matches!(command, PairCommand::Forget(_)) { with_notices(said, &mut link).await } else { said })
         }
@@ -347,6 +383,19 @@ async fn with_notices(mut set: String, link: &mut Link) -> String {
         }
     }
     set
+}
+
+fn phones_listed(phones: &[PairedPhone]) -> String {
+    if phones.is_empty() {
+        return "No phone is paired with this machine. Pair one with lithium pair --phone.".to_owned();
+    }
+    let names: Vec<String> = phones.iter().map(|phone| printable_line(&phone.name)).collect();
+    let width = names.iter().map(|name| name.chars().count()).max().unwrap_or(0);
+    let mut listed = "Phones paired with this machine:".to_owned();
+    for (name, phone) in names.iter().zip(phones) {
+        listed += &format!("\n    {name:width$}  {}  paired {}", printable_line(&phone.device), clock(phone.paired));
+    }
+    listed
 }
 
 fn kinds_listed(here: MachineKind, needs_kind: bool, members: &[Member]) -> String {

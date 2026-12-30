@@ -6,9 +6,12 @@
 //! The app's icons are Lucide's, whose files the kit's assets crate carries and names the folder of to what depends on
 //! it. That folder is passed on as `LITHIUM_LUCIDE_DIR`, for `src/parts/icons.rs` to take the files it names from.
 
-use std::path::Path;
+use std::fmt::Write;
+use std::path::{Path, PathBuf};
 
 fn main() {
+    fonts();
+
     const ICONS: &str = "DEP_GPUI_KIT_DEFAULT_ICONS_ICONS_DIR";
     println!("cargo:rerun-if-env-changed={ICONS}");
     let Ok(icons) = std::env::var(ICONS) else {
@@ -27,4 +30,38 @@ fn main() {
         false => folder,
     };
     println!("cargo:rustc-link-arg=-Wl,-rpath,{folder}");
+}
+
+// Both apps take the same static faces from the manifest. Watching the parent also catches a private set
+// being added to a checkout or removed from it between builds.
+fn fonts() {
+    println!("cargo:rerun-if-changed=fonts");
+    println!("cargo:rerun-if-env-changed=LITHIUM_THE_FUTURE_DIR");
+    println!("cargo:rustc-check-cfg=cfg(the_future)");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fonts");
+    let mut private = std::env::var_os("LITHIUM_THE_FUTURE_DIR").map(PathBuf::from);
+    if private.is_none() && root.join("the-future").is_dir() {
+        private = Some(root.join("the-future"));
+    }
+    let (family, folder) = if let Some(path) = private {
+        assert!(path.is_absolute(), "LITHIUM_THE_FUTURE_DIR must be an absolute path");
+        println!("cargo:rustc-cfg=the_future");
+        ("the-future", path)
+    } else {
+        ("inter", root.join("inter"))
+    };
+    let manifest = std::fs::read_to_string(root.join(format!("{family}.txt"))).unwrap();
+    let mut files = String::from("&[");
+    for file in manifest.lines() {
+        let path = folder.join(file);
+        assert!(
+            path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0),
+            "Missing or empty font {file}. Supply all files listed in fonts/{family}.txt."
+        );
+        println!("cargo:rerun-if-changed={}", path.display());
+        writeln!(files, "include_bytes!({path:?}),").unwrap();
+    }
+    files.push(']');
+    let out = std::env::var_os("OUT_DIR").unwrap();
+    std::fs::write(Path::new(&out).join("fonts.rs"), files).unwrap();
 }

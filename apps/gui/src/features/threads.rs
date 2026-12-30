@@ -1,6 +1,6 @@
 //! The projects and their threads, in the column on the left, as the terminal interface lists them: the rows, their
 //! order and what each says are the client library's ([`lithium_client::listing`] and
-//! [`lithium_client::standing`]); this keeps which row is chosen, whether the archive or the Settled shelf shows, and
+//! [`lithium_client::standing`]); this keeps which row is chosen, whether the Settled shelf shows, and
 //! what it asked of the daemons, and draws. Its commands act on the row chosen, or on the page's own row where they are
 //! run from the page; the row actions and their answers are in [`actions`].
 
@@ -26,6 +26,7 @@ use gpui_component::input::InputState;
 use lithium_client::client::{Notice, Part, Ticket};
 use lithium_client::daemons::Page;
 use lithium_client::data::ThreadPlace;
+use lithium_client::down;
 use lithium_client::listing::{self, Beside, DraftId, Listing, Row, Spot};
 use lithium_client::machine::{ProjectAt, ThreadAt};
 use lithium_client::unsent::{DraftOf, has_draft};
@@ -41,7 +42,6 @@ pub struct Threads {
     /// now from one that already was.
     seen: Vec<Spot>,
     chosen_place: Option<(ThreadAt, ThreadPlace)>,
-    archive: bool,
     settled_open: bool,
     said: Option<Remark>,
     awaiting: HashMap<Ticket, Awaiting>,
@@ -50,6 +50,8 @@ pub struct Threads {
     /// The settled threads archived together, told of in one line once each has its answer.
     shelving: Option<lithium_client::listing::Shelving>,
     scroll: ScrollHandle,
+    /// Whether the row chosen is to be brought into view as the rows are next drawn.
+    follow: bool,
     /// The column's width as last laid out, which says whether a row's state is told in a word beside its mark.
     wide: Pixels,
     /// Whether it has the keys.
@@ -94,14 +96,6 @@ impl Threads {
     }
 
     fn listing(&self, read: &Listed, cx: &App) -> Listing {
-        match self.archive {
-            true => Listing::Archive,
-            false => self.jumps(read, cx),
-        }
-    }
-
-    /// What a number jumps among: the projects' rows, whether or not the archive shows.
-    fn jumps(&self, read: &Listed, cx: &App) -> Listing {
         let here = Showing::global(cx).page().thread();
         Listing::Projects { here: listing::row_shown(read.list(), read.family(), here), open: self.settled_open }
     }
@@ -119,7 +113,7 @@ impl Threads {
     }
 
     fn jump_rows(&self, read: &Listed, cx: &App) -> Vec<Spot> {
-        listing::jump_rows(&self.ordered(read, self.jumps(read, cx), cx))
+        listing::jump_rows(&self.ordered(read, self.listing(read, cx), cx))
     }
 
     /// The row chosen moves with the rows, as the terminal's does: it stays where it still shows, and else goes to the
@@ -175,10 +169,8 @@ impl Threads {
         }
     }
 
-    fn follow_cursor(&self) {
-        if let Some(at) = self.seen.iter().position(|row| Some(*row) == self.cursor) {
-            self.scroll.scroll_to_item(at);
-        }
+    fn follow_cursor(&mut self) {
+        self.follow = true;
     }
 
     /// Enter on the row chosen: a thread opens, a project opens on its thread, the page's new thread shows, and the
@@ -186,15 +178,13 @@ impl Threads {
     fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(spot) = self.cursor else { return };
         match spot {
-            Spot::Settled if !self.archive => {
+            Spot::Settled => {
                 self.settled_open = !self.settled_open;
                 self.rows_moved(cx);
                 cx.notify();
             }
-            Spot::Settled => {}
-            Spot::Thread(at) if !self.archive => self.open(Ask::Open(at), cx),
-            Spot::Thread(_) => {}
-            Spot::Project(key) if !self.archive => {
+            Spot::Thread(at) => self.open(Ask::Open(at), cx),
+            Spot::Project(key) => {
                 let read = Listed::of(cx);
                 let machine = Showing::global(cx).machine();
                 if let Some(group) = read.group(key) {
@@ -202,7 +192,6 @@ impl Threads {
                     self.open(Ask::Enter(at), cx);
                 }
             }
-            Spot::Project(_) => {}
             Spot::Draft(id) => self.open_draft(id, cx),
         }
         _ = window;
@@ -260,7 +249,7 @@ impl View for Threads {
         cx.notify();
     }
 
-    /// The keys that move the row chosen and open it, and escape, which leaves the archive or gives the keys back.
+    /// The keys that move the row chosen and open it, and escape, which gives the keys back.
     fn key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.asking.is_some() {
             let took = self.prompt_key(keystroke, window, cx);
@@ -287,13 +276,6 @@ impl View for Threads {
             return true;
         }
         match keystroke.key.as_str() {
-            "escape" if self.archive => {
-                self.archive = false;
-                self.cursor = None;
-                self.rows_moved(cx);
-                cx.notify();
-                true
-            }
             "escape" => {
                 cx.emit(Ask::Close);
                 true
@@ -323,7 +305,7 @@ impl View for Threads {
         self.typing()
     }
 
-    fn heard(&mut self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {
+    fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {
         match heard {
             Heard::Link | Heard::Notice(Notice::Changed(Part::Machines | Part::Group)) => cx.notify(),
             // A new thread put aside, taken up or discarded moves the rows, and the row chosen with them.
@@ -357,13 +339,7 @@ impl View for Threads {
                 self.follow_cursor();
                 cx.notify();
             }
-            Heard::Word(Word::Archive) => {
-                self.archive = true;
-                self.cursor = None;
-                self.rows_moved(cx);
-                window.focus(&self.focus, cx);
-                cx.notify();
-            }
+            Heard::Word(Word::Archived(at, command)) => self.archived(*at, *command, cx),
             Heard::Word(Word::DiscardDraft) => self.ask_discard_current(cx),
             // What it said goes, as with any key, and a row's menu, the leader's lists acting on the row it was opened
             // for.
@@ -421,13 +397,13 @@ impl Feature for Threads {
             cursor: None,
             seen: Vec::new(),
             chosen_place: None,
-            archive: false,
             settled_open: false,
             said: None,
             awaiting: HashMap::new(),
             deleting: HashSet::new(),
             shelving: None,
             scroll: ScrollHandle::new(),
+            follow: false,
             wide: px(0.),
             keyed: false,
             confirming: None,
@@ -441,14 +417,15 @@ impl Feature for Threads {
 }
 
 impl Render for Threads {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let keyed = self.keyed;
+        let read = Listed::of(cx);
         let daemons = Daemons::global(cx);
         // The library keeps its copy through a drop, as the terminal interface lists it; before the daemon first
         // answers there is nothing to list, and the page says why.
         let body = match daemons.link() {
-            _ if daemons.client().is_some() => self.rows(keyed, cx).into_any_element(),
-            Link::Starting => look::note("Linking to the daemon", cx).px(UNIT * 2.).into_any_element(),
+            _ if daemons.client().is_some() => self.rows(&read, keyed, window, cx).into_any_element(),
+            Link::Starting => look::note(down::linking(None), cx).px(UNIT * 2.).into_any_element(),
             Link::Down(_) | Link::Linked => div().into_any_element(),
         };
         let measured = cx.entity().downgrade();
@@ -476,8 +453,8 @@ impl Render for Threads {
             .flex_col()
             .on_mouse_down(MouseButton::Left, cx.listener(|threads, _, window, cx| window.focus(&threads.focus, cx)))
             .child(measure)
-            .child(self.head(cx))
-            .children(self.question(cx))
+            .child(self.head(&read, cx))
+            .children(self.question(&read, cx))
             .child(body)
             .children(self.foot(keyed, cx))
     }

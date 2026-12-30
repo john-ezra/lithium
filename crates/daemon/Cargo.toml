@@ -13,6 +13,7 @@ agent-client-protocol-schema.workspace = true
 libc.workspace = true
 lithium-local.workspace = true
 lithium-protocol.workspace = true
+lithium-remote.workspace = true
 lithium-update.workspace = true
 ring = "0.17.14"
 semver.workspace = true
@@ -27,7 +28,7 @@ vt100.workspace = true
 
 # Only agent configuration and private project files use these, which Windows lacks yet.
 [target.'cfg(unix)'.dependencies]
-rustix.workspace = true
+rustix = { workspace = true, features = ["system"] }
 toml.workspace = true
 toml_edit = { version = "0.25.22", default-features = false, features = ["parse"] }
 

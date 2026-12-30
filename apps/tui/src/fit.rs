@@ -4,6 +4,7 @@ pub use lithium_client::local::folder_as_shown;
 use lithium_client::measure::Measure;
 use opentui::input::strip_ansi_sequences;
 use opentui::prelude::App;
+use std::io::IsTerminal;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// A terminal measures in columns, for what the client library fits.
@@ -91,6 +92,11 @@ fn overflowing<'a>(app: &App, text: &'a str, room: usize) -> Option<&'a str> {
 /// Each escape sequence ends by its line's end at the latest.
 pub fn printable(text: &str) -> String {
     text.split('\n').map(|line| as_left(&strip_ansi_sequences(line))).collect::<Vec<_>>().join("\n")
+}
+
+/// What a command prints for a person: cleaned for display on a terminal, and exact where a script reads it.
+pub fn plain_text(text: String) -> String {
+    if std::io::stdout().is_terminal() { printable(&text) } else { text }
 }
 
 /// A carriage return goes back to the line's start, where what follows writes over what was there; a tab is four

@@ -3,14 +3,12 @@ use super::{GUTTER, List, Presentation, TITLE_LEAST};
 use crate::feature::Model;
 use crate::fit::{columns, cut_end, one_line, wrapped};
 use crate::theme::toned;
-use lithium_client::data::{Head, PullRequestStanding, ThreadSummary};
+use lithium_client::data::ThreadSummary;
 use lithium_client::family::Activity;
-use lithium_client::listing::{self, NO_ARCHIVED, NO_THREADS, Row};
+use lithium_client::listing::{self, DRAFT, NEW_THREAD, NO_THREADS, REMOVING, Row, SETTLED, UNTITLED};
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_client::models::provider_name;
-use lithium_client::palette::Tone;
-use lithium_client::standing::{self, ThreadStanding, running_badge};
-use lithium_client::thread_list::{ThreadList, branch_named};
+use lithium_client::standing::ThreadStanding;
+use lithium_client::thread_list::ThreadList;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
@@ -22,7 +20,7 @@ pub trait StandingWord {
 
 impl StandingWord for ThreadStanding {
     fn drawn(self, theme: &Theme) -> (&'static str, Color) {
-        painted((self.word(), self.tone()), theme)
+        (self.word(), toned(theme, self.tone()))
     }
 }
 
@@ -33,19 +31,6 @@ const STATE_COLUMNS: usize = 9;
 const MARK_COLUMNS: usize = 2;
 
 const WORD_LEAST: usize = 48;
-
-/// The theme's color for a word the client library says in that tone.
-fn painted<T>((word, tone): (T, Tone), theme: &Theme) -> (T, Color) {
-    (word, toned(theme, tone))
-}
-
-pub fn standing_word(standing: PullRequestStanding, theme: &Theme) -> (&'static str, Color) {
-    painted(standing::pull_request_word(standing), theme)
-}
-
-pub fn branch_shown(app: &App, head: Option<&Head>, worktree: bool) -> String {
-    one_line(app, &branch_named(head, worktree))
-}
 
 impl List {
     pub(super) fn row_stands(
@@ -81,7 +66,7 @@ impl List {
             Some(name) => format!("{} {down}", one_line(app, &name)).fg(toned(&theme, *tone)),
             None => (*down).to_owned().fg(toned(&theme, *tone)),
         });
-        let asking = (asking > 0).then(|| format!("{asking} asking").fg(asks));
+        let asking = listing::asking_said(asking).map(|said| said.fg(asks));
         let mut status: Vec<Span<'static>> = Vec::new();
         for said in down.chain(asking) {
             if !status.is_empty() {
@@ -89,8 +74,7 @@ impl List {
             }
             status.push(said);
         }
-        let title = if self.shows_archive() { "Archived threads" } else { "Projects" };
-        let title = cut_end(app, title, inside);
+        let title = cut_end(app, "Projects", inside);
         let wide: usize = status.iter().map(|said| columns(app, &said.content)).sum();
         if columns(app, &title) + 1 + wide > inside {
             status.clear();
@@ -102,10 +86,7 @@ impl List {
         self.spinning.clear();
         let Visible { rows, open, marked: cursor } = self.visible(&list, &family, presentation.keyboard());
         let empty = match () {
-            () if self.shows_archive() && rows.is_empty() => Some(&NO_ARCHIVED[..]),
-            () if list.projects.is_empty() && !self.shows_archive() => {
-                Some(listing::empty_projects(model.machines_listed()))
-            }
+            () if list.projects.is_empty() => Some(listing::empty_projects(model.machines_listed())),
             () if rows.is_empty() => Some(&[NO_THREADS][..]),
             () => None,
         };
@@ -166,36 +147,36 @@ impl List {
                 Row::Draft(id) => {
                     let input = self.draft(*id).map_or_else(|| model.draft(), |draft| draft.input.clone());
                     let title = one_line(app, &input.text);
-                    let title = if title.is_empty() { "New thread" } else { &title };
-                    let (state, width) = if narrow { ("✎", MARK_COLUMNS) } else { ("draft", STATE_COLUMNS) };
+                    let title = if title.is_empty() { NEW_THREAD } else { &title };
+                    let (state, width) = if narrow { ("✎", MARK_COLUMNS) } else { (DRAFT, STATE_COLUMNS) };
                     let title = cut_end(app, title, across.saturating_sub(width));
                     view.add(&Text::new(app, state).width(width as u16).fg(theme.muted).wrap(WrapMode::None));
                     view.add(&Text::new(app, title).grow(1.0).wrap(WrapMode::None));
                 }
                 Row::Project(group) => {
                     let removing = group.members().any(|(at, _)| model.removing(at));
-                    let removing = if removing { "  removing" } else { "" };
+                    let removing = if removing { format!("  {REMOVING}") } else { String::new() };
                     let on = Some(self.placed(group)).filter(|on| !on.is_empty());
                     let on = on.map(|on| format!("  {}", one_line(app, &on)));
-                    let on = on.filter(|on| across >= TITLE_LEAST + columns(app, removing) + columns(app, on));
+                    let on = on.filter(|on| across >= TITLE_LEAST + columns(app, &removing) + columns(app, on));
                     let on = on.unwrap_or_default();
-                    let room = across.saturating_sub(columns(app, removing) + columns(app, &on));
+                    let room = across.saturating_sub(columns(app, &removing) + columns(app, &on));
                     let title = cut_end(app, &one_line(app, group.title()), room);
                     view.add(&Text::new(app, title).bold().grow(1.0).wrap(WrapMode::None));
                     view.add(&Text::new(app, on).fg(theme.muted).wrap(WrapMode::None));
                     view.add(&Text::new(app, removing).fg(theme.muted).wrap(WrapMode::None));
                 }
                 Row::Settled { count, open, .. } => {
-                    let shelf = format!("{} Settled {count}", if *open { "▾" } else { "▸" });
+                    let shelf = format!("{} {SETTLED} {count}", if *open { "▾" } else { "▸" });
                     let shelf = cut_end(app, &shelf, across);
                     view.add(&Text::new(app, shelf).fg(theme.muted).grow(1.0).wrap(WrapMode::None));
                 }
                 Row::Thread { machine, thread, project } => {
-                    let activity = family.activity(&list, ThreadAt::new(*machine, thread.id));
                     // Reading a reply reveals whatever still runs. The dot itself never joins the spinner.
                     let stands = if narrow && thread.unseen {
                         ThreadStanding::Done
                     } else {
+                        let activity = family.activity(&list, ThreadAt::new(*machine, thread.id));
                         self.row_stands(&list, activity, *machine, thread)
                     };
                     let (word, color) = stands.drawn(&theme);
@@ -204,35 +185,19 @@ impl List {
                         false => (word, STATE_COLUMNS),
                     };
                     let mut room = across.saturating_sub(state_columns);
-                    let (tasks, commands) = (activity.tasks, activity.commands);
-                    let fits = |badge: &String| !badge.is_empty() && room >= TITLE_LEAST + 2 + columns(app, badge);
-                    let badges = [running_badge(tasks, commands, narrow), running_badge(tasks, commands, true)];
-                    let running = badges.into_iter().find(fits).unwrap_or_default();
-                    let shows_running = !running.is_empty();
-                    if shows_running {
-                        room -= 2 + columns(app, &running);
-                    }
-                    let agent = provider_name(&thread.agent);
-                    let (title, agent_name) = (one_line(app, &thread.title), one_line(app, agent));
-                    let least = if narrow { columns(app, &title).max(TITLE_LEAST) } else { TITLE_LEAST };
-                    let mut shows = |name: &str| {
-                        let wants = 2 + columns(app, name);
-                        let shows = room >= least + wants;
-                        if shows {
-                            room -= wants;
+                    let title = one_line(app, &thread.title);
+                    let project = project.and_then(|project| {
+                        let least = if narrow { columns(app, &title).max(TITLE_LEAST) } else { TITLE_LEAST };
+                        let project = format!("  {}", one_line(app, project));
+                        let width = columns(app, &project);
+                        if room < least + width {
+                            return None;
                         }
-                        shows
-                    };
-                    let project = project.map(|title| one_line(app, title)).filter(|title| shows(title));
-                    let kept = listing::kept(&thread.place, (self.now)());
-                    let shows_kept = !kept.is_empty() && shows(&kept);
-                    let pulls = thread.pull_request.map(|badge| painted(standing::pull_requests_word(badge), &theme));
-                    let pulls = pulls.filter(|(word, _)| shows(word));
-                    let branch = branch_shown(app, thread.head.as_ref(), thread.worktree);
-                    let shows_branch = branch.is_empty() || (!narrow && shows(&branch));
-                    let shows_agent = !narrow && shows_branch && shows(&agent_name);
+                        room -= width;
+                        Some(project)
+                    });
                     let title: Span<'static> = match title.as_str() {
-                        "" => cut_end(app, "new thread", room).fg(theme.muted),
+                        "" => cut_end(app, UNTITLED, room).fg(theme.muted),
                         title => cut_end(app, title, room).into(),
                     };
                     let title = Text::new(app, vec![title]).grow(1.0).wrap(WrapMode::None);
@@ -246,23 +211,7 @@ impl List {
                     view.add(&state);
                     view.add(&title);
                     if let Some(project) = project {
-                        view.add(&Text::new(app, format!("  {project}")).fg(theme.muted).wrap(WrapMode::None));
-                    }
-                    if shows_running {
-                        view.add(&Text::new(app, format!("  {running}")).fg(theme.muted).wrap(WrapMode::None));
-                    }
-                    if shows_kept {
-                        view.add(&Text::new(app, format!("  {kept}")).fg(theme.muted).wrap(WrapMode::None));
-                    }
-                    if let Some((word, color)) = pulls {
-                        view.add(&Text::new(app, format!("  {word}")).fg(color).wrap(WrapMode::None));
-                    }
-                    if shows_branch && !branch.is_empty() {
-                        view.add(&Text::new(app, format!("  {branch}")).fg(theme.muted).wrap(WrapMode::None));
-                    }
-                    if shows_agent {
-                        let name = format!("  {agent_name}");
-                        view.add(&Text::new(app, name).fg(theme.muted).wrap(WrapMode::None));
+                        view.add(&Text::new(app, project).fg(theme.muted).wrap(WrapMode::None));
                     }
                 }
             }
