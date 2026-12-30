@@ -1,6 +1,6 @@
 # Sources
 
-The desktop and iPhone apps built from a public checkout carry the five Inter files listed in [inter.txt](../inter.txt). Official builds point `LITHIUM_THE_FUTURE_DIR` at a private directory containing the five licensed files of The Future listed in [the-future.txt](../the-future.txt). Both apps require the entire set when that variable is set or the ignored directory `apps/gui/fonts/the-future/` exists.
+The desktop and iPhone apps built from a public checkout carry the five Inter files listed in [inter.txt](../inter.txt). Official builds point `LITHIUM_FONTS_DIR` at a private directory containing the five static Söhne files listed in [soehne.txt](../soehne.txt). Both apps require the entire set when that variable is set or the ignored directory `apps/gui/fonts/soehne/` exists. Each manifest names the family on the first line and pairs each role with a file named for its PostScript name.
 
 ## Inter
 
@@ -17,8 +17,8 @@ The desktop and iPhone apps built from a public checkout carry the five Inter fi
 
 ## Why these files
 
-Inter uses weights 400, 500 and 600. Regular and semibold also have italic faces, so a reply can set strong text in italics. The Future uses Regular (400) for text, Medium (500) for the interface and Bold (700) for headlines and strong emphasis. Regular and Bold have matching italics.
+Both families use 400 for reading and writing, 500 for the interface, and 600 for headlines and strong emphasis. For Söhne these weights are Buch, Kräftig and Halbfett. The reading and strong weights each have a matching italic.
 
 The release also carries Inter as one variable font for each of upright and italic. GPUI's text system on Linux loads a variable font at its regular weight alone, so every weight asked of it is drawn the same, which is why the app carries the static files instead.
 
-Each package includes the notice for the family it carries. The desktop package keeps it in `licenses/` and the iPhone bundle in `Notices/licenses/`. Builds with Inter include its [license](LICENSE). Builds with The Future include [Klim Type Foundry’s notice](../THE-FUTURE-NOTICE) from the supplied files.
+Each package includes the notice for the family it carries. The desktop package keeps it in `licenses/` and the iPhone bundle in `Notices/licenses/`. Builds with Inter include its [license](LICENSE). Builds with Söhne include [Klim Type Foundry’s notice](../SOEHNE-NOTICE) from the supplied files.

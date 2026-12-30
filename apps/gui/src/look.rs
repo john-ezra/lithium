@@ -24,8 +24,7 @@ use lithium_client::panel::{self, Rgba};
 use lithium_client::theme::{self, ThemeChoice};
 use std::sync::Arc;
 
-// The Future needs one more pixel to keep its lowercase letters as legible as Inter's.
-const TEXT_SIZE: f32 = if cfg!(the_future) { 14. } else { 13. };
+const TEXT_SIZE: f32 = 14.;
 
 /// The size the chrome is set in: lists, bars, headings and dialogs.
 pub const TEXT: Pixels = px(TEXT_SIZE);
@@ -49,18 +48,18 @@ pub const SMALL_CODE: Pixels = px(11.5);
 pub const FINDING: Pixels = px(15.);
 /// The one large line of a page that has nothing said on it yet, which asks what to say, and how far apart its lines
 /// stand.
-pub const HEADLINE: Pixels = px(if cfg!(the_future) { 19.25 } else { 18. });
+pub const HEADLINE: Pixels = px(18.);
 pub const HEADLINE_LINE: Pixels = px(26.);
 /// A key in its chip.
 pub const KEY: Pixels = px(11.);
 /// The default for the interface, outside the text that is read and written.
-pub const INTERFACE: FontWeight = if cfg!(the_future) { FontWeight::MEDIUM } else { FontWeight::NORMAL };
+pub const INTERFACE: FontWeight = FontWeight::MEDIUM;
 /// Pane titles, labels and the selected row.
-pub const EMPHASIS: FontWeight = FontWeight::MEDIUM;
+pub const EMPHASIS: FontWeight = INTERFACE;
 /// Strong text in a reply and matched words.
-pub const STRONG: FontWeight = if cfg!(the_future) { FontWeight::BOLD } else { FontWeight::SEMIBOLD };
+pub const STRONG: FontWeight = FontWeight::SEMIBOLD;
 /// The headline of a page.
-pub const TITLE_WEIGHT: FontWeight = if cfg!(the_future) { STRONG } else { EMPHASIS };
+pub const TITLE_WEIGHT: FontWeight = STRONG;
 /// The unit every space is counted in.
 pub const UNIT: Pixels = px(4.);
 /// A column's margin, and the page's.
@@ -206,6 +205,9 @@ fn window_appearance(choice: ThemeChoice, cx: &App) -> Mode {
 
 /// Reads the choice kept in the state directory, sets the look from it, and follows what changes it.
 pub fn start(places: &Places, cx: &mut App) {
+    // Subpixel smoothing puts colored edges on small, high-contrast text on Linux.
+    #[cfg(target_os = "linux")]
+    cx.set_text_rendering_mode(gpui::TextRenderingMode::Grayscale);
     let chosen = theme::Look::new(theme::Display::Desktop, places.state.as_deref(), places.home.as_deref());
     let faces = fonts::start(cx);
     let palette = chosen.palette(window_appearance(chosen.choice(), cx));
@@ -272,25 +274,23 @@ fn kit(colors: &Colors, scrim: Hsla, palette: &Palette, sans: SharedString, mono
             theme.highlight_theme = code;
         }
     });
-    if cfg!(the_future) {
-        // Previews and pull requests take their Markdown from the kit's defaults. Keep its syntax highlighter.
-        let style = markdown(cx).with_heading(|_| StyleRefinement::default().font_weight(TITLE_WEIGHT));
-        TextViewDefaults::global(cx).with_style(style).install(cx);
-    }
+    // Previews and pull requests take their Markdown from the kit's defaults. Keep its syntax highlighter.
+    let style = markdown(cx).with_heading(|_| StyleRefinement::default().font_weight(TITLE_WEIGHT));
+    TextViewDefaults::global(cx).with_style(style).install(cx);
 }
 
 /// Base distinguishes strong spans from headings. Its component wrapper only lets us change the size of a heading.
 pub fn markdown(cx: &App) -> TextViewStyle {
     let theme = gpui_component::Theme::global(cx);
-    let style = TextViewStyle::from_theme(cx.global())
+    TextViewStyle::from_theme(cx.global())
         .with_link(theme.link)
         .with_link_hover(theme.link_hover)
         .with_code_background(theme.muted)
         .with_code_block(StyleRefinement::default().rounded(theme.radius))
         .with_table(StyleRefinement::default().rounded(theme.radius))
         .with_table_head(StyleRefinement::default().bg(theme.table_head).text_color(theme.table_head_foreground))
-        .with_table_row_hover(theme.table_hover);
-    if cfg!(the_future) { style.with_strong(STRONG.into()) } else { style }
+        .with_table_row_hover(theme.table_hover)
+        .with_strong(STRONG.into())
 }
 
 /// Code in a reply colored as the terminal interface colors it: each name the kit's highlight theme sets, as the client
@@ -373,8 +373,7 @@ pub fn reading_heading(level: u8) -> StyleRefinement {
         3 => READING + px(1.),
         _ => READING,
     };
-    let heading = StyleRefinement::default().text_size(size);
-    if cfg!(the_future) { heading.font_weight(TITLE_WEIGHT) } else { heading }
+    StyleRefinement::default().text_size(size).font_weight(TITLE_WEIGHT)
 }
 
 /// A column or dialog heading uses the same size as the rows below it.
