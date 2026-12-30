@@ -98,10 +98,11 @@ fn kind(asked: &ClientMessage) -> usize {
         M::PooledAccounts(_) => 79,
         M::Outline(_) => 80,
         M::FollowTask(_) => 81,
+        M::Piece(_) => 83,
     }
 }
 
-const KINDS: usize = 83;
+const KINDS: usize = 84;
 
 /// Each asks of a thread, a project, or a task the daemon does not have, or of what is harmless to ask here, so that
 /// none reaches beyond the test's folder.
@@ -208,6 +209,7 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         }
         .into(),
         request::Content { sha256: ContentHash([0; 32]) }.into(),
+        request::Piece { thread, sha256: ContentHash([0; 32]), at: 0, bytes: Bytes(Vec::new()) }.into(),
         request::File { thread, path: "README.md".to_owned() }.into(),
         request::Picture { thread, path: "shot.png".to_owned() }.into(),
         request::LeaveStream { stream: RequestId(4242) }.into(),

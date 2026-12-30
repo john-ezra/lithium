@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use tokio::sync::watch;
 
 pub(crate) const INLINE_LIMIT: usize = 8 * 1024;
 
@@ -20,6 +21,8 @@ pub(super) struct Content {
     /// Held from finding a content's file missing until it is on disk and its thread noted as referring to it, and
     /// while an unreferred file is removed, so that no content is removed that a thread has just been handed.
     state: Mutex<State>,
+    /// Counts the files kept that [followed](lithium_protocol::Following) their messages, for whoever waits for one.
+    followed: watch::Sender<u64>,
 }
 
 #[derive(Default)]
@@ -29,6 +32,8 @@ struct State {
     incomplete: bool,
     /// A thread that is not here, such as one deleted, keeps nothing.
     threads: HashMap<ThreadId, HashSet<ContentHash>>,
+    /// What a message names that is yet to [follow](lithium_protocol::Following) it.
+    awaited: HashSet<ContentHash>,
 }
 
 impl State {
@@ -46,7 +51,7 @@ impl Content {
                 std::fs::remove_file(entry.path())?;
             }
         }
-        Ok(Self { directory, state: Mutex::new(State::default()) })
+        Ok(Self { directory, state: Mutex::new(State::default()), followed: watch::Sender::new(0) })
     }
 
     pub(super) fn note(&self, thread: ThreadId, referred: Option<HashSet<ContentHash>>) {
@@ -91,13 +96,51 @@ impl Content {
         Ok(Attachment::File { name, media_type, sha256, size: bytes.len() as u64, pasted })
     }
 
+    /// Whether the file, which a message of `thread` gives `name`, is kept already. The thread then refers to it, and
+    /// it is awaited otherwise. Blocks on the disk.
+    pub(super) fn refer(&self, thread: ThreadId, sha256: ContentHash, name: &str) -> io::Result<bool> {
+        let path = self.directory.join(file_name(&sha256, name));
+        let mut state = self.lock();
+        let referred = state.threads.get_mut(&thread).ok_or_else(deleted)?;
+        let kept = path.exists();
+        if kept {
+            referred.insert(sha256);
+        } else {
+            state.awaited.insert(sha256);
+        }
+        Ok(kept)
+    }
+
+    /// Under each of `names`, which a message of the thread gave it. Blocks on the disk.
+    pub(super) fn keep_followed(
+        &self,
+        thread: ThreadId,
+        sha256: ContentHash,
+        names: &[String],
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        for name in names {
+            self.hold(thread, sha256, &file_name(&sha256, name), bytes)?;
+        }
+        self.lock().awaited.remove(&sha256);
+        self.followed.send_modify(|kept| *kept += 1);
+        Ok(())
+    }
+
+    /// Changes as a file that followed its message is kept.
+    pub(super) fn followed(&self) -> watch::Receiver<u64> {
+        self.followed.subscribe()
+    }
+
+    pub(super) fn awaits(&self, hash: &ContentHash) -> bool {
+        self.lock().awaited.contains(hash)
+    }
+
     fn hold(&self, thread: ThreadId, sha256: ContentHash, name: &str, bytes: &[u8]) -> io::Result<()> {
         let path = self.directory.join(name);
         let mut state = self.lock();
         let State { next, threads, .. } = &mut *state;
-        let Some(referred) = threads.get_mut(&thread) else {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "the conversation has been deleted"));
-        };
+        let referred = threads.get_mut(&thread).ok_or_else(deleted)?;
         if !path.exists() {
             self.write(next, &path, bytes)?;
         }
@@ -188,6 +231,10 @@ impl Content {
         }
         sync_directory(&self.directory)
     }
+}
+
+fn deleted() -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, "the conversation has been deleted")
 }
 
 fn file_name(sha256: &ContentHash, name: &str) -> String {

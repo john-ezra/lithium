@@ -1,3 +1,4 @@
+use super::arriving::Taken;
 use super::follows::{GroupFeed, ScheduleFeed, WorkspaceFeed};
 use super::threads::Starting;
 use super::{Connection, Replying};
@@ -10,8 +11,8 @@ use crate::setup::AskedBy;
 use crate::thread::{ForkAt, SentMessage, Thread};
 use lithium_protocol::request;
 use lithium_protocol::{
-    At, Call, ClientMessage, Deleted, Delivered, Ended, Failure, FileMatches, Found, Replies, RequestId, Source,
-    Streamed, Subscription, ThreadId,
+    At, Call, ClientMessage, Deleted, Delivered, Ended, Failure, FileMatches, Found, Replies, RequestId, SentFile,
+    Source, Streamed, Subscription, ThreadId,
 };
 use std::io;
 use std::path::Path;
@@ -410,6 +411,20 @@ impl<W> Connection<'_, W> {
                 let (reply, models) = (asked.replier(request), daemon.agents().models(asked.agent));
                 Replying::read(reply, async move { Ok(models.await) })
             }
+            ClientMessage::Piece(asked) => {
+                let (reply, thread, sha256) = (asked.replier(request), asked.thread, asked.sha256);
+                match self.arriving.take(daemon, asked).await {
+                    Ok(Taken::Held(held)) => Replying::Now(reply.reply(Ok(held))),
+                    Ok(Taken::Whole { names, bytes }) => {
+                        let daemon = daemon.clone();
+                        Replying::run(reply, async move {
+                            let kept = crate::attachments::keep_followed(daemon.store(), thread, sha256, names, bytes);
+                            kept.await.map_err(Failure::failed)
+                        })
+                    }
+                    Err(refused) => Replying::Now(reply.reply(Err(refused))),
+                }
+            }
             ClientMessage::Content(asked) => {
                 let (reply, content) = (asked.replier(request), daemon.store().content_of(asked.sha256));
                 Replying::read(reply, async move { content.await.map_err(Failure::not_found) })
@@ -639,14 +654,19 @@ async fn take_message(
 ) -> Result<(Option<Delivered>, At), Failure> {
     let request::Send { thread: id, text, send_id, agent, selection, steer, attachments } = asked;
     let thread = daemon.thread(id).ok_or_else(|| Failure::not_found(no_such_thread(id)))?;
+    let following = attachments.iter().any(|file| matches!(file, SentFile::Following(_)));
     // Kept before the message is sent, since the message refers to them.
     let kept = crate::attachments::keep(daemon.store(), id, attachments).await.map_err(Failure::failed)?;
+    // A person's message is offered to the turn it was sent into once its files are kept, and after each they sent
+    // into it before. An agent's, which no file follows, is offered as it is taken, and the agent told how it joined.
+    let into = steer.filter(|_| from == Sender::Person);
+    let arrived = into.filter(|_| following).map(|_| daemon.store().arrived(&kept));
     let message = SentMessage {
         text,
         send_id,
         agent: agent.clone(),
         selection: selection.clone(),
-        steer,
+        steer: steer.filter(|_| into.is_none()),
         attachments: kept,
         unattended: from != Sender::Person,
         scheduled_task: None,
@@ -657,6 +677,9 @@ async fn take_message(
     };
     let sent = crate::delegation::send(daemon, &thread, message, author).map_err(Failure::failed)?;
     let Some(taken) = sent else { return Ok((None, thread.at())) };
+    if let Some(turn) = into {
+        thread.send_into(taken.message, turn, arrived);
+    }
     let taken = if from == (Sender::Agent { restart: true }) { taken.restarting(&thread) } else { taken };
     let listed = |count: Option<u64>| count.map_or_else(At::default, |count| At::of(Source::Workspace, count));
     let on = agent.unwrap_or_else(|| thread.runs_on().0);

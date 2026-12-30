@@ -63,7 +63,7 @@ pub use account::{
     Account, AccountChange, AccountPreference, PreferenceEdit, PreferenceSource, ProviderSetting, SignIn,
 };
 pub use allows::{ARCHIVING_WHILE_RUNNING, Action, SETTLING_WHILE_RUNNING};
-pub use attachment::{Attachment, ContentHash, Upload};
+pub use attachment::{Attachment, ContentHash, Following, SentFile, Upload};
 pub use browse::{Folder, FolderListing};
 pub use choice::{Favorites, ModelOption, OptionValue, Options, RememberedChoice, Writer};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
@@ -152,6 +152,9 @@ pub const PROXY_ROUTING: &str = "proxy_routing";
 /// Reads a daemon's long lines in the parts [`Outgoing`] cuts them into, which let shorter ones go between.
 pub const PARTS: &str = "parts";
 
+/// Takes a message's files after the message, as [`Following`] says.
+pub const FILES_FOLLOW: &str = "files_follow";
+
 /// Offered by a reader, not a daemon: the whole of what a stream follows may come compressed, as may any item of the
 /// group's stream.
 pub const PACKED_WHOLES: &str = "packed_wholes";
@@ -181,6 +184,7 @@ impl Hello {
                 PROXIES.into(),
                 PROXY_ROUTING.into(),
                 PARTS.into(),
+                FILES_FOLLOW.into(),
             ],
         }
     }
@@ -349,6 +353,7 @@ requests! {
         Diff => Diff,
         PullRequestDiff => DiffPage,
         Content => Bytes,
+        Piece => u64,
         File => String,
         Picture => Bytes,
         CloseTerminal => (),

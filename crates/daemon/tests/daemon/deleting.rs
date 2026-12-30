@@ -274,7 +274,7 @@ fn a_file_the_user_attached_is_where_the_agent_is_pointed_is_read_by_its_hash_an
                 text,
                 send_id,
                 selection: None,
-                attachments: vec![shot],
+                attachments: vec![shot.into()],
             })
             .await;
         for event in client.events_until_turn_completes(thread.id).await {

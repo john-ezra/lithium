@@ -125,7 +125,7 @@ fn opening_a_side_chat_keeps_the_draft_and_its_file_in_the_parent() {
     let [(ThreadId(2), "An aside", []), (THREAD, "Continue", [attachment])] = deliveries.as_slice() else {
         panic!("{deliveries:?}");
     };
-    assert_eq!(attachment.bytes.0, b"For the parent");
+    assert_eq!(whole(attachment).bytes.0, b"For the parent");
 }
 
 /// What the side chat's pane shows of [`side_chat_with_a_message`], and nothing else does.
@@ -182,7 +182,7 @@ fn an_attachment_sent_alone_in_a_side_chat_goes_only_to_that_chat() {
     let [(ThreadId(2), "", [attachment]), (THREAD, "Continue", [])] = deliveries.as_slice() else {
         panic!("{deliveries:?}");
     };
-    assert_eq!(attachment.bytes.0, b"For the side chat");
+    assert_eq!(whole(attachment).bytes.0, b"For the side chat");
 }
 
 /// A message the user sent a side chat is their work, which closing its pane before the side chat has run would

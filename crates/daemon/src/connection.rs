@@ -3,6 +3,7 @@
 //! A request that opens a stream is replied to like any other, and its stream's lines follow under the same id. What is
 //! being written never holds up what is read, and `turns` says how it is shared among the requests answered.
 
+mod arriving;
 mod caller;
 mod dispatch;
 mod follows;
@@ -102,6 +103,7 @@ struct Connection<'d, W> {
     /// The client's.
     hello: Hello,
     turns: Turns<W>,
+    arriving: arriving::Arriving,
     /// Each start carried out on its own comes back here to open its thread's stream.
     starts: mpsc::UnboundedSender<Started>,
     started: mpsc::UnboundedReceiver<Started>,
@@ -164,6 +166,7 @@ impl<'d, W> Connection<'d, W> {
             caller,
             hello,
             turns,
+            arriving: arriving::Arriving::default(),
             starts,
             started,
             streams: HashMap::new(),

@@ -31,6 +31,9 @@ struct OfThread {
     thread: ThreadId,
     draft: Draft,
     sent: Vec<SubmittedMessage>,
+    /// Those the thread took whose files are still to follow them, which are not sent again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    following: Vec<SubmittedMessage>,
     /// What its next message is to run on.
     chosen: Option<Selection>,
     /// The one `chosen` is a choice of.
@@ -65,7 +68,7 @@ impl Daemons {
     pub(crate) fn untaken(&self) -> Untaken {
         let drafted = self.unsent().threads();
         let held = self.each.iter().flat_map(|(machine, daemon)| {
-            let held = daemon.submitted.keys().chain(daemon.chosen.keys());
+            let held = daemon.submitted.keys().chain(daemon.following.keys()).chain(daemon.chosen.keys());
             held.map(|thread| ThreadAt::new(*machine, *thread))
         });
         let threads: HashSet<ThreadAt> = drafted.chain(held).collect();
@@ -77,6 +80,7 @@ impl Daemons {
                 thread: id.id,
                 draft: Arc::unwrap_or_clone(self.unsent().draft(DraftOf::Thread(id))),
                 sent: daemon.and_then(|daemon| daemon.submitted.get(&id.id)).cloned().unwrap_or_default(),
+                following: daemon.and_then(|daemon| daemon.following.get(&id.id)).cloned().unwrap_or_default(),
                 chosen,
                 agent,
             }
@@ -101,7 +105,7 @@ impl Daemons {
     /// What was typed for a machine no longer in the group goes, as it does when one leaves.
     pub(crate) fn take_up(&mut self, untaken: Untaken) {
         let Untaken { threads, new, starting, side_chats } = untaken;
-        for OfThread { machine, thread, draft, sent, chosen, agent } in threads {
+        for OfThread { machine, thread, draft, sent, following, chosen, agent } in threads {
             let Some(machine) = self.machines().of_paired(machine.as_deref()) else { continue };
             let id = ThreadAt::new(machine, thread);
             self.unsent.hold(id, draft);
@@ -109,10 +113,14 @@ impl Daemons {
             if let Some(selection) = chosen {
                 daemon.chosen.insert(thread, Choice { agent, selection });
             }
+            if !following.is_empty() {
+                daemon.following.insert(thread, following);
+            }
             if !sent.is_empty() {
                 daemon.submitted.insert(thread, sent);
                 self.follow_sent(id);
             }
+            self.send_pieces(machine);
         }
         for (machine, chat) in side_chats {
             let Some(machine) = self.machines().of_paired(machine.as_deref()) else { continue };

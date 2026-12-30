@@ -12,7 +12,7 @@ use lithium_protocol::{
     ItemState, Limits, PoolRecovery, Question, Reply, Selection, Settings, Task, ThreadEvent, ThreadId, WaitingMessage,
     since_cleared,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Weak};
 use tokio::sync::{mpsc, oneshot};
@@ -45,6 +45,9 @@ struct LiveTurn {
     pending: Option<ItemId>,
     /// The daemon's own messages that [`TurnState::lapse`] found in the hands of the agent's program.
     lapsed: Vec<ItemId>,
+    /// Messages a person sent into the turn that the agent is yet to be offered, in the order sent, each with whether
+    /// its files are kept.
+    put_off: VecDeque<(ItemId, bool)>,
 }
 
 /// What one of the daemon's own messages tells the agent of.
@@ -134,6 +137,7 @@ impl TurnState {
             private,
             lapsed,
             native_prompts: Vec::new(),
+            put_off: VecDeque::new(),
         });
         Some((item, from_user, interrupted, chosen))
     }
@@ -409,10 +413,41 @@ impl TurnState {
             let _ = running.to_agent.send(FromUser::ReadNow(message));
             return false;
         }
-        let Some(waiting) = self.users_waiting(log, message) else { return false };
+        self.offer_waiting(log, message)
+    }
+
+    /// Whether the agent of the turn that runs was offered the message, which waits.
+    fn offer_waiting(&self, log: &Log, message: ItemId) -> bool {
+        let (Some(running), Some(waiting)) = (self.taking(), self.users_waiting(log, message)) else { return false };
         log.thread().can_steer(waiting)
             && !super::is_command(&waiting.text)
             && running.to_agent.send(FromUser::Steer(message)).is_ok()
+    }
+
+    /// As [`Self::send_now`] of a message a person sent into `turn`, but in the order they sent such messages: one
+    /// whose files are not `kept` is put off until [`Self::kept`] says they are, and so is each sent after it, so that
+    /// the agent hears them as they were sent.
+    pub(super) fn send_into(&mut self, log: &Log, message: ItemId, turn: ItemId, kept: bool) {
+        let Some(live) = self.live.as_mut().filter(|_| log.thread().running_turn == Some(turn)) else { return };
+        if kept && live.put_off.is_empty() {
+            self.send_now(log, message, turn);
+        } else {
+            live.put_off.push_back((message, kept));
+        }
+    }
+
+    /// The files of `message` are kept: the agent is offered each message put off, as far as the first whose files are
+    /// not. One that no longer waits, as one the user has since sent now, is passed over.
+    pub(super) fn kept(&mut self, log: &Log, message: ItemId) {
+        let Some(live) = &mut self.live else { return };
+        if let Some((_, kept)) = live.put_off.iter_mut().find(|(put_off, _)| *put_off == message) {
+            *kept = true;
+        }
+        let ready = live.put_off.iter().take_while(|(_, kept)| *kept).count();
+        let ready: Vec<ItemId> = live.put_off.drain(..ready).map(|(message, _)| message).collect();
+        for message in ready {
+            self.offer_waiting(log, message);
+        }
     }
 
     /// As [`super::Thread::restart_with`] says.

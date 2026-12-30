@@ -280,7 +280,7 @@ fn a_refused_palette_action_leaves_the_message_and_its_file_for_the_next_send() 
     let [(crate::handoff::REQUEST, []), ("Continue", [attachment])] = deliveries.as_slice() else {
         panic!("{deliveries:?}");
     };
-    assert_eq!(attachment.bytes.0, b"Draft notes");
+    assert_eq!(whole(attachment).bytes.0, b"Draft notes");
 }
 
 #[test]

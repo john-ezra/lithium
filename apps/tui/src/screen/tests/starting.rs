@@ -126,7 +126,7 @@ fn what_is_typed_and_attached_while_a_new_thread_starts_is_that_threads_and_no_l
     let Some(ClientMessage::Send(request::Send { thread, text, attachments, .. })) = sent_then else {
         panic!("{sent_then:?}")
     };
-    let names: Vec<_> = attachments.iter().map(|file| file.name.as_str()).collect();
+    let names: Vec<_> = attachments.iter().map(|file| whole(file).name.as_str()).collect();
     assert_eq!((thread, text.as_str(), &names[..]), (ThreadId(7), "And then", &["shot.png"][..]));
     assert!(!new.contains("And then") && !new.contains("shot.png"), "{new}");
 }
@@ -312,7 +312,7 @@ fn a_thread_chosen_in_the_search_while_a_new_thread_starts_leaves_its_first_mess
         panic!("the first message was not sent")
     };
     assert_eq!((thread, text.as_str(), attachments.len()), (ThreadId(9), "Hello", 1));
-    assert_eq!(attachments[0].bytes, Bytes(pasted.into_bytes()));
+    assert_eq!(whole(&attachments[0]).bytes, Bytes(pasted.into_bytes()));
 }
 
 /// A thread made on a branch other than the one the box shows looks right until the user finds their work there.

@@ -681,19 +681,71 @@ impl Store {
         self.0.content.keep_upload(thread, upload)
     }
 
+    /// Whether the file, which a message of the thread gives `name` and which is to follow it as
+    /// [`lithium_protocol::Following`] says, is kept already. Blocks on the disk.
+    pub(crate) fn refer(&self, thread: ThreadId, sha256: ContentHash, name: &str) -> io::Result<bool> {
+        let _open = self.writing()?;
+        self.0.content.refer(thread, sha256, name)
+    }
+
+    /// A file that followed its message, whole, under each of the `names` the thread's messages gave it. Blocks on the
+    /// disk.
+    pub(crate) fn keep_followed(
+        &self,
+        thread: ThreadId,
+        sha256: ContentHash,
+        names: &[String],
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        let _open = self.writing()?;
+        self.0.content.keep_followed(thread, sha256, names, bytes)
+    }
+
+    /// Ends once every file among `attachments` is kept, as one that follows its message is once all of it has come,
+    /// which is never where nobody sends it.
+    pub(crate) fn arrived(&self, attachments: &[Attachment]) -> impl Future<Output = ()> + Send + 'static {
+        let paths: Vec<PathBuf> = attachments.iter().filter_map(|attachment| self.path_of(attachment)).collect();
+        // Not the store itself, which another daemon may open only once every clone of it is gone.
+        let mut followed = self.0.content.followed();
+        async move {
+            loop {
+                // Seen before the files are looked for, so that one kept meanwhile is looked for again.
+                followed.borrow_and_update();
+                if paths.iter().all(|path| path.exists()) || followed.changed().await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Where the file is kept, or will be once it has followed its message.
     pub(crate) fn path_of(&self, attachment: &Attachment) -> Option<PathBuf> {
         self.0.content.path(attachment)
     }
 
-    /// What it keeps of `hash`. The error is for the user.
+    /// What it keeps of `hash`, once it has come where a message names it and it is yet to follow. The error is for
+    /// the user.
     pub(crate) fn content_of(&self, hash: ContentHash) -> impl Future<Output = Result<Bytes, String>> + Send + 'static {
-        let store = self.clone();
+        // Not the store itself while it waits, since another daemon may open the directory only once every clone of
+        // the store is gone.
+        let (store, mut followed) = (Arc::downgrade(&self.0), self.0.content.followed());
         async move {
-            match tokio::task::spawn_blocking(move || store.kept(&hash)).await {
-                Ok(Ok(bytes)) => Ok(Bytes(bytes)),
-                Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => Err("it is no longer kept".to_owned()),
-                Ok(Err(error)) => Err(format!("the daemon could not read it: {error}")),
-                Err(_) => Err("the daemon failed in reading it".to_owned()),
+            let unkept = || "it is no longer kept".to_owned();
+            loop {
+                let store = store.upgrade().map(Store).ok_or_else(unkept)?;
+                // Both before the read, so that a file kept during it is read again.
+                followed.borrow_and_update();
+                let awaited = store.0.content.awaits(&hash);
+                match tokio::task::spawn_blocking(move || store.kept(&hash)).await {
+                    Ok(Ok(bytes)) => return Ok(Bytes(bytes)),
+                    Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {
+                        if !awaited || followed.changed().await.is_err() {
+                            return Err(unkept());
+                        }
+                    }
+                    Ok(Err(error)) => return Err(format!("the daemon could not read it: {error}")),
+                    Err(_) => return Err("the daemon failed in reading it".to_owned()),
+                }
             }
         }
     }

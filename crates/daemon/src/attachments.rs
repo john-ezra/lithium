@@ -1,9 +1,11 @@
 //! Every agent is told in the message's text where each file is kept, so that it can read the file with its own tools.
 
 use crate::store::Store;
-use lithium_protocol::{Attachment, Bytes, ThreadId, Upload};
+use lithium_protocol::{Attachment, Bytes, ContentHash, SentFile, ThreadId};
+use sha2::{Digest, Sha256};
 use std::io;
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attached {
@@ -57,19 +59,75 @@ impl Attached {
 
 const NATIVE_IMAGES: [&str; 4] = ["image/gif", "image/jpeg", "image/png", "image/webp"];
 
-/// In order. When one cannot be kept, none of them is referred to.
-pub(crate) async fn keep(store: &Store, thread: ThreadId, uploads: Vec<Upload>) -> Result<Vec<Attachment>, String> {
-    if uploads.is_empty() {
+/// In order. When one cannot be kept, none of them is referred to. One that follows its message, as
+/// [`lithium_protocol::Following`] says, is referred to as it will be kept.
+pub(crate) async fn keep(store: &Store, thread: ThreadId, files: Vec<SentFile>) -> Result<Vec<Attachment>, String> {
+    if files.is_empty() {
         return Ok(Vec::new());
     }
     let store = store.clone();
-    let kept = tokio::task::spawn_blocking(move || {
-        uploads.into_iter().map(|upload| store.keep_upload(thread, upload)).collect::<io::Result<Vec<_>>>()
-    });
-    match kept.await.map_err(io::Error::other) {
+    let kept = move || {
+        let kept = files.into_iter().map(|file| match file {
+            SentFile::Whole(upload) => store.keep_upload(thread, upload),
+            SentFile::Following(file) => store.refer(thread, file.sha256, &file.name).map(|_| file.into()),
+        });
+        kept.collect()
+    };
+    on_disk(kept).await
+}
+
+/// Those of `names`, which the thread's messages give the file, that it is not kept under yet.
+pub(crate) async fn unkept(
+    store: &Store,
+    thread: ThreadId,
+    sha256: ContentHash,
+    names: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let store = store.clone();
+    let unkept = move || {
+        let kept = names.into_iter().map(|name| Ok((store.refer(thread, sha256, &name)?, name)));
+        let kept = kept.collect::<io::Result<Vec<_>>>()?;
+        Ok(kept.into_iter().filter(|(kept, _)| !kept).map(|(_, name)| name).collect())
+    };
+    on_disk(unkept).await
+}
+
+/// The size of a file that followed its message, kept whole where it is the file the message named.
+pub(crate) async fn keep_followed(
+    store: &Store,
+    thread: ThreadId,
+    sha256: ContentHash,
+    names: Vec<String>,
+    bytes: Vec<u8>,
+) -> Result<u64, String> {
+    let store = store.clone();
+    let kept = move || {
+        if ContentHash(Sha256::digest(&bytes).into()) != sha256 {
+            return Err(io::Error::other("what came of it is not the file its message named"));
+        }
+        store.keep_followed(thread, sha256, &names, &bytes).map(|()| bytes.len() as u64)
+    };
+    on_disk(kept).await
+}
+
+/// What `kept` comes to, off the task that asks, or why not in words for the user.
+async fn on_disk<T: Send + 'static>(kept: impl FnOnce() -> io::Result<T> + Send + 'static) -> Result<T, String> {
+    match tokio::task::spawn_blocking(kept).await.map_err(io::Error::other) {
         Ok(Ok(kept)) => Ok(kept),
-        Ok(Err(error)) | Err(error) => Err(format!("the daemon could not keep a file attached to it: {error}")),
+        Ok(Err(error)) | Err(error) => Err(format!("The daemon could not keep a file attached to a message: {error}")),
     }
+}
+
+/// How long a name written from a message waits for the files yet to follow it. The agent waits for them without
+/// limit, and a name is not worth as much.
+const NAMED_WITHIN: Duration = Duration::from_secs(30);
+
+/// The files among `attachments` that are kept, for a name written from their message, which is not written without
+/// a picture that is still on its way where that comes soon.
+pub(crate) async fn kept_to_name(store: &Store, attachments: &[Attachment]) -> Vec<Attached> {
+    let _ = tokio::time::timeout(NAMED_WITHIN, store.arrived(attachments)).await;
+    let attached = attachments.iter().filter_map(|attachment| Attached::of(store, attachment));
+    attached.filter(|attached| attached.path.exists()).collect()
 }
 
 /// Each file is pointed to, whatever else the agent is handed of it.

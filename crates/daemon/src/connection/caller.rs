@@ -46,6 +46,7 @@ fn for_phones(message: &ClientMessage) -> bool {
         | Asked::SideChat(_)
         | Asked::Delete(_)
         | Asked::Send(_)
+        | Asked::Piece(_)
         | Asked::SendNow(_)
         | Asked::EditWaiting(_)
         | Asked::RemoveWaiting(_)
