@@ -1,5 +1,5 @@
 //! The app's faces. Prose and chrome are set in one the app carries, so that every machine draws the same look: its
-//! files are in `fonts/` beside the app's sources, are part of the program, and are given to GPUI as the app starts.
+//! files are embedded at build time and given to GPUI as the app starts.
 //! Code, keys, diffs and terminals are set in the system's own monospace face. Nothing is fetched, and nothing is
 //! installed among the system's faces.
 
@@ -7,7 +7,7 @@ use gpui::{App, SharedString};
 use std::borrow::Cow;
 
 // GPUI on Linux loads variable fonts only at their regular weight. Each weight and slant gets its own file.
-const CARRIED: &str = if cfg!(the_future) { "The Future" } else { "Inter" };
+const CARRIED: &str = env!("LITHIUM_SANS_FAMILY");
 const FILES: &[&[u8]] = include!(concat!(env!("OUT_DIR"), "/fonts.rs"));
 
 pub struct Faces {

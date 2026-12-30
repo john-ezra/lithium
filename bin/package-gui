@@ -32,6 +32,11 @@ case "$(uname -s)-$(uname -m)" in
 esac
 command -v sha256sum >/dev/null 2>&1 || { echo "package-gui: sha256sum is required" >&2; exit 1; }
 
+# The workflow on main builds dev and still passes the root of the private checkout under its old name.
+if [ "${LITHIUM_THE_FUTURE_DIR+set}" = set ] && [ "${LITHIUM_FONTS_DIR+set}" != set ]; then
+    export LITHIUM_FONTS_DIR="$LITHIUM_THE_FUTURE_DIR/soehne"
+fi
+
 bin/fetch-opentui
 version=${1:-0.0.0}
 export LITHIUM_PACKAGE_VERSION=$version
@@ -96,8 +101,8 @@ fi
 test "$("$package/bin/lithium-gui" --version)" = "lithium-gui $version"
 cp LICENSE.md "$package/$notices/"
 bin/crate-notices < "$work/artifacts.jsonl" > "$package/$notices/licenses/Rust"
-if [ "${LITHIUM_THE_FUTURE_DIR+set}" = set ] || [ -d apps/gui/fonts/the-future ]; then
-    cp apps/gui/fonts/THE-FUTURE-NOTICE "$package/$notices/licenses/TheFuture"
+if [ "${LITHIUM_FONTS_DIR+set}" = set ] || [ -d apps/gui/fonts/soehne ]; then
+    cp apps/gui/fonts/SOEHNE-NOTICE "$package/$notices/licenses/Sohne"
 else
     cp apps/gui/fonts/inter/LICENSE "$package/$notices/licenses/Inter"
 fi

@@ -74,11 +74,10 @@ struct NewThreadPage: View {
         let bright = Color(look.palette.foreground)
         let around = starts.project == nil ? bright : Color(look.palette.muted)
         let asks = Text(starts.asks).foregroundStyle(around)
-        let project = Text(starts.project ?? "").font(.sans(Size.headline, relativeTo: .title2, face: .title))
-            .foregroundStyle(bright)
+        let project = Text(starts.project ?? "").foregroundStyle(bright)
         let after = Text(starts.asksAfter).foregroundStyle(around)
         let line = Text("\(asks)\(project)\(after)")
-            .font(.sans(Size.headline, relativeTo: .title2, face: SansFace.future ? .title : .regular))
+            .font(.sans(Size.headline, relativeTo: .title2, face: .title))
             .multilineTextAlignment(.center)
             .frame(minHeight: Size.row)
         return InRoom {
