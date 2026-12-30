@@ -16,7 +16,6 @@ mod gallery;
 mod linking;
 mod rows;
 
-pub(crate) use lithium_client::conversation::lines::held;
 pub(crate) use rows::note;
 
 use crate::daemons::Daemons;

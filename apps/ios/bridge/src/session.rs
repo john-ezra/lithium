@@ -21,6 +21,7 @@ use lithium_client::palette::Tone;
 use lithium_client::phone::{PairedDaemon, said, sentence};
 use lithium_client::project_picker;
 use lithium_client::reopen::Typed;
+use lithium_client::review::Answers;
 use lithium_client::standing::{Mark, ThreadStanding};
 use lithium_client::thread_list::ThreadList;
 use lithium_client::unsent::DraftOf;
@@ -49,6 +50,8 @@ pub(crate) struct Shared {
     /// Ends a wait between tries, where the app woke or let the session go.
     tried: Condvar,
     listener: Arc<dyn Listener>,
+    /// What the user began of answers they have yet to send, by thread, for as long as the session lasts.
+    pub(crate) answers: Answers,
 }
 
 struct State {
@@ -102,7 +105,13 @@ impl Session {
             untaken: HashMap::new(),
             sending: false,
         };
-        let shared = Arc::new(Shared { name, state: Mutex::new(state), tried: Condvar::new(), listener });
+        let shared = Arc::new(Shared {
+            name,
+            state: Mutex::new(state),
+            tried: Condvar::new(),
+            listener,
+            answers: Answers::default(),
+        });
         match paired {
             Ok(paired) => {
                 let starting = Arc::downgrade(&shared);

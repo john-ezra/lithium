@@ -7,10 +7,12 @@
 //! it keeps only the user's work, never a highlighted action: a response selected for one request can never answer
 //! another, and nothing is answered against a request that changed under the user.
 
+pub mod details;
 pub mod question;
 pub mod secret;
 
 use crate::agents::agent_name;
+use crate::client::{self, Client, Notice, Ticket};
 use crate::confirm::{self, bare};
 use crate::daemons::Under;
 use crate::data::{
@@ -19,9 +21,8 @@ use crate::data::{
 use crate::keys::{Hint, KeyCode, Press};
 use crate::machine::{Machine, ThreadAt};
 pub use question::{Act, Call, Outcome, Row};
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The oldest request still open in the thread; the others wait their turn.
 pub fn asking(thread: &Thread) -> Option<&Item> {
@@ -209,6 +210,11 @@ impl Approval {
 /// Where the user writes why an approval is denied.
 pub const WHY_DENY: &str = "Why deny this request?";
 
+/// Whether `line` holds words, as feedback or as an answer of the user's own.
+fn written(line: &str) -> bool {
+    !line.trim().is_empty()
+}
+
 /// Where the user writes an answer of their own to a question.
 pub const OWN_ANSWER: &str = "Type your own answer";
 
@@ -247,6 +253,11 @@ pub fn waiting(kind: &Answering) -> &'static str {
     }
 }
 
+/// What the line that says something waits does where it is clicked or tapped, and what it says in place of that while
+/// nothing can be answered.
+pub const REVIEW: &str = "Review";
+pub const OFFLINE: &str = "offline";
+
 /// What a private request is called, where it waits and in its dialog.
 pub const PRIVATE_REQUEST: &str = "Private request";
 
@@ -277,14 +288,19 @@ pub struct Open {
     pub item: ItemId,
     /// As it was when the review began to follow it. Nothing is answered once the request no longer reads so.
     pub shown: Item,
+    /// Told apart by it from every request this review followed before, the same one as it read otherwise among them.
+    pub number: u64,
     pub reviewing: bool,
+    /// Answered by [`Review::tap`], and the thread has yet to show it.
+    pub sent: bool,
     pub answering: Answering,
 }
 
 /// What the user had begun of the answer to a request, kept while they look elsewhere and given back while the request
-/// is unchanged. Shared by every view that reviews, so that the answer follows the request wherever it shows.
+/// is unchanged. Shared by every view that reviews, so that the answer follows the request wherever it shows, on
+/// whichever thread that view is.
 #[derive(Clone, Default)]
-pub struct Answers(Rc<RefCell<HashMap<(ThreadAt, ItemId), Saved>>>);
+pub struct Answers(Arc<Mutex<HashMap<(ThreadAt, ItemId), Saved>>>);
 
 struct Saved {
     request: Item,
@@ -297,15 +313,19 @@ enum Partial {
 }
 
 impl Answers {
+    fn held(&self) -> MutexGuard<'_, HashMap<(ThreadAt, ItemId), Saved>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Whether any answer is kept unsent.
     pub fn pending(&self) -> bool {
-        !self.0.borrow().is_empty()
+        !self.held().is_empty()
     }
 
     /// The threads with an answer kept for a request they still ask unchanged; the rest are let go.
     /// `asked` gives a request as its thread still asks it.
     pub fn owners(&self, asked: impl Fn(ThreadAt, ItemId) -> Option<Item>) -> Vec<ThreadAt> {
-        let mut saved = self.0.borrow_mut();
+        let mut saved = self.held();
         saved.retain(|(at, id), draft| asked(*at, *id).as_ref() == Some(&draft.request));
         saved.keys().map(|(at, _)| *at).collect()
     }
@@ -348,6 +368,43 @@ impl Reviewed {
     pub fn sends(&self) -> bool {
         matches!(self, Self::Answers { .. } | Self::Replies { .. } | Self::Interrupts { .. })
     }
+
+    /// What it sends goes to the thread it names, on `machine`, and what comes of that under the ticket.
+    pub fn send(self, client: &Client, machine: Machine) -> Option<Ticket> {
+        let at = |thread| ThreadAt::new(machine, thread);
+        match self {
+            Self::Answers { thread, item, answer } => Some(client.answer_request(at(thread), item, answer)),
+            Self::Replies { thread, item, first, replies } => {
+                Some(client.reply_to_questions(at(thread), item, first, replies))
+            }
+            Self::Interrupts { thread, turn } => Some(client.interrupt_turn(at(thread), turn)),
+            Self::Passed | Self::Taken | Self::Writes(_) | Self::Pages { .. } => None,
+        }
+    }
+}
+
+/// What a finger does to the review, which chooses what it touches at once, where a key or a click first marks it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tap {
+    /// A response of an approval: sent, or feedback begins to be written.
+    Decide(Decision),
+    /// From the line the user writes in back to the responses or the choices: what was written is dropped, and every
+    /// answer is as it was before.
+    Back,
+    /// The words written: the denial goes with them, or they are the user's own answer to the question shown, which is
+    /// taken back where they are empty.
+    Give,
+    /// The row at `row` of the question at `tab`, which drops what is written as [`Tap::Back`] does.
+    Row {
+        tab: usize,
+        row: usize,
+    },
+    /// From the tab at `tab` to the one at `to`, the review of a call counting as one.
+    Tab {
+        tab: usize,
+        to: usize,
+    },
+    Submit,
 }
 
 /// What following the thread changed.
@@ -370,12 +427,24 @@ pub struct Review {
     delegated_private: Option<DelegatedPrivate>,
     machine: Machine,
     answers: Answers,
+    /// How many requests it has followed, by which each is numbered.
+    followed: u64,
+    /// Of the answer last sent, whose sending can fail.
+    sending: Option<Ticket>,
 }
 
 impl Review {
     /// Of a thread on `machine`, keeping unsent answers in `answers`.
     pub fn new(machine: Machine, answers: Answers) -> Self {
-        Self { asking: None, delegated: Vec::new(), delegated_private: None, machine, answers }
+        Self {
+            asking: None,
+            delegated: Vec::new(),
+            delegated_private: None,
+            machine,
+            answers,
+            followed: 0,
+            sending: None,
+        }
     }
 
     pub fn asking(&self) -> Option<&Open> {
@@ -411,12 +480,14 @@ impl Review {
         if renewed {
             let now = now.map(|(id, item)| (id, item.clone()));
             self.leave(line);
+            self.followed += 1;
+            let number = self.followed;
             self.asking = now.map(|(thread, item)| {
                 let answering = match unanswered(&item) {
                     Some((_, questions)) => Answering::Question(Call::new(questions.len())),
                     None => Answering::Approval(Approval::new(&item)),
                 };
-                Open { thread, item: item.id, shown: item, reviewing: false, answering }
+                Open { thread, item: item.id, shown: item, number, reviewing: false, sent: false, answering }
             });
         }
         let rows = match before == after {
@@ -465,9 +536,9 @@ impl Review {
     /// The review opens on the request that asks, with nothing selected and with what the user had begun of its answer
     /// while it is unchanged. The words the line the user writes in starts with, or `None` where nothing asks.
     pub fn start(&mut self) -> Option<String> {
-        let request = self.asking.as_mut()?;
+        let request = self.asking.as_mut().filter(|request| !request.sent)?;
         let key = (ThreadAt::new(self.machine, request.thread), request.item);
-        let saved = self.answers.0.borrow_mut().remove(&key);
+        let saved = self.answers.held().remove(&key);
         let mut line = String::new();
         if let Some(saved) = saved.filter(|saved| saved.request == request.shown) {
             match saved.answer {
@@ -500,7 +571,7 @@ impl Review {
         };
         if let Some(answer) = answer {
             let key = (ThreadAt::new(self.machine, request.thread), request.item);
-            self.answers.0.borrow_mut().insert(key, Saved { request: request.shown.clone(), answer });
+            self.answers.held().insert(key, Saved { request: request.shown.clone(), answer });
         }
     }
 
@@ -523,6 +594,14 @@ impl Review {
     pub fn asker(&self, asking: &Open) -> Option<String> {
         let delegated = self.delegated.iter().find(|delegated| delegated.thread == asking.thread);
         delegated.map(|delegated| delegated.title.clone())
+    }
+
+    /// What an approval asks, named by the task where it is a task's.
+    pub fn asks(&self, asking: &Open, one_line: impl Fn(&str) -> String) -> String {
+        match self.asker(asking) {
+            Some(asker) => format!("{}: {}", one_line(&asker), asking.shown.text),
+            None => asking.shown.text.clone(),
+        }
     }
 
     /// What the line above the message box says of the request while it waits.
@@ -632,7 +711,7 @@ impl Review {
             return Reviewed::Taken;
         };
         let answer = if approval.writing {
-            if line.trim().is_empty() {
+            if !written(line) {
                 return Reviewed::Taken;
             }
             Answer::DenyWith(line.to_owned())
@@ -663,6 +742,86 @@ impl Review {
         }
     }
 
+    /// A tap on the request numbered `number`, as it was drawn: nothing comes of one drawn for another request, for one
+    /// that reads otherwise now or for one answered already, nor of one on another question than the call shows. What
+    /// it sends, the request then stands as sent.
+    pub fn tap(&mut self, thread: &Thread, number: u64, tap: Tap, line: &str) -> Reviewed {
+        if !self.validated(thread).is_some_and(|asking| asking.reviewing && asking.number == number) {
+            return Reviewed::Taken;
+        }
+        let Some(asking) = self.asking.as_mut() else { return Reviewed::Taken };
+        let reviewed = match (&mut asking.answering, tap) {
+            (Answering::Approval(approval), Tap::Decide(decision)) if !approval.writing => {
+                let Some(at) = approval.choices.iter().position(|choice| *choice == decision) else {
+                    return Reviewed::Taken;
+                };
+                approval.selected = Some(at);
+                self.confirm_approval(line)
+            }
+            (Answering::Approval(approval), Tap::Back) if approval.writing => {
+                approval.writing = false;
+                Reviewed::Writes(String::new())
+            }
+            (Answering::Question(call), Tap::Back) if call.writing() => {
+                call.abandon();
+                Reviewed::Writes(String::new())
+            }
+            (Answering::Approval(approval), Tap::Give) if approval.writing => self.confirm_approval(line),
+            (Answering::Question(call), Tap::Row { tab, row }) if call.tab() == tab => {
+                call.abandon();
+                self.question_act(Act::Select(row), line)
+            }
+            (Answering::Question(call), Tap::Tab { tab, to }) if call.tab() == tab => {
+                self.question_act(Act::Tab(to.wrapping_sub(tab).cast_signed()), line)
+            }
+            (Answering::Question(call), Tap::Give) if call.writing() => self.question_act(Act::Give, line),
+            (Answering::Question(_), Tap::Submit) => self.question_act(Act::Submit, line),
+            _ => Reviewed::Taken,
+        };
+        if reviewed.sends() {
+            self.leave(line);
+            if let Some(asking) = &mut self.asking {
+                asking.sent = true;
+            }
+        }
+        reviewed
+    }
+
+    /// Whether giving `line` changes anything: it holds words, or takes an answer back.
+    pub fn gives(&self, line: &str) -> bool {
+        written(line) || self.takes_back(line)
+    }
+
+    /// Whether `line` is the user's own answer to the question shown, emptied, which giving it takes back.
+    pub fn takes_back(&self, line: &str) -> bool {
+        let answering = self.asking.as_ref().map(|asking| &asking.answering);
+        matches!(answering, Some(Answering::Question(call)) if call.writing() && call.words().1) && !written(line)
+    }
+
+    /// What a tap sent goes under `ticket`, as [`Reviewed::send`] gave it.
+    pub fn sending(&mut self, ticket: Option<Ticket>) {
+        self.sending = ticket;
+    }
+
+    /// Whether the answer on its way may not arrive, so that the request is offered again: it was not sent, or a link
+    /// broke, after which the thread shows whether it was taken.
+    pub fn heard(&mut self, notice: &Notice) -> bool {
+        let lost = match notice {
+            Notice::Dropped { .. } => true,
+            Notice::Answered { ticket, outcome: client::Outcome::NotSent(_) | client::Outcome::Dropped, .. } => {
+                self.sending == Some(*ticket)
+            }
+            _ => false,
+        };
+        match &mut self.asking {
+            Some(asking) if lost && asking.sent => {
+                asking.sent = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// A click on the button or row at `at`: on an approval's button it selects it, or, already selected, chooses it;
     /// on a question's row it marks it, or, already marked, picks it.
     pub fn point(&mut self, thread: &Thread, at: usize, line: &str) -> Reviewed {
@@ -687,5 +846,41 @@ impl Review {
             self.leave(line);
         }
         reviewed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lithium_protocol::{AcceptedAnswers, ThreadEvent};
+
+    fn asks(thread: &mut Thread, item: ItemId, text: &str) {
+        let takes = AcceptedAnswers::default();
+        thread.apply(&ThreadEvent::Asked { item, text: text.to_owned(), call: None, input: None, takes, at: None });
+    }
+
+    /// The same finger, a moment late: the request it was meant for has gone, or it has answered it already.
+    #[test]
+    fn a_tap_answers_only_the_request_it_was_drawn_for_and_only_once() {
+        let (cache, archive) = (ItemId(1), ItemId(2));
+        let mut thread = Thread::new(ThreadId(1), "test", "/srv/p");
+        asks(&mut thread, cache, "Delete the cache");
+        let mut review = Review::new(Machine::HERE, Answers::default());
+        review.follow(&thread, "");
+        review.start();
+        let drawn = review.asking().unwrap().number;
+
+        thread.apply(&ThreadEvent::ItemFailed { item: cache, at: None });
+        asks(&mut thread, archive, "Delete the archive");
+        assert_eq!(review.tap(&thread, drawn, Tap::Decide(Decision::Once), ""), Reviewed::Taken);
+        review.follow(&thread, "");
+        review.start();
+        assert_eq!(review.tap(&thread, drawn, Tap::Decide(Decision::Once), ""), Reviewed::Taken);
+
+        let now = review.asking().unwrap().number;
+        let denied = Reviewed::Answers { thread: thread.id, item: archive, answer: Answer::Deny };
+        assert_eq!(review.tap(&thread, now, Tap::Decide(Decision::Deny), ""), denied);
+        assert_eq!(review.start(), None, "it is on its way, and is not offered again");
+        assert_eq!(review.tap(&thread, now, Tap::Decide(Decision::Once), ""), Reviewed::Taken);
     }
 }

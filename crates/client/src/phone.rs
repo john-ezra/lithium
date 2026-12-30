@@ -55,7 +55,16 @@ pub mod said {
     pub const COPIED: &str = "Copied";
     /// After a step's line, where the step failed.
     pub const FAILED: &str = "failed";
-    /// Under what an agent asks, which the app cannot answer.
+    /// Gives an answer of the user's own that they emptied, so that the question has none.
+    pub const CLEAR_ANSWER: &str = "Clear answer";
+    /// What sends why an approval is denied, what goes on from a question that takes several, and what is said once an
+    /// answer is on its way.
+    pub const SEND_DENIAL: &str = "Send denial";
+    pub const NEXT: &str = "Next";
+    pub const ANSWERING: &str = "Sending your answer…";
+    /// Reads an approval's details again, where they could not be read.
+    pub const TRY_AGAIN: &str = "Try again";
+    /// Under a private request, which the app cannot answer yet.
     pub const ANSWER_ELSEWHERE: &str = "Answer it at a machine.";
     /// Closes why a message was not sent, as a screen reader names it.
     pub const CLOSE: &str = "Close";
