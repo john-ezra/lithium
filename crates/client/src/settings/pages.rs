@@ -192,14 +192,19 @@ pub fn general<A: From<Choice>>(page: General<'_, A>, fit: &dyn Fit) -> Vec<Line
     lines
 }
 
-pub fn threads<A: From<Choice>>(mode: RuntimeMode, agents_start_fast: bool) -> Vec<Line<A>> {
+pub fn threads<A: From<Choice>>(mode: RuntimeMode, agents_start_fast: bool, keep_awake: Option<bool>) -> Vec<Line<A>> {
     let modes = RuntimeMode::ALL.map(|each| (Choice::Mode(each), mode_name(each), mode == each));
-    vec![
+    let mut lines = vec![
         Line::Heading("New threads".into()),
         select("Permissions", modes),
         Line::Heading("Delegation".into()),
         switch("Fast mode for subagents", agents_start_fast, Choice::AgentsStartFast),
-    ]
+    ];
+    if let Some(enabled) = keep_awake {
+        lines.push(Line::Heading("Background activity".into()));
+        lines.push(switch("Keep awake while agents work", enabled, Choice::KeepAwake));
+    }
+    lines
 }
 
 /// A machine of the group, and what it offers of providers.

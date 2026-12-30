@@ -165,7 +165,7 @@ impl Section {
             Section::Configuration => "Skills and instructions on this machine",
             Section::Providers => "Launch options and text generation",
             Section::Accounts => "Sign in to Claude and Codex",
-            Section::Threads => "Permissions and fast mode for subagents",
+            Section::Threads => "Permissions, delegation and background activity",
             Section::ScheduledTasks => "Prompts that run on a schedule",
             Section::Projects => "Defaults, setup, private files, secrets and machines",
             Section::SourceControl => "Connect Linear for the group",
@@ -274,6 +274,9 @@ impl Section {
                 "speed",
                 "subagents",
                 "limits",
+                "background activity",
+                "keep awake while agents work",
+                "sleep",
             ],
             Section::ScheduledTasks => &["schedule", "scheduled", "tasks", "workflows"],
             Section::Projects => &[
@@ -499,6 +502,7 @@ pub enum Choice {
     EveryProject(bool),
     Mode(RuntimeMode),
     AgentsStartFast(bool),
+    KeepAwake(bool),
     /// The machine's daemon is asked for its providers, which nothing has asked for yet.
     Connect(Machine),
     /// The provider of the machine's first accounts, by its place among them, is switched on or off.
@@ -552,7 +556,7 @@ impl Choice {
             | Choice::Readable(_)
             | Choice::EveryProject(_)
             | Choice::Mode(_) => "choose",
-            Choice::AgentsStartFast(_) | Choice::LoadedSkills(_) => "toggle",
+            Choice::AgentsStartFast(_) | Choice::KeepAwake(_) | Choice::LoadedSkills(_) => "toggle",
             Choice::Open(_) | Choice::On(..) | Choice::Remote(_) => "open",
             Choice::Archived(..) => "choose",
             Choice::ResetPreference(_) => "reset",

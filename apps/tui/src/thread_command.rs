@@ -353,7 +353,15 @@ mod tests {
         let listening = runtime.block_on(async { LocalSocket::bind(&socket) }).unwrap();
         let agents = Agents::new().register("test", |_, _| Box::new(Asks(TestAgent::new(std::time::Duration::ZERO))));
         let terminals = Terminals::with_shell(["/bin/false"]);
-        runtime.spawn(serve(listening, store, agents, Git::with_settings("/dev/null"), terminals, Vec::new()));
+        runtime.spawn(serve(
+            listening,
+            store,
+            agents,
+            Git::with_settings("/dev/null"),
+            terminals,
+            Vec::new(),
+            lithiumd::SleepRequests::Disabled,
+        ));
         let thread = runtime.block_on(async {
             let mut link = Link::connect(&socket).await.unwrap();
             let folder = folder.into_os_string().into_string().unwrap();

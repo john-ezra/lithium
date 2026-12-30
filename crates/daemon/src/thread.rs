@@ -3,6 +3,7 @@ use crate::account::Account;
 #[cfg(test)]
 use crate::agent::Agent;
 use crate::agent::{self, CANNOT_REWIND, GoesOn, NotRewound, Turn, TurnFailed, TurnOpener, TurnOutcome, TurnStart};
+use crate::awake::Work;
 use crate::checkpoint::Checkpoints;
 use crate::goal;
 use crate::machines::Standing;
@@ -14,8 +15,9 @@ use lithium_protocol::runs::ListedThread;
 use lithium_protocol::{
     ARCHIVING_WHILE_RUNNING, Action, Answer, At, Attachment, CommandList, DelegatedFrom, Head, ItemId, Joined,
     OrganizeAction, Project, ProjectId, RememberedChoice, Reply, RuntimeMode, SETTLING_WHILE_RUNNING, Selection,
-    SendId, Settings, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary, Writer,
+    SendId, Settings, Thread as Snapshot, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Writer,
 };
+use std::collections::HashSet;
 use std::io;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
@@ -66,6 +68,7 @@ struct Counted {
     sender: broadcast::Sender<ListChange>,
     /// Separate from the workspace subscribers. Publishing to the hub never triggers provider limit queries.
     catalogue: watch::Sender<CatalogueUpdates>,
+    work: watch::Sender<usize>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -82,6 +85,7 @@ impl ListSender {
             count: 0,
             sender: broadcast::channel(backlog).0,
             catalogue: watch::channel(CatalogueUpdates::default()).0,
+            work: watch::channel(0).0,
         })))
     }
 
@@ -109,6 +113,10 @@ impl ListSender {
 
     pub(crate) fn catalogue_updates(&self) -> watch::Receiver<CatalogueUpdates> {
         self.0.lock().expect("the workspace's count is consistent").catalogue.subscribe()
+    }
+
+    pub(crate) fn work_count(&self) -> watch::Sender<usize> {
+        self.0.lock().expect("the workspace's count is consistent").work.clone()
     }
 
     fn usage_changed(&self) {
@@ -191,7 +199,10 @@ pub(crate) enum ListChange {
     /// The agent's name and the folder.
     Commands(String, String, CommandList),
     NewThreads(RuntimeMode, Option<String>),
-    AgentsStartFast(bool),
+    AgentSettings {
+        agents_start_fast: bool,
+        keep_awake: Option<bool>,
+    },
     Accounts,
     Models(String, lithium_protocol::ModelList),
     Writer(Option<Writer>),
@@ -386,6 +397,10 @@ impl Thread {
 
     pub(crate) fn tasks(&self) -> Tasks<'_> {
         Tasks(self)
+    }
+
+    pub(crate) fn active_work(&self) -> bool {
+        self.record.peek().work.active()
     }
 
     pub(crate) fn pull_requests(&self) -> PullRequests<'_> {
@@ -989,6 +1004,11 @@ struct Record {
 }
 
 struct State {
+    work: Work,
+    /// Pending checks confirmed by this daemon. A watch read from disk may be days out of date.
+    checking: HashSet<String>,
+    /// Only live reports count. A task kept across a disconnect can wait forever.
+    active_delegates: HashSet<u32>,
     log: Log,
     turn: TurnState,
     commands: CommandsState,
@@ -1079,11 +1099,39 @@ impl State {
         self.turn.running() || self.setup.running() || self.log.followed() || watching
     }
 
-    /// Sets the conversation aside unless something needs it.
+    /// Report changes to live work even when the thread's display status stays the same.
+    /// Then set the conversation aside unless something needs it.
     fn settle(&mut self) {
+        self.checking.retain(|url| self.log.thread().watched().any(|link| link.url == *url));
+        self.work.set(self.log.live().is_some_and(|thread| {
+            self.setup.holds_messages()
+                || thread.awaits_a_command()
+                || !self.checking.is_empty()
+                || !self.active_delegates.is_empty()
+                || self.agent_work(thread)
+        }));
         if !self.needed() {
             self.log.rest();
         }
+    }
+
+    fn agent_work(&self, thread: &Snapshot) -> bool {
+        // Native children relay the provider's work. Its questions are shown on the owning turn.
+        if thread.delegated_from.as_ref().is_some_and(|from| from.native) {
+            return false;
+        }
+        // A turn can be live before the provider accepts it. A native agent can outlive that turn.
+        let summary = self.log.summary();
+        if self.turn.running() && (thread.running_turn.is_none() || summary.state == ThreadState::Working) {
+            return true;
+        }
+        summary.tasks_running > 0
+            && thread.tasks.iter().any(|task| {
+                task.ended.is_none()
+                    && task.native.as_deref().is_some_and(|native| {
+                        summary.state != ThreadState::Asking || !self.turn.awaiting_input(&self.log, native)
+                    })
+            })
     }
 
     fn working(&self) -> bool {
@@ -1207,6 +1255,9 @@ impl Record {
     fn open(stored: StoredThread, list: ListSender) -> Self {
         Self {
             state: Arc::new(Mutex::new(State {
+                work: Work::new(list.work_count()),
+                checking: HashSet::new(),
+                active_delegates: HashSet::new(),
                 log: Log::open(stored, list),
                 turn: TurnState::default(),
                 commands: CommandsState::default(),

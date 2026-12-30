@@ -540,11 +540,11 @@ struct ActiveWatch {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Scope {
     All,
-    /// Those yet to be read, or whose news a turn kept from being told.
+    /// Those requested, yet to be read, or whose news a turn kept from being told.
     Owed,
 }
 
-fn key(host: &str, repository: &str, number: u64) -> String {
+pub(crate) fn key(host: &str, repository: &str, number: u64) -> String {
     format!("{host}/{repository}#{number}")
 }
 
@@ -562,6 +562,7 @@ pub(crate) async fn run(daemon: Arc<Daemon>) {
 }
 
 pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, scope: Scope, now: u64) {
+    let requested = daemon.syncing().take_watches();
     let mut groups: Vec<(String, Target, Vec<ActiveWatch>)> = Vec::new();
     for thread in daemon.threads() {
         for link in thread.pull_requests().links() {
@@ -584,7 +585,10 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, scope: Scope, now
     memory.0.retain(|key, _| groups.iter().any(|(held, ..)| held == key));
     let mut looks = Vec::new();
     for (key, target, members) in groups {
-        if scope == Scope::Owed && memory.0.get(&key).is_some_and(|kept| kept.read_at.is_some()) {
+        if scope == Scope::Owed
+            && !requested.contains(&key)
+            && memory.0.get(&key).is_some_and(|kept| kept.read_at.is_some())
+        {
             continue;
         }
         let mut kept = memory.0.remove(&key).unwrap_or_default();
@@ -659,6 +663,9 @@ async fn look_at(
     let read = match reading {
         Ok(read) => read,
         Err(why) => {
+            for member in members {
+                member.thread.pull_requests().unreachable(&member.link.url);
+            }
             kept.watches = answered;
             // The validators may already have taken the change this read was to see, so the next look reads.
             kept.read_at = None;

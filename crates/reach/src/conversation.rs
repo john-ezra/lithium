@@ -524,6 +524,8 @@ impl DaemonRuns {
         runs.git = runs.put(&found, "git")?;
         // The local-only conversation runs without a tailnet, even on a developer's signed-in machine.
         runs.put(&runs.silent, "tailscale")?;
+        // Keep the check off the host's system bus and exercise an unavailable sleep inhibitor.
+        runs.put(&runs.silent, "systemd-inhibit")?;
         if let Some(program) = stand_in {
             let program = std::fs::canonicalize(program).map_err(|error| format!("{}: {error}", program.display()))?;
             runs.claude = Some(runs.put(&program, "claude")?);

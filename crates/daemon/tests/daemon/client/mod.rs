@@ -89,7 +89,7 @@ impl SocketPath {
         let stand_ins = self.folder().join("providers");
         if !stand_ins.exists() {
             std::fs::create_dir(&stand_ins).unwrap();
-            for program in ["claude", "codex", "agy", "tailscale"] {
+            for program in ["claude", "codex", "agy", "tailscale", "systemd-inhibit", "caffeinate"] {
                 lithium_testing::program(&stand_ins, program, "#!/bin/sh\nexit 1\n");
             }
         }
@@ -173,7 +173,15 @@ impl Run {
             LocalSocket::bind(&path.0).expect("bind the socket")
         };
         let terminals = isolated_terminals(path);
-        let serving = runtime.spawn(serve(socket, store.clone(), agents, git.clone(), terminals.clone(), listen));
+        let serving = runtime.spawn(serve(
+            socket,
+            store.clone(),
+            agents,
+            git.clone(),
+            terminals.clone(),
+            listen,
+            lithiumd::SleepRequests::Disabled,
+        ));
         Self { runtime, store, git, terminals, serving }
     }
 

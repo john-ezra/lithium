@@ -16,6 +16,8 @@ Say your installer breaks on macOS, and you keep checkouts on a Linux desktop an
 - **Mac mini.** Claude Code checks out the branch, runs the installer, and reports back to Codex.
 - **Laptop.** Watch both agents side by side, comment on the diff, and merge the pull request. Your laptop needs neither Git nor local agents.
 
+By default, Lithium [asks Linux and macOS to stay awake](docs/TECHNICAL.md#keeping-a-machine-awake) on the machines doing the work. A laptop used only to watch can sleep.
+
 ## Check your agent's work
 
 [![A conversation beside a diff that spaces out webhook retries, with a question on line 13 and test results below.](docs/CODE-REVIEW.svg)](docs/CODE-REVIEW.svg?raw=true)

@@ -301,6 +301,10 @@ impl<W> Connection<'_, W> {
                 let set = daemon.remembered().let_agents_start_fast(asked.allowed);
                 Replying::Now(asked.replier(request).reply(listed(set.map(|at| ((), at)))))
             }
+            ClientMessage::SetKeepAwake(asked) => {
+                let set = daemon.remembered().set_keep_awake(asked.enabled);
+                Replying::Now(asked.replier(request).reply(listed(set.map(|at| ((), at)))))
+            }
             ClientMessage::ArchiveSubagents(asked) => {
                 let reply = asked.replier(request);
                 if !self.caller.is_linked() {

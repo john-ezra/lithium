@@ -39,11 +39,14 @@ impl Outlined {
     }
 
     /// The outline and the number of the change it stands at, where it says anything it did not when last said.
-    fn say(&mut self) -> Option<(u64, ThreadOutline)> {
+    fn say(&mut self, task: bool) -> Option<(u64, ThreadOutline)> {
         if !std::mem::take(&mut self.moved) {
             return None;
         }
-        let outline = self.held.outline();
+        let mut outline = self.held.outline();
+        if task {
+            outline.active_work = Some(self.thread.active_work());
+        }
         if self.said.as_ref() == Some(&outline) {
             return None;
         }
@@ -88,7 +91,7 @@ impl OutlineFeed {
 impl Source<(u64, ThreadOutline), ()> for OutlineFeed {
     async fn next(&mut self) -> Streamed<(u64, ThreadOutline), ()> {
         loop {
-            if let Some(said) = self.0.say() {
+            if let Some(said) = self.0.say(false) {
                 return Streamed::Item(said);
             }
             if self.0.change().await.is_none() {
@@ -120,7 +123,7 @@ impl Source<(u64, ThreadOutline), TaskOutcome> for TaskFeed {
             if self.child.held.settled() {
                 return Streamed::End(Ended::Completed(outcome(&self.child.held, self.message)));
             }
-            if let Some(said) = self.child.say() {
+            if let Some(said) = self.child.say(true) {
                 return Streamed::Item(said);
             }
             if self.child.change().await.is_none() {

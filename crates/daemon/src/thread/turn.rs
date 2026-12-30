@@ -36,6 +36,8 @@ pub(super) struct TurnState {
 /// nothing the record refused.
 struct LiveTurn {
     private: super::private_prompt::Pending,
+    /// The provider shows its children's prompts here, even while other children continue working.
+    native_prompts: Vec<(ItemId, String)>,
     to_agent: mpsc::UnboundedSender<FromUser>,
     /// `None` once the user has interrupted.
     interrupt: Option<oneshot::Sender<()>>,
@@ -66,6 +68,14 @@ impl TurnState {
     /// From when a message is to be handed to the agent, before the agent takes it up, until the turn ends.
     pub(super) fn running(&self) -> bool {
         self.live.is_some()
+    }
+
+    pub(super) fn awaiting_input(&self, log: &Log, native: &str) -> bool {
+        self.live.as_ref().is_some_and(|turn| {
+            turn.native_prompts
+                .iter()
+                .any(|(item, asker)| asker == native && log.thread().asks().any(|request| request.id == *item))
+        })
     }
 
     /// The turn that runs, once the agent has taken up its message and until an interrupt comes: only then does its
@@ -117,7 +127,14 @@ impl TurnState {
         log.show_recovery(None);
         let ((to_agent, from_user), (interrupt, interrupted)) = (mpsc::unbounded_channel(), oneshot::channel());
         let (private, lapsed) = (Default::default(), Vec::new());
-        self.live = Some(LiveTurn { to_agent, interrupt: Some(interrupt), pending, private, lapsed });
+        self.live = Some(LiveTurn {
+            to_agent,
+            interrupt: Some(interrupt),
+            pending,
+            private,
+            lapsed,
+            native_prompts: Vec::new(),
+        });
         Some((item, from_user, interrupted, chosen))
     }
 
@@ -618,21 +635,25 @@ impl TurnRecord {
 
     pub(crate) fn ask(
         &self,
+        native: Option<&str>,
         text: String,
         call: Option<ItemId>,
         input: Option<Attachment>,
         takes: AcceptedAnswers,
     ) -> ItemId {
-        self.asked(|item| ThreadEvent::Asked { item, text, call, input, takes, at: None })
+        self.asked(native, |item| ThreadEvent::Asked { item, text, call, input, takes, at: None })
     }
 
-    pub(crate) fn ask_questions(&self, questions: Vec<Question>) -> ItemId {
-        self.asked(|item| ThreadEvent::Questioned { item, questions, at: None })
+    pub(crate) fn ask_questions(&self, native: Option<&str>, questions: Vec<Question>) -> ItemId {
+        self.asked(native, |item| ThreadEvent::Questioned { item, questions, at: None })
     }
 
-    fn asked(&self, asked: impl FnOnce(ItemId) -> ThreadEvent) -> ItemId {
+    fn asked(&self, native: Option<&str>, asked: impl FnOnce(ItemId) -> ThreadEvent) -> ItemId {
         let state = &mut *self.0.lock();
         let item = state.log.next_id();
+        if let (Some(turn), Some(native)) = (&mut state.turn.live, native) {
+            turn.native_prompts.push((item, native.to_owned()));
+        }
         state.log.publish(asked(item));
         state.turn.fail_if_interrupted(&mut state.log, item);
         item

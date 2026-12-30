@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use tokio::sync::watch;
 
 /// Each change is told to the list under the lock it is made under, so that the list hears the changes in the order
 /// they were made, and the number each returns is the list's for that change.
@@ -45,15 +46,14 @@ impl Remembered {
             .take(agent, selection, |remembered| self.list.send(ListChange::Remembered(agent.to_owned(), remembered)))
     }
 
-    /// For new threads.
-    pub(crate) fn default_mode(&self) -> RuntimeMode {
-        self.defaults.get().mode
+    pub(crate) fn follow_defaults(&self) -> watch::Receiver<DefaultsFile> {
+        self.defaults.held.subscribe()
     }
 
     /// The list's number that holds the mode, the one it is now at where nothing changed. The agent last used is told
     /// with it, read under its own lock, which a choice remembered meanwhile holds as it is told.
     pub(crate) fn set_default_mode(&self, mode: RuntimeMode) -> Result<u64, String> {
-        let tell = || {
+        let tell = |_| {
             let choices = self.choices.lock();
             self.list.send(ListChange::NewThreads(mode, choices.last.clone()))
         };
@@ -62,13 +62,29 @@ impl Remembered {
 
     /// Off unless the user says otherwise, as fast mode uses up an account's limits sooner.
     pub(crate) fn agents_start_fast(&self) -> bool {
-        self.defaults.get().agents_start_fast
+        self.defaults.held.borrow().agents_start_fast
     }
 
     /// The list's number that holds it, the one it is now at where nothing changed.
     pub(crate) fn let_agents_start_fast(&self, allowed: bool) -> Result<u64, String> {
-        let tell = || self.list.send(ListChange::AgentsStartFast(allowed));
-        Ok(self.defaults.set(|held| held.agents_start_fast = allowed, tell)?.unwrap_or_else(|| self.list.count()))
+        self.set_agent_settings(|held| held.agents_start_fast = allowed)
+    }
+
+    pub(crate) fn set_keep_awake(&self, enabled: bool) -> Result<u64, String> {
+        if self.defaults.held.borrow().offered_keep_awake().is_none() {
+            return Err("Keeping this machine awake is unavailable.".into());
+        }
+        self.set_agent_settings(|held| held.keep_awake = enabled)
+    }
+
+    fn set_agent_settings(&self, change: impl FnOnce(&mut DefaultsFile)) -> Result<u64, String> {
+        let tell = |held: DefaultsFile| {
+            self.list.send(ListChange::AgentSettings {
+                agents_start_fast: held.agents_start_fast,
+                keep_awake: held.offered_keep_awake(),
+            })
+        };
+        Ok(self.defaults.set(change, tell)?.unwrap_or_else(|| self.list.count()))
     }
 
     pub(crate) fn writer(&self) -> Option<Writer> {
@@ -155,44 +171,55 @@ impl RememberedChoices {
 
 struct ThreadDefaults {
     path: PathBuf,
-    held: Mutex<DefaultsFile>,
+    writing: Mutex<()>,
+    held: watch::Sender<DefaultsFile>,
 }
 
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
-struct DefaultsFile {
-    #[serde(default)]
-    mode: RuntimeMode,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    agents_start_fast: bool,
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct DefaultsFile {
+    pub(crate) mode: RuntimeMode,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) agents_start_fast: bool,
+    pub(crate) keep_awake: bool,
+}
+
+impl Default for DefaultsFile {
+    fn default() -> Self {
+        Self { mode: RuntimeMode::default(), agents_start_fast: false, keep_awake: true }
+    }
+}
+
+impl DefaultsFile {
+    pub(crate) fn offered_keep_awake(self) -> Option<bool> {
+        cfg!(any(target_os = "linux", target_os = "macos")).then_some(self.keep_awake)
+    }
 }
 
 impl ThreadDefaults {
     fn open(path: PathBuf) -> Self {
-        let held = read(&path, "the defaults for new threads").unwrap_or_default();
-        Self { path, held: Mutex::new(held) }
-    }
-
-    fn get(&self) -> DefaultsFile {
-        self.lock().clone()
+        let held = read(&path, "the thread settings").unwrap_or_default();
+        Self { path, writing: Mutex::new(()), held: watch::Sender::new(held) }
     }
 
     /// An app finishes setup on a successful reply. Publish a change only once it can survive a restart.
-    fn set(&self, change: impl FnOnce(&mut DefaultsFile), tell: impl FnOnce() -> u64) -> Result<Option<u64>, String> {
-        let mut held = self.lock();
-        let mut next = held.clone();
+    fn set(
+        &self,
+        change: impl FnOnce(&mut DefaultsFile),
+        tell: impl FnOnce(DefaultsFile) -> u64,
+    ) -> Result<Option<u64>, String> {
+        let _writing = self.writing.lock().expect("the thread settings are consistent");
+        let held = *self.held.borrow();
+        let mut next = held;
         change(&mut next);
-        if next == *held {
+        if next == held {
             return Ok(None);
         }
-        let bytes = serde_json::to_vec(&next).expect("the defaults for new threads are JSON");
+        let bytes = serde_json::to_vec(&next).expect("the thread settings are JSON");
         crate::store::replace(&self.path, &bytes)
-            .map_err(|error| format!("Could not save defaults for new conversations: {error}"))?;
-        *held = next;
-        Ok(Some(tell()))
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, DefaultsFile> {
-        self.held.lock().expect("the defaults for new threads are consistent")
+            .map_err(|error| format!("Could not save thread settings: {error}"))?;
+        self.held.send_replace(next);
+        Ok(Some(tell(next)))
     }
 }
 

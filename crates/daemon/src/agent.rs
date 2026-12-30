@@ -574,6 +574,17 @@ impl Turn {
         input: Option<&str>,
         takes: AcceptedAnswers,
     ) -> OpenItem {
+        self.ask_for(None, text, call, input, takes).await
+    }
+
+    pub(crate) async fn ask_for(
+        &mut self,
+        native: Option<&str>,
+        text: &str,
+        call: Option<&OpenItem>,
+        input: Option<&str>,
+        takes: AcceptedAnswers,
+    ) -> OpenItem {
         let input = match input {
             Some(input) => {
                 Some(self.kept_or_why("text/plain", input.to_owned(), "the input this would run with").await)
@@ -581,13 +592,17 @@ impl Turn {
             None => None,
         };
         self.record.take_up();
-        OpenItem(self.record.ask(text.to_owned(), call.map(OpenItem::id), input, takes))
+        OpenItem(self.record.ask(native, text.to_owned(), call.map(OpenItem::id), input, takes))
     }
 
     /// They fail as a request from [`Self::ask`] does. Questions asked after an interrupt end at once, unanswered.
     pub fn ask_questions(&mut self, questions: Vec<Question>) -> OpenItem {
+        self.ask_questions_for(None, questions)
+    }
+
+    pub(crate) fn ask_questions_for(&mut self, native: Option<&str>, questions: Vec<Question>) -> OpenItem {
         self.record.take_up();
-        OpenItem(self.record.ask_questions(questions))
+        OpenItem(self.record.ask_questions(native, questions))
     }
 
     /// Returns the message as it stands, edits and all, once the thread's file records that the agent has it; only then

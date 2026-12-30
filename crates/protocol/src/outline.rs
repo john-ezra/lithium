@@ -10,6 +10,9 @@ pub struct ThreadOutline {
     pub title: String,
     pub folder: String,
     pub state: ThreadState,
+    /// On a task's stream, whether work can progress unattended, including through its own delegates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_work: Option<bool>,
     /// As [`Thread::wait_reason`] gives it, while the state is [`ThreadState::Waiting`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_on: Option<String>,
@@ -61,6 +64,7 @@ impl Thread {
             title: self.title().into_owned(),
             folder: self.folder.clone(),
             state,
+            active_work: None,
             waiting_on: (state == ThreadState::Waiting).then(|| self.wait_reason()).flatten(),
             running_turn: self.running_turn,
             asks: self.asks().cloned().collect(),

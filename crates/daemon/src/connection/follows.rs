@@ -111,6 +111,7 @@ impl Source<(u64, WorkspaceUpdate), ()> for WorkspaceFeed {
 async fn whole(daemon: &Daemon, addresses: bool) -> (u64, Workspace, ListChanges) {
     let (threads, changes, projects) = daemon.list();
     let (agents, remembered) = (daemon.agents(), daemon.remembered());
+    let defaults = *remembered.follow_defaults().borrow();
     let workspace = Workspace {
         favorites: daemon.machines.favorites(),
         agents: agents.offered(),
@@ -120,8 +121,9 @@ async fn whole(daemon: &Daemon, addresses: bool) -> (u64, Workspace, ListChanges
         projects,
         remembered: remembered.choices(),
         threads,
-        default_mode: remembered.default_mode(),
-        agents_start_fast: remembered.agents_start_fast(),
+        default_mode: defaults.mode,
+        agents_start_fast: defaults.agents_start_fast,
+        keep_awake: defaults.offered_keep_awake(),
         last_agent: remembered.last_agent(),
         writer: remembered.writer(),
         writers: agents.writers(),
@@ -152,7 +154,9 @@ fn update(daemon: &Daemon, change: ListChange, addresses: bool) -> WorkspaceUpda
         ListChange::ConfigurationChanged => WorkspaceUpdate::ConfigurationChanged,
         ListChange::Commands(agent, folder, commands) => WorkspaceUpdate::Commands { agent, folder, commands },
         ListChange::NewThreads(mode, agent) => WorkspaceUpdate::NewThreads { mode, agent },
-        ListChange::AgentsStartFast(allowed) => WorkspaceUpdate::AgentsStartFast { allowed },
+        ListChange::AgentSettings { agents_start_fast, keep_awake } => {
+            WorkspaceUpdate::AgentSettings { agents_start_fast, keep_awake }
+        }
         ListChange::LinearChanged => WorkspaceUpdate::LinearChanged,
         ListChange::Favorites(favorites) => WorkspaceUpdate::Favorites { favorites },
         ListChange::Writer(writer) => WorkspaceUpdate::Writer { writer, writers: daemon.agents().writers() },

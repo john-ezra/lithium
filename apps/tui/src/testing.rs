@@ -319,6 +319,7 @@ impl From<WholeList> for WorkspaceUpdate {
             threads,
             default_mode: Default::default(),
             agents_start_fast: false,
+            keep_awake: None,
             last_agent: None,
             writer: None,
             writers: Vec::new(),

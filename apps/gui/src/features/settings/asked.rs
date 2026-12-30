@@ -70,6 +70,7 @@ impl Asked {
             }
             Choice::Mode(mode) => client.set_default_mode(machine, mode),
             Choice::AgentsStartFast(allowed) => client.let_agents_start_fast(machine, allowed),
+            Choice::KeepAwake(enabled) => client.set_keep_awake(machine, enabled),
             Choice::ShowAccounts(machine, reveal) => {
                 let Some(offer) = snapshot.offer(machine) else { return Some("Cannot reach this machine.".into()) };
                 let ask = |asked| Some(reveal_asked(client, machine, asked));
@@ -152,7 +153,7 @@ impl Asked {
                 }
                 None => None,
             },
-            Choice::Mode(_) | Choice::AgentsStartFast(_) => match refused {
+            Choice::Mode(_) | Choice::AgentsStartFast(_) | Choice::KeepAwake(_) => match refused {
                 Some(why) => Some(format!("Not changed: {why}")),
                 None if dropped => Some(UNREACHED.to_owned()),
                 None => None,

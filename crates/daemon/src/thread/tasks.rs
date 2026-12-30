@@ -129,6 +129,7 @@ impl Tasks<'_> {
                 continue;
             };
             state.log.publish(ThreadEvent::TaskEnded { task, status, result, at: Some(crate::projects::now()) });
+            state.active_delegates.remove(&task);
             state.turn.lapse_questions(&mut state.log, task);
             match native && !unread {
                 true => drop(state.log.publish(ThreadEvent::TaskDelivered { task })),
@@ -169,14 +170,13 @@ impl Tasks<'_> {
         }
     }
 
-    pub(crate) fn progress(&self, task: u32, progress: String) {
+    pub(crate) fn progress(&self, task: u32, progress: String, active: bool) {
         let mut state = self.0.record.peek();
-        if state
-            .log
-            .thread()
-            .task(task)
-            .is_some_and(|task| task.ended.is_none() && task.progress.as_ref() != Some(&progress))
-        {
+        let Some(held) = state.log.thread().task(task).filter(|held| held.ended.is_none()) else { return };
+        let changed = held.progress.as_ref() != Some(&progress);
+        let activity_changed =
+            if active { state.active_delegates.insert(task) } else { state.active_delegates.remove(&task) };
+        if changed || activity_changed {
             state.log.show(Shown::TaskProgressed { task, progress });
         }
     }

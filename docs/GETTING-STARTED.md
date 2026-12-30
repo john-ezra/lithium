@@ -6,6 +6,8 @@ Lithium puts Claude Code, Codex, and Antigravity in one workspace across your ma
 
 Run `lithium` in a terminal or open the desktop app. The local daemon starts on its own, and closing the app leaves agents and terminals running.
 
+On Linux and macOS, Lithium asks the machine doing the work to stay awake, even on battery. You can still lock the screen and let the display turn off. To opt out, open **Settings**, choose **This machine** or a computer under **Remote machines**, then turn off **Keep awake while agents work** under **Thread defaults**. See [when the machine can sleep](TECHNICAL.md#keeping-a-machine-awake).
+
 On a new machine, pick **Start working on this machine**, **Form a group with another machine**, or **Join an existing group**. Local setup detects installed agent CLIs, turns one on, and asks for a project folder. Press `Esc` there to start in a scratch folder without a project. Before your first message sends, Lithium asks for a default permission mode: **Supervised**, **Auto-accept edits**, **Auto**, or **Full access**.
 
 Both apps share three columns. **Projects** on the left lists threads by project, newest activity first, with **Settings**, **Usage**, and **Help** at the foot. The center **workspace** holds your conversation and any panes beside it, remembering each thread's layout. **Details** on the right shows the thread's model, permissions, context size, live limits, tasks, agents, running commands, linked PRs and issues, and loaded skills.
