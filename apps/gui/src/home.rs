@@ -1,8 +1,7 @@
 //! Home, which the page shows with no thread open: a new thread, which asks what to build above the message box, as
 //! the terminal interface's page asks. Where nothing placed the new thread, as when the app opens, home places it in
 //! the project the client library says, [`lithium_client::home`], once the daemons have said enough to know it, and
-//! stops once it is in a project or the user has placed it. A project that goes with the new thread in it gives it back
-//! to home.
+//! stops once the default is known or the user has placed it. If its project is removed, home places it again.
 
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Heard, View};
@@ -18,6 +17,7 @@ use gpui::{
 use lithium_client::client::{Notice, Part};
 use lithium_client::daemons::{MachinesListed, Page};
 use lithium_client::home::{Aside, BUILD_IN, Headline, NewPage, Placing, controller_setup};
+use lithium_client::machine::ProjectAt;
 use lithium_client::search::capitalized;
 use lithium_client::unsent::DraftOf;
 use lithium_client::welcome::Setup;
@@ -32,25 +32,46 @@ const BELOW_PROMPT: Pixels = gpui::px(24.);
 
 pub struct Home {
     placing: Placing,
+    /// When a conversation disappears, its replacement keeps the project if it still exists.
+    replacing: Option<ProjectAt>,
 }
 
 impl EventEmitter<Ask> for Home {}
 
 impl Home {
     pub fn new() -> Self {
-        Self { placing: Placing::default() }
+        Self { placing: Placing::default(), replacing: None }
     }
 
     /// Places the new thread the page shows where it is home's to.
     fn place(&mut self, cx: &mut Context<Self>) {
-        let Page::New(machine) = Showing::global(cx).page() else { return };
+        let showing = Showing::global(cx);
         let daemons = Daemons::global(cx);
         if daemons.client().is_none() {
             return;
         }
-        let (snapshot, last) = (daemons.snapshot(), preferences::last_project(cx));
-        // An unfinished setup places its own draft, even when home would pick a different machine.
-        let held = matches!(preferences::setup(cx), Some(Setup::Workspace(_) | Setup::Permissions(_)));
+        let snapshot = daemons.snapshot();
+        let Page::New(machine) = showing.page() else {
+            self.placing = Placing::default();
+            if let Some(project) = snapshot.page_project(showing.page()) {
+                self.replacing = Some(project);
+            }
+            return;
+        };
+        // The snapshot can still pair the last draft's folder with the conversation's machine.
+        if let Some(project) = self.replacing {
+            if !showing.asked()
+                && snapshot.list().projects.contains_key(&project)
+                && snapshot.page_project(showing.page()) != Some(project)
+            {
+                return;
+            }
+            self.replacing = None;
+        }
+        let last = preferences::last_project(cx);
+        // The window knows the user chose a destination before the client's snapshot can show it.
+        let held =
+            showing.asked() || matches!(preferences::setup(cx), Some(Setup::Workspace(_) | Setup::Permissions(_)));
         if let Some((machine, folder)) = self.placing.place(snapshot, machine, last.as_ref(), held) {
             cx.emit(Ask::MoveNew { machine, folder });
         }
