@@ -65,6 +65,14 @@ impl Client {
         self.ask(move |daemons| daemons.revoke_pairing_code(code))
     }
 
+    pub fn make_phone_code(&self, name: Option<String>) -> Ticket {
+        self.ask(move |daemons| daemons.make_phone_code(name))
+    }
+
+    pub fn forget_phone(&self, name: String) -> Ticket {
+        self.ask(move |daemons| daemons.forget_phone(name))
+    }
+
     pub fn pair_machine(&self, name: String, link: PairingLink) -> Ticket {
         self.ask(move |daemons| daemons.pair_machine(name, link))
     }

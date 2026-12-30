@@ -639,6 +639,27 @@ pub struct PairedPhone {
     pub paired: u64,
 }
 
+/// A code a phone can still pair with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneCode {
+    /// The number [`MachinesRequest::Revoke`] takes.
+    pub id: u64,
+    /// What the phone will be kept under, or `None` for its own name for itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Seconds since the Unix epoch.
+    pub expires: u64,
+}
+
+/// What a machine tells an app of its own about the phones that work through its daemon.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Phones {
+    /// In the order they were paired.
+    pub paired: Vec<PairedPhone>,
+    /// Still good and unused, oldest first.
+    pub codes: Vec<PhoneCode>,
+}
+
 /// A request from a device on this user's Tailscale account. A group shares it only with full members.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingRequest {

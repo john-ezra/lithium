@@ -540,6 +540,7 @@ impl Machines {
             codes: self.unused(roster.group_id()),
             pairing_requests,
             preferences,
+            phones: None,
         })
     }
 

@@ -616,9 +616,9 @@ If pairing fails, check that `lithiumd` runs on both machines, TCP port `7300` o
 
 ### Pairing a phone
 
-Run `lithium pair --phone [<name>]` to print a five-minute one-use link and QR code, or `lithium pair --revoke <number>` to cancel it early. Scan the QR code with the iPhone Camera or paste the link into the Lithium app. The phone must reach one of the machine's listening addresses.
+On the machine, choose **Pair a phone** in **Settings > This machine > Connection & startup**, in either app, or run `lithium pair --phone [<name>]`, for a five-minute one-use link and its QR code. Cancel it early on that page or with `lithium pair --revoke <number>`. Scan the QR code with the iPhone Camera or paste the link into the Lithium app. The phone must reach one of the machine's listening addresses.
 
-A phone runs no daemon and is not a group member. It connects to one paired machine to reach the group and can work with threads, projects, files, and terminals. It cannot pair devices, change roles or settings, manage accounts or updates, or stop the daemon. What an agent asks can be answered on it, except a request for a secret or a project's setup, which is answered at a machine. List paired phones with `lithium pair --phones`, and disconnect one immediately with `lithium pair --forget-phone <name>` or **Forget this machine** in the app. Already-started work keeps running. Pair only your own phone.
+A phone runs no daemon and is not a group member. It connects to one paired machine to reach the group and can work with threads, projects, files, and terminals. It cannot pair devices, change roles or settings, manage accounts or updates, or stop the daemon. What an agent asks can be answered on it, except a request for a secret or a project's setup, which is answered at a machine. **Connection & startup** lists the machine's paired phones, as `lithium pair --phones` does. Disconnect one immediately by choosing it there, with `lithium pair --forget-phone <name>`, or with **Forget this machine** in the app. Already-started work keeps running. Pair only your own phone.
 
 ### Moving or replacing the hub
 

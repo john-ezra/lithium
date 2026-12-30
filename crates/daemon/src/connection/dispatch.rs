@@ -1,6 +1,6 @@
 use super::follows::{GroupFeed, ScheduleFeed, WorkspaceFeed};
 use super::threads::Starting;
-use super::{Connection, Replying};
+use super::{Caller, Connection, Replying};
 use crate::daemon::{Daemon, Start, no_such_thread};
 use crate::delegation::{OutlineFeed, TaskFeed};
 use crate::github::Target;
@@ -145,7 +145,7 @@ impl<W> Connection<'_, W> {
             ClientMessage::Group(asked) => {
                 let source = match self.caller.is_linked() {
                     true => Err(Failure::refused("a client of another machine does not follow this machine's group")),
-                    false => Ok(GroupFeed::of(daemon.clone(), asked.changes)),
+                    false => Ok(GroupFeed::of(daemon.clone(), asked.changes, self.caller == Caller::Local)),
                 };
                 // Which opens on everything the other machines list.
                 let streamer = asked.streamer(request).packing_for(&self.hello);

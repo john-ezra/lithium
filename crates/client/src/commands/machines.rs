@@ -141,6 +141,17 @@ impl Daemons {
     pub fn revoke_pairing_code(&self, code: u64) -> Ticket {
         self.ask_group(MachinesRequest::Revoke { code })
     }
+
+    /// A code for a phone, as [`Daemons::make_pairing_code`] makes one for a machine. Without a `name`, the phone is
+    /// kept under its own for itself. Refused where a paired phone has the name.
+    pub fn make_phone_code(&self, name: Option<String>) -> Ticket {
+        self.ask_group(MachinesRequest::AllowPhone { name })
+    }
+
+    /// Ends the phone's connection at once. Refused where no paired phone has the name.
+    pub fn forget_phone(&self, name: String) -> Ticket {
+        self.ask_group(MachinesRequest::ForgetPhone { name })
+    }
 }
 
 /// As the commands of [`Daemons`] above.
