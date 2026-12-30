@@ -86,6 +86,7 @@ fn kind(asked: &ClientMessage) -> usize {
         M::ProviderLoginInput(_) => 77,
         M::Usage(_) => 62,
         M::LetAgentsStartFast(_) => 63,
+        M::SetKeepAwake(_) => 82,
         M::AddCheckout(_) => 68,
         M::StopCheckout(_) => 69,
         M::ArchiveSubagents(_) => 70,
@@ -100,7 +101,7 @@ fn kind(asked: &ClientMessage) -> usize {
     }
 }
 
-const KINDS: usize = 82;
+const KINDS: usize = 83;
 
 /// Each asks of a thread, a project, or a task the daemon does not have, or of what is harmless to ask here, so that
 /// none reaches beyond the test's folder.
@@ -236,6 +237,7 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::Linear { ask: LinearAsk::Disconnect }.into(),
         request::SetDefaultMode { mode: RuntimeMode::ApprovalRequired }.into(),
         request::LetAgentsStartFast { allowed: true }.into(),
+        request::SetKeepAwake { enabled: false }.into(),
         request::Seen { thread, turn: item }.into(),
         request::MarkUnread { thread }.into(),
         request::Organize { thread, change: OrganizeAction::Pin }.into(),

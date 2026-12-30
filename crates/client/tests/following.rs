@@ -248,6 +248,7 @@ fn holding(project: ProjectId) -> Workspace {
         threads: Vec::new(),
         default_mode: Default::default(),
         agents_start_fast: false,
+        keep_awake: None,
         last_agent: None,
         writer: None,
         writers: Vec::new(),

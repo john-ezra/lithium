@@ -75,6 +75,10 @@ impl Client {
     pub fn let_agents_start_fast(&self, machine: Machine, allowed: bool) -> Ticket {
         self.ask(move |daemons| daemons.let_agents_start_fast(machine, allowed))
     }
+
+    pub fn set_keep_awake(&self, machine: Machine, enabled: bool) -> Ticket {
+        self.ask(move |daemons| daemons.set_keep_awake(machine, enabled))
+    }
 }
 
 impl Snapshot {

@@ -12,6 +12,7 @@ pub enum AgentResponse {
     LoginScreen(lithium_protocol::LoginScreen),
     LoginComplete(lithium_protocol::LoginStatus),
     DefaultModeSet,
+    KeepAwakeSet,
     WriterSet,
     ProvidersRefreshed {
         unavailable: Vec<String>,
