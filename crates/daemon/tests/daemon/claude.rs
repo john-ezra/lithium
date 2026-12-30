@@ -1155,17 +1155,22 @@ fn shell(script: &'static str) -> Claude {
     })
 }
 
+/// Stops `turn`, and gives what the thread says of the stop.
+async fn stopped_turn(client: &mut Client, thread: &mut Thread, turn: ItemId, within: Duration) -> String {
+    client.send(request::Interrupt { thread: thread.id, turn }).await;
+    let ended =
+        client.follow_until(thread, |thread| thread.turns.last() == Some(&turn) && thread.running_turn.is_none());
+    tokio::time::timeout(within, ended).await.expect("the turn went on after its stop");
+    thread.items.last().unwrap().text.clone()
+}
+
 /// Stops the turn of the message waiting, and gives what the thread says of the stop.
 async fn stopped(client: &mut Client, thread: &mut Thread, within: Duration) -> String {
     client.follow_until(thread, |thread| !thread.waiting.is_empty()).await;
     // Long enough for the daemon to be waiting on `claude`.
     tokio::time::sleep(Duration::from_millis(300)).await;
     let turn = thread.waiting[0].id;
-    client.send(request::Interrupt { thread: thread.id, turn }).await;
-    let ended =
-        client.follow_until(thread, |thread| thread.turns.last() == Some(&turn) && thread.running_turn.is_none());
-    tokio::time::timeout(within, ended).await.expect("the turn went on after its stop");
-    thread.items.last().unwrap().text.clone()
+    stopped_turn(client, thread, turn, within).await
 }
 
 const AT_ONCE: Duration = Duration::from_secs(4);
@@ -1242,12 +1247,17 @@ async fn a_claude_that_never_stops_writing_is_ended_once_its_turn_is_stopped() {
     let flooding = r#"
 read -r _
 printf '%s\n' '{"type":"control_response","response":{"request_id":"initialize","subtype":"success","response":{}}}'
-read -r _
+read -r message
+uuid=${message##*'"uuid":"'}
+printf '{"type":"system","subtype":"init","session_id":"s","user_message_uuids":["%s"]}\n' "${uuid%%'"'*}"
 yes '{"type":"system","subtype":"status"}'"#;
     start_daemon(&path, shell(flooding));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
     client.say(thread.id, "First").await;
-    let said = stopped(&mut client, &mut thread, Duration::from_secs(20)).await;
+    // Claude writes without end once it has taken the message up. A turn stopped while Claude starts ends at once.
+    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+    let turn = thread.running_turn.unwrap();
+    let said = stopped_turn(&mut client, &mut thread, turn, Duration::from_secs(20)).await;
     assert!(said.contains("the daemon ended the turn without it"), "{said}");
 }
 
