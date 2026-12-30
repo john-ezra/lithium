@@ -110,13 +110,13 @@ impl Source {
             Ok(pooled) => pooled,
             Err(why) => return Self::alone(Meter::without(pool.name(), why.said()).under(on("Accounts"))),
         };
-        let of = on(&pooled.covers());
+        let caption = |meter: Meter| if every { meter.under(on(&pooled.covers())) } else { meter };
         if let [(_, only)] = &pooled.accounts[..] {
-            return Self::alone(Meter::pooled(pool.name(), only, now).under(of));
+            return Self::alone(caption(Meter::pooled(pool.name(), only, now)));
         }
         let failed = pooled.accounts.iter().any(|(_, each)| each.failed.is_some());
         let none = || if failed { NONE_READ } else { NOT_YET_KNOWN }.to_owned();
-        let meter = Meter::new(pool.name(), &pooled.limits, pooled.averaged(), none, now).under(of);
+        let meter = caption(Meter::new(pool.name(), &pooled.limits, pooled.averaged(), none, now));
         let account = |(name, account): &(String, &PooledAccount)| Meter::pooled(name.clone(), account, now);
         let accounts = match pooled.on() {
             _ if every => pooled.accounts.iter().map(account).collect(),
