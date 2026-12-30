@@ -605,7 +605,7 @@ If pairing fails, check that `lithiumd` runs on both machines, TCP port `7300` o
 
 Run `lithium pair --phone [<name>]` to print a five-minute one-use link and QR code, or `lithium pair --revoke <number>` to cancel it early. Scan the QR code with the iPhone Camera or paste the link into the Lithium app. The phone must reach one of the machine's listening addresses.
 
-A phone runs no daemon and is not a group member. It connects to one paired machine to reach the group and can work with threads, projects, files, and terminals. It cannot pair devices, change roles or settings, manage accounts or updates, or stop the daemon. List paired phones with `lithium pair --phones`, and disconnect one immediately with `lithium pair --forget-phone <name>` or **Forget this machine** in the app. Already-started work keeps running. Pair only your own phone.
+A phone runs no daemon and is not a group member. It connects to one paired machine to reach the group and can work with threads, projects, files, and terminals. It cannot pair devices, change roles or settings, manage accounts or updates, or stop the daemon. What an agent asks can be answered on it, except a request for a secret or a project's setup, which is answered at a machine. List paired phones with `lithium pair --phones`, and disconnect one immediately with `lithium pair --forget-phone <name>` or **Forget this machine** in the app. Already-started work keeps running. Pair only your own phone.
 
 ### Moving or replacing the hub
 
@@ -690,11 +690,14 @@ bin/mac-disk-image                         # rebuild DMG layout after editing ap
 
 ```sh
 bin/ios-bridge                     # build bridge, generate Swift bindings, collect icons and notices
+bin/ios-install                    # build, sign for development, and install on an iPhone plugged in to this Mac
 bin/check-ios                      # format, lint, build, test, and run end-to-end check on simulator
 bin/ios-simulator                  # print UDID of Lithium's dedicated simulator
 ```
 
-Run `bin/ios-bridge` before building in Xcode and after changing Rust crates, the font set or `apps/ios/Info.plist`. With the built-in `test` agent, messages starting with `Pretend to work` emit sample steps and Markdown, and `Pretend to keep working` holds a running command until steered or stopped.
+Run `bin/ios-bridge` before building in Xcode and after changing Rust crates, the font set or `apps/ios/Info.plist`. With the built-in `test` agent, messages starting with `Pretend to work` emit sample steps and Markdown, `Pretend to keep working` holds a running command until steered or stopped, `Pretend to ask leave` asks to run a command, and `Pretend to ask a question` or `Pretend to ask questions` asks one question or two. Nothing is run.
+
+`LITHIUM_IOS_TEAM=<team identifier> bin/ios-install [<iPhone>]` needs an Apple Account of that team in Xcode under **Settings > Accounts**, and Developer Mode on the phone. Signing acts on that account: it registers the phone with Apple and makes the development certificate and profile where there are none. The app works only through a machine whose daemon speaks the same protocol, the first number after the version in `lithiumd --package-info`.
 
 Run headlessly on Lithium's simulator. Always pass the device ID, never `booted`:
 

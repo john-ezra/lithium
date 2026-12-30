@@ -144,10 +144,15 @@ struct Press: View {
     /// The color of its icon, where that is not its word's.
     var tint: Color?
     let stands: Stands
+    /// The least height it is drawn at, where it is to be as high as a finger needs.
+    var high: CGFloat?
     let does: () -> Void
 
-    init(word: String, icon: String? = nil, tint: Color? = nil, look: Stands, does: @escaping () -> Void) {
-        (self.word, self.icon, self.tint, self.stands, self.does) = (word, icon, tint, look, does)
+    init(
+        word: String, icon: String? = nil, tint: Color? = nil, look: Stands, high: CGFloat? = nil,
+        does: @escaping () -> Void
+    ) {
+        (self.word, self.icon, self.tint, self.stands, self.high, self.does) = (word, icon, tint, look, high, does)
     }
 
     private var face: SansFace {
@@ -164,16 +169,18 @@ struct Press: View {
                 Text(word)
                     .font(.sans(Size.small, relativeTo: .footnote, face: face))
                     .foregroundStyle(ink)
-                    .lineLimit(1)
-                    .fixedSize()
+                    .lineLimit(high == nil ? 1 : nil)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: high == nil, vertical: true)
             }
             .padding(.horizontal, Size.unit * 3)
             .padding(.vertical, Size.unit * 1.75)
+            .frame(minHeight: high)
             .background(stands == .filled ? Color(look.palette.fill) : .clear, in: .rect(cornerRadius: Round.row))
             .overlay {
                 RoundedRectangle(cornerRadius: Round.row).strokeBorder(edge, lineWidth: Size.hairline)
             }
-            .contentShape(.rect.inset(by: -Size.unit * 1.5))
+            .contentShape(.rect.inset(by: high == nil ? -Size.unit * 1.5 : 0))
         }
         .buttonStyle(.plain)
         .disabled(stands == .off)

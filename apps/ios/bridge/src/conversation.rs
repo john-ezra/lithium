@@ -4,6 +4,7 @@
 //! calls, and marking it read as the user sees it.
 
 use crate::message_box::{Writer, Writes};
+use crate::request::Reviewing;
 use crate::session::{Listener, Said, Shared};
 use crate::{Ink, ink};
 use lithium_client::client::{Client, Notice, Outcome, Part, Snapshot, Ticket};
@@ -11,7 +12,7 @@ use lithium_client::conversation::activity::{self, Activity};
 use lithium_client::conversation::rows::{Edit, RowId, Rows};
 use lithium_client::conversation::words::{self, one_line};
 use lithium_client::daemons::NotReopened;
-use lithium_client::data::{Thread, ToolCalls};
+use lithium_client::data::ToolCalls;
 use lithium_client::down;
 use lithium_client::history::Visited;
 use lithium_client::link::Outage;
@@ -19,7 +20,6 @@ use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::page_bar::{self, NEW_THREAD};
 use lithium_client::phone::{said, sentence};
 use lithium_client::response::Response;
-use lithium_client::review::{Answers, Review};
 use lithium_client::settings::{self, Kept, StoredToolCalls};
 use lithium_client::standing::Mark;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -36,6 +36,8 @@ pub(crate) struct Held {
     pub(crate) at: ThreadAt,
     listener: Arc<dyn Listener>,
     state: Mutex<State>,
+    /// Of what asks. Apart from the rest, so that writing an answer never waits for the rows being made.
+    reviewing: Mutex<Reviewing>,
 }
 
 struct State {
@@ -84,7 +86,6 @@ impl Conversation {
         if state.rows.is_empty() {
             around.said = Some(said::NOTHING_SAID.to_owned());
         }
-        around.asks = asks(&snapshot, at, &thread);
         let doing = of.activity(visibility);
         let since = doing.as_ref().and_then(|doing| doing.since);
         around.activity = doing.map(|doing| Doing::of(doing, now));
@@ -118,7 +119,8 @@ impl Conversation {
             closed: None,
             visited: Visited::default(),
         };
-        let held = Arc::new(Held { at, listener, state: Mutex::new(state) });
+        let reviewing = Mutex::new(Reviewing::new(at, shared.answers.clone()));
+        let held = Arc::new(Held { at, listener, state: Mutex::new(state), reviewing });
         if let Some(client) = shared.client() {
             held.ask(&client);
         }
@@ -139,6 +141,10 @@ impl Held {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(crate) fn reviewing(&self) -> MutexGuard<'_, Reviewing> {
+        self.reviewing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Asks its machine for the thread. The answer waits for the ticket to be held, as it comes under the same lock.
     fn ask(&self, client: &Client) {
         let mut state = self.state();
@@ -147,6 +153,9 @@ impl Held {
 
     /// On the library's own thread, of everything it tells.
     pub(crate) fn heard(&self, notice: &Notice, client: &Client) {
+        if self.reviewing().heard(notice) {
+            return self.changed();
+        }
         let moved = match notice {
             Notice::Answered { ticket, outcome, last } => {
                 let mut state = self.state();
@@ -243,7 +252,6 @@ pub struct Around {
     /// The thread is there to write to, now or once it can be reached, so its message box shows.
     pub writes: bool,
     pub activity: Option<Doing>,
-    pub asks: Option<Asks>,
 }
 
 /// How the thread stands, by a mark and in a word.
@@ -271,13 +279,6 @@ pub struct Doing {
     pub time: String,
     /// The opening of what it last thought or said, where the group's preference hides its work.
     pub preview: String,
-}
-
-/// What waits for an answer.
-#[derive(uniffi::Record)]
-pub struct Asks {
-    pub said: String,
-    pub how: String,
 }
 
 impl Around {
@@ -327,17 +328,6 @@ pub(crate) fn away(snapshot: &Snapshot, machine: Machine) -> Option<Away> {
     let (word, tone) = down::word(machine, down.outage, state.updating, false);
     let said = down::apart(&state.name, down.outage).unwrap_or_else(|| down.reason.clone());
     Some(Away { word: Said { text: format!("{} {word}", state.name), ink: ink(tone) }, said: sentence(&said) })
-}
-
-/// What asks in the thread, or in a task under it, as the line that says so in the other apps does, and where it is
-/// answered.
-fn asks(snapshot: &Snapshot, at: ThreadAt, thread: &Thread) -> Option<Asks> {
-    let mut review = Review::new(at.machine, Answers::default());
-    let (delegated, private) = snapshot.asks_under(at);
-    review.set_delegated(delegated, private);
-    review.follow(thread, "");
-    let said = review.waits(review.asking(), thread, one_line)?;
-    Some(Asks { said, how: said::ANSWER_ELSEWHERE.to_owned() })
 }
 
 /// Which of the agent's work a conversation shows: the group's preference, as a phone keeps none of its own.

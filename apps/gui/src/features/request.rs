@@ -171,10 +171,8 @@ impl Request {
     fn carry(&mut self, reviewed: Reviewed, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some((at, _)) = &self.review else { return false };
         let machine = at.machine;
-        let client = Daemons::global(cx).client();
         match reviewed {
             Reviewed::Passed => return false,
-            Reviewed::Taken => {}
             Reviewed::Pages { on } => {
                 if let Some(of) = self.thread(cx)
                     && let Some((_, review)) = &self.review
@@ -186,19 +184,9 @@ impl Request {
                 return true;
             }
             Reviewed::Writes(words) => self.set_line(words, window, cx),
-            Reviewed::Answers { thread, item, answer } => {
-                if let Some(client) = client {
-                    client.answer_request(ThreadAt::new(machine, thread), item, answer);
-                }
-            }
-            Reviewed::Replies { thread, item, first, replies } => {
-                if let Some(client) = client {
-                    client.reply_to_questions(ThreadAt::new(machine, thread), item, first, replies);
-                }
-            }
-            Reviewed::Interrupts { thread, turn } => {
-                if let Some(client) = client {
-                    client.interrupt_turn(ThreadAt::new(machine, thread), turn);
+            reviewed => {
+                if let Some(client) = Daemons::global(cx).client() {
+                    reviewed.send(client, machine);
                 }
             }
         }

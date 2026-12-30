@@ -12,11 +12,13 @@ use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::palette::{Hues, Mode, Palette, Rgb, Tone};
 use lithium_client::panel::{Rgba, Tones};
 use lithium_client::phone::{self, said};
+use lithium_client::review::Decision;
 use lithium_client::standing::{FADE, FAINT, Mark, TURN};
 
 mod conversation;
 mod message_box;
 mod new_thread;
+mod request;
 mod session;
 
 uniffi::setup_scaffolding!();
@@ -257,6 +259,14 @@ uniffi::custom_type!(ItemId, u64, { remote, lower: |id| id.0, try_lift: |id| Ok(
 pub struct ThreadAt {
     pub machine: Machine,
     pub id: ThreadId,
+}
+
+#[uniffi::remote(Enum)]
+pub enum Decision {
+    Once,
+    Session,
+    Deny,
+    Feedback,
 }
 
 #[uniffi::remote(Enum)]

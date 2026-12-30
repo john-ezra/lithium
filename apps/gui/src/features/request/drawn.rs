@@ -16,7 +16,7 @@ use gpui_component::input::Input;
 use lithium_client::data::{Item, Question, Thread};
 use lithium_client::review::question::{self, Row, reply_words};
 use lithium_client::review::{
-    Answering, Approval, Call, Decision, NOT_ANSWERED, OWN_ANSWER, Open, Review, SUBMIT, unanswered,
+    Answering, Approval, Call, Decision, NOT_ANSWERED, OFFLINE, OWN_ANSWER, Open, REVIEW, Review, SUBMIT, unanswered,
 };
 
 pub(super) fn request(request: &Request, cx: &mut Context<Request>) -> Div {
@@ -49,7 +49,7 @@ fn mark(cx: &Context<Request>) -> Div {
 fn waiting(request: &Request, review: &Review, thread: &Thread, cx: &mut Context<Request>) -> Option<Div> {
     let hover = Look::global(cx).tones.hover;
     let said = review.waits(review.asking(), thread, one_line)?;
-    let action = parts::aside(if request.reachable(cx) { "Review" } else { "offline" }, cx);
+    let action = parts::aside(if request.reachable(cx) { REVIEW } else { OFFLINE }, cx);
     // It fills the surface, so its ground under the pointer is rounded to lie inside the surface's edge.
     let line = div()
         .id("review")
@@ -89,10 +89,7 @@ fn approval_drawn(
     approval: &Approval,
     cx: &mut Context<Request>,
 ) -> Div {
-    let title = match review.asker(asking) {
-        Some(asker) => format!("{}: {}", one_line(&asker), asking.shown.text),
-        None => asking.shown.text.clone(),
-    };
+    let title = review.asks(asking, one_line);
     let details = request.details.drawn(&asking.shown, cx);
     let answers: AnyElement = match approval.writing {
         true => line(&request.feedback, cx).into_any_element(),
@@ -140,9 +137,8 @@ fn question_drawn(
 /// question and one for the review, the answered ticked and the one shown set apart.
 fn heading(call: &Call, questions: &[Question], asker: Option<String>, cx: &Context<Request>) -> Option<Div> {
     if question::single(questions) {
-        let header = questions.first().map(|question| one_line(&question.header));
-        let parts: Vec<String> = [asker, header].into_iter().flatten().filter(|part| !part.is_empty()).collect();
-        return (!parts.is_empty()).then(|| parts::aside(parts.join(" · "), cx).line_height(LINE));
+        let said = question::heading(asker.as_deref(), questions.first()?, one_line);
+        return (!said.is_empty()).then(|| parts::aside(said, cx).line_height(LINE));
     }
     let look = Look::global(cx);
     let (foreground, note) = (look.colors.foreground, look.tones.note);
@@ -230,8 +226,7 @@ fn answered(call: &Call, questions: &[Question], cx: &Context<Request>) -> Vec<A
         .iter()
         .enumerate()
         .map(|(at, question)| {
-            let header = one_line(&question.header);
-            let named = if header.is_empty() { one_line(&question.text) } else { header };
+            let named = question::named(question, one_line);
             let answer = match call.reply(at) {
                 Some(reply) => div().text_color(colors.foreground).child(reply_words(question, &reply, one_line)),
                 None => div().text_color(colors.warning).child(NOT_ANSWERED),

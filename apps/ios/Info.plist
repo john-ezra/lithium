@@ -15,5 +15,12 @@
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Lithium connects to the machine you pair this phone with, which may be on your local network.</string>
+	<key>UILaunchScreen</key>
+	<dict>
+		<key>UIColorName</key>
+		<string>LaunchGround</string>
+		<key>UIImageName</key>
+		<string>LaunchMark</string>
+	</dict>
 </dict>
 </plist>

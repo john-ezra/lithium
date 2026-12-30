@@ -1,5 +1,8 @@
 use crate::agent::{Agent, FromUser, GoesOn, ItemInput, Lister, RewindFuture, Turn, TurnFuture, TurnStart};
-use lithium_protocol::{ItemId, ItemKind, Model, ModelList, ModelOption, OptionValue, Todo, TodoState};
+use lithium_protocol::{
+    AcceptedAnswers, Answer, Choice, ItemId, ItemKind, Model, ModelList, ModelOption, OptionValue, Question, Reply,
+    Todo, TodoState,
+};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,6 +19,12 @@ const PRETEND: &str = "Pretend to work";
 /// A message that opens with this has the agent pretend to run a command that does not end, until the user steers the
 /// turn, whose message it then answers, or interrupts it. So a turn lasts for as long as it takes to be seen and acted on.
 const KEEP_WORKING: &str = "Pretend to keep working";
+
+/// A message that opens with this has the agent ask leave for a command, and with one of the next two ask a question, or
+/// two together. It says what the user answered, and runs nothing.
+const ASK_LEAVE: &str = "Pretend to ask leave";
+const ASK_A_QUESTION: &str = "Pretend to ask a question";
+const ASK_QUESTIONS: &str = "Pretend to ask questions";
 
 /// What it answers once it has pretended to work.
 const WORKED: &str = "I pretended to work: **nothing was run or changed**.\n\n\
@@ -110,6 +119,53 @@ impl TestAgent {
         }
     }
 
+    /// What the user answered to a command it asks leave for. `None` where they interrupted it.
+    async fn ask_leave(turn: &mut Turn) -> Option<String> {
+        let command = "cargo clean --release";
+        let call = turn.start_item(ItemKind::ToolCall, command);
+        turn.give_input(&call, ItemInput::Command(command.to_owned())).await;
+        let takes = AcceptedAnswers { session: true, words: true };
+        let asked = turn.ask(&format!("Run {command}"), Some(&call), Some(command), takes).await;
+        let answer = loop {
+            match turn.from_user().await {
+                FromUser::Interrupt => return None,
+                FromUser::Answer { request, answer } if request == asked.id() => break answer,
+                _ => {}
+            }
+        };
+        match answer {
+            Answer::Allow | Answer::AllowForSession => turn.complete(call),
+            Answer::Deny | Answer::DenyWith(_) => turn.fail(call),
+        }
+        Some(match answer {
+            Answer::Allow => "You allowed it once.".to_owned(),
+            Answer::AllowForSession => "You allowed it for the session.".to_owned(),
+            Answer::Deny => "You denied it.".to_owned(),
+            Answer::DenyWith(words) => format!("You denied it: {words}"),
+        })
+    }
+
+    /// What the user answered to its questions. `None` where they interrupted it.
+    async fn ask_questions(turn: &mut Turn, mut questions: Vec<Question>, count: usize) -> Option<String> {
+        questions.truncate(count);
+        let asked = turn.ask_questions(questions.clone());
+        let replies = loop {
+            match turn.from_user().await {
+                FromUser::Interrupt => return None,
+                FromUser::Reply { questions, replies } if questions == asked.id() => break replies,
+                _ => {}
+            }
+        };
+        let said = questions.iter().zip(replies).map(|(question, reply)| match reply {
+            Reply::Chose(chosen) => {
+                let labels = chosen.iter().filter_map(|&choice| question.choices.get(choice as usize));
+                labels.map(|choice| choice.label.as_str()).collect::<Vec<_>>().join(" and ")
+            }
+            Reply::Wrote(words) => words,
+        });
+        Some(format!("You answered: {}.", said.collect::<Vec<_>>().join("; ")))
+    }
+
     /// As long as a step takes. False where the user interrupted it.
     async fn works(&self, turn: &mut Turn) -> bool {
         let step = tokio::time::sleep(self.piece_delay * 15);
@@ -121,6 +177,26 @@ impl TestAgent {
             }
         }
     }
+}
+
+/// One that takes a single choice, and one that takes several.
+fn questions() -> Vec<Question> {
+    let choice =
+        |label: &str, description: &str| Choice { label: label.to_owned(), description: description.to_owned() };
+    vec![
+        Question {
+            header: "Greeting".to_owned(),
+            text: "Which greeting should the page open with?".to_owned(),
+            choices: vec![choice("Hello", "Short, and the same all day."), choice("Good morning", "Right until noon.")],
+            several: false,
+        },
+        Question {
+            header: "Languages".to_owned(),
+            text: "Which languages should it come in?".to_owned(),
+            choices: vec![choice("English", ""), choice("French", ""), choice("Japanese", "Needs another typeface.")],
+            several: true,
+        },
+    ]
 }
 
 impl Default for TestAgent {
@@ -136,6 +212,16 @@ impl Agent for TestAgent {
             let opens_with = |words| matches!(start, TurnStart::Message(message) if message.starts_with(words));
             let pretends = opens_with(PRETEND);
             if pretends && !self.pretend(turn).await {
+                return Ok(());
+            }
+            if opens_with(ASK_LEAVE) || opens_with(ASK_A_QUESTION) || opens_with(ASK_QUESTIONS) {
+                let answered = match () {
+                    () if opens_with(ASK_LEAVE) => Self::ask_leave(turn).await,
+                    () => Self::ask_questions(turn, questions(), if opens_with(ASK_QUESTIONS) { 2 } else { 1 }).await,
+                };
+                if let Some(answered) = answered {
+                    turn.say(ItemKind::AssistantText, &answered);
+                }
                 return Ok(());
             }
             if opens_with(KEEP_WORKING) && !Self::keep_working(turn).await {
