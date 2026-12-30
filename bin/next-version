@@ -76,7 +76,7 @@ function inputs(rev) {
       const crates = new Set([...graph.matchAll(/\(((?:apps|crates)\/[^)]+)\)/g)].map(m => m[1]));
       if (!crates.size) throw Error(`No local crates for ${name}`);
       const files = git("ls-tree", "-r", rev, "--", ".cargo", "licenses", "LICENSE.md", "bin/crate-notices", "bin/archive",
-        ...(gui ? ["bin/package-gui"] : ["bin/package", "bin/package.entitlements"]),
+        ...(gui ? ["bin/package-gui", "apps/gui/fonts"] : ["bin/package", "bin/package.entitlements"]),
         // What the Mac's app alone is built from: its icon, its signing, and how the whole app is put together.
         ...(gui && macDesktop ? ["apps/gui/macos", "bin/mac-app", "bin/package.entitlements"] : []),
         name === "lithiumd" ? "install.sh" : "bin/fetch-opentui",

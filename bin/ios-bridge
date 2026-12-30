@@ -30,9 +30,14 @@ trap 'rm -rf "$work"' EXIT
 # Swift with the exact face to use for each weight and slant, and iOS with the files to register.
 fonts=../gui/fonts
 family=inter
-if [ -d "$fonts/the-future" ]; then
+if [ "${LITHIUM_THE_FUTURE_DIR+set}" = set ] || [ -d "$fonts/the-future" ]; then
     family=the-future
 fi
+source_dir=${LITHIUM_THE_FUTURE_DIR-"$root/apps/gui/fonts/$family"}
+case $source_dir in
+    /*) ;;
+    *) echo "ios-bridge: LITHIUM_THE_FUTURE_DIR must be an absolute path" >&2; exit 1 ;;
+esac
 mkdir "$work/Fonts"
 cp Info.plist "$work/Info.plist"
 plutil -insert UIAppFonts -array "$work/Info.plist"
@@ -47,11 +52,11 @@ while IFS= read -r file; do
         BoldItalic | SemiBoldItalic) face=strongItalic ;;
         *) echo "ios-bridge: unknown font face $file" >&2; exit 1 ;;
     esac
-    if [ ! -s "$fonts/$family/$file" ]; then
-        echo "ios-bridge: missing or empty $fonts/$family/$file" >&2
+    if [ ! -s "$source_dir/$file" ]; then
+        echo "ios-bridge: missing or empty $file for $family" >&2
         exit 1
     fi
-    cp "$fonts/$family/$file" "$work/Fonts/"
+    cp "$source_dir/$file" "$work/Fonts/"
     plutil -insert UIAppFonts -string "Fonts/$file" -append "$work/Info.plist"
     echo "    case $face = \"$name\"" >> "$work/SansFace.swift"
 done < "$fonts/$family.txt"
@@ -158,6 +163,8 @@ echo "{ \"images\" : [ $marks ], $info, \"properties\" : { \"preserves-vector-re
 # The notices of what is in the library, the same crates for both, as bin/package-gui gathers the desktop app's.
 cp "$root/LICENSE.md" "$out/Notices/"
 (cd "$root" && bin/crate-notices) < "$work/aarch64-apple-ios.jsonl" > "$out/Notices/licenses/Rust"
-if [ "$family" = inter ]; then
+if [ "$family" = the-future ]; then
+    cp "$fonts/THE-FUTURE-NOTICE" "$out/Notices/licenses/TheFuture"
+else
     cp "$fonts/inter/LICENSE" "$out/Notices/licenses/Inter"
 fi
