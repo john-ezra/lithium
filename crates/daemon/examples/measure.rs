@@ -118,8 +118,15 @@ fn measure(directory: &Path, agents: Agents, agent: &str, turns: usize) -> std::
     let (thread, lasted) = runtime.block_on(async {
         let started = tokio::time::Instant::now();
         let socket = LocalSocket::bind(&socket_path)?;
-        let daemon =
-            tokio::spawn(serve(socket, store.clone(), agents, Git::installed(), Terminals::login(), Vec::new()));
+        let daemon = tokio::spawn(serve(
+            socket,
+            store.clone(),
+            agents,
+            Git::installed(),
+            Terminals::login(),
+            Vec::new(),
+            lithiumd::SleepRequests::Disabled,
+        ));
         let writeback = tokio::spawn(write_back(state.join("threads")));
         let thread = converse(&socket_path, agent, &folder, turns).await;
         daemon.abort();

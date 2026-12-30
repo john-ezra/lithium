@@ -44,13 +44,13 @@ type Key = (String, String, u64);
 pub(crate) struct SyncQueue {
     asked: Mutex<SyncRequests>,
     waking: Notify,
-    /// Notified as a turn ends in a thread that watches a pull request, so that [`crate::watch`] tells at once the news
-    /// that came during it.
+    /// Revisit checks after a possible push or a rerun and deliver news deferred during a turn.
     pub(crate) watcher_free: Notify,
 }
 
 #[derive(Default)]
 struct SyncRequests {
+    watches: HashSet<String>,
     wanted: HashSet<Key>,
     /// Its state, and whether it is a draft.
     looked_up: HashMap<Key, (PullRequestState, bool)>,
@@ -58,6 +58,15 @@ struct SyncRequests {
 }
 
 impl SyncQueue {
+    pub(crate) fn recheck(&self, host: &str, repository: &str, number: u64) {
+        self.asked().watches.insert(crate::watch::key(host, repository, number));
+        self.watcher_free.notify_one();
+    }
+
+    pub(crate) fn take_watches(&self) -> HashSet<String> {
+        std::mem::take(&mut self.asked().watches)
+    }
+
     pub(crate) fn request(&self, host: &str, repository: &str, number: u64) {
         self.asked().wanted.insert((host.to_owned(), repository.to_owned(), number));
         self.waking.notify_one();
@@ -165,13 +174,14 @@ async fn followed(thread: Weak<Thread>, mut seen: mpsc::UnboundedReceiver<Resync
                 }
                 syncing.request_branch(thread.id());
                 // A user who stops a turn is not met with another at once: the next sweep tells the news.
-                let watches = thread.glance(|held| {
+                thread.glance(|held| {
                     let stopped = held.items.last().is_some_and(|item| item.kind == ItemKind::Interruption);
-                    !stopped && held.pull_requests.iter().any(|link| link.watching().is_some())
+                    if !stopped {
+                        for link in held.watched() {
+                            syncing.recheck(&link.host, &link.repository, link.number);
+                        }
+                    }
                 });
-                if watches == Some(true) {
-                    syncing.watcher_free.notify_one();
-                }
             }
             ResyncCause::Settled => syncing.request_unmerged(&thread),
             ResyncCause::Resumed => syncing.request_branch(thread.id()),

@@ -783,7 +783,7 @@ pub(crate) async fn follow(machines: Arc<Machines>, store: Store, parent: Arc<Th
             Err(ReachFailure { reason, lasting: true }) => break (machine, (TaskStatus::Failed, reason)),
             Err(ReachFailure { lasting: false, .. }) => {}
         }
-        parent.tasks().progress(task, "Connection lost, waiting to reconnect".to_owned());
+        parent.tasks().progress(task, "Connection lost, waiting to reconnect".to_owned(), false);
         if tokio::time::timeout(wait, machines.reconnected(&machine)).await.is_ok() {
             wait = FIRST_RETRY;
             continue;
@@ -817,7 +817,7 @@ async fn watch(
         return Followed::Dropped;
     }
     let Ok(stream) = far.send(asked).await else { return Followed::Dropped };
-    let mut progress = super::Progress(parent.tasks().get(task).and_then(|task| task.progress));
+    let mut progress = super::Progress { line: parent.tasks().get(task).and_then(|task| task.progress), active: false };
     loop {
         tokio::select! {
             line = far.next() => match line {

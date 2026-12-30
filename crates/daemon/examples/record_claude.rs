@@ -113,8 +113,15 @@ async fn converse(directory: &Path, recording: &Path, session: Session<'_>) -> R
     let socket = directory.join("lithiumd.sock");
     let store = Store::open(&directory.join("home")).map_err(|error| error.to_string())?;
     let listening = LocalSocket::bind(&socket).map_err(|error| error.to_string())?;
-    let served =
-        tokio::spawn(serve(listening, store.clone(), agents, Git::installed(), Terminals::login(), Vec::new()));
+    let served = tokio::spawn(serve(
+        listening,
+        store.clone(),
+        agents,
+        Git::installed(),
+        Terminals::login(),
+        Vec::new(),
+        lithiumd::SleepRequests::Disabled,
+    ));
     let outcome = talk(&socket, session).await;
     served.abort();
     store.close();

@@ -128,6 +128,10 @@ impl PullRequests<'_> {
         end_watches(&mut self.0.record.peek().log);
     }
 
+    pub(crate) fn unreachable(&self, url: &str) {
+        self.0.record.peek().checking.remove(url);
+    }
+
     /// News is not told while a turn runs or a message is about to open one, since the turn may overtake it or learn it
     /// by itself. Its watch is left as it was, for a read once the turn has ended to tell the news, as a task that ends
     /// meanwhile is told of then. Returns the pull requests that wait for such a read.
@@ -145,10 +149,16 @@ impl PullRequests<'_> {
             if link.watching().is_none_or(|on| on.started != started) {
                 continue;
             }
+            let url = link.url.clone();
             let watched = link.watch.as_deref() != Some(&watch);
             if let Some(snapshot) = snapshot.filter(|snapshot| link.snapshot.as_ref() != Some(snapshot)) {
                 let (host, repository) = (host.clone(), repository.clone());
                 state.log.publish(ThreadEvent::PullRequestSynced { host, repository, number, snapshot });
+            }
+            if !watch.ended && watch.checks_pending == Some(true) {
+                state.checking.insert(url);
+            } else {
+                state.checking.remove(&url);
             }
             if found.is_some() && !hears {
                 owed.push((host, repository, number));

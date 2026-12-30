@@ -1189,6 +1189,11 @@ impl Daemon {
         self.list.followed()
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn follow_work(&self) -> watch::Receiver<usize> {
+        self.list.work_count().subscribe()
+    }
+
     pub(crate) fn agents(&self) -> &Agents {
         &self.agents
     }

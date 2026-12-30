@@ -67,7 +67,15 @@ impl Daemon {
         let home = places.folder.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
         let terminals = Terminals::with_shell(lithium_testing::shell(&home, ""));
-        let serving = runtime.spawn(serve(socket, store.clone(), agents, git.clone(), terminals.clone(), listen));
+        let serving = runtime.spawn(serve(
+            socket,
+            store.clone(),
+            agents,
+            git.clone(),
+            terminals.clone(),
+            listen,
+            lithiumd::SleepRequests::Disabled,
+        ));
         Self { runtime, store, git, terminals, serving }
     }
 

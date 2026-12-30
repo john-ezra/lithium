@@ -250,7 +250,7 @@ async fn daemon(restart: &mut bool) -> ExitCode {
     let (git, terminals) = (Git::installed(), Terminals::login());
     let agents = registered(agents, &claude, &codex, &antigravity, &git);
     tokio::select! {
-        result = serve(socket, store.clone(), agents, git.clone(), terminals.clone(), listen) => {
+        result = serve(socket, store.clone(), agents, git.clone(), terminals.clone(), listen, lithiumd::SleepRequests::System) => {
             let Err(error) = result;
             eprintln!("lithiumd: cannot read the stored threads: {error}");
             return ExitCode::FAILURE;

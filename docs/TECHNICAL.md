@@ -540,6 +540,19 @@ lithium service uninstall
 - `install --kind <kind>` enables Tailscale pairing requests on a fresh machine with Tailscale installed.
 - `restart` ends running turns and thread terminals. On macOS, run `lithium service install` from your own terminal, not through an agent.
 
+### Keeping a machine awake
+
+**Keep awake while agents work** is on by default under **Thread defaults** on each Linux or macOS machine. It applies on battery and external power, even with both apps closed. Turning it off releases the request immediately.
+
+The daemon asks the system to postpone sleep during a turn, while following an active delegate, while waiting for a command or project setup, and while watching a pull request for pending checks. This includes up to 15 minutes for the first checks to appear. Viewing work, waiting for a person, leaving a terminal or server running, and scheduling future work do not count. One request covers overlapping work and ends one minute after the last activity stops.
+
+| System | What to expect |
+| --- | --- |
+| Linux | `systemd-inhibit` requests a sleep block from logind. Some desktops may ask you to override it for manual Sleep. You can also turn off the switch first. |
+| macOS | `caffeinate -i` postpones idle system sleep. Apple-menu Sleep, closing the lid and low battery can still put the Mac to sleep. |
+
+The system can refuse the request. If the helper is unavailable, work continues without protection. Lithium leaves screen locking, display sleep and lid settings alone. It cannot wake a sleeping machine or keep work running through logout or shutdown.
+
 ## Pairing machines
 
 Pair only your own machines. Full members, **Controller** or **Both**, can open conversations, files, and terminals on other machines and run agents under their logins.

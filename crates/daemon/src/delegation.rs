@@ -222,19 +222,24 @@ pub(crate) fn resume(
 /// The child can report a wait even when the parent's client cannot open that machine.
 /// Remember what we sent so streaming a reply doesn't take the parent's lock on every token.
 #[derive(Default)]
-struct Progress(Option<String>);
+struct Progress {
+    line: Option<String>,
+    active: bool,
+}
 
 impl Progress {
     fn show(&mut self, parent: &Thread, task: u32, child: &ThreadOutline) {
+        let active = child.active_work.unwrap_or(matches!(child.state, ThreadState::Working | ThreadState::Waiting));
         let line = match child.state {
             ThreadState::Asking => "Waiting for input".to_owned(),
             ThreadState::Waiting => child.waiting_on.clone().unwrap_or_else(|| "Waiting for another thread".to_owned()),
-            _ if self.0.is_none() || self.0.as_deref() == Some("Working") => return,
+            _ if self.active == active && matches!(self.line.as_deref(), None | Some("Working")) => return,
             _ => "Working".to_owned(),
         };
-        if self.0.as_ref() != Some(&line) {
-            self.0 = Some(line.clone());
-            parent.tasks().progress(task, line);
+        if self.line.as_ref() != Some(&line) || self.active != active {
+            self.line = Some(line.clone());
+            self.active = active;
+            parent.tasks().progress(task, line, active);
         }
     }
 }

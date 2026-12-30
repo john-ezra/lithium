@@ -340,7 +340,7 @@ pub(crate) async fn run(daemon: Arc<Daemon>, mut heard: mpsc::UnboundedReceiver<
             }
             SubagentEvent::Progressed { key, progress } => {
                 if let Some(LiveSubagent { parent, task, .. }) = running.get(&key) {
-                    parent.tasks().progress(*task, progress);
+                    parent.tasks().progress(*task, progress, false);
                 }
             }
             SubagentEvent::RanOn { key, model } => {

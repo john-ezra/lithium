@@ -1615,14 +1615,15 @@ impl Following<'_> {
         if let Some(answer) = ask::unasked(&request, mode) {
             return self.server.adapter.send(&protocol::answer(&id, &answer));
         }
+        let native = self.server.natives.direct_child(conversation);
         let (item, asked) = match ask::put(translator, &request) {
-            UserPrompt::Questions(questions, asked) => (self.turn.ask_questions(questions), asked),
+            UserPrompt::Questions(questions, asked) => (self.turn.ask_questions_for(native, questions), asked),
             UserPrompt::Request(Question { call, text, detail, asked }) => {
                 let call = call.filter(|_| conversation == self.server.conversation);
                 let detail = detail.join("\n");
                 let call = call.and_then(|call| self.items.get(&call));
                 let input = (!detail.is_empty()).then_some(detail.as_str());
-                (self.turn.ask(&text, call, input, asked.takes()).await, asked)
+                (self.turn.ask_for(native, &text, call, input, asked.takes()).await, asked)
             }
         };
         self.asked.insert(id, (item, asked));
