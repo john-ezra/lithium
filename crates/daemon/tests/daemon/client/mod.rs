@@ -39,11 +39,10 @@ pub async fn code_from(path: &SocketPath, name: &str) -> (PairingCode, SocketAdd
 
 pub async fn invitation(path: &SocketPath, name: &str, kind: MachineKind) -> (PairingCode, SocketAddr) {
     let allow = MachinesRequest::Allow { name: name.to_owned(), kind };
-    until("listened for other machines", async || match Client::ask_machines(&path.0, &allow).await {
-        MachinesAnswer::Code { code, listening, .. } => listening.first().map(|address| (code, *address)),
-        other => panic!("no code: {other:?}"),
-    })
-    .await
+    match Client::ask_machines(&path.0, &allow).await {
+        MachinesAnswer::Code { code, listening, .. } if !listening.is_empty() => (code, listening[0]),
+        other => panic!("no code from a listening daemon: {other:?}"),
+    }
 }
 
 pub fn supervised() -> Option<Selection> {

@@ -406,6 +406,7 @@ impl Machines {
         if self.standing().needs_kind {
             self.setup_pairing().await?;
         }
+        self.tried_to_listen().await;
         let code = noise::new_code().map_err(said)?;
         let expires = SystemTime::now() + self.lifetime;
         let id = self.coded.fetch_add(1, Ordering::Relaxed) + 1;
