@@ -72,20 +72,19 @@ struct Talk: View {
 
     private var conversation: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                // The room over the first row and under the last stands among the rows. As padding about them, iOS 26
-                // scrolls past it in a conversation shorter than the page.
-                Color.clear.frame(height: Size.unit * 4)
-                rows(showing.lines[..<showing.earlier])
-                // The lazy stack guesses how high the rows out of sight are from those it has laid out. Among rows of uneven
-                // height, going to the end lays out others, which moves the end again, until SwiftUI leaves the page where
-                // no row is. So the last rows are one row to it, which fills the page at the end whatever it guesses.
-                VStack(alignment: .leading, spacing: 0) {
-                    rows(showing.lines[showing.earlier...])
-                    Color.clear.frame(height: Size.unit * 4 + covered)
+            VStack(spacing: 0) {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    // The room over the first row and under the last stands among the rows. As padding about them, iOS 26
+                    // scrolls past it in a conversation shorter than the page.
+                    Color.clear.frame(height: Size.unit * 4)
+                    rows(showing.lines[..<showing.earlier])
+                    // iOS 27 guesses anew even with none of these in sight, which would move what stands under them. iOS 26
+                    // does not, and loses its place where so high a row is among them.
+                    if #available(iOS 27, *) { last }
                 }
+                .scrollTargetLayout()
+                if #unavailable(iOS 27) { last }
             }
-            .scrollTargetLayout()
         }
         .defaultScrollAnchor(.bottom, for: .initialOffset)
         .defaultScrollAnchor(.top, for: .alignment)
@@ -123,6 +122,17 @@ struct Talk: View {
                 .padding(.bottom, covered)
             }
         }
+    }
+
+    /// The last rows, laid out as one that fills the page, with the room that what stands over the foot takes. The lazy
+    /// stack guesses how high the rows out of sight are from those it has laid out. Among rows of uneven height, going to
+    /// the end lays out others, which moves the end again, until SwiftUI leaves the page where no row is.
+    private var last: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            rows(showing.lines[showing.earlier...])
+            Color.clear.frame(height: Size.unit * 4 + covered)
+        }
+        .scrollTargetLayout()
     }
 
     private func rows(_ lines: ArraySlice<Showing.Line>) -> some View {
