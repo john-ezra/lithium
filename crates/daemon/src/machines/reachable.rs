@@ -63,6 +63,8 @@ pub(super) struct ReachableSetting {
     asked: Mutex<Option<mpsc::UnboundedReceiver<ReachableRequest>>>,
     /// Publish addresses only once the daemon has applied its listener configuration.
     in_force: AtomicBool,
+    /// Held from before the daemon takes clients until it has tried once to listen at each of its places.
+    opening: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ReachableSetting {
@@ -74,7 +76,8 @@ impl ReachableSetting {
         let kind = initial.unwrap_or_default().kind;
         let standing = watch::channel(Standing { kind, ..Standing::default() }).0;
         let (asks, asked) = mpsc::unbounded_channel();
-        Self { initial, standing, asks, asked: Mutex::new(Some(asked)), in_force: AtomicBool::new(false) }
+        let in_force = AtomicBool::new(false);
+        Self { initial, standing, asks, asked: Mutex::new(Some(asked)), in_force, opening: Arc::default() }
     }
 }
 
@@ -214,11 +217,13 @@ impl Machines {
         let standing = listeners.standing(kept, needs_kind);
         self.reachable.standing.send_replace(standing);
         self.reachable.in_force.store(true, Ordering::Relaxed);
+        let opening = self.reachable.opening.clone().try_lock_owned();
         let asked = lock(&self.reachable.asked).take();
         let machines = self.clone();
         async move {
             let Some(mut asked) = asked else { return };
             machines.resume(&mut listeners).await;
+            drop(opening);
             let mut moved = tokio::time::interval(ADDRESSES_CHECKED_EVERY);
             loop {
                 tokio::select! {
@@ -276,6 +281,12 @@ impl Machines {
             }
         }
         published
+    }
+
+    /// A client can ask before the daemon has found where it listens, which Tailscale may take seconds to say. Until
+    /// then [`Self::published`] holds too few addresses, or none.
+    pub(super) async fn tried_to_listen(&self) {
+        drop(self.reachable.opening.lock().await);
     }
 
     pub(crate) fn follow_reachability(&self) -> watch::Receiver<Standing> {
