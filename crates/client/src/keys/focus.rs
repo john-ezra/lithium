@@ -256,7 +256,10 @@ fn keeps_the_list(entry: &CommandEntry) -> bool {
 
 /// Whether a command of the page runs ahead of the list hearing its key, even while the list asks a question.
 pub(super) fn runs_over_the_list(entry: &CommandEntry) -> bool {
-    let columns = matches!(entry.command, Command::ThreadsColumn | Command::DetailsColumn | Command::Settings);
+    let columns = matches!(
+        entry.command,
+        Command::ThreadsColumn | Command::DetailsColumn | Command::GroupByStatus | Command::Settings
+    );
     columns || entry.reach.holds(Reach::LIST)
 }
 

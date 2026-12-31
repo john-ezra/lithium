@@ -4,7 +4,7 @@ use crate::settings::{ProjectHeld, TerminalFit};
 use lithium_client::data::{Project, ProjectId, SendId, ThreadId, ThreadSummary};
 use lithium_client::group::{self, Group, GroupKey, PickableProject};
 use lithium_client::home::{self, Finding, LastProject};
-use lithium_client::listing::{self, Row, cycle};
+use lithium_client::listing::{self, cycle};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::search::Listing;
 use lithium_client::settings::{self, projects};
@@ -218,10 +218,9 @@ impl List {
     pub fn adjacent_project(&self, current: Option<GroupKey>, previous: bool) -> Option<GroupKey> {
         let avoided = self.machines.avoided();
         let projects: Vec<_> = self
-            .rows(&self.copy.read())
+            .project_rows(&self.copy.read())
             .into_iter()
-            .filter_map(|row| {
-                let Row::Project(group) = row else { return None };
+            .filter_map(|group| {
                 let key = group.key;
                 // A project with only workers can still have an existing thread to resume.
                 (Some(key) == current

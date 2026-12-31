@@ -2,9 +2,9 @@ use super::{List, ListChoice, Page, PageContext, Parked, Presentation};
 use crate::click::RowClick;
 use lithium_client::data::{ThreadPlace, ThreadSummary};
 use lithium_client::family::Family;
-use lithium_client::group::GroupKey;
+use lithium_client::group::{Group, GroupKey};
 use lithium_client::keys::Hint;
-use lithium_client::listing::{self, Beside, DraftId, Listing, NEW_THREAD, Row, SETTLED, Spot, first, row_shown};
+use lithium_client::listing::{self, Beside, By, DraftId, Listing, NEW_THREAD, Row, SETTLED, Spot, first, row_shown};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::revision::Revision;
 use lithium_client::thread_list::ThreadList;
@@ -31,6 +31,8 @@ pub(super) struct Rows {
     every_project: bool,
     cursor: Option<Spot>,
     settled_open: bool,
+    /// What the threads are listed under.
+    by: By,
     here: Option<ThreadAt>,
     drafting: Option<ProjectAt>,
     show_draft: bool,
@@ -77,15 +79,21 @@ impl Rows {
     }
 
     fn jumps(&self, list: &ThreadList, family: &Family, here: Option<ThreadAt>) -> Listing {
-        Listing::Projects { here: row_shown(list, family, here), open: self.settled_open }
+        Listing::Projects { here: row_shown(list, family, here), open: self.settled_open, by: self.by }
     }
 
     fn listing(&self, list: &ThreadList, family: &Family) -> Listing {
         self.jumps(list, family, self.here)
     }
 
+    /// The rows by project with the shelf open, whatever the list shows: every settled thread, and every project that
+    /// has a row of its own there.
+    fn every_row() -> Listing {
+        Listing::Projects { here: None, open: true, by: By::Project }
+    }
+
     fn remember(&mut self, list: &ThreadList, rows: &[Row]) {
-        self.seen = Seen { rows: rows.iter().map(Row::spot).collect(), chosen: self.chosen_of(list) };
+        self.seen = Seen { rows: rows.iter().filter_map(Row::spot).collect(), chosen: self.chosen_of(list) };
     }
 
     fn chosen_of(&self, list: &ThreadList) -> Chosen {
@@ -122,7 +130,19 @@ impl List {
     /// Every thread the Settled shelf counts, whether it is open or shut.
     pub(super) fn on_shelf(&self) -> Vec<ThreadAt> {
         let list = self.copy.read();
-        listing::on_shelf(&self.ordered(&list, &self.family(), Listing::Projects { open: true, here: None }))
+        listing::on_shelf(&self.ordered(&list, &self.family(), Rows::every_row()))
+    }
+
+    /// The projects that have a row where the list is by project, in its order, which the keys that step from project
+    /// to project go by whatever the list shows.
+    pub(super) fn project_rows<'a>(&self, list: &'a ThreadList) -> Vec<Group<'a>> {
+        let rows = self.ordered(list, &self.family(), Rows::every_row());
+        rows.into_iter()
+            .filter_map(|row| match row {
+                Row::Project(group) => Some(group),
+                _ => None,
+            })
+            .collect()
     }
 
     pub(super) fn row_change(&mut self) -> Change {
@@ -157,7 +177,7 @@ impl List {
         self.take_here(here);
         let list = self.copy.read();
         let rows = self.rows(&list);
-        if self.rows.cursor.is_none_or(|cursor| !rows.iter().any(|row| row.spot() == cursor)) {
+        if self.rows.cursor.is_none_or(|cursor| !rows.iter().any(|row| row.spot() == Some(cursor))) {
             self.rows.cursor = first(&rows);
         }
     }
@@ -227,6 +247,18 @@ impl List {
 
     pub fn list_every_project(&mut self, every: bool) {
         self.rows.every_project = every;
+    }
+
+    /// Lists the threads under their projects or by status. The row chosen stays on its thread, and one that no longer
+    /// shows, as a project's does not by status, gives way as the list taking the keys chooses.
+    pub fn list_by(&mut self, by: By) {
+        self.rows.by = by;
+        self.window.follow();
+        self.forget_rows(self.rows.here);
+    }
+
+    pub(super) fn listed_by(&self) -> By {
+        self.rows.by
     }
 
     /// The cursor against the rows as last seen, once the copy moved: it stays on a row that still shows, and else goes
@@ -309,7 +341,7 @@ impl List {
     }
 
     fn order(&self) -> Vec<Spot> {
-        self.rows(&self.copy.read()).iter().map(Row::spot).collect()
+        self.rows(&self.copy.read()).iter().filter_map(Row::spot).collect()
     }
 
     /// The thread the list takes the page to show, as it last saw the page.

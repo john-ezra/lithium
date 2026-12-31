@@ -141,6 +141,7 @@ pub static THINGS: &[List] = &[
             Does("l", Threads),
             Does("h", ThreadsColumn),
             Does("d", DetailsColumn),
+            Does("g", GroupByStatus),
             Does("t", Terminal),
             Does("n", TerminalNew),
             Does("b", Back),

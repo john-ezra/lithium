@@ -4,8 +4,9 @@
 //! default), `update_channel` the release channel this machine's daemon chose (Stable by default),
 //! `check_updates_on_startup` whether to include the group when checking this machine for updates. Older apps use
 //! `startup_update_check: "machine"` to distinguish this machine alone from Off. `last_project` is the
-//! project the user last sent a message in, which an unreadable one leaves as none. `setup` is present only while
-//! first-run setup is unfinished. In `tool-calls`, as
+//! project the user last sent a message in, which an unreadable one leaves as none. `threads_by` is what the list puts
+//! its threads under, `project` or `status`, written only once it is `status`, and one it cannot read means `project`.
+//! `setup` is present only while first-run setup is unfinished. In `tool-calls`, as
 //! one word, which tool calls a conversation shows. A key that is missing, or a file that is missing, cannot be read,
 //! or is not that shape, means its default. A write changes one key and keeps every other as it was, including keys
 //! this does not know, which an app keeps there of its own.
@@ -17,6 +18,7 @@ use crate::data::Values;
 use crate::data::{Channel, Profile, ToolCalls};
 use crate::files::write_whole;
 use crate::home::LastProject;
+use crate::listing::By;
 use crate::local::edit_interface;
 use crate::settings::Scope;
 use crate::welcome::Setup;
@@ -44,6 +46,8 @@ struct KeptFile {
     readable_line_length: bool,
     #[serde(default, deserialize_with = "last_project", skip_serializing_if = "Option::is_none")]
     last_project: Option<LastProject>,
+    #[serde(default, deserialize_with = "threads_by", skip_serializing_if = "by_project")]
+    threads_by: By,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     setup: Option<Setup>,
     #[serde(flatten)]
@@ -64,6 +68,15 @@ fn last_project<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Las
     Ok(serde_json::from_value(Value::deserialize(deserializer)?).ok())
 }
 
+/// As [`last_project`].
+fn threads_by<'de, D: Deserializer<'de>>(deserializer: D) -> Result<By, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(deserializer)?).unwrap_or_default())
+}
+
+fn by_project(by: &By) -> bool {
+    *by == By::Project
+}
+
 impl Default for KeptFile {
     fn default() -> Self {
         Self {
@@ -74,6 +87,7 @@ impl Default for KeptFile {
             startup_update_check: None,
             readable_line_length: true,
             last_project: None,
+            threads_by: By::Project,
             setup: None,
             rest: Map::new(),
         }
@@ -205,6 +219,17 @@ impl Kept {
             self.kept.last_project = Some(project.clone());
             self.write(|kept| kept.last_project = Some(project));
         }
+    }
+
+    /// What the list puts its threads under.
+    pub fn threads_by(&self) -> By {
+        self.kept.threads_by
+    }
+
+    /// A choice the disk will not take is still in force until the app ends.
+    pub fn list_threads_by(&mut self, by: By) {
+        self.kept.threads_by = by;
+        self.write(|kept| kept.threads_by = by);
     }
 
     fn write(&self, change: impl FnOnce(&mut KeptFile)) -> bool {

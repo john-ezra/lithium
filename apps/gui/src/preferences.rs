@@ -15,6 +15,7 @@ use lithium_client::client::{Notice, Part};
 use lithium_client::daemons::Page;
 use lithium_client::data::{ToolCalls, Values};
 use lithium_client::home::LastProject;
+use lithium_client::listing::By;
 use lithium_client::machine::Machine;
 use lithium_client::settings::{self, Kept, Scope, StoredToolCalls};
 use lithium_client::welcome::Setup;
@@ -112,6 +113,15 @@ pub fn keep_readable(readable: bool, cx: &mut App) {
 
 pub fn keep_every_project(every: bool, cx: &mut App) {
     cx.global_mut::<Preferences>().kept.list_every_project(every);
+}
+
+/// What the projects column lists its threads under.
+pub fn threads_by(cx: &App) -> By {
+    cx.global::<Preferences>().kept.threads_by()
+}
+
+pub fn list_threads_by(by: By, cx: &mut App) {
+    cx.global_mut::<Preferences>().kept.list_threads_by(by);
 }
 
 /// The project the user last sent a message in, which another app on the machine may have changed.

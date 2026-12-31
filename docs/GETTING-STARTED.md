@@ -64,6 +64,8 @@ A project is a folder. A thread is one conversation with an agent, working in th
 
 The mark beside a thread says where it stands: working, finished with a reply you have not read, waiting for your approval or an answer, or failed.
 
+To see what is waiting for you across every project, press `Leader v g`. The threads are then listed by that standing instead of by project: **Needs you** first, then **Working**, then **Idle**, each thread naming its project. Pinned threads stay at the top and the Settled shelf at the bottom. The same keys list them by project again.
+
 When a thread is done, put it away under `Leader t`:
 
 - **Pin** keeps a thread at the top of the list.

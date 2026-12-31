@@ -14,7 +14,7 @@ use lithium_client::family::Family;
 use lithium_client::home::LastProject;
 use lithium_client::link::{Disconnected, Outage};
 use lithium_client::listing::{
-    self, Beside, Listing, NEW_THREAD, NO_THREADS, PROJECTS, REMOVING, Row, SETTLED, UNTITLED,
+    self, Beside, By, Listing, NEW_THREAD, NO_THREADS, PROJECTS, REMOVING, Row, SETTLED, UNTITLED,
 };
 use lithium_client::machine::{Machine, Roster, ThreadAt};
 use lithium_client::new_thread::Carried;
@@ -236,7 +236,7 @@ impl Session {
         let (list, family) = (snapshot.list(), snapshot.family());
         let asking = listing::asking_said(listing::asking_besides(&list, &family, None));
         page.asking = asking.map(|text| Said { text, ink: ink(Tone::Warning) });
-        let listed = Listing::Projects { here: None, open: settled };
+        let listed = Listing::Projects { here: None, open: settled, by: By::Project };
         let rows = listing::ordered(&list, &family, snapshot.groups(&list), listed, Beside::default());
         page.empty = match () {
             () if list.projects.is_empty() => listing::empty_projects(snapshot.machines_listed().as_ref())
@@ -582,9 +582,10 @@ pub enum ListRow {
 
 impl ListRow {
     fn of(row: &Row, snapshot: &Snapshot, list: &ThreadList, family: &Family, roster: &Roster) -> Self {
-        let id = format!("{:?}", row.spot());
+        let id = row.spot().map(|spot| format!("{spot:?}")).unwrap_or_default();
         match row {
-            Row::Draft(_) => Self::Project { id, title: NEW_THREAD.to_owned(), on: None, removing: None },
+            Row::Draft { .. } => Self::Project { id, title: NEW_THREAD.to_owned(), on: None, removing: None },
+            Row::Status(_) => unreachable!("the phone lists its threads by project"),
             Row::Project(group) => {
                 let removing = group.members().any(|(at, _)| snapshot.removing(at));
                 Self::Project {

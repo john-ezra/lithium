@@ -5,7 +5,7 @@ use crate::fit::{columns, cut_end, one_line, wrapped};
 use crate::theme::toned;
 use lithium_client::data::ThreadSummary;
 use lithium_client::family::Activity;
-use lithium_client::listing::{self, DRAFT, NEW_THREAD, NO_THREADS, Row, SETTLED, UNTITLED};
+use lithium_client::listing::{self, By, DRAFT, NEW_THREAD, NO_THREADS, Row, SETTLED, UNTITLED};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::palette::Tone;
 use lithium_client::standing::ThreadStanding;
@@ -33,6 +33,10 @@ const MARK_COLUMNS: usize = 2;
 
 const WORD_LEAST: usize = 48;
 
+/// The most of a project's name a row keeps beside its title in a narrow list by status, where no row of the project's
+/// own names it.
+const PROJECT_MOST: usize = 10;
+
 impl List {
     pub(super) fn row_stands(
         &self,
@@ -51,6 +55,25 @@ impl List {
 
     fn narrow(&self) -> bool {
         usize::from(self.room.width()).saturating_sub(2) < WORD_LEAST
+    }
+
+    /// A row's project as named at the row's right, with the gap before it, taken from the `room` its title has. A
+    /// narrow list gives it up before it cuts a title short, but for one by status, where the project is named nowhere
+    /// else: there its name is cut instead, and the title keeps the rest.
+    fn project_beside(&self, app: &App, project: Option<&str>, title: &str, room: &mut usize) -> Option<String> {
+        let (narrow, named) = (self.narrow(), one_line(app, project?));
+        let (named, least) = match (narrow, self.listed_by()) {
+            (true, By::Status) => (cut_end(app, &named, PROJECT_MOST), TITLE_LEAST),
+            (true, By::Project) => (named, columns(app, title).max(TITLE_LEAST)),
+            (false, _) => (named, TITLE_LEAST),
+        };
+        let project = format!("  {named}");
+        let width = columns(app, &project);
+        if *room < least + width {
+            return None;
+        }
+        *room -= width;
+        Some(project)
     }
 
     pub(super) fn draw_rows(&mut self, app: &App, model: &Model, presentation: Presentation) -> Option<usize> {
@@ -103,16 +126,17 @@ impl List {
         }
         let mut lines: Vec<Option<&Row>> = Vec::new();
         for row in &rows {
-            if self.column && matches!(row, Row::Project(..) | Row::Settled { .. }) && !lines.is_empty() {
+            let heads = matches!(row, Row::Project(..) | Row::Status(_) | Row::Settled { .. });
+            if self.column && heads && !lines.is_empty() {
                 lines.push(None);
             }
             lines.push(Some(row));
         }
         let kept = if presentation.keyboard() { cursor } else { open };
-        let at = lines.iter().position(|line| line.is_some_and(|row| Some(row.spot()) == kept) && kept.is_some());
+        let at = lines.iter().position(|line| line.is_some_and(|row| row.spot() == kept) && kept.is_some());
         let kept = kept.zip(at).map(|(kept, at)| {
             let from = match (at.checked_sub(1).and_then(|above| lines[above]), lines[at]) {
-                (Some(Row::Project(..)), Some(Row::Thread { .. } | Row::Draft(_))) => at - 1,
+                (Some(Row::Project(..) | Row::Status(_)), Some(Row::Thread { .. } | Row::Draft { .. })) => at - 1,
                 _ => at,
             };
             (kept, from..at + 1)
@@ -131,12 +155,15 @@ impl List {
                 shelf = Some(at);
             }
             let view = View::new(app).row().padding_edge(Edge::Right, 1).overflow(Overflow::Hidden);
-            self.window.row(&view, row.spot());
-            let chosen = Some(row.spot()) == cursor;
+            let spot = row.spot();
+            if let Some(spot) = spot {
+                self.window.row(&view, spot);
+            }
+            let chosen = spot.is_some() && spot == cursor;
             if chosen {
                 marked = Some(at);
             }
-            let is_open = Some(row.spot()) == open;
+            let is_open = spot.is_some() && spot == open;
             if chosen || is_open {
                 view.bg(if chosen { theme.highlight_bg } else { theme.input_bg });
             }
@@ -145,14 +172,23 @@ impl List {
             let mark = Text::new(app, if chosen { "› " } else { "  " }).shrink(0.0).wrap(WrapMode::None);
             view.add(&mark);
             match row {
-                Row::Draft(id) => {
+                Row::Draft { id, project } => {
                     let input = self.draft(*id).map_or_else(|| model.draft(), |draft| draft.input.clone());
                     let title = one_line(app, &input.text);
                     let title = if title.is_empty() { NEW_THREAD } else { &title };
                     let (state, width) = if narrow { ("✎", MARK_COLUMNS) } else { (DRAFT, STATE_COLUMNS) };
-                    let title = cut_end(app, title, across.saturating_sub(width));
+                    let mut room = across.saturating_sub(width);
+                    let project = self.project_beside(app, *project, title, &mut room);
+                    let title = cut_end(app, title, room);
                     view.add(&Text::new(app, state).width(width as u16).fg(theme.muted).wrap(WrapMode::None));
                     view.add(&Text::new(app, title).grow(1.0).wrap(WrapMode::None));
+                    if let Some(project) = project {
+                        view.add(&Text::new(app, project).fg(theme.muted).wrap(WrapMode::None));
+                    }
+                }
+                Row::Status(status) => {
+                    let title = cut_end(app, status.title(), across);
+                    view.add(&Text::new(app, title).bold().grow(1.0).wrap(WrapMode::None));
                 }
                 Row::Project(group) => {
                     let says = listing::project_says(group, |at| model.removing(at));
@@ -181,7 +217,13 @@ impl List {
                         ThreadStanding::Done
                     } else {
                         let activity = family.activity(&list, ThreadAt::new(*machine, thread.id));
-                        self.row_stands(&list, activity, *machine, thread)
+                        let stands = self.row_stands(&list, activity, *machine, thread);
+                        // By status a row says the standing it is listed under, so that its word agrees with its
+                        // heading.
+                        match self.listed_by() {
+                            By::Status => stands.marked(thread.unseen),
+                            By::Project => stands,
+                        }
                     };
                     let (word, color) = stands.drawn(&theme);
                     let (state, state_columns) = match narrow {
@@ -190,16 +232,7 @@ impl List {
                     };
                     let mut room = across.saturating_sub(state_columns);
                     let title = one_line(app, &thread.title);
-                    let project = project.and_then(|project| {
-                        let least = if narrow { columns(app, &title).max(TITLE_LEAST) } else { TITLE_LEAST };
-                        let project = format!("  {}", one_line(app, project));
-                        let width = columns(app, &project);
-                        if room < least + width {
-                            return None;
-                        }
-                        room -= width;
-                        Some(project)
-                    });
+                    let project = self.project_beside(app, *project, &title, &mut room);
                     let title: Span<'static> = match title.as_str() {
                         "" => cut_end(app, UNTITLED, room).fg(theme.muted),
                         title => cut_end(app, title, room).into(),

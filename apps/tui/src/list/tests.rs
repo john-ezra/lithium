@@ -81,6 +81,41 @@ fn the_list_updates_a_threads_state_and_includes_new_requests_for_attention() {
     assert!(after.iter().any(|row| row.contains("2 asking")), "{after:?}");
 }
 
+/// A thread listed under the wrong status reads as true: one that waits on its user, listed with the idle, is the
+/// thread the list by status is there to find.
+#[test]
+fn by_status_each_thread_stands_under_what_its_mark_says_and_moves_as_its_state_changes() {
+    let mut threads = threads();
+    let kept = |id, folder, title, place| ThreadSummary { place, ..summary(id, folder, title, ThreadState::Working) };
+    threads.push(kept(5, PROJECT, "Pinned work", ThreadPlace { pinned: Some(1), ..ThreadPlace::default() }));
+    threads.push(kept(6, "/srv/site", "Settled work", ThreadPlace { settled: Some(1), ..ThreadPlace::default() }));
+    let (app, _) = listing(100, 30, threads);
+    crate::testing::shortcut(&app, "v l");
+    let by_project = rows(&settled(&app));
+    crate::testing::shortcut(&app, "v g");
+    let by_status = rows(&settled(&app));
+    app.proxy().send(listed(summary(2, PROJECT, "Fix the flaky test", ThreadState::Idle))).unwrap();
+    let ended = rows(&settled(&app));
+    crate::testing::shortcut(&app, "v g");
+    let back = rows(&settled(&app));
+
+    let listed_in_order = |frame: &[String], named: &[&str]| {
+        let names = |row: &String, name: &str| {
+            row == name || row.contains(&format!(" {name} ")) || row.ends_with(&format!(" {name}"))
+        };
+        let at = |name: &&str| frame.iter().position(|row| names(row, name));
+        let found: Vec<Option<usize>> = named.iter().map(at).collect();
+        found.iter().all(Option::is_some) && found.is_sorted()
+    };
+    let waiting = ["Pinned work", "Needs you", "Write the notes", "Deploy the site"];
+    let rest = ["Working", "Fix the flaky test", "Idle", "Earlier question", "Settled 1"];
+    assert!(listed_in_order(&by_status, &[&waiting[..], &rest[..]].concat()), "{by_status:?}");
+    assert!(by_status.iter().any(|row| row.contains("Write the notes") && row.ends_with("project")), "{by_status:?}");
+    let after = ["Write the notes", "Idle", "Fix the flaky test", "Earlier question", "Settled 1"];
+    assert!(listed_in_order(&ended, &after) && !ended.contains(&"Working".to_owned()), "{ended:?}");
+    assert_eq!(back, by_project.iter().map(|row| row.replace("working Fix", "idle Fix")).collect::<Vec<_>>());
+}
+
 #[test]
 fn archiving_the_settled_threads_archives_every_settled_thread_and_no_other_whatever_row_is_marked() {
     let mut threads = threads();

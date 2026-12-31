@@ -463,6 +463,7 @@ All commands, their `keybindings.json` names, and default bindings:
 | Focus projects column | `sidebar.toggle` | `Leader v l` | | Outside terminal |
 | Hide or show projects column | `sidebar.collapse` | `Leader v h` | | Outside terminal |
 | Hide or show details column | `threadPanel.toggle` | `Leader v d` | | Outside terminal |
+| Group threads by status or by project | `sidebar.groupByStatus` | `Leader v g` | | Outside terminal |
 | Toggle terminal | `terminal.toggle` | `Leader v t` | | Page, panes, list |
 | New terminal | `terminal.new` | `Leader v n` | | Open thread |
 | Go back / forward | `navigation.back`, `navigation.forward` | `Leader v b`, `Leader v f` | | Outside terminal |

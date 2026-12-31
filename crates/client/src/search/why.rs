@@ -155,6 +155,7 @@ fn lacks(command: Command, standing: &Standing) -> &'static str {
         | Command::Threads
         | Command::ThreadsColumn
         | Command::DetailsColumn
+        | Command::GroupByStatus
         | Command::Settings
         | Command::Help
         | Command::GettingStarted
