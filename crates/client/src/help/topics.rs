@@ -1,10 +1,19 @@
-use super::{Page, Row};
+use super::{Page, Row, getting_started_at};
 use crate::keys::Command;
 
 pub(super) const TOPICS: &[Page] = &[
     Page {
         title: "Getting started",
         rows: &[
+            Row::opens(
+                "Read the guide",
+                concat!(
+                    "New to Lithium? Start with the guide at ",
+                    getting_started_at!(),
+                    ". It opens in your browser."
+                ),
+                Command::GettingStarted,
+            ),
             Row::opens(
                 "Explore shortcuts",
                 "Press and release the leader key. Choose a category, then an action. Pause at any step to see what you can do next.",

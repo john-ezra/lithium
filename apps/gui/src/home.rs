@@ -16,15 +16,16 @@ use gpui::{
 };
 use lithium_client::client::{Notice, Part};
 use lithium_client::daemons::{MachinesListed, Page};
-use lithium_client::home::{Aside, BUILD_IN, Headline, NewPage, Placing, controller_setup};
+use lithium_client::home::{Aside, BUILD_IN, Headline, NewPage, Placing, READ_GUIDE, controller_setup};
 use lithium_client::machine::ProjectAt;
 use lithium_client::search::capitalized;
 use lithium_client::unsent::DraftOf;
 use lithium_client::welcome::Setup;
 
-/// Allow room for the headline, the project action and the first-use invitation.
+/// Allow room for the headline, the project action and the two lines a first use adds: the invitation to the leader
+/// and the way to the guide.
 pub fn prompt_height() -> Pixels {
-    UNIT * 3. + HEADLINE_LINE + (PROMPT_GAP + SMALL_LINE) * 2. + BELOW_PROMPT
+    UNIT * 3. + HEADLINE_LINE + (PROMPT_GAP + SMALL_LINE) * 3. + BELOW_PROMPT
 }
 
 const PROMPT_GAP: Pixels = gpui::px(8.);
@@ -159,25 +160,22 @@ impl Render for Home {
             (Headline::Unplaced(_), _) => line.child(choose("unplaced", cx).child(words)),
             _ => line.child(words),
         };
-        let aside = aside.and_then(|aside| {
-            let run = chooses.filter(|_| aside == Aside::Pair).or(aside.command())?;
-            Some(
-                parts::aside(capitalized(aside.words()), cx)
-                    .id("aside")
-                    .cursor_pointer()
-                    .hover(move |label| label.text_color(foreground))
-                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(Ask::Run(run)))),
-            )
-        });
-        let invitation = keys::bindings(cx).leader().filter(|_| first).map(|leader| {
-            parts::aside(guide::invitation(leader), cx)
-                .id("shortcuts")
+        // A quiet line under the headline, which runs its command where it is chosen.
+        let offers = |id: &'static str, words: String, run: Command, cx: &mut Context<Self>| {
+            parts::aside(words, cx)
+                .id(id)
                 .cursor_pointer()
                 .hover(move |label| label.text_color(foreground))
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(Ask::Run(Command::Leader))))
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(Ask::Run(run))))
+        };
+        let aside = aside.and_then(|aside| {
+            let run = chooses.filter(|_| aside == Aside::Pair).or(aside.command())?;
+            Some(offers("aside", capitalized(aside.words()), run, cx))
         });
-        column.child(
-            div().flex().flex_col().items_center().gap(PROMPT_GAP).child(line).children(aside).children(invitation),
-        )
+        let invitation = keys::bindings(cx).leader().filter(|_| first);
+        let invitation = invitation.map(|leader| offers("shortcuts", guide::invitation(leader), Command::Leader, cx));
+        let read_guide = first.then(|| offers("guide", READ_GUIDE.to_owned(), Command::GettingStarted, cx));
+        let prompt = div().flex().flex_col().items_center().gap(PROMPT_GAP).child(line);
+        column.child(prompt.children(aside).children(invitation).children(read_guide))
     }
 }

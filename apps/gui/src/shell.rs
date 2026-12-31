@@ -461,7 +461,11 @@ impl Shell {
         // As the terminal's screen has it, nothing moves the page while its new thread starts.
         let starting = Daemons::global(cx).snapshot().new_thread().starting;
         match command {
-            Command::Quit | Command::ThreadsColumn | Command::DetailsColumn | Command::Leader => Some(true),
+            Command::Quit
+            | Command::ThreadsColumn
+            | Command::DetailsColumn
+            | Command::Leader
+            | Command::GettingStarted => Some(true),
             Command::Threads => Some(self.column == Some(Column::Threads) || !starting),
             Command::Back | Command::Forward => Some(!starting && self.navigation.destination(command, cx).is_some()),
             // The list knows its rows, which these step among.
@@ -546,6 +550,7 @@ impl Shell {
                 }
             }
             Command::Palette | Command::Commands | Command::Keys => self.show_palette(command, window, cx),
+            Command::GettingStarted => cx.open_url(lithium_client::help::GETTING_STARTED),
             Command::Leader => {
                 if let Some(leader) = keys::bindings(cx).leader() {
                     self.begin_leader(leader, true, window, cx);

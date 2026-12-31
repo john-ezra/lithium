@@ -24,6 +24,8 @@ pub enum Command {
     PreviousAgents,
     Settings,
     Help,
+    /// Opens the getting started guide on the website in the browser.
+    GettingStarted,
     Pair,
     JoinGroup,
     FormGroup,
@@ -448,6 +450,7 @@ pub const COMMANDS: &[CommandEntry] = &[
     reaching(Reach::BUT_TERMINAL, first(entry(Command::Updates, Owner::Dialog(DialogKind::Settings), "settings.updates", CommandPlace::PageOrList, "updates", "Check for updates", &["update", "upgrade", "version", "release", "lithium"]))),
     reaching(Reach::BUT_TERMINAL.and(Reach::LIST), first(entry(Command::DismissUpdate, Owner::Dialog(DialogKind::Settings), "settings.dismissUpdate", CommandPlace::PageOrList, "dismiss update", "Dismiss update notice", &["dismiss", "hide", "update", "notification"]))),
     reaching(Reach::BUT_TERMINAL.and(Reach::LIST).and(Reach::DETAILS), first(entry(Command::Help, Owner::Dialog(DialogKind::Help), "help.open", CommandPlace::PageOrList, "help", "Open help", &["getting started", "guide", "learn", "documentation"]))),
+    entry(Command::GettingStarted, Owner::Shell, "help.gettingStarted", CommandPlace::Anywhere, "guide", "Read the getting started guide", &["guide", "docs", "documentation", "website", "learn", "tutorial", "walkthrough", "new"]),
     entry(Command::Keys, Owner::Shell, "keybindings.toggle", CommandPlace::Anywhere, "keys", "Keyboard shortcuts", &["keys", "keybindings", "shortcuts", "show keys"]),
 ];
 

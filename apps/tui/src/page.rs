@@ -24,7 +24,7 @@ use lithium_client::data::{Action, ItemId, ItemKind, TaskStatus, Thread, ThreadI
 use lithium_client::down::{CATCHING_UP, Down, provider_notice};
 use lithium_client::goal;
 use lithium_client::group::NO_PROJECT;
-use lithium_client::home::{BUILD, BUILD_IN, Headline, NewPage};
+use lithium_client::home::{BUILD, BUILD_IN, Headline, NewPage, READ_GUIDE};
 use lithium_client::keys::{Command, Hint, Owner, PageLayer, ThreadPane, entry_of};
 use lithium_client::link::Disconnected;
 use lithium_client::machine::{Machine, ThreadAt};
@@ -213,6 +213,7 @@ pub struct Page {
     aside: Text,
     aside_keys: keys_line::NamedKeys,
     invitation: Text,
+    guide: Text,
     others: Text,
     others_row: View,
     goal: Text,
@@ -230,8 +231,10 @@ pub struct Page {
 
 /// What the page draws from that is worked out by the shell, once for each time it is drawn.
 pub struct PageFacts {
-    /// The configured leader, only on the first new thread.
-    pub introduction: Option<lithium_client::keys::Key>,
+    /// Whether this is the first new thread, which says how the app is learned.
+    pub first: bool,
+    /// The configured leader, which the first new thread invites the user to press.
+    pub leader: Option<lithium_client::keys::Key>,
     pub keyed: bool,
     /// Whether the page's pane is the one the panes give the keys to, which lights the box's edge.
     pub lit: bool,
@@ -356,6 +359,9 @@ const RUNS_ALONE: &str = "Runs on its own";
 /// What the page asks, the alternative project action and a blank row.
 const HERO_ROWS: u16 = 3;
 
+/// The invitation to the leader and the way to the guide, which the first new thread adds where it has the rows.
+const INTRODUCTION_ROWS: u16 = 2;
+
 /// A blank row between the strip and the box, and the strip's own.
 const STRIP_ROWS: u16 = 2;
 
@@ -394,6 +400,8 @@ impl Page {
         let aside = Text::new(app, "").wrap(WrapMode::None);
         let invitation = Text::new(app, "").wrap(WrapMode::None).visible(false);
         clicks.on(&invitation, Click::Command(Command::Leader));
+        let guide = Text::new(app, "").wrap(WrapMode::None).visible(false);
+        clicks.on(&guide, Click::Command(Command::GettingStarted));
         let hero = View::new(app)
             .column()
             .grow(1.0)
@@ -402,7 +410,8 @@ impl Page {
             .padding_edge(Edge::Bottom, 1)
             .child(&asks)
             .child(&aside)
-            .child(&invitation);
+            .child(&invitation)
+            .child(&guide);
         let footer = composer::Row::new(app, clicks);
         footer.view.padding_edge(Edge::Top, FOOTER_ROWS - 1);
         let message_box = MessageBox::new(app, message.clone(), &lane, clicks, [&subagent_bar, &footer.view]);
@@ -489,6 +498,7 @@ impl Page {
             aside,
             aside_keys,
             invitation,
+            guide,
             others,
             others_row,
             goal,
@@ -981,12 +991,15 @@ impl Page {
         };
         self.body.margin_edge(Edge::Top, above).height(body);
         self.hero.visible(conversation.is_none() && body >= HERO_ROWS);
-        let invitation = facts
-            .introduction
-            .filter(|_| body > HERO_ROWS && !unplaced && !self.shown.starting() && self.box_empty(unsent, on))
-            .map(lithium_client::keys::guide::invitation)
-            .filter(|text| columns(app, text) <= usize::from(self.lane.room.width()));
-        self.invitation.visible(invitation.is_some()).set_text(invitation.unwrap_or_default());
+        // Each on a row of its own while the hero has one to spare, the invitation before the guide.
+        let introduces = facts.first && !unplaced && !self.shown.starting() && self.box_empty(unsent, on);
+        let invitation = facts.leader.map(lithium_client::keys::guide::invitation);
+        let mut spare = if introduces { body.saturating_sub(HERO_ROWS) } else { 0 };
+        for (line, words) in [(&self.invitation, invitation), (&self.guide, Some(READ_GUIDE.to_owned()))] {
+            let words = words.filter(|words| spare > 0 && columns(app, words) <= usize::from(self.lane.room.width()));
+            spare -= u16::from(words.is_some());
+            line.visible(words.is_some()).set_text(words.unwrap_or_default());
+        }
         self.strip.view.height(strip).visible(strip > 0);
         let padding = below.min(1);
         self.foot.padding_edge(Edge::Bottom, padding).margin_edge(Edge::Bottom, below - padding);
@@ -1064,7 +1077,9 @@ impl Page {
     /// Only the widgets whose colors stay as they are drawn.
     fn apply_theme(&self, app: &App, lit: bool) {
         let theme = app.theme();
-        for quiet in [&self.title, &self.status, &self.runs_alone, &self.aside, &self.invitation, &self.cue] {
+        let quiet =
+            [&self.title, &self.status, &self.runs_alone, &self.aside, &self.invitation, &self.guide, &self.cue];
+        for quiet in quiet {
             quiet.fg(theme.muted);
         }
         for plain in [&self.asks, &self.subagent_lead, &self.limits] {
@@ -1353,7 +1368,7 @@ fn fill(body: &View, hero: &View, shown: &PageContents) {
 
 fn around_box(rows: u16) -> (u16, u16, u16) {
     let above = if rows < HERO_ROWS { rows } else { (rows / 2).max(HERO_ROWS) };
-    let body = above.min(HERO_ROWS + 1);
+    let body = above.min(HERO_ROWS + INTRODUCTION_ROWS);
     (above - body, body, rows - above)
 }
 

@@ -1151,7 +1151,7 @@ impl Screen {
     /// The layout's, which is the shell's own.
     fn shell_works(&self, app: &App, command: Command) -> bool {
         match command {
-            Command::Quit | Command::Leader => true,
+            Command::Quit | Command::Leader | Command::GettingStarted => true,
             Command::Palette | Command::Commands => {
                 self.stack().dialog() != Some(DialogKind::Search)
                     || self.dialogs.borrow().get(DialogKind::Search).opened_by() != Some(command)
@@ -1186,6 +1186,7 @@ impl Screen {
                 }
             }
             Command::Palette | Command::Commands | Command::Keys => self.show_search(app, command),
+            Command::GettingStarted => self.in_browser(app, lithium_client::help::GETTING_STARTED),
             Command::PreviousAgents => {
                 self.previous_agents = if self.previous_open() { None } else { self.shown_id() };
                 self.marks.all(app);
@@ -1743,7 +1744,8 @@ impl Screen {
         });
         let first = main && shown.is_none() && listed.threads.is_empty() && listed.listed.contains(&self.on);
         PageFacts {
-            introduction: self.keys.borrow().leader().filter(|_| first),
+            first,
+            leader: self.keys.borrow().leader(),
             keyed: self.stack().pane() == Some(chat.pane()),
             lit: self.panes.keys() == chat.pane(),
             covered: main && self.thread_covered(),
@@ -2195,12 +2197,7 @@ impl Screen {
             Target::PullRequest { at, .. } if !elsewhere => {
                 self.open_pull_request(app, PullRequestId::named(&at.host, &at.repository(), at.number));
             }
-            Target::Web(url) | Target::PullRequest { url, .. } => {
-                if let Err(why) = opener::browse(&url) {
-                    self.note(why);
-                    self.marks.page(app);
-                }
-            }
+            Target::Web(url) | Target::PullRequest { url, .. } => self.in_browser(app, &url),
             Target::File { path, line } => {
                 // Its path is whole, so on the machine of the thread shown it is that thread's to read, whoever names
                 // it, and only another machine's is known by the thread that does.
@@ -2210,6 +2207,14 @@ impl Screen {
                     false => self.open_file(app, file, line),
                 }
             }
+        }
+    }
+
+    /// In the user's browser, and where that cannot be started the page says why.
+    fn in_browser(&mut self, app: &App, address: &str) {
+        if let Err(why) = opener::browse(address) {
+            self.note(why);
+            self.marks.page(app);
         }
     }
 

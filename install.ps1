@@ -141,6 +141,7 @@ function Main([string]$Mode) {
     } else {
         Write-Host 'Run lithium to choose how it starts and set up your providers.'
     }
+    Write-Host 'The getting started guide is at https://lithium.space/docs'
 }
 
 Main $Mode
