@@ -97,7 +97,7 @@ Read the [getting started guide](docs/GETTING-STARTED.md) for a short walkthroug
 
 ## Connect your machines
 
-Open **Settings > Group > Members & roles** with `Leader s p` to form or join a group. Pair only your own machines. Full members can run agents under the accounts signed in on other machines, and [Anthropic's terms](https://www.anthropic.com/legal/consumer-terms) prohibit sharing yours.
+Press `Leader s p` to form or join a group. Its members and their roles are under **Settings > Group > Members & roles**. Pair only your own machines. Full members can run agents under the accounts signed in on other machines, and [Anthropic's terms](https://www.anthropic.com/legal/consumer-terms) prohibit sharing yours.
 
 Tailscale is the easiest way to connect. It finds Lithium on devices signed in to your own Tailscale account; request access once and approve the device on any full member. On a local network, generate a five-minute one-time pairing link instead.
 
