@@ -16,6 +16,9 @@ struct Talk: View {
     /// Where the conversation's room ends on the screen, and where what stands over its foot begins.
     @State private var ends: CGFloat = 0
     @State private var footed: CGFloat = 0
+    /// The part of a point by which the conversation's room is higher than whole points, as larger text in the head can
+    /// leave it. iOS 27 loses the end as a reply grows where what scrolls has such a height.
+    @State private var spare: CGFloat = 0
     /// How much of the conversation's room its foot covers, and the keyboard with it.
     private var covered: CGFloat { max(0, ends - footed) }
 
@@ -34,13 +37,18 @@ struct Talk: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                             .padding(.top, Size.unit * 2)
                     } else {
-                        conversation
+                        conversation.padding(.top, spare)
                     }
                 }
                 .onGeometryChange(for: CGFloat.self) {
                     $0.frame(in: .global).maxY
                 } action: {
                     ends = $0
+                }
+                .onGeometryChange(for: CGFloat.self) {
+                    $0.size.height.truncatingRemainder(dividingBy: 1)
+                } action: {
+                    spare = $0
                 }
                 .ignoresSafeArea(edges: .bottom)
                 foot
