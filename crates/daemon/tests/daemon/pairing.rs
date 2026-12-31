@@ -127,15 +127,9 @@ fn code_for(target: &Daemon, name: &str) -> (PairingCode, SocketAddr) {
 }
 
 fn invite(target: &Daemon, name: &str, kind: MachineKind) -> (PairingCode, SocketAddr) {
-    let began = Instant::now();
-    loop {
-        match target.ask(&MachinesRequest::Allow { name: name.to_owned(), kind }) {
-            MachinesAnswer::Code { code, listening, .. } if !listening.is_empty() => return (code, listening[0]),
-            MachinesAnswer::Code { .. } if began.elapsed() < Duration::from_secs(10) => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            other => panic!("no code from a listening daemon: {other:?}"),
-        }
+    match target.ask(&MachinesRequest::Allow { name: name.to_owned(), kind }) {
+        MachinesAnswer::Code { code, listening, .. } if !listening.is_empty() => (code, listening[0]),
+        other => panic!("no code from a listening daemon: {other:?}"),
     }
 }
 
