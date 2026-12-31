@@ -2,7 +2,7 @@
 
 **One home for all your coding agents, across all your machines.**
 
-Run Claude Code, Codex, and Antigravity in one terminal app or the experimental desktop apps for Linux and macOS. Switch computers mid-task, delegate work across providers, and keep agents and terminals running after you close the app. An iPhone app is in development.
+Run Claude Code, Codex, and Antigravity in the terminal or desktop app on Linux and macOS. Switch computers mid-task, delegate work across providers, and keep agents and terminals running after you close the app. An iPhone app is in development.
 
 [![Side by side in Lithium, Codex fixes an installer on Linux and Claude Code tests it on a Mac mini.](docs/DELEGATION.svg)](docs/DELEGATION.svg?raw=true)
 
@@ -55,8 +55,6 @@ Install Lithium first, then enable agents on the machines that run them. Skip th
 | GitHub pull requests | Signed-in `gh` where the thread runs |
 
 ### Desktop app
-
-The desktop apps are experimental.
 
 - **macOS on Apple silicon.** Download [Lithium for Mac](https://github.com/john-ezra/lithium/releases/latest/download/lithium-desktop-macos-arm64.dmg), drag **Lithium** to **Applications**, and open it. Skip the terminal install below.
 - **Linux.** Download [Linux x64](https://github.com/john-ezra/lithium/releases/latest/download/lithium-desktop-linux-x64.tar.gz) or [Linux ARM64](https://github.com/john-ezra/lithium/releases/latest/download/lithium-desktop-linux-arm64.tar.gz), extract the archive, and run **Install Lithium**.

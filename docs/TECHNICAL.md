@@ -2,7 +2,7 @@
 
 Reference for installing, running, configuring, pairing, building, and releasing Lithium. See the [README](../README.md) for an overview, the [getting started guide](GETTING-STARTED.md) for everyday use, and the [privacy policy](../PRIVACY.md) for what Lithium stores and sends.
 
-Lithium runs as a local daemon, `lithiumd`, a terminal app, `lithium`, and experimental desktop apps for Linux and macOS, `lithium-gui`. An iPhone app is in development. Each machine runs one `lithiumd` that owns its agents, state, worktrees, and terminals. Interfaces talk to that local daemon, which connects to peer machines over encrypted links.
+Lithium runs as a local daemon, `lithiumd`, a terminal app, `lithium`, and a desktop app for Linux and macOS, `lithium-gui`. An iPhone app is in development. Each machine runs one `lithiumd` that owns its agents, state, worktrees, and terminals. Interfaces talk to that local daemon, which connects to peer machines over encrypted links.
 
 ## Contents
 
