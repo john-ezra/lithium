@@ -199,6 +199,24 @@ impl Screen {
         true
     }
 
+    /// A terminal pastes the files dropped on it to whatever has the keys. A column types nothing, so the files go to
+    /// the box of the chat the user is in, which takes the keys, where that box is in sight and the list asks nothing.
+    pub(super) fn dropped_on_column(&mut self, app: &App, text: &str) {
+        let chat = self.chat_acted_on();
+        if !self.page_shows() || self.list.asks_the_user() || !self.page_of(chat).message_box.in_sight() {
+            return;
+        }
+        let draft = self.daemons.unsent().draft(self.draft_of(chat));
+        if draft.edit.is_some() {
+            return;
+        }
+        let Some(files) = attach::dropped(text, &draft.files, self.home.as_deref()) else { return };
+        drop(draft);
+        self.attach(app, chat, files);
+        self.panes.current.give(chat.pane());
+        self.reveal(app);
+    }
+
     pub(super) fn attach(&mut self, app: &App, chat: Chat, files: Result<Vec<Upload>, String>) {
         match files {
             Ok(files) => self.daemons.attach_files(self.draft_of(chat), files),

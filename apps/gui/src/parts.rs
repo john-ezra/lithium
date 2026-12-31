@@ -69,7 +69,7 @@ pub use icon_button::icon_button;
 pub use icons::{Icon, Icons, icon, leading, small_icon};
 pub use instead::instead;
 pub use key_label::start_key_labels;
-pub use pane::{Edge, head, pane};
+pub use pane::{Edge, head, pane, takes_files};
 pub use standing::{mark, small_mark};
 pub use switch::switch;
 pub use tag::tag;

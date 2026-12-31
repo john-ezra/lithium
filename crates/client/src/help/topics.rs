@@ -141,7 +141,7 @@ pub(super) const TOPICS: &[Page] = &[
         rows: &[
             Row::new(
                 "Send a message",
-                "Type @ to attach a file or / to see commands. Enter sends the message, while Shift+Enter on desktop or Ctrl+J in the terminal adds a line.",
+                "Type @ to mention a file or / to see commands, and drop files on the conversation to attach them. Enter sends the message, while Shift+Enter on desktop or Ctrl+J in the terminal adds a line.",
                 None,
             ),
             Row::new(

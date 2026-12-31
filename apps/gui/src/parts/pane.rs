@@ -1,7 +1,7 @@
 //! A pane of the workspace: a panel set into the window's base tone, and the row along its top.
 
 use crate::look::{HAIRLINE, HEAD, Look, MARGIN, UNIT, round};
-use gpui::{App, Div, IntoElement, ParentElement, Pixels, Styled, div, px};
+use gpui::{App, Div, ExternalPaths, InteractiveElement, IntoElement, ParentElement, Pixels, Styled, Window, div, px};
 
 /// What the edge of a pane tells of it, or that of a field.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -51,6 +51,14 @@ pub fn pane(holds: impl IntoElement, edge: Edge, cx: &App) -> Div {
         .child(div().relative().size_full().overflow_hidden().child(holds))
         .children([corner(false, false), corner(true, false), corner(false, true), corner(true, true)])
         .child(div().absolute().inset_0().rounded(round).border(HAIRLINE).border_color(line))
+}
+
+/// What makes a pane take the files dropped anywhere on it: nothing to see at rest, and a wash of the accent while
+/// files are held over the pane. It is added last to what the pane holds, which is placed `relative`, so that the
+/// wash lies over all of it.
+pub fn takes_files(dropped: impl Fn(&ExternalPaths, &mut Window, &mut App) + 'static, cx: &App) -> Div {
+    let wash = Look::global(cx).tones.glow;
+    div().absolute().inset_0().drag_over::<ExternalPaths>(move |held, _, _, _| held.bg(wash)).on_drop(dropped)
 }
 
 /// The row along the top of a pane, ruled off from what is under it: an icon for the pane's kind, its title, what is

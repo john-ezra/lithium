@@ -388,6 +388,7 @@ Both apps share one keymap, starting from the leader key `Ctrl+Space` on Linux a
 - In the message box, press `Shift+Enter`, or `Ctrl+J` in the terminal, for a newline, and `Ctrl+G` to cancel a waiting-message edit or question.
 - `Leader w r` enters arrow-key resize mode. `Shift` moves 5 steps, `Enter` keeps the size, and `Esc` restores it.
 - In a side chat, conversation commands act on the side chat, while diffs, PRs, terminals, Git actions, and issues stay on the main thread.
+- In the desktop app, files dropped on a conversation attach to its message, and a side chat takes the files dropped on its own pane. The terminal app receives a drop as the file paths your terminal pastes and attaches them to the message box in use, so pasting nothing but file paths attaches them too.
 
 Message box prefixes:
 
@@ -401,7 +402,7 @@ Message box prefixes:
 | `/rename <title>` | Rename the current thread |
 | `/usage` | Open usage and limits |
 | `$` | Insert a skill |
-| `@` | Attach or mention a file |
+| `@` | Mention a file in the thread's folder |
 
 All commands, their `keybindings.json` names, and default bindings:
 
