@@ -5,7 +5,7 @@
 use lithium_client::data::Upload;
 use lithium_client::message_box::attach;
 pub use lithium_client::message_box::attach::{
-    CLIPBOARD_IMAGES, PasteOutcome, attached_label, label, pasted, upload_label,
+    CLIPBOARD_IMAGES, PasteOutcome, attached_label, dropped, label, pasted, upload_label,
 };
 use lithium_client::unsent::DraftOf;
 use opentui::native::ClipboardOutcome;

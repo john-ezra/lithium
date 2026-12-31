@@ -33,10 +33,10 @@ use asks::Wanted;
 use confirming::{Asker, Confirming};
 use futures::channel::oneshot;
 use gpui::{
-    App, AppContext, Bounds, Context, CursorStyle, Div, EntityId, FocusHandle, InputPreference, InteractiveElement,
-    IntoElement, KeyUpEvent, Keystroke, KeystrokeEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement,
-    Pixels, Render, StyleRefinement, Styled, Subscription, WeakFocusHandle, Window, WindowBounds, WindowOptions, div,
-    prelude::*, px, size,
+    App, AppContext, Bounds, Context, CursorStyle, Div, EntityId, ExternalPaths, FocusHandle, InputPreference,
+    InteractiveElement, IntoElement, KeyUpEvent, Keystroke, KeystrokeEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, PlatformInput, Render, StyleRefinement, Styled, Subscription, WeakFocusHandle, Window,
+    WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
 use lithium_client::agents::thread_title;
 use lithium_client::daemons::Page;
@@ -949,6 +949,15 @@ impl Render for Shell {
                     shell.down = None;
                 }
             }))
+            // After a key, GPUI has nothing under the pointer take it until the pointer moves, and does not count
+            // files dragged in from outside as the pointer moving, so files dropped after typing would reach nothing.
+            // The first move of such a drag is told again as the pointer's own.
+            .on_drag_move::<ExternalPaths>(|moved, window, cx| {
+                if window.last_input_was_keyboard() {
+                    let moved = PlatformInput::MouseMove(moved.event.clone());
+                    window.defer(cx, move |window, cx| _ = window.dispatch_event(moved, cx));
+                }
+            })
             .on_mouse_move(cx.listener(move |shell, event: &MouseMoveEvent, window, cx| {
                 let held = event.pressed_button == Some(MouseButton::Left);
                 shell.drag_divider(event.position, !held, window, cx);

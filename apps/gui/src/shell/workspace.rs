@@ -18,8 +18,8 @@ use crate::panes;
 use crate::parts::{self, Edge};
 use crate::shown::{PaneOf, Showing};
 use gpui::{
-    AnyElement, App, Context, Div, EntityId, Font, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
-    StyleRefinement, Styled, Subscription, TextRun, Window, div, font, prelude::*, px,
+    AnyElement, App, Context, Div, EntityId, ExternalPaths, Font, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Pixels, StyleRefinement, Styled, Subscription, TextRun, Window, div, font, prelude::*, px,
 };
 use lithium_client::daemons::Page;
 use lithium_client::data::TerminalNumber;
@@ -503,9 +503,22 @@ impl Shell {
                 });
                 let remark =
                     self.workspace.remark.as_ref().filter(|_| pane == keys).map(|remark| said_over(remark, cx));
+                // The chat whose message box the pane shows, which is out of sight under a pane shown alone.
+                let chat = match pane {
+                    Pane::Thread => (!thread_over).then(|| Showing::global(cx).page()),
+                    Pane::Companion(PaneOf::Child(at)) => self.shows_page(pane, cx).then_some(Page::Thread(at)),
+                    Pane::Companion(_) => None,
+                };
+                let files = chat.map(|chat| {
+                    let dropped = cx.listener(move |shell, paths: &ExternalPaths, window, cx| {
+                        let dropped = Word::Dropped(chat, paths.paths().to_vec());
+                        shell.tell_all(Heard::Word(&dropped), window, cx);
+                    });
+                    parts::takes_files(dropped, cx)
+                });
                 // Only the head of the thread's pane shows over a pane shown alone, the gap under it.
                 let high = if thread_over && pane == Pane::Thread { HEAD } else { px(f32::from(area.height)) };
-                parts::pane(holds.children(menu).children(remark), edge, cx)
+                parts::pane(holds.children(menu).children(remark).children(files), edge, cx)
                     .absolute()
                     .left(px(f32::from(area.x)))
                     .top(px(f32::from(area.y)))

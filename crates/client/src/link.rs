@@ -434,11 +434,16 @@ impl Transport for Links {
     }
 }
 
-/// A phone's links share one connection, which can look up after the system held the app still until the daemon has
-/// been silent for [`lithium_protocol::machines::SILENT_FOR`]. A hello unanswered on it within [`WAKE_WITHIN`] ends it,
-/// and the links make another. Where no connection is up, nothing is dialed: the links are already making one.
+/// A phone's links share one connection, which can look up after the phone slept though its machine ended it long
+/// before, as the timer that ends a silent connection stood still with the phone. One that has gone unheard for longer
+/// than [`lithium_protocol::machines::SILENT_FOR`] by the clock on the wall is ended at once. Any other is asked for a
+/// hello, and ended where none comes within [`WAKE_WITHIN`]. Either way the links make another. Where no connection is
+/// up, nothing is dialed: the links are already making one.
 async fn still_answers(route: &Route) {
     let Some((reader, mut writer, carrying)) = route.live().await else { return };
+    if let Some(lost) = carrying.lost() {
+        return carrying.end(&format!("{lost} when the app came to the front"));
+    }
     let mut reader = BufReader::new(reader);
     let said = tokio::time::timeout(WAKE_WITHIN, greet(&mut reader, &mut writer, &encode(&Hello::current()))).await;
     if !matches!(said, Ok(Ok(_))) {
@@ -1186,8 +1191,13 @@ async fn receive(lines: &mut Lines, mut received: u64, mut numbering: StreamNumb
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::phone::PairedDaemon;
+    use lithium_protocol::machines::{GRANTED, HANDSHAKE_FRAME, PHONE, QUIET_FOR, SILENT_FOR};
+    use lithium_remote::noise::{self, PrivateKey, hex};
     use lithium_testing::TestFolder;
     use std::io::Read;
+    use std::time::SystemTime;
+    use tokio::io::AsyncReadExt;
 
     /// Takes everything, as an app keeping up does.
     struct Taking;
@@ -1326,5 +1336,68 @@ mod tests {
         assert!(kept.is_ok(), "the link went on trying after the daemon was refused");
         let after = daemon.join().unwrap();
         assert_eq!(after.map_err(|error| error.kind()), Err(io::ErrorKind::WouldBlock), "the link tried again");
+    }
+
+    /// A machine a phone is paired with, which takes each connection the phone makes and is never heard on it again,
+    /// closing nothing: as one is to a phone whose network slept with it.
+    async fn silent_machine() -> PairedDaemon {
+        let (key, phone) = (PrivateKey::generate().unwrap(), PrivateKey::generate().unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let paired = PairedDaemon {
+            name: "Studio".to_owned(),
+            addresses: vec![listener.local_addr().unwrap().to_string()],
+            daemon_key: hex(&key.public().0),
+            private_key: hex(&phone.0),
+        };
+        tokio::spawn(async move {
+            let mut taken = Vec::new();
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                assert_eq!(stream.read_u8().await.unwrap(), PHONE);
+                let mut handshake = noise::known_handshake(PHONE, &key, None).unwrap();
+                let first = noise::read_frame(&mut stream, HANDSHAKE_FRAME).await.unwrap();
+                noise::read_handshake(&mut handshake, &first).unwrap();
+                noise::write_handshake(&mut stream, &mut handshake).await.unwrap();
+                let mut transport = handshake.into_transport_mode().unwrap();
+                noise::write_transport(&mut stream, &mut transport, &[GRANTED]).await.unwrap();
+                taken.push(stream);
+            }
+        });
+        paired
+    }
+
+    /// How long the phone has slept, which the clock on the wall counts and tokio's does not.
+    static SLEPT: AtomicU64 = AtomicU64::new(0);
+
+    fn wall_clock() -> SystemTime {
+        SystemTime::now() + Duration::from_secs(SLEPT.load(Ordering::Relaxed))
+    }
+
+    /// The fault this catches shows nothing wrong: the app comes back three seconds later than it could, each time its
+    /// phone has slept.
+    #[tokio::test]
+    async fn a_phone_that_slept_through_the_silence_a_connection_lasts_ends_it_on_waking_without_asking_for_a_hello() {
+        let mut remote = Remote::try_from(silent_machine().await).unwrap();
+        remote.clock = wall_clock;
+        let route = Route::from(remote);
+        // How long tokio's clock ran from the phone's waking to the end of its connection. It stands still while
+        // paused, as it does while a phone sleeps, and passes only the time something waits for.
+        let woke_after = async |slept: Duration| {
+            let _link = route.open().await.map_err(|failed| failed.error).unwrap();
+            tokio::time::pause();
+            SLEPT.fetch_add(slept.as_secs(), Ordering::Relaxed);
+            let woke = tokio::time::Instant::now();
+            still_answers(&route).await;
+            let took = woke.elapsed();
+            assert!(route.live().await.is_none(), "the connection is still up");
+            tokio::time::resume();
+            took
+        };
+
+        let heard_lately = woke_after(QUIET_FOR).await;
+        let lost_asleep = woke_after(SILENT_FOR + Duration::from_secs(1)).await;
+
+        assert!(heard_lately >= WAKE_WITHIN, "a connection heard {QUIET_FOR:?} before was ended in {heard_lately:?}");
+        assert!(lost_asleep < WAKE_WITHIN, "a connection lost while the phone slept was kept for {lost_asleep:?}");
     }
 }

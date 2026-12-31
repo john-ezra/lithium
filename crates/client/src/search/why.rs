@@ -105,6 +105,7 @@ fn lacks(command: Command, standing: &Standing) -> &'static str {
         | Command::SendInBackground
         | Command::SendNow
         | Command::EditQueued
+        | Command::Attach
         | Command::Image
         | Command::Goal
         | Command::Compact

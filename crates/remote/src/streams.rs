@@ -5,7 +5,8 @@ use crate::noise;
 use lithium_protocol::machines::{LINK_PAYLOAD, QUIET_FOR, SILENT_FOR};
 use std::collections::HashMap;
 use std::io;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter, DuplexStream};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
@@ -114,19 +115,72 @@ impl Driver {
 /// connection and all its streams.
 pub async fn carry(
     driver: Driver,
+    secured: (TcpStream, snow::TransportState),
+    incoming: impl FnMut(DuplexStream) -> io::Result<()>,
+) -> io::Result<()> {
+    carried(driver, secured, incoming, None).await
+}
+
+/// As [`carry`], at an end whose device sleeps: `heard` is told each time the other end is heard.
+pub async fn carry_heard(
+    driver: Driver,
+    secured: (TcpStream, snow::TransportState),
+    incoming: impl FnMut(DuplexStream) -> io::Result<()>,
+    heard: &LastHeard,
+) -> io::Result<()> {
+    carried(driver, secured, incoming, Some(heard)).await
+}
+
+async fn carried(
+    driver: Driver,
     (stream, transport): (TcpStream, snow::TransportState),
     incoming: impl FnMut(DuplexStream) -> io::Result<()>,
+    heard: Option<&LastHeard>,
 ) -> io::Result<()> {
     let (network, local) = tokio::io::duplex(BETWEEN);
     tokio::select! {
         result = driver.run(local, incoming) => result,
-        result = sealed(stream, transport, network) => result,
+        result = sealed(stream, transport, network, heard) => result,
+    }
+}
+
+/// When an end of a connection last heard the other, by the clock on the wall. The timer that ends a silent connection
+/// stands still while its device sleeps, as a phone does, and the clock on the wall goes on. So an end that sleeps
+/// wakes holding a connection its timer has yet to end, which the other end gave up long before, and asks this.
+#[derive(Clone)]
+pub struct LastHeard {
+    at: Arc<Mutex<SystemTime>>,
+    now: fn() -> SystemTime,
+}
+
+impl LastHeard {
+    /// Of a connection whose other end has just been heard. `now` reads the clock on the wall.
+    pub fn new(now: fn() -> SystemTime) -> Self {
+        Self { at: Arc::new(Mutex::new(now())), now }
+    }
+
+    fn again(&self) {
+        *self.at.lock().unwrap_or_else(PoisonError::into_inner) = (self.now)();
+    }
+
+    /// Why the connection is lost, where it is: the rule its timer keeps, kept by the clock on the wall. A clock set
+    /// back since the other end was heard counts as no silence, which leaves the connection to its timer. One set
+    /// forward can call a connection lost that is not, which costs only making another.
+    pub fn lost(&self) -> Option<io::Error> {
+        let heard = *self.at.lock().unwrap_or_else(PoisonError::into_inner);
+        let silent = (self.now)().duration_since(heard).unwrap_or_default();
+        (silent > SILENT_FOR).then(|| unheard(silent))
     }
 }
 
 /// Once either direction fails, every user of the connection must reconnect. A quiet
 /// connection still needs to notice a sleeping peer before the next request.
-async fn sealed(stream: TcpStream, transport: snow::TransportState, wire: DuplexStream) -> io::Result<()> {
+async fn sealed(
+    stream: TcpStream,
+    transport: snow::TransportState,
+    wire: DuplexStream,
+    heard: Option<&LastHeard>,
+) -> io::Result<()> {
     let transport = Mutex::new(transport);
     let (mut from, mut to) = stream.into_split();
     let (mut reader, mut writer) = tokio::io::split(wire);
@@ -146,8 +200,11 @@ async fn sealed(stream: TcpStream, transport: snow::TransportState, wire: Duplex
         loop {
             let frame = tokio::time::timeout(SILENT_FOR, noise::read_frame(&mut from, usize::from(u16::MAX)))
                 .await
-                .map_err(|_| unheard())??;
+                .map_err(|_| unheard(SILENT_FOR))??;
             let plain = noise::open(&mut transport.lock().unwrap_or_else(PoisonError::into_inner), &frame)?;
+            if let Some(heard) = heard {
+                heard.again();
+            }
             writer.write_all(&plain).await?;
         }
     };
@@ -158,8 +215,8 @@ async fn sealed(stream: TcpStream, transport: snow::TransportState, wire: Duplex
 }
 
 /// Why a connection that went quiet was ended, for whoever says so to its user.
-fn unheard() -> io::Error {
-    let said = format!("Nothing was heard on it for {} seconds", SILENT_FOR.as_secs());
+fn unheard(silent: Duration) -> io::Error {
+    let said = format!("Nothing was heard on it for {} seconds", silent.as_secs());
     io::Error::new(io::ErrorKind::TimedOut, said)
 }
 
@@ -341,7 +398,6 @@ async fn relay(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[tokio::test(start_paused = true)]
     async fn simultaneous_callers_receive_their_own_complete_replies() {
