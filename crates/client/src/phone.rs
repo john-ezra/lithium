@@ -10,12 +10,12 @@ use lithium_protocol::machines::{name_fault, read_phone_link};
 use lithium_remote::dial::Fault;
 use lithium_remote::noise::{PrivateKey, PublicKey, hex, parse_hex};
 use lithium_remote::phone::{self, Connected, Paired, Tried, Unpaired};
-use lithium_remote::streams::{Streams, carry};
+use lithium_remote::streams::{LastHeard, Streams, carry_heard};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::DuplexStream;
 use tokio::sync::Mutex;
 use tokio::task::AbortHandle;
@@ -145,7 +145,8 @@ pub mod logged {
         }
     }
 
-    /// Of a connection the phone gave up on, where its machine went unheard: `why` says what it waited for.
+    /// Of a connection the phone gave up on, where its machine went unheard: `why` says what it waited for, and how
+    /// long.
     pub fn given_up(name: &str, why: &str) -> String {
         format!("This phone ended the connection to {name}. {}", sentence(why))
     }
@@ -271,11 +272,13 @@ pub(crate) struct Remote {
     addresses: Vec<SocketAddr>,
     connection: Mutex<Connection>,
     log: ConnectionLog,
+    /// Reads the clock on the wall, which keeps time while the phone sleeps.
+    pub(crate) clock: fn() -> SystemTime,
 }
 
 #[derive(Default)]
 struct Connection {
-    live: Option<(Streams, AbortHandle)>,
+    live: Option<(Streams, Carrying)>,
     last: Option<SocketAddr>,
     /// When the last attempt failed, and why. Where the daemon removed the phone, that answer stands for good.
     failed: Option<(Instant, Outage, String)>,
@@ -283,13 +286,21 @@ struct Connection {
 
 /// Ends the whole connection a stream is on, where the daemon has stopped answering on it. The next stream asked for
 /// makes another.
+#[derive(Clone)]
 pub(crate) struct Carrying {
     task: AbortHandle,
+    heard: LastHeard,
     name: String,
     log: ConnectionLog,
 }
 
 impl Carrying {
+    /// Why the connection is lost already, where the daemon went unheard on it for longer than a connection lasts
+    /// while the phone slept, which the timer that would have ended it did not count.
+    pub(crate) fn lost(&self) -> Option<io::Error> {
+        self.heard.lost()
+    }
+
     /// `why` is what went unanswered, for the log, which says nothing of a connection that had ended already.
     pub(crate) fn end(&self, why: &str) {
         if !self.task.is_finished() {
@@ -320,11 +331,8 @@ impl Remote {
             addresses: addresses.map_err(|_| damaged())?,
             connection: Mutex::default(),
             log,
+            clock: SystemTime::now,
         })
-    }
-
-    fn carrying(&self, task: &AbortHandle) -> Carrying {
-        Carrying { task: task.clone(), name: self.name.clone(), log: self.log.clone() }
     }
 
     /// Whoever asks while another is dialing waits for that attempt and shares what comes of it, so that a daemon out of
@@ -332,10 +340,10 @@ impl Remote {
     pub(crate) async fn open(&self) -> Result<(DuplexStream, Carrying), ConnectFailure> {
         let asked = Instant::now();
         let mut connection = self.connection.lock().await;
-        if let Some((streams, task)) = &connection.live
+        if let Some((streams, carrying)) = &connection.live
             && let Ok(stream) = streams.open().await
         {
-            return Ok((stream, self.carrying(task)));
+            return Ok((stream, carrying.clone()));
         }
         connection.live = None;
         if let Some((at, outage, reason)) = &connection.failed
@@ -362,22 +370,25 @@ impl Remote {
         let (streams, driver) = Streams::pair(true);
         // The daemon opens none.
         let refused = |_| Err(io::ErrorKind::InvalidData.into());
-        let (name, log) = (self.name.clone(), self.log.clone());
+        let heard = LastHeard::new(self.clock);
+        let (name, log, hearing) = (self.name.clone(), self.log.clone(), heard.clone());
         // A connection this phone ends is dropped where it stands, and whoever ended it says why.
-        let carried = async move { log.note(logged::ended(&name, &carry(driver, secured, refused).await)) };
+        let carried =
+            async move { log.note(logged::ended(&name, &carry_heard(driver, secured, refused, &hearing).await)) };
         let task = tokio::spawn(carried).abort_handle();
-        connection.live = Some((streams.clone(), task.clone()));
+        let carrying = Carrying { task, heard, name: self.name.clone(), log: self.log.clone() };
+        connection.live = Some((streams.clone(), carrying.clone()));
         drop(connection);
         let stream = streams.open().await.map_err(ConnectFailure::unanswered)?;
-        Ok((stream, self.carrying(&task)))
+        Ok((stream, carrying))
     }
 
     /// A stream on the connection that is up, where one is: none is made, and none being made is waited for.
     pub(crate) async fn live(&self) -> Option<(DuplexStream, Carrying)> {
         let connection = self.connection.try_lock().ok()?;
-        let (streams, task) = connection.live.as_ref()?;
+        let (streams, carrying) = connection.live.as_ref()?;
         let stream = streams.open().await.ok()?;
-        Some((stream, self.carrying(task)))
+        Some((stream, carrying.clone()))
     }
 
     fn not_connected(&self, tried: &Tried) -> String {
