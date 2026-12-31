@@ -475,6 +475,8 @@ impl Feature for MessageBox {
                     && (model.shown().is_some()
                         || (!model.unsent().new_thread().folder.is_empty() && !model.draft().is_empty()))
             }
+            // A terminal has no file chooser to open, and pastes the files dropped on it.
+            Command::Attach => false,
             Command::Image => self.attaching(editing()),
             Command::OpenImage => pictures::opens(&model.draft()),
             command if slash::name(command).is_some() => slash::reason(command, model).is_none(),
@@ -485,6 +487,7 @@ impl Feature for MessageBox {
     fn why_not(&self, _: &App, command: Command, model: &Model) -> Option<&'static str> {
         match slash::name(command) {
             Some(_) => slash::reason(command, model),
+            None if command == Command::Attach => Some("Drop the files on the terminal, or paste their paths"),
             None => stands(model, &self.text()).refuses(command),
         }
     }

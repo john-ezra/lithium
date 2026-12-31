@@ -30,8 +30,8 @@ use crate::shown::Showing;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext, Bounds, ClipboardEntry, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, Image,
-    InteractiveElement, IntoElement, Keystroke, ParentElement, Pixels, Render, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, div, px, relative,
+    InteractiveElement, IntoElement, Keystroke, ParentElement, PathPromptOptions, Pixels, Render, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, div, px, relative,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use lithium_client::chooser;
@@ -56,6 +56,8 @@ use std::sync::Arc;
 const DRAFT_ROWS: usize = 12;
 const MENU_GAP: Pixels = px(8.);
 const MENU_PADDING: Pixels = px(6.);
+/// Said where the system has no file chooser to open, as a Linux desktop without a portal for one.
+const NO_CHOOSER: &str = "The system's file chooser did not open. Drop the files on the conversation instead.";
 
 /// The count of a draft's images before those its strip shows, which keeps room for four figures.
 fn count_wide() -> Pixels {
@@ -573,6 +575,23 @@ impl MessageBox {
         true
     }
 
+    /// The system's own file chooser picks the files to attach, which go to the draft the box holds once they are
+    /// chosen, where the user sees them.
+    fn choose_files(&mut self, cx: &mut Context<Self>) {
+        let options =
+            PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Attach".into()) };
+        let chosen = cx.prompt_for_paths(options);
+        cx.spawn(async move |this, cx| {
+            let chosen = chosen.await;
+            let _ = this.update(cx, |this, cx| match chosen {
+                Ok(Ok(Some(paths))) => this.attach(attach::files(&paths, &this.draft.files), cx),
+                Ok(Err(_)) => cx.emit(Ask::Note(NO_CHOOSER.to_owned())),
+                _ => {}
+            });
+        })
+        .detach();
+    }
+
     /// A waiting message's files stay as they were sent, so none attach while one is edited.
     fn attach(&mut self, files: Result<Vec<Upload>, String>, cx: &mut Context<Self>) {
         if self.draft.edit.is_some() {
@@ -925,6 +944,7 @@ impl View for MessageBox {
                 }
                 cx.emit(Ask::Say(Word::Typed));
             }
+            Command::Attach => self.choose_files(cx),
             Command::OpenImage => self.enlarge(None, cx),
             Command::NewThread => cx.emit(Ask::NewHere),
             Command::Usage => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Usage))),
