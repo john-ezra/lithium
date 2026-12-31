@@ -9,6 +9,7 @@ use crate::chooser::mode_name;
 use crate::data::{DefaultModel, Defaults, Project, ProjectAction};
 use crate::group::{Group, GroupKey};
 use crate::keys::Hint;
+use crate::listing::FOLDER_MISSING;
 use crate::local::folder_as_shown;
 use crate::machine::{Machine, ProjectAt, Roster};
 
@@ -136,7 +137,7 @@ pub fn held(
                 .map(|(at, project)| CheckoutHeld {
                     at,
                     machine: fit.one_line(&roster.name(at.machine)),
-                    folder: fit.one_line(&folder_as_shown(&project.folder, home)),
+                    folder: fit.one_line(&folder_said(project, home)),
                     checkout: project.checkout,
                 })
                 .collect();
@@ -166,13 +167,19 @@ fn homes_offered(
         .into_iter()
         .map(|(at, kept)| {
             let machine = fit.one_line(&beginning(&roster.name(at.machine)));
-            let folder = fit.one_line(&folder_as_shown(&kept.folder, home));
+            let folder = fit.one_line(&folder_said(kept, home));
             let is_home = Some(at) == preferred;
             let said = if up(at.machine) { folder } else { format!("{folder} · offline") };
             let refused = is_home.then(|| format!("{machine} is already preferred."));
             HomeOffered { at, machine, said, is_home, refused }
         })
         .collect()
+}
+
+/// A project's folder as the page names it, which says so where the folder is not there.
+fn folder_said(project: &Project, home: Option<&str>) -> String {
+    let folder = folder_as_shown(&project.folder, home);
+    if project.missing { format!("{folder} · {FOLDER_MISSING}") } else { folder }
 }
 
 /// A machine's name where it begins a row or a sentence: only this machine's is in words of Lithium's own.

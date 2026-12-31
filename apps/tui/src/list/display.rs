@@ -5,8 +5,9 @@ use crate::fit::{columns, cut_end, one_line, wrapped};
 use crate::theme::toned;
 use lithium_client::data::ThreadSummary;
 use lithium_client::family::Activity;
-use lithium_client::listing::{self, DRAFT, NEW_THREAD, NO_THREADS, REMOVING, Row, SETTLED, UNTITLED};
+use lithium_client::listing::{self, DRAFT, NEW_THREAD, NO_THREADS, Row, SETTLED, UNTITLED};
 use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::palette::Tone;
 use lithium_client::standing::ThreadStanding;
 use lithium_client::thread_list::ThreadList;
 use opentui::native::WrapMode;
@@ -154,17 +155,20 @@ impl List {
                     view.add(&Text::new(app, title).grow(1.0).wrap(WrapMode::None));
                 }
                 Row::Project(group) => {
-                    let removing = group.members().any(|(at, _)| model.removing(at));
-                    let removing = if removing { format!("  {REMOVING}") } else { String::new() };
+                    let says = listing::project_says(group, |at| model.removing(at));
+                    let (says, tone) = match says {
+                        Some((says, tone)) => (format!("  {says}"), tone),
+                        None => (String::new(), Tone::Muted),
+                    };
                     let on = Some(self.placed(group)).filter(|on| !on.is_empty());
                     let on = on.map(|on| format!("  {}", one_line(app, &on)));
-                    let on = on.filter(|on| across >= TITLE_LEAST + columns(app, &removing) + columns(app, on));
+                    let on = on.filter(|on| across >= TITLE_LEAST + columns(app, &says) + columns(app, on));
                     let on = on.unwrap_or_default();
-                    let room = across.saturating_sub(columns(app, &removing) + columns(app, &on));
+                    let room = across.saturating_sub(columns(app, &says) + columns(app, &on));
                     let title = cut_end(app, &one_line(app, group.title()), room);
                     view.add(&Text::new(app, title).bold().grow(1.0).wrap(WrapMode::None));
                     view.add(&Text::new(app, on).fg(theme.muted).wrap(WrapMode::None));
-                    view.add(&Text::new(app, removing).fg(theme.muted).wrap(WrapMode::None));
+                    view.add(&Text::new(app, says).fg(toned(&theme, tone)).wrap(WrapMode::None));
                 }
                 Row::Settled { count, open, .. } => {
                     let shelf = format!("{} {SETTLED} {count}", if *open { "▾" } else { "▸" });

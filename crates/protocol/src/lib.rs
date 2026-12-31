@@ -780,6 +780,10 @@ pub struct Project {
     /// set to Both can also run a new thread here when the user chooses this checkout explicitly.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub checkout: bool,
+    /// The folder is not there, as after it was renamed or moved outside Lithium. As the daemon last found it, which
+    /// it looks for every few seconds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
 }
 
 /// A command the user keeps with a project, run in a thread's folder. Lithium so far runs only the first set to run

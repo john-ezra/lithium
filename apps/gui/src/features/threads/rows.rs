@@ -14,7 +14,7 @@ use gpui::{
     AnyElement, App, Context, Div, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Stateful,
     Styled, Window, div, prelude::*, px,
 };
-use lithium_client::listing::{self, DRAFT, NEW_THREAD, NO_THREADS, PROJECTS, REMOVING, Row, SETTLED, Spot, UNTITLED};
+use lithium_client::listing::{self, DRAFT, NEW_THREAD, NO_THREADS, PROJECTS, Row, SETTLED, Spot, UNTITLED};
 use lithium_client::machine::ThreadAt;
 use lithium_client::palette::Tone;
 use lithium_client::standing::ThreadStanding;
@@ -250,13 +250,13 @@ impl Threads {
                     .when(!narrow, |line| line.child(parts::tag(Tone::Muted, cx).child(DRAFT)))
             }
             Row::Project(group) => {
-                let removing = group.members().any(|(at, _)| read.snapshot().removing(at));
+                let says = listing::project_says(group, |at| read.snapshot().removing(at));
                 let roster = read.snapshot().roster();
                 let on = group.placed(&roster);
                 line.child(parts::icon(Icon::Folder, quiet))
                     .child(label(one_line(group.title())))
                     .when(!on.is_empty(), |line| line.child(name(one_line(&on), quiet, cx)))
-                    .when(removing, |line| line.child(parts::tag(Tone::Muted, cx).child(REMOVING)))
+                    .when_some(says, |line, (says, tone)| line.child(parts::tag(tone, cx).child(says)))
             }
             Row::Settled { count, open } => {
                 let fold = if *open { Icon::Unfolded } else { Icon::Folded };
