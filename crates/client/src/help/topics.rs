@@ -8,7 +8,7 @@ pub(super) const TOPICS: &[Page] = &[
             Row::opens(
                 "Read the guide",
                 concat!(
-                    "New to Lithium? Start with the short walkthrough at ",
+                    "New to Lithium? Start with the guide at ",
                     getting_started_at!(),
                     ". It opens in your browser."
                 ),
