@@ -255,6 +255,9 @@ pub enum Word {
     ShowLine(FileId, u32),
     /// The user's editor here had the file at this path, and may have changed it: a pane showing it reads it again.
     Edited(PathBuf),
+    /// The files at these paths were dropped on the pane of the chat, whose message box attaches them and takes the
+    /// keys.
+    Dropped(Page, Vec<PathBuf>),
 }
 
 /// Said of the key or click just made, where the user is, until the next one.

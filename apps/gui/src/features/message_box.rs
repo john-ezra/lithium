@@ -29,8 +29,8 @@ use crate::shown::PaneOf;
 use crate::shown::Showing;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext, Bounds, ClipboardEntry, Context, Div, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
-    Image, InteractiveElement, IntoElement, Keystroke, ParentElement, Pixels, Render, SharedString, Stateful,
+    App, AppContext, Bounds, ClipboardEntry, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, Image,
+    InteractiveElement, IntoElement, Keystroke, ParentElement, Pixels, Render, SharedString, Stateful,
     StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, div, px, relative,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
@@ -573,11 +573,6 @@ impl MessageBox {
         true
     }
 
-    /// Attaches the files dropped on the box, or says on the page why it cannot.
-    fn attach_dropped(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
-        self.attach(attach::files(paths.paths(), &self.draft.files), cx);
-    }
-
     /// A waiting message's files stay as they were sent, so none attach while one is edited.
     fn attach(&mut self, files: Result<Vec<Upload>, String>, cx: &mut Context<Self>) {
         if self.draft.edit.is_some() {
@@ -1023,6 +1018,11 @@ impl View for MessageBox {
                 self.goal(text.clone(), cx);
                 false
             }
+            Heard::Word(Word::Dropped(of, paths)) if *of == page => {
+                self.attach(attach::files(paths, &self.draft.files), cx);
+                window.focus(&self.input.focus_handle(cx), cx);
+                false
+            }
             Heard::Notice(Notice::Changed(Part::Commands)) => {
                 self.offer_commands(cx);
                 cx.notify();
@@ -1094,8 +1094,7 @@ impl Render for MessageBox {
             .children(self.tray(cx))
             .child(div().px(UNIT).pt(UNIT).font_weight(gpui::FontWeight::NORMAL).child(text))
             .child(self.line(&stands, cx))
-            .when(self.menu.is_open(), |field| field.child(self.menu_view(cx)))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach_dropped(paths, cx)));
+            .when(self.menu.is_open(), |field| field.child(self.menu_view(cx)));
         let placed = self.thread.is_none().then(|| placement::row(self.runs.as_ref(), cx)).flatten();
         let page = div().w_full().flex().flex_col().items_center().px(MARGIN * 2.).pb(UNIT * 2.);
         let page = page.children(self.goal_line(cx)).child(field).children(placed);

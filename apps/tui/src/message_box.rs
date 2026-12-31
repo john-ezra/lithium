@@ -89,6 +89,11 @@ impl MessageBox {
         self.message.focus();
     }
 
+    /// Whether the box has rows on the screen, so that what it is given shows.
+    pub fn in_sight(&self) -> bool {
+        self.given_rows.get()
+    }
+
     /// A waiting message's files stay as they were sent, so none attach while `editing` one.
     fn attaching(&self, editing: bool) -> bool {
         self.message.is_focused() && !editing
@@ -452,7 +457,7 @@ impl Feature for MessageBox {
     fn available(&self, _: &App, command: Command, model: &Model) -> bool {
         let editing = || model.draft().edit.is_some();
         // What it holds is not sent, put back, or added to while it is out of sight.
-        let seen = self.given_rows.get();
+        let seen = self.in_sight();
         match command {
             Command::Queue
             | Command::SendNow

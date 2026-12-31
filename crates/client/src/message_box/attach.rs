@@ -26,8 +26,8 @@ pub enum PasteOutcome {
 
 /// `home` is the user's home directory, which `~` names.
 pub fn pasted(text: &str, attached: &[Upload], home: Option<&str>) -> PasteOutcome {
-    if let Some(paths) = paths(text, home) {
-        return match files(&paths, attached) {
+    if let Some(files) = dropped(text, attached, home) {
+        return match files {
             Ok(files) => PasteOutcome::Files(files),
             Err(why) => PasteOutcome::Refused(why),
         };
@@ -42,6 +42,12 @@ pub fn pasted(text: &str, attached: &[Upload], home: Option<&str>) -> PasteOutco
         Some(why) => PasteOutcome::Refused(why),
         None => PasteOutcome::Long(file),
     }
+}
+
+/// The files a paste of nothing but their paths names, as a terminal pastes the files dropped on it, or why they
+/// do not attach. `None` for any other paste.
+pub fn dropped(text: &str, attached: &[Upload], home: Option<&str>) -> Option<Result<Vec<Upload>, String>> {
+    Some(files(&paths(text, home)?, attached))
 }
 
 /// The files at `paths`, as a drop gives them, attached beside `attached` where the message has room for them all.

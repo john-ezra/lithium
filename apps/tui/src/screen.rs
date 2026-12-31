@@ -447,7 +447,8 @@ pub fn build(
                 Layer::Dialog(kind) => {
                     screen.drive(cx.app(), kind, |dialogs, around| dialogs.get_mut(kind).paste(cx.app(), text, around));
                 }
-                _ => {}
+                Layer::Column(_) => screen.dropped_on_column(cx.app(), text),
+                Layer::Page(_) => {}
             }
         }
     });
