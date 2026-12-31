@@ -21,6 +21,10 @@ final class Showing: Identifiable {
     }
 
     private(set) var lines: [Line] = []
+    /// How many rows come before the last ones, which are laid out as one.
+    private(set) var earlier = 0
+    /// How many rows the last ones are as it opens. A row is at least a line of text, so this many fill the tallest iPhone.
+    private static let last = 60
     private(set) var around: Around?
     /// What asks in it.
     private(set) var asks: Asks?
@@ -149,12 +153,18 @@ final class Showing: Identifiable {
             switch edit {
             case .replace(let at, let gone, let rows):
                 now.replaceSubrange(Int(at)..<Int(at + gone), with: rows.map(Line.init))
+                if at + gone <= earlier {
+                    earlier += rows.count - Int(gone)
+                } else {
+                    earlier = min(earlier, Int(at))
+                }
                 moved = min(moved ?? Int(at), Int(at))
             case .redraw(let at, let row):
                 now[Int(at)].row = row
             }
         }
         guard let moved else { return }
+        if lines.isEmpty { earlier = max(0, now.count - Self.last) }
         hold(update.toggled, from: moved, among: now)
         lines = now
         if atEnd, !follows {

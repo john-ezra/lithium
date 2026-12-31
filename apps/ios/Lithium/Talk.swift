@@ -3,8 +3,8 @@ import SwiftUI
 /// A thread's conversation: who and where it is at its head, what has been said, which follows the thread live, and at
 /// its foot what the agent is doing, what it asks where it asks something, and the message box.
 ///
-/// Every row is there from the start, and only those in sight are laid out. So nothing is ever added above what its
-/// reader sees as they scroll up, which SwiftUI would move them for.
+/// Every row is there from the start, and only those in sight are laid out, and the last ones, all together. So nothing
+/// is ever added above what its reader sees as they scroll up, which SwiftUI would move them for.
 ///
 /// The foot, and the keyboard that lifts it, stand over the conversation, which goes on under them and leaves them room
 /// under its last row. Were its room to shrink instead, iOS 26 would work out anew how high the rows out of sight are,
@@ -16,6 +16,9 @@ struct Talk: View {
     /// Where the conversation's room ends on the screen, and where what stands over its foot begins.
     @State private var ends: CGFloat = 0
     @State private var footed: CGFloat = 0
+    /// The part of a point by which the conversation's room is higher than whole points, as larger text in the head can
+    /// leave it. iOS 27 loses the end as a reply grows where what scrolls has such a height.
+    @State private var spare: CGFloat = 0
     /// How much of the conversation's room its foot covers, and the keyboard with it.
     private var covered: CGFloat { max(0, ends - footed) }
 
@@ -34,13 +37,18 @@ struct Talk: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                             .padding(.top, Size.unit * 2)
                     } else {
-                        conversation
+                        conversation.padding(.top, spare)
                     }
                 }
                 .onGeometryChange(for: CGFloat.self) {
                     $0.frame(in: .global).maxY
                 } action: {
                     ends = $0
+                }
+                .onGeometryChange(for: CGFloat.self) {
+                    $0.size.height.truncatingRemainder(dividingBy: 1)
+                } action: {
+                    spare = $0
                 }
                 .ignoresSafeArea(edges: .bottom)
                 foot
@@ -77,22 +85,13 @@ struct Talk: View {
                     // The room over the first row and under the last stands among the rows. As padding about them, iOS 26
                     // scrolls past it in a conversation shorter than the page.
                     Color.clear.frame(height: Size.unit * 4)
-                    ForEach(showing.lines) { line in
-                        Drawn(row: line.row, first: line.id == showing.lines.first?.id, showing: showing)
-                            .padding(.horizontal, Size.reading)
-                            .onGeometryChange(for: CGRect.self) {
-                                $0.frame(in: .scrollView)
-                            } action: {
-                                showing.stands(line.id, at: $0)
-                            }
-                            .onDisappear { showing.gone(line.id) }
-                    }
-                    Color.clear.frame(height: Size.unit * 4)
+                    rows(showing.lines[..<showing.earlier])
+                    // iOS 27 guesses anew even with none of these in sight, which would move what stands under them. iOS 26
+                    // does not, and loses its place where so high a row is among them.
+                    if #available(iOS 27, *) { last }
                 }
                 .scrollTargetLayout()
-                // Apart from the rows, whose heights SwiftUI guesses as one comes: it would guess this one far too low,
-                // and move the conversation by as much.
-                Color.clear.frame(height: covered)
+                if #unavailable(iOS 27) { last }
             }
         }
         .defaultScrollAnchor(.bottom, for: .initialOffset)
@@ -130,6 +129,30 @@ struct Talk: View {
                 .padding(Size.unit * 3)
                 .padding(.bottom, covered)
             }
+        }
+    }
+
+    /// The last rows, laid out as one that fills the page, with the room that what stands over the foot takes. The lazy
+    /// stack guesses how high the rows out of sight are from those it has laid out. Among rows of uneven height, going to
+    /// the end lays out others, which moves the end again, until SwiftUI leaves the page where no row is.
+    private var last: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            rows(showing.lines[showing.earlier...])
+            Color.clear.frame(height: Size.unit * 4 + covered)
+        }
+        .scrollTargetLayout()
+    }
+
+    private func rows(_ lines: ArraySlice<Showing.Line>) -> some View {
+        ForEach(lines) { line in
+            Drawn(row: line.row, first: line.id == showing.lines.first?.id, showing: showing)
+                .padding(.horizontal, Size.reading)
+                .onGeometryChange(for: CGRect.self) {
+                    $0.frame(in: .scrollView)
+                } action: {
+                    showing.stands(line.id, at: $0)
+                }
+                .onDisappear { showing.gone(line.id) }
         }
     }
 
