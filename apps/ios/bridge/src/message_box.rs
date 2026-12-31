@@ -119,7 +119,7 @@ impl Writer {
                 let parts = [(model, Chooses::Model), (options, Chooses::Effort)].into_iter();
                 let parts = parts.filter(|(said, _)| !said.is_empty());
                 chooses = parts.map(|(said, what)| Opens { said, what }).collect();
-                starts = Some(held.around(&snapshot, Some(&runs.mode)));
+                starts = Some(held.around(&snapshot, Some(&runs.mode), &self.shared));
                 if !facts.shows_what_starts() {
                     does = Does::Nothing;
                 }

@@ -156,7 +156,7 @@ impl Held {
     }
 
     /// What the page says around its message box.
-    pub(crate) fn around(&self, snapshot: &Snapshot, mode: Option<&str>) -> Starts {
+    pub(crate) fn around(&self, snapshot: &Snapshot, mode: Option<&str>, shared: &Arc<Shared>) -> Starts {
         let new = snapshot.new_thread();
         let project = snapshot.new_project_title(new.machine);
         let unplaced = new.choices.folder.is_empty();
@@ -187,7 +187,7 @@ impl Held {
             chooses_project: page.chooses() == Some(Command::Project),
             left: parts(row.left),
             right: parts(row.right),
-            away: away(snapshot, new.machine),
+            away: away(snapshot, new.machine, &shared.unsaid(snapshot)),
         }
     }
 }

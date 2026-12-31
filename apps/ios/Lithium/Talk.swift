@@ -25,7 +25,7 @@ struct Talk: View {
     var body: some View {
         VStack(spacing: 0) {
             head
-            if let page = phone.page, case .down = page.connection {
+            if let page = phone.page, page.connection.said {
                 LinkStanding(connection: page.connection).padding(.top, Size.unit * 3)
             } else if let away = showing.around?.away {
                 AwayStanding(away: away).padding(.top, Size.unit * 3)
@@ -232,10 +232,12 @@ struct AwayStanding: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Size.unit * 2) {
             Tag(said: away.word)
-            Text(away.said)
-                .font(.sans(Size.small, relativeTo: .footnote))
-                .foregroundStyle(Color(look.palette.muted))
-                .fixedSize(horizontal: false, vertical: true)
+            if let said = away.said {
+                Text(said)
+                    .font(.sans(Size.small, relativeTo: .footnote))
+                    .foregroundStyle(Color(look.palette.muted))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(Size.unit * 4)
         .frame(maxWidth: .infinity, alignment: .leading)
