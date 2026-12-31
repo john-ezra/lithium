@@ -148,14 +148,13 @@ impl Render for Home {
             }))
         };
         let line = div().max_w(LANE).flex().flex_row().text_size(HEADLINE).line_height(HEADLINE_LINE);
-        let line = line.text_color(foreground);
-        let line = if cfg!(the_future) { line.font_weight(TITLE_WEIGHT) } else { line };
+        let line = line.text_color(foreground).font_weight(TITLE_WEIGHT);
         // The project is what the line is about and what a click on it changes, so the words around it step back.
         let line = match (&headline, named) {
             (Headline::BuildIn(_), Some(named)) => line
                 .text_color(quiet)
                 .child(BUILD_IN)
-                .child(choose("project", cx).text_color(foreground).font_weight(TITLE_WEIGHT).child(named.to_owned()))
+                .child(choose("project", cx).text_color(foreground).child(named.to_owned()))
                 .child("?"),
             (Headline::Unplaced(_), _) => line.child(choose("unplaced", cx).child(words)),
             _ => line.child(words),

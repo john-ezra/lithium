@@ -1,0 +1,6 @@
+Söhne
+regular Sohne-Buch.otf
+emphasis Sohne-Kraftig.otf
+strong Sohne-Halbfett.otf
+italic Sohne-BuchKursiv.otf
+strongItalic Sohne-HalbfettKursiv.otf

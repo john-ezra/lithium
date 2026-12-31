@@ -1,5 +1,0 @@
-TheFuture-Regular.otf
-TheFuture-Medium.otf
-TheFuture-Bold.otf
-TheFuture-Italic.otf
-TheFuture-BoldItalic.otf

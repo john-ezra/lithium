@@ -1,7 +1,7 @@
 //! The confirmation the shell asks for a view, floating over everything: the question, what going on costs and loses,
-//! and a button for each named choice, the safe one chosen as it opens. Which is chosen, and what a key or a click chooses,
-//! is the client library's [`lithium_client::confirm`], as the terminal interface chooses: the arrows move the choice,
-//! Enter makes it, Escape backs out, and a key held down makes none.
+//! and a button for each named choice, the safe one chosen as it opens. Which is chosen, and what a key chooses, is
+//! the client library's [`lithium_client::confirm`], as the terminal interface chooses: the arrows move the choice,
+//! Enter makes it, Escape backs out, and a key held down makes none. A click on a button makes that choice.
 
 use super::Shell;
 use crate::dialog;
@@ -124,11 +124,7 @@ impl Shell {
         let Confirming { confirmation, choosing, scroll, .. } = self.confirming.as_ref()?;
         let colors = Look::global(cx).colors;
         let clicked = |shell: &mut Self, at: usize, window: &mut Window, cx: &mut Context<Self>| {
-            let Some(confirming) = &mut shell.confirming else { return };
-            match confirming.choosing.click(at) {
-                Some(choice) => shell.decided(choice, window, cx),
-                None => cx.notify(),
-            }
+            shell.decided(at, window, cx);
         };
         let buttons = parts::buttons(confirmation.choices.clone(), Some(choosing.at()), clicked, cx);
         let review = confirmation.updates.as_deref().map(|review| {

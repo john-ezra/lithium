@@ -315,6 +315,22 @@ fn only_delete_with_worktree_removes_the_checkout() {
 }
 
 #[test]
+fn a_click_on_a_confirmation_button_chooses_that_button() {
+    let click = |label: &str| {
+        let (app, sent) = confirming_worktree(worktree(Some(UncommittedCounts::default())));
+        let frame = settled(&app);
+        let on = |(y, line): (usize, &str)| Some((line.find(label)?, y));
+        let (x, y) = frame.lines().enumerate().filter_map(on).last().unwrap();
+        app.click(frame.lines().nth(y).unwrap()[..x].chars().count() as u16, y as u16);
+        settled(&app);
+        deletions(&sent)
+    };
+    assert_eq!(click("Delete thread"), [(4, false)]);
+    assert_eq!(click("Delete with worktree"), [(4, true)]);
+    assert_eq!(click("Keep"), []);
+}
+
+#[test]
 fn an_unavailable_worktree_deletion_cannot_be_selected() {
     let (app, sent) = confirming_worktree(None);
     app.type_text("3");

@@ -36,23 +36,24 @@ fn main() {
 // being added to a checkout or removed from it between builds.
 fn fonts() {
     println!("cargo:rerun-if-changed=fonts");
-    println!("cargo:rerun-if-env-changed=LITHIUM_THE_FUTURE_DIR");
-    println!("cargo:rustc-check-cfg=cfg(the_future)");
+    println!("cargo:rerun-if-env-changed=LITHIUM_FONTS_DIR");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fonts");
-    let mut private = std::env::var_os("LITHIUM_THE_FUTURE_DIR").map(PathBuf::from);
-    if private.is_none() && root.join("the-future").is_dir() {
-        private = Some(root.join("the-future"));
-    }
-    let (family, folder) = if let Some(path) = private {
-        assert!(path.is_absolute(), "LITHIUM_THE_FUTURE_DIR must be an absolute path");
-        println!("cargo:rustc-cfg=the_future");
-        ("the-future", path)
-    } else {
-        ("inter", root.join("inter"))
+    let private = std::env::var_os("LITHIUM_FONTS_DIR").map(PathBuf::from);
+    let (family, folder) = match private {
+        Some(path) => {
+            assert!(path.is_absolute(), "LITHIUM_FONTS_DIR must be an absolute path");
+            ("soehne", path)
+        }
+        None if root.join("soehne").is_dir() => ("soehne", root.join("soehne")),
+        None => ("inter", root.join("inter")),
     };
     let manifest = std::fs::read_to_string(root.join(format!("{family}.txt"))).unwrap();
+    let mut lines = manifest.lines();
+    let name = lines.next().expect("The first line must name the font family");
+    println!("cargo:rustc-env=LITHIUM_SANS_FAMILY={name}");
     let mut files = String::from("&[");
-    for file in manifest.lines() {
+    for line in lines {
+        let (_, file) = line.split_once(' ').expect("Expected a face and a filename");
         let path = folder.join(file);
         assert!(
             path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0),

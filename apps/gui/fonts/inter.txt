@@ -1,5 +1,6 @@
-Inter-Regular.ttf
-Inter-Medium.ttf
-Inter-SemiBold.ttf
-Inter-Italic.ttf
-Inter-SemiBoldItalic.ttf
+Inter
+regular Inter-Regular.ttf
+emphasis Inter-Medium.ttf
+strong Inter-SemiBold.ttf
+italic Inter-Italic.ttf
+strongItalic Inter-SemiBoldItalic.ttf

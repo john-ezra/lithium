@@ -467,8 +467,8 @@ pub fn build(
         move |cx, event| {
             let pressed = screen.borrow_mut().mouse(cx.app(), event);
             // Deferred until the mouse event is done with, as a key from the terminal is.
-            if let Some(key) = pressed {
-                cx.app().defer(move |cx| cx.app().dispatch(Event::Key(key)));
+            if let Some(keys) = pressed {
+                cx.app().defer(move |cx| keys.into_iter().for_each(|key| cx.app().dispatch(Event::Key(key))));
             }
         }
     });
@@ -782,8 +782,8 @@ impl Screen {
 
     /// A click is the left button pressed and let go on the same thing with no text selected between, so that selecting
     /// text to copy it is not taken for a click. The right button, which selects nothing, clicks a thread's row, and
-    /// text, which is the left button's to select. What it gives back is the key a click stands for.
-    fn mouse(&mut self, app: &App, event: &MouseEvent) -> Option<KeyEvent> {
+    /// text, which is the left button's to select. What it gives back is the keys a click stands for, in order.
+    fn mouse(&mut self, app: &App, event: &MouseEvent) -> Option<Vec<KeyEvent>> {
         if event.kind != MouseEventKind::Moved {
             self.flush_pending(app);
         }
@@ -822,7 +822,7 @@ impl Screen {
         }
         // A link in a row, such as a review thread's, is followed rather than the row marked; a key clicked still wins.
         let on = match on {
-            Some(Click::Key(_) | Click::Command(_)) => on,
+            Some(Click::Key(_) | Click::Keys(_) | Click::Command(_)) => on,
             on => self.link_under(app, event).or(on),
         };
         match event.kind {
@@ -908,7 +908,8 @@ impl Screen {
             return None;
         }
         match on {
-            Some(Click::Key(key)) => return Some(key),
+            Some(Click::Key(key)) => return Some(vec![key]),
+            Some(Click::Keys(keys)) => return Some(keys),
             Some(Click::Command(command)) => {
                 if keys::entry_of(command).place.holds(self.stack().place()) && self.works(app, command) {
                     self.run(app, command);
@@ -916,7 +917,7 @@ impl Screen {
             }
             Some(Click::Link(target, beside)) => self.follow(app, target, false, beside),
             Some(Click::Row(row) | Click::Text(row)) => match self.point(app, row)? {
-                PointerAction::Press(key) => return Some(key),
+                PointerAction::Press(key) => return Some(vec![key]),
                 PointerAction::Marked => {}
             },
             None => {}

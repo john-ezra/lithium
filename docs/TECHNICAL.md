@@ -685,7 +685,7 @@ bin/mac-disk-image                         # rebuild DMG layout after editing ap
 ```
 
 - **UI structure.** Shell, view, and pane contracts live in [`apps/gui/src/feature.rs`](../apps/gui/src/feature.rs) and [`apps/gui/src/panes.rs`](../apps/gui/src/panes.rs). Shared styling and widgets live in [`crates/client/src/panel.rs`](../crates/client/src/panel.rs), [`apps/gui/src/look.rs`](../apps/gui/src/look.rs), [`apps/gui/src/parts.rs`](../apps/gui/src/parts.rs), and [`apps/gui/src/dialog.rs`](../apps/gui/src/dialog.rs).
-- **Bundled assets.** Public desktop and iPhone builds use the five included [Inter](../apps/gui/fonts/inter/SOURCES.md) files and need no private access. For official builds set `LITHIUM_THE_FUTURE_DIR` to the absolute path of the private directory containing the five files in [the-future.txt](../apps/gui/fonts/the-future.txt). A missing directory or missing or empty file stops the build. With the variable unset, both apps also accept the ignored directory `apps/gui/fonts/the-future/`. Monospace uses the system font. Selected Lucide icons come from `gpui-kit-assets` via `apps/gui/src/parts/icons.rs`.
+- **Bundled assets.** Public desktop and iPhone builds use the five included [Inter](../apps/gui/fonts/inter/SOURCES.md) files and need no private access. For official builds set `LITHIUM_FONTS_DIR` to the absolute path of the private directory containing the five Söhne files in [soehne.txt](../apps/gui/fonts/soehne.txt), named for their PostScript names. A missing directory or missing or empty file stops the build. With the variable unset, both apps also accept the ignored directory `apps/gui/fonts/soehne/`. Monospace uses the system font. Selected Lucide icons come from `gpui-kit-assets` via `apps/gui/src/parts/icons.rs`.
 - **Replacing OpenTUI on macOS.** Swap `Lithium.app/Contents/Frameworks/libopentui.dylib` and re-sign with `codesign --force --sign - --entitlements bin/package.entitlements Lithium.app`.
 - **Linux launcher.** `lithium-gui launcher install` writes `applications/lithium-gui.desktop` and icons under `$XDG_DATA_HOME`, defaulting to `~/.local/share`. `uninstall` removes them.
 
@@ -755,7 +755,7 @@ gh secret set LITHIUM_FONTS_KEY --env release < font-repository-read-key
 gh variable set AUTOMATIC_RELEASES --body true
 ```
 
-Only the official Lithium workflow needs `LITHIUM_FONTS_KEY`, a read-only deploy key for the private font repository. Changing [the pinned commit](../apps/gui/fonts/the-future.rev) rebuilds the desktop package. For a manual official desktop or iPhone build, check out that commit separately and set `LITHIUM_THE_FUTURE_DIR` to its absolute path before building. Pull requests and forks use Inter without the key.
+Only the official Lithium workflow needs `LITHIUM_FONTS_KEY`, a read-only deploy key for the private font repository. Changing [the pinned commit](../apps/gui/fonts/the-future.rev) rebuilds the desktop package. For a manual official desktop or iPhone build, check out that commit separately and set `LITHIUM_FONTS_DIR` to the absolute path of its `soehne` subdirectory before building. Pull requests and forks use Inter without the key.
 
 #### Manual releases
 

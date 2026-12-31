@@ -53,7 +53,7 @@ mod tag;
 mod tip;
 mod well;
 
-use crate::look::{self, HAIRLINE, KEY, Look, ROW, SMALL, SMALL_ICON, SMALL_LINE, STROKE, STRONG, UNIT, round};
+use crate::look::{self, HAIRLINE, KEY, Look, ROW, SMALL, SMALL_ICON, SMALL_LINE, STROKE, UNIT, round};
 use gpui::{
     App, BoxShadow, Context, Div, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, Stateful,
     StatefulInteractiveElement, Styled, TextRun, Window, div, font, point, px, relative,
@@ -208,10 +208,8 @@ pub fn button(lit: impl Into<Lit>, cx: &App) -> Div {
         .text_size(SMALL)
         .whitespace_nowrap();
     let ink = colors.foreground;
-    let lit = lit.into();
-    let weight = if !cfg!(the_future) && lit == Lit::Marked { STRONG } else { look::INTERFACE };
-    let button = button.font_weight(weight);
-    let button = match lit {
+    let button = button.font_weight(look::INTERFACE);
+    let button = match lit.into() {
         Lit::Marked => button.border_color(colors.fill).bg(colors.fill).text_color(colors.on_fill),
         // Its edge is left clear, since a second coat of a thinned fill would show as a line about it.
         Lit::Chosen => button.border_color(gpui::transparent_black()).bg(colors.fill.opacity(IN_FORCE)).text_color(ink),

@@ -188,13 +188,8 @@ impl Render for Private {
             };
             dialog::hidden(text, color, cx)
         } else {
-            let clicked = |private: &mut Self, at: usize, _: &mut Window, cx: &mut Context<Self>| match private
-                .choosing
-                .click(at)
-            {
-                Some(choice) => private.reply(choice == 1, cx),
-                None => cx.notify(),
-            };
+            let clicked =
+                |private: &mut Self, at: usize, _: &mut Window, cx: &mut Context<Self>| private.reply(at == 1, cx);
             parts::buttons(PRIVATE_CHOICES, Some(self.choosing.at()), clicked, cx).flex_none().px(MARGIN)
         };
         let body = dialog::body().gap(UNIT * 3.).child(description).child(answer);

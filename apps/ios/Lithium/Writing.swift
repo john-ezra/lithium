@@ -155,11 +155,6 @@ struct Press: View {
         (self.word, self.icon, self.tint, self.stands, self.high, self.does) = (word, icon, tint, look, high, does)
     }
 
-    private var face: SansFace {
-        if SansFace.future { return .interface }
-        return stands == .filled ? .strong : .regular
-    }
-
     var body: some View {
         Button(action: does) {
             HStack(spacing: Size.unit) {
@@ -167,7 +162,7 @@ struct Press: View {
                     Icon(name: icon, color: tint ?? ink, side: Size.small)
                 }
                 Text(word)
-                    .font(.sans(Size.small, relativeTo: .footnote, face: face))
+                    .font(.sans(Size.small, relativeTo: .footnote))
                     .foregroundStyle(ink)
                     .lineLimit(high == nil ? 1 : nil)
                     .multilineTextAlignment(.leading)

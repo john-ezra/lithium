@@ -80,12 +80,7 @@ jobs:
           checks="repos/$GH_REPO/actions/workflows/check.yml/runs?branch=dev&event=push"
           case "$GITHUB_EVENT_NAME" in
             workflow_run)
-              commit=$CHECKED_SHA
-              # The release workflow reaches main before the app that can use the private fonts.
-              if ! git cat-file -e "$commit:apps/gui/fonts/the-future.txt" 2>/dev/null; then
-                echo "This Stable source predates font selection. Waiting for the tested Dev build."
-                exit 0
-              fi ;;
+              commit=$CHECKED_SHA ;;
             workflow_dispatch)
               commit=$(git rev-parse refs/remotes/origin/dev)
               result=$(gh api "$checks&head_sha=$commit" --jq '.workflow_runs[0].conclusion // "pending"')
@@ -142,6 +137,7 @@ jobs:
           echo "sign=$sign" >> "$GITHUB_OUTPUT"
           if [[ "$OFFICIAL" == true ]] &&
              jq -e 'any(.packages[]; .name == "lithium-gui" and .rows == null)' <<< "$plan" >/dev/null; then
+            # Keep the pin at the path the previous workflow on main reads from dev.
             fonts=$(git show "$COMMIT:apps/gui/fonts/the-future.rev")
             [[ "$fonts" =~ ^[0-9a-f]{40}$ ]] || { echo "Expected a pinned font commit."; exit 1; }
             echo "fonts=$fonts" >> "$GITHUB_OUTPUT"
@@ -217,7 +213,7 @@ jobs:
             if [[ "$name" == lithium-gui ]]; then
               rustup toolchain install 1.100.1 --profile minimal
               if [[ "$OFFICIAL" == true ]]; then
-                export LITHIUM_THE_FUTURE_DIR="$GITHUB_WORKSPACE/fonts"
+                export LITHIUM_FONTS_DIR="$GITHUB_WORKSPACE/fonts/soehne"
               fi
               RUSTUP_TOOLCHAIN=1.100.1 bin/package-gui "$version"
             else
