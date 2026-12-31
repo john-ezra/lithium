@@ -17,8 +17,9 @@ pub(super) struct Staging {
     pub(super) resume_setup: bool,
     /// Whether nothing but home on this machine was asked for, which alone lets Welcome open.
     pub(super) plain: bool,
-    /// The project the new thread shown is in, which tells whether a project gone took it.
-    new_in: Option<ProjectAt>,
+    /// The project the new thread shown is in, and its folder then, which tell whether a project gone took it or one
+    /// whose folder was located elsewhere left it behind.
+    new_in: Option<(ProjectAt, String)>,
     /// A user-created thread appears even when empty. The initial blank page does not.
     pub(super) explicit_draft: bool,
     /// Of the page's machine, as the page last saw its daemon list anew.
@@ -171,9 +172,10 @@ impl Screen {
         }
     }
 
-    /// Saved while it can still be told, as a project gone from the list no longer says which folder was its.
+    /// Saved while it can still be told, as a project gone from the list, or one whose folder was located elsewhere,
+    /// no longer says which folder was its.
     pub(super) fn see_new(&mut self) {
-        self.staging.new_in = self.new_project();
+        self.staging.new_in = self.new_project().zip(self.new_shown().map(|new| new.folder.clone()));
     }
 
     fn project_gone(&mut self, app: &App, id: ProjectAt) {
@@ -224,8 +226,18 @@ impl Screen {
         if self.start_waits(app).as_deref() != Some(BRANCHES_LOADING) {
             self.page.notes.retain(|note| note.said != BRANCHES_LOADING);
         }
-        if let Some(id) = self.staging.new_in.filter(|id| !self.list.read().projects.contains_key(id)) {
-            self.project_gone(app, id);
+        if let Some((id, was)) = self.staging.new_in.take() {
+            let folder = self.list.read().projects.get(&id).map(|kept| kept.folder.clone());
+            match folder {
+                None => self.project_gone(app, id),
+                // Its folder was located elsewhere, and the new thread drafted in it stays in it.
+                Some(folder) if folder != was && self.on == id.machine => {
+                    if self.new_shown().is_some_and(|new| new.folder == was) {
+                        self.move_new(app, id.machine, folder);
+                    }
+                }
+                Some(_) => {}
+            }
         }
         self.see_new();
     }

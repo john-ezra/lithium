@@ -332,6 +332,7 @@ lithium preferences reset <key>
 ### Project setup, environments, and integrations
 
 - **Add project to another machine.** From a new thread's machine picker or **Settings > Projects**, the target machine clones the Git remote with submodules, joins private file sync, and runs the setup command. If an SSH remote fails, it tries HTTPS, and for GitHub it also falls back from HTTPS to SSH. Existing checkouts and differing local files stay untouched.
+- **Moved project folder.** When a project's folder is renamed or moved outside Lithium, the project shows `folder not found` and its threads take no messages. **Locate project folder** (`Leader p l`), offered only then, asks where the folder went. The project and its threads work there from then on, each agent takes up its conversation there, and Git links the repository's worktrees again. A project still named after its old folder takes the new folder's name. What an agent left running in the background ends. It is refused while one of the project's threads is working, and for a folder that held the old one.
 - **Setup command.** Configured under **Settings > Projects**, the daemon runs this command in your login shell for new worktrees and newly added checkouts. It sets `LITHIUM_PROJECT_ROOT`, `LITHIUM_WORKTREE_PATH`, `NO_COLOR=1`, and `FORCE_COLOR=0`, with stdin closed.
 - **Private file sharing.** Under **Settings > Projects > Environment**, Lithium syncs chosen untracked, Git-ignored regular files up to 1 MiB directly between opted-in checkouts and copies them into new worktrees before setup runs.
 - **Project secrets.** The masked dialog writes values to a Git-ignored `.env`, `.env.*`, or `.dev.vars` file without putting them in chat history or logs. Commands and agents with file access can still read that file.
@@ -410,6 +411,7 @@ All commands, their `keybindings.json` names, and default bindings:
 | Add project | `project.add` | `Leader p n` | | Workspace |
 | Rename project | `project.rename` | `Leader p r` | | Active or highlighted project in TUI |
 | Remove project | `project.remove` | `Leader p d` | | Active or highlighted project in TUI |
+| Locate project folder | `project.locate` | `Leader p l` | | Active or highlighted project whose folder is not found |
 | Project settings | `project.settings` | `Leader p s` | | Active or highlighted project |
 | Choose machine | `composer.host` | `Leader p m` | | New thread |
 | Add project to another machine | `project.addToMachine` | `Leader p a` | | Active or highlighted project |

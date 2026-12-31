@@ -636,6 +636,19 @@ pub struct RemoveProject {
     pub project: ProjectId,
 }
 
+/// Says where the folder of a project went, once it was renamed or moved outside Lithium: only for a project whose
+/// folder is not there, and a `folder`, named as for [`AddProject`], that is there, is no other project's, and is not
+/// one the old folder was in. The project works there from then on, as does each of its threads that worked in its
+/// folder or under it, each told as [`ThreadEvent::FolderChanged`], and Git is asked to repair the links between the
+/// repository and its worktrees. A project still named after its old folder takes the new one's name. Nothing on disk
+/// moves. Refused while a thread of the project runs a turn or has a message waiting. Asked again after a failure part
+/// way, it goes on from there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocateProject {
+    pub project: ProjectId,
+    pub folder: String,
+}
+
 /// The project of the folder [`crate::Workspace::scratch`] names, made with the title `No project` the first time it is
 /// asked for. Answered with its id. Refused where the daemon offers no threads without a project.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

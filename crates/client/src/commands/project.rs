@@ -19,6 +19,13 @@ impl Daemons {
         self.edit_project(at, ProjectChange::Rename(title))
     }
 
+    /// Where the folder of a project went, once it was renamed or moved outside Lithium: named as for
+    /// [`Self::add_project`], but it must be there. Refused while the project's own folder is, and while one of its
+    /// threads runs a turn or has a message waiting.
+    pub fn locate_project(&self, at: ProjectAt, folder: String) -> Result<Ticket, NotSent> {
+        self.project_call(at.machine, request::LocateProject { project: at.id, folder })
+    }
+
     /// The project that holds the threads without a project, made the first time it is asked for. Refused where the
     /// daemon offers no threads without a project.
     pub fn open_scratch_project(&self, machine: Machine) -> Result<Ticket, NotSent> {

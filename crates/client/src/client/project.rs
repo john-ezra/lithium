@@ -22,6 +22,10 @@ impl Client {
         self.ask(move |daemons| daemons.add_project(machine, folder))
     }
 
+    pub fn locate_project(&self, at: ProjectAt, folder: String) -> Ticket {
+        self.ask(move |daemons| daemons.locate_project(at, folder))
+    }
+
     pub fn rename_project(&self, at: ProjectAt, title: String) -> Ticket {
         self.ask(move |daemons| daemons.rename_project(at, title))
     }

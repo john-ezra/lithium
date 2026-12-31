@@ -81,6 +81,12 @@ impl Aside {
     pub(super) fn forget(&mut self, machine: Machine) {
         self.parked.retain(|(_, parked)| parked.machine != machine);
     }
+
+    /// Those put aside in `was` on `machine`, each by its row.
+    pub(super) fn parked_in<'a>(&'a mut self, machine: Machine, was: &'a str) -> impl Iterator<Item = &'a mut Parked> {
+        let there = move |parked: &&mut Parked| parked.machine == machine && parked.new.folder == was;
+        self.parked.iter_mut().map(|(_, parked)| parked).filter(there)
+    }
 }
 
 /// Whether the page's new thread is a draft: the user asked for it, or its box holds something. Its row shows, and

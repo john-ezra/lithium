@@ -66,6 +66,7 @@ impl ThreadChange {
             | ThreadEvent::Archived { .. }
             | ThreadEvent::Unarchived
             | ThreadEvent::ProjectChanged { .. }
+            | ThreadEvent::FolderChanged { .. }
             | ThreadEvent::Woke { .. }
             | ThreadEvent::Cleared { .. }
             | ThreadEvent::Switched { .. }

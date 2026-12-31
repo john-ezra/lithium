@@ -121,6 +121,12 @@ impl<W> Connection<'_, W> {
                     done_at(daemon.remove_project(asked.project).await.map_err(Failure::refused))
                 })
             }
+            ClientMessage::LocateProject(asked) => {
+                let (reply, daemon) = (asked.replier(request), daemon.clone());
+                Replying::run(reply, async move {
+                    done_at(daemon.locate_project(asked.project, asked.folder).await.map_err(Failure::refused))
+                })
+            }
 
             ClientMessage::Open(mut asked) => {
                 let (id, held) = (asked.thread, asked.held.take());

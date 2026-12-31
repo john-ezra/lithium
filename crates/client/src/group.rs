@@ -139,10 +139,16 @@ impl<'a> Group<'a> {
         *self.homes.first().unwrap_or_else(|| &self.checkouts[0])
     }
 
-    /// Whether a folder of it is not there. The folder of threads without a project is made again as one starts, so
-    /// its absence is never said.
+    /// Whether a folder of it is not there.
     pub fn missing(&self) -> bool {
-        self.key != GroupKey::NoProject && self.members().any(|(_, project)| project.missing)
+        self.lost(Machine::HERE).is_some()
+    }
+
+    /// The folder of it that is not there, `machine`'s before another's: the one that locating its folder acts on. The
+    /// folder of threads without a project is made again as one starts, so its absence is never said.
+    pub fn lost(&self, machine: Machine) -> Option<(ProjectAt, &'a Project)> {
+        let lost = || self.members().filter(|(_, project)| project.missing && self.key != GroupKey::NoProject);
+        lost().find(|(at, _)| at.machine == machine).or_else(|| lost().next())
     }
 
     /// Every folder of the group, whose threads are its threads.

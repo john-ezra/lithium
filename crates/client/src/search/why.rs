@@ -83,6 +83,7 @@ fn lacks(command: Command, standing: &Standing) -> &'static str {
             Standing { thread: true, .. } => "This thread has no project",
             _ => UNPLACED,
         },
+        Command::LocateProject => "This project's folder is where it was",
         Command::NewWithoutProject => "No machine here starts a thread without a project",
         Command::ArchiveSettled => "No settled threads",
         Command::AddToMachine => "No other machine can take this project",

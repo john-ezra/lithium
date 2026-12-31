@@ -10,6 +10,7 @@ use crate::frame::Room;
 use crate::keys_line::{self, KeysLine};
 use crate::theme::Themed;
 use crate::window::Window;
+use lithium_client::browse::Sought;
 use lithium_client::keys::Hint;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -141,15 +142,23 @@ impl List {
                 let mut on =
                     self.machines.paired_name(browser.machine()).map(|name| format!("on {}", one_line(app, &name)));
                 let mut keys = browser.keys(&self.question.input.value());
+                let heading = match browser.sought() {
+                    Sought::New => "Add project",
+                    Sought::Moved(project) => {
+                        let named = self.project_named(app, project).map(|(title, on)| format!("{title}{on}"));
+                        on = named.or(on);
+                        lithium_client::project_picker::LOCATE
+                    }
+                };
                 if self.first_project {
                     keys.retain(|hint| hint.key != "esc");
                     keys.insert(1, Hint::control("esc", "start without a project"));
-                } else if let Some(offer) = model.offered(browser.machine()) {
+                } else if let (Sought::New, Some(offer)) = (browser.sought(), model.offered(browser.machine())) {
                     let mode = lithium_client::chooser::mode_name(offer.default_mode);
                     let place = on.map_or(String::new(), |name| format!("{name} · "));
                     on = Some(format!("{place}{mode}"));
                 }
-                ("Add project", on, keys)
+                (heading, on, keys)
             }
             Some(ListPrompt::Name(Target::Project(id))) => {
                 let on = self.project_named(app, *id).map(|(_, on)| on.trim().to_owned()).filter(|on| !on.is_empty());

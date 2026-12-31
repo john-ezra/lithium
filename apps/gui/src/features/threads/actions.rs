@@ -76,7 +76,11 @@ impl Threads {
             read.snapshot().group_of(project) == Some(GroupKey::NoProject)
         });
         let page_folder = !read.snapshot().new_thread().choices.folder.is_empty();
-        Chosen { spot, thread: thread.map(|(_, thread)| thread), alone, page_folder, shelf: false }
+        let missing = match spot {
+            Some(Spot::Project(key)) => read.group(key).is_some_and(|group| group.missing()),
+            _ => false,
+        };
+        Chosen { spot, thread: thread.map(|(_, thread)| thread), alone, missing, page_folder, shelf: false }
     }
 
     /// The row the command acts on: the row chosen while the list has the keys, and else the page's own. A project's
@@ -85,7 +89,11 @@ impl Threads {
     fn acted_on(&self, command: Command, read: &Listed, cx: &App) -> Option<Spot> {
         let of_project = matches!(
             command,
-            Command::RenameProject | Command::RemoveProject | Command::ProjectSettings | Command::AddToMachine
+            Command::RenameProject
+                | Command::RemoveProject
+                | Command::LocateProject
+                | Command::ProjectSettings
+                | Command::AddToMachine
         );
         match self.keyed {
             true if of_project => self.project_row(self.cursor?, read).map(Spot::Project),
@@ -270,6 +278,10 @@ impl Threads {
             (Command::Delete, Some(Spot::Thread(at))) => self.ask_delete(read, at, cx),
             (Command::Delete, Some(Spot::Draft(id))) => self.ask_discard(read, id, cx),
             (Command::RemoveProject, Some(Spot::Project(key))) => self.ask_removal(read, key, cx),
+            (Command::LocateProject, Some(Spot::Project(key))) => {
+                let Some((project, _)) = read.group(key).and_then(|group| group.lost(on)) else { return };
+                cx.emit(Ask::PutUp(Opening::LocateFolder(project)));
+            }
             (Command::Rename, Some(Spot::Thread(at))) => {
                 let Some(thread) = read.list().threads.get(&at) else { return };
                 self.ask(Asking::Thread(at), &thread.title.clone(), window, cx);

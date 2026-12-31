@@ -481,6 +481,8 @@ pub struct Chosen<'a> {
     pub thread: Option<&'a ThreadSummary>,
     /// Whether the thread's project is the one of threads without a project.
     pub alone: bool,
+    /// Whether a folder of the project's row is not there.
+    pub missing: bool,
     /// Whether the page's new thread has a folder to start in, which a new thread with no row chosen starts in.
     pub page_folder: bool,
     /// Whether the Settled shelf counts any thread.
@@ -498,6 +500,7 @@ pub fn offers(command: Command, chosen: &Chosen) -> bool {
         Command::NewThread => thread.is_some() || project || draft || (chosen.spot.is_none() && chosen.page_folder),
         Command::Rename | Command::Retitle => thread.is_some(),
         Command::ProjectSettings | Command::RenameProject | Command::RemoveProject => project,
+        Command::LocateProject => project && chosen.missing,
         Command::Pin => allows(Action::Pin),
         Command::Settle => thread.is_some_and(|thread| thread.allows(settling(&thread.place))),
         Command::Archive => thread.is_some_and(|thread| thread.allows(archiving(&thread.place))),

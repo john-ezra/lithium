@@ -1,6 +1,7 @@
-//! The folder browser of a project being added: the path typed lists the folders of the machine the project is added
-//! on, as its daemon reads them, ranked by the part typed, completed with Tab, and chosen with the arrows. The app
-//! never reads a disk for it. What it asks for, lists, says and adds is written here once, and every app draws it.
+//! The folder browser of a project being added, or of one whose folder moved being located: the path typed lists the
+//! folders of the project's machine, as its daemon reads them, ranked by the part typed, completed with Tab, and
+//! chosen with the arrows. The app never reads a disk for it. What it asks for, lists, says and adds is written here
+//! once, and every app draws it.
 //!
 //! The field opens with a folder already typed, so a whole path typed or pasted after it starts the path over, as
 //! `~//tmp` becomes `/tmp`: read as written it would name, and Enter would make, a folder under the one it opened with.
@@ -10,13 +11,14 @@
 
 use crate::asking::NEEDS_PROJECT;
 use crate::keys::Hint;
-use crate::machine::Machine;
+use crate::machine::{Machine, ProjectAt};
 use crate::message_box::menu::matching;
 use lithium_protocol::{Folder, FolderListing};
 use unicode_normalization::UnicodeNormalization;
 
 const LOADING: &str = "Loading folders...";
 const CREATES: &str = "Adding this project will create the folder.";
+const NOT_THERE: &str = "No folder is there.";
 const HEADING: &str = "Directories";
 
 /// Tiers of a name's rank by the part typed: whole, at its start, at a word's start, and inside it, with `APART` for
@@ -48,9 +50,19 @@ pub enum Line {
     },
 }
 
+/// What the folder chosen is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sought {
+    /// A project to add, whose folder is made where it is not there.
+    New,
+    /// Where the folder of that project went, which must be there.
+    Moved(ProjectAt),
+}
+
 /// The browser, keyed by the tickets of the app's own commands.
 pub struct Browser<T> {
     machine: Machine,
+    sought: Sought,
     /// The folder a path from `.` starts from: the project open on the machine, if one is.
     from: Option<String>,
     asked: Option<(T, String)>,
@@ -79,11 +91,20 @@ struct Typed<'a> {
 
 impl<T: Copy + PartialEq> Browser<T> {
     pub fn new(machine: Machine, from: Option<String>) -> Self {
-        Self { machine, from, asked: None, listed: None, highlighted: None }
+        Self { machine, sought: Sought::New, from, asked: None, listed: None, highlighted: None }
+    }
+
+    /// For where the folder of `project` went, on the project's machine.
+    pub fn locating(project: ProjectAt, from: Option<String>) -> Self {
+        Self { sought: Sought::Moved(project), ..Self::new(project.machine, from) }
     }
 
     pub fn machine(&self) -> Machine {
         self.machine
+    }
+
+    pub fn sought(&self) -> Sought {
+        self.sought
     }
 
     /// Asks for the folder `value` names, where it has not yet: `send` asks the machine's daemon to list the path, from
@@ -188,7 +209,11 @@ impl<T: Copy + PartialEq> Browser<T> {
     }
 
     pub fn keys(&self, value: &str) -> Vec<Hint> {
-        let adds = if self.creates(value) { "create & add" } else { "add" };
+        let adds = match self.sought {
+            Sought::Moved(_) => "locate",
+            Sought::New if self.creates(value) => "create & add",
+            Sought::New => "add",
+        };
         let browses = typed(value).is_some() && self.can_list(value);
         let keys = match (browses, self.highlighted.is_some()) {
             (false, _) => vec![Hint::control("enter", adds)],
@@ -225,7 +250,8 @@ impl<T: Copy + PartialEq> Browser<T> {
             lines.push(Line::Folder { name, on_cursor: self.highlighted == Some(at) });
         }
         if lines.is_empty() && self.creates(value) {
-            lines.push(Line::Said(CREATES.to_owned()));
+            let said = if self.sought == Sought::New { CREATES } else { NOT_THERE };
+            lines.push(Line::Said(said.to_owned()));
         }
         lines
     }

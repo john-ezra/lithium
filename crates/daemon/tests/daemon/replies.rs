@@ -56,6 +56,7 @@ fn kind(asked: &ClientMessage) -> usize {
         M::Browse(_) => 35,
         M::EditProject(_) => 36,
         M::RemoveProject(_) => 37,
+        M::LocateProject(_) => 84,
         M::NoProject(_) => 38,
         M::ProjectFromThread(_) => 39,
         M::Linear(_) => 40,
@@ -102,7 +103,7 @@ fn kind(asked: &ClientMessage) -> usize {
     }
 }
 
-const KINDS: usize = 84;
+const KINDS: usize = 85;
 
 /// Each asks of a thread, a project, or a task the daemon does not have, or of what is harmless to ask here, so that
 /// none reaches beyond the test's folder.
@@ -234,6 +235,7 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::EditProject { machine: None, project, change: request::ProjectChange::Rename("Renamed".to_owned()) }
             .into(),
         request::RemoveProject { project }.into(),
+        request::LocateProject { project, folder: folder() }.into(),
         request::NoProject {}.into(),
         request::ProjectFromThread { thread }.into(),
         request::Linear { ask: LinearAsk::Disconnect }.into(),

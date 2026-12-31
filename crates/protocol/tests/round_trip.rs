@@ -887,6 +887,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::NoProject(request::NoProject {}));
     round_trip(&ClientMessage::ProjectFromThread(request::ProjectFromThread { thread: ThreadId(1) }));
     round_trip(&ClientMessage::RemoveProject(request::RemoveProject { project: project.id }));
+    round_trip(&ClientMessage::LocateProject(request::LocateProject { project: project.id, folder: text.clone() }));
     for change in [
         request::ProjectChange::Rename(text.clone()),
         request::ProjectChange::Defaults(own),
@@ -992,6 +993,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::Archived { at: 2 },
         ThreadEvent::Unarchived,
         ThreadEvent::ProjectChanged { project: ProjectId(2) },
+        ThreadEvent::FolderChanged { folder: text.clone() },
         ThreadEvent::Woke { item, text: text.clone(), at: None },
         ThreadEvent::ItemStarted { item, kind: ItemKind::AssistantText, text: text.clone(), at: None },
         ThreadEvent::TextAppended { item, text: text.clone() },
