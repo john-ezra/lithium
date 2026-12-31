@@ -28,3 +28,4 @@ inotify.workspace = true
 [dev-dependencies]
 lithium-testing.workspace = true
 lithiumd = { path = "../daemon" }
+tokio = { workspace = true, features = ["test-util"] }
