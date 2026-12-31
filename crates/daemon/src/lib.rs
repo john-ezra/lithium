@@ -136,6 +136,7 @@ pub async fn serve(
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         watching.spawn(awake::run(daemon.clone()));
     }
+    watching.spawn(daemon.projects().clone().watch_folders());
     watching.spawn(daemon.machines.clone().watch_environments());
     watching.spawn(daemon.machines.clone().watch_native_skills());
     watching.spawn(watch::run(daemon.clone()));

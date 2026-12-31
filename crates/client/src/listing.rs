@@ -7,6 +7,7 @@ use crate::family::{ActivityKind, Family};
 use crate::group::{self, Group, GroupKey};
 use crate::keys::{Command, Hint, entry_of};
 use crate::machine::{Machine, ProjectAt, ThreadAt};
+use crate::palette::Tone;
 use crate::thread_list::ThreadList;
 use lithium_protocol::{Action, OrganizeAction, ThreadPlace, ThreadState};
 use lithium_protocol::{Project, RemovableWorktree, SendId, ThreadSummary, UncommittedCounts};
@@ -25,6 +26,18 @@ pub const NEW_THREAD: &str = "New thread";
 
 /// Beside a project the daemon has yet to finish removing.
 pub const REMOVING: &str = "removing";
+
+/// Beside a project whose folder is not there, and after that folder wherever it is named.
+pub const FOLDER_MISSING: &str = "folder not found";
+
+/// What a project's row says beside its name, where it says anything, and in which tone. `removing` says whether the
+/// daemon has yet to finish removing the project there.
+pub fn project_says(group: &Group, removing: impl Fn(ProjectAt) -> bool) -> Option<(&'static str, Tone)> {
+    match group.members().any(|(at, _)| removing(at)) {
+        true => Some((REMOVING, Tone::Muted)),
+        false => group.missing().then_some((FOLDER_MISSING, Tone::Warning)),
+    }
+}
 
 /// The shelf of settled threads.
 pub const SETTLED: &str = "Settled";

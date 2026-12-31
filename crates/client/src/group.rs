@@ -139,6 +139,12 @@ impl<'a> Group<'a> {
         *self.homes.first().unwrap_or_else(|| &self.checkouts[0])
     }
 
+    /// Whether a folder of it is not there. The folder of threads without a project is made again as one starts, so
+    /// its absence is never said.
+    pub fn missing(&self) -> bool {
+        self.key != GroupKey::NoProject && self.members().any(|(_, project)| project.missing)
+    }
+
     /// Every folder of the group, whose threads are its threads.
     pub fn members(&self) -> impl Iterator<Item = (ProjectAt, &'a Project)> + '_ {
         self.homes.iter().chain(&self.checkouts).copied()

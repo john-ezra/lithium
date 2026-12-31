@@ -10,15 +10,18 @@ use crate::thread::{ListChange, ListSender};
 use lithium_protocol::request::{ProjectChange, ProjectCheckout};
 use lithium_protocol::{Defaults, Project, ProjectAction, ProjectFolder, ProjectId, ProjectRepository};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
 /// A daemon refuses a file of another version, which it would misread.
 const VERSION: u32 = 1;
+
+/// Nothing says when a folder is renamed, so each is looked for this often.
+const LOOKED_FOR_EVERY: Duration = Duration::from_secs(3);
 
 pub(crate) struct Projects {
     path: PathBuf,
@@ -41,6 +44,10 @@ pub(crate) struct ProjectsFile {
     /// Already persisted in the roster. Only the entries for this machine are needed here.
     #[serde(skip)]
     shared: BTreeMap<ProjectId, SharedProject>,
+    /// Those whose folder was not there when last looked for. Never kept, since a folder can come back while no
+    /// daemon runs.
+    #[serde(skip)]
+    missing: BTreeSet<ProjectId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,7 +131,9 @@ impl Projects {
     /// A file that is there but cannot be read is left as it is, since writing over it would lose every project it
     /// holds.
     pub(crate) fn open(path: PathBuf, list: ListSender, standing: watch::Receiver<Standing>) -> io::Result<Self> {
-        let held = ProjectsFile::read(&path)?;
+        let mut held = ProjectsFile::read(&path)?;
+        // So that the first listing already says which folders are gone.
+        held.missing = held.projects.iter().filter(|kept| !is_there(&kept.folder)).map(|kept| kept.id).collect();
         Ok(Self { path, held: Mutex::new(held), registration: Mutex::new(()), list, standing })
     }
 
@@ -133,17 +142,15 @@ impl Projects {
     }
 
     fn listed_as(&self, held: &ProjectsFile, kept: &Project) -> Project {
+        let Some(shared) = held.shared.get(&kept.id) else { return self.local_project(held, kept) };
         let mut project = kept.clone();
-        if let Some(shared) = held.shared.get(&kept.id) {
-            shared.settings.apply_to(&mut project);
-            project.checkout = !shared.preferred || self.cannot_host();
-        } else {
-            return self.local_project(kept);
-        }
+        shared.settings.apply_to(&mut project);
+        project.checkout = !shared.preferred || self.cannot_host();
+        project.missing = held.missing.contains(&kept.id);
         project
     }
 
-    fn local_project(&self, kept: &Project) -> Project {
+    fn local_project(&self, held: &ProjectsFile, kept: &Project) -> Project {
         let mut project = kept.clone();
         if self.cannot_host() || kept.checkout {
             project.title = title_of(&kept.folder);
@@ -151,12 +158,14 @@ impl Projects {
             project.actions.clear();
             project.checkout = true;
         }
+        project.missing = held.missing.contains(&kept.id);
         project
     }
 
     /// The owner reports only its own fields, never a copy of last week's group settings.
     pub(crate) fn local_listing(&self) -> Vec<Project> {
-        self.lock().projects.iter().map(|kept| self.local_project(kept)).collect()
+        let held = self.lock();
+        held.projects.iter().map(|kept| self.local_project(&held, kept)).collect()
     }
 
     /// Git lookups or a hub handover can leave a listing behind the local edits. Only register
@@ -168,7 +177,7 @@ impl Projects {
             .iter()
             .filter_map(|listed| {
                 let at = held.projects.binary_search_by_key(&listed.id, |p| p.id).ok()?;
-                Some(self.local_project(&held.projects[at]))
+                Some(self.local_project(&held, &held.projects[at]))
             })
             .collect();
         (registering, projects)
@@ -236,6 +245,7 @@ impl Projects {
                     defaults: Defaults::default(),
                     actions: Vec::new(),
                     checkout: false,
+                    missing: false,
                 };
                 next += 1;
                 made.push(project.clone());
@@ -347,7 +357,7 @@ impl Projects {
                 held.projects[at] = original;
                 return Err(format!("the daemon cannot save the project: {error}"));
             }
-            Ok(projects.list.send(ListChange::Project(held.projects[at].clone())))
+            Ok(projects.list.send(ListChange::Project(projects.listed_as(&held, &held.projects[at]))))
         })
         .await
     }
@@ -388,9 +398,46 @@ impl Projects {
                 held.projects.insert(at, project);
                 return Err(format!("the daemon cannot keep the project's removal: {error}"));
             }
+            held.missing.remove(&id);
             Ok(projects.list.send(ListChange::ProjectGone(id)))
         })
         .await
+    }
+
+    /// Tells of each project whose folder has gone, or has come back, for as long as it is polled.
+    pub(crate) async fn watch_folders(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(LOOKED_FOR_EVERY).await;
+            self.look_for_folders().await;
+        }
+    }
+
+    async fn look_for_folders(self: &Arc<Self>) {
+        let folders: Vec<(ProjectId, String)> =
+            self.lock().projects.iter().map(|kept| (kept.id, kept.folder.clone())).collect();
+        let looking = tokio::task::spawn_blocking(move || {
+            let looked = folders.into_iter().map(|(id, folder)| {
+                let missing = !is_there(&folder);
+                (id, (folder, missing))
+            });
+            looked.collect::<HashMap<_, _>>()
+        });
+        let Ok(looked) = looking.await else { return };
+        let mut held = self.lock();
+        let held = &mut *held;
+        for kept in &held.projects {
+            // One whose folder changed meanwhile was looked for where it no longer is.
+            let Some((_, missing)) = looked.get(&kept.id).filter(|(folder, _)| *folder == kept.folder) else {
+                continue;
+            };
+            let changed = match missing {
+                true => held.missing.insert(kept.id),
+                false => held.missing.remove(&kept.id),
+            };
+            if changed {
+                self.list.send(ListChange::Project(self.listed_as(held, kept)));
+            }
+        }
     }
 
     /// Off the runtime's threads, since a change writes the file before it returns. `doing` names it, should it fail.
@@ -448,6 +495,11 @@ fn made_folder(typed: &str) -> Result<String, String> {
         std::fs::create_dir_all(&path).map_err(|error| format!("cannot make the folder {path}: {error}"))?;
     }
     resolve_folder(&path)
+}
+
+/// As a thread asks before each message it gives its agent.
+fn is_there(folder: &str) -> bool {
+    Path::new(folder).is_dir()
 }
 
 /// So that a thread names its folder the same way however a client reached it.
@@ -516,5 +568,28 @@ mod tests {
 
         assert_eq!((loaded.title.as_str(), loaded.added, loaded.active), ("site", None, None));
         assert!(reopened.active.is_some_and(|active| active > 0), "{reopened:?}");
+    }
+
+    #[tokio::test]
+    async fn a_project_is_told_as_missing_while_its_folder_is_renamed_away() {
+        let directory = TestDirectory::new();
+        let (path, folder, renamed) =
+            (directory.beside("projects.json"), directory.beside("site"), directory.beside("renamed"));
+        std::fs::create_dir_all(&folder).unwrap();
+        let open = || {
+            let standing = watch::channel(Standing::default()).1;
+            Arc::new(Projects::open(path.clone(), ListSender::new(4), standing).unwrap())
+        };
+        let projects = open();
+        let id = projects.of_folders([folder.to_str().unwrap()]).unwrap().0[0].id;
+        let missing = |projects: &Projects| projects.get(id).unwrap().missing;
+
+        std::fs::rename(&folder, &renamed).unwrap();
+        projects.look_for_folders().await;
+        let (away, restarted_away) = (missing(&projects), missing(&open()));
+        std::fs::rename(&renamed, &folder).unwrap();
+        projects.look_for_folders().await;
+
+        assert_eq!((away, restarted_away, missing(&projects)), (true, true, false));
     }
 }

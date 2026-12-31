@@ -720,6 +720,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         defaults: Defaults::default(),
         actions: Vec::new(),
         checkout: false,
+        missing: false,
     };
     let setup = ProjectAction {
         id: "setup".to_owned(),

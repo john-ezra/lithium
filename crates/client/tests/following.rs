@@ -236,6 +236,7 @@ fn holding(project: ProjectId) -> Workspace {
         defaults: Default::default(),
         actions: Vec::new(),
         checkout: false,
+        missing: false,
     };
     Workspace {
         favorites: Default::default(),
