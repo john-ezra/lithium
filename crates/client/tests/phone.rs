@@ -3,6 +3,7 @@
 mod served;
 
 use lithium_client::client::{Client, Notice, Observer, Outcome, Snapshot, StartFailed, Ticket};
+use lithium_client::connection_log::ConnectionLog;
 use lithium_client::daemons::{Page, Shown};
 use lithium_client::data::{AccountChange, MachineKind};
 use lithium_client::link::{Link, Outage};
@@ -40,7 +41,10 @@ impl Phone {
     fn start(paired: &PairedDaemon) -> Result<Self, StartFailed> {
         let (sender, told) = channel();
         let observer = Box::new(Told(Mutex::new(sender)));
-        Ok(Self { client: Client::start_paired(paired.clone(), None, observer, Typed::default())?, told })
+        Ok(Self {
+            client: Client::start_paired(paired.clone(), None, observer, Typed::default(), ConnectionLog::default())?,
+            told,
+        })
     }
 
     fn until<T>(&self, found: impl Fn(&Notice, &Snapshot) -> Option<T>) -> T {

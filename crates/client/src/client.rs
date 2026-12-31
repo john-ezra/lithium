@@ -34,6 +34,7 @@ mod terminal;
 mod thread;
 mod usage;
 
+use crate::connection_log::ConnectionLog;
 use crate::daemons::{Daemons, NotChanged, NotReopened, NotSent, Shown};
 use crate::link::{Disconnected, Outage, Route};
 use crate::machine::{Machine, ThreadAt};
@@ -231,14 +232,16 @@ impl Client {
 
     /// As [`Client::start`], on a phone: links to the daemon it is `paired` with, which stands in everywhere for this
     /// machine's own, over one connection. Fails with [`Outage::Removed`] where that machine's user removed the phone.
+    /// What becomes of that connection, from the first dial, is written to `log`.
     pub fn start_paired(
         paired: PairedDaemon,
         on: Option<String>,
         observer: Box<dyn Observer>,
         typed: Typed,
+        log: ConnectionLog,
     ) -> Result<Self, StartFailed> {
         let refused = |reason| StartFailed { reason, outage: Outage::Refused };
-        let remote = Remote::try_from(paired).map_err(refused)?;
+        let remote = Remote::logging(paired, log).map_err(refused)?;
         Self::through(Route::from(remote), on, observer, typed)
     }
 
