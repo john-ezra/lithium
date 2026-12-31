@@ -383,7 +383,7 @@ Lithium counts only work it runs, including Claude and Codex subagents, and leav
 
 ## Keys
 
-Both apps share one keymap, starting from the leader key `Ctrl+Space` on Linux and Windows or `Ctrl+X` on macOS. See [help and the leader key](GETTING-STARTED.md#help-and-the-leader-key) for how menus and embedded terminals work.
+Both apps share one keymap, starting from the leader key `Ctrl+Space` on Linux and Windows or `Ctrl+X` on macOS. See [finding your way](GETTING-STARTED.md#finding-your-way) for how menus and embedded terminals work.
 
 - In the message box, press `Shift+Enter`, or `Ctrl+J` in the terminal, for a newline, and `Ctrl+G` to cancel a waiting-message edit or question.
 - `Leader w r` enters arrow-key resize mode. `Shift` moves 5 steps, `Enter` keeps the size, and `Esc` restores it.
