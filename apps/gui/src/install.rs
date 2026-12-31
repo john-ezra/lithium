@@ -230,7 +230,7 @@ impl Render for Installer {
         let (colors, tones, sans) = (look.colors, look.tones, look.sans.clone());
         let said = |said: &'static str| div().text_center().text_color(tones.note).child(said);
         let mut body = div().flex().flex_col().gap(MARGIN);
-        let mut detail = "Experimental desktop app".to_owned();
+        let mut detail = "Desktop app".to_owned();
         let action = match &self.stage {
             Stage::Checking => {
                 body = body.child(said("Checking this computer…"));

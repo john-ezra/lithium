@@ -244,12 +244,12 @@ function assemble() {
   }
   const links = desktop.platforms.filter(p => p.startsWith("linux-"))
     .map(p => `[${p.split("-")[1]}](${files}/${download(p)})`);
-  console.log(`**Linux desktop (experimental)** · ${links.join(" · ")}\n`);
+  console.log(`**Linux desktop** · ${links.join(" · ")}\n`);
   console.log("Extract the download and open **Install Lithium**. It includes the background server and reuses an existing installation.\n");
   console.log("| Package | Version | In this collection |\n| --- | --- | --- |");
   const labels = {
     lithiumd: "Daemon", lithium: "Terminal interface",
-    "lithium-gui": mac ? "Desktop app (experimental on Linux)" : "Linux desktop app (experimental)",
+    "lithium-gui": mac ? "Desktop app" : "Linux desktop app",
   };
   for (const item of packages) {
     console.log(`| ${labels[item.name]} | ${item.version} | ${item.rows ? "Unchanged" : "Updated"} |`);
