@@ -1438,7 +1438,12 @@ Check the error above, then run this again or $daemon service install --keep-set
     if [ "$owner" = mise ]; then mise_offer_left; fi
     # What the person does next is said last, where it is still on the screen when they do it.
     "${owner}_path"
-    if grep -q '^lithium ' "$stage/selected"; then printf 'Run lithium to get started.\n'; fi
+    guide=https://lithium.space/docs
+    if grep -q '^lithium ' "$stage/selected"; then
+        printf 'Run lithium to get started. The guide is at %s\n' "$guide"
+    else
+        printf 'The getting started guide is at %s\n' "$guide"
+    fi
 }
 
 main "$@"

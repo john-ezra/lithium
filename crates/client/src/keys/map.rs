@@ -210,6 +210,7 @@ pub static THINGS: &[List] = &[
         rows: &[
             Does("s", Settings),
             Does("h", Help),
+            Does("g", GettingStarted),
             Does("k", Keys),
             Does("u", Updates),
             Does("d", DismissUpdate),

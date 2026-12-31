@@ -7,6 +7,17 @@ use crate::data::{fold_search_query, score_search_terms};
 use crate::keys::{Command, Keys};
 use topics::TOPICS;
 
+/// The getting started guide's place on the website, as the apps name it to someone new: written here alone.
+macro_rules! getting_started_at {
+    () => {
+        "lithium.space/docs"
+    };
+}
+pub(crate) use getting_started_at;
+
+/// The address [`Command::GettingStarted`] opens in the browser.
+pub const GETTING_STARTED: &str = concat!("https://", getting_started_at!());
+
 pub const SEARCH_ASKS: &str = "Search help...";
 pub const NONE_FOUND: &str = "No matching topics.";
 

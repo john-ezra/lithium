@@ -322,6 +322,10 @@ impl Headline {
     }
 }
 
+/// Under the invitation to the leader in the first empty conversation: where someone new reads how Lithium works.
+/// Choosing it runs [`Command::GettingStarted`].
+pub const READ_GUIDE: &str = concat!("Read the guide at ", crate::help::getting_started_at!(), ".");
+
 /// Offered beside the headline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Aside {

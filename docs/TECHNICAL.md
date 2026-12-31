@@ -488,6 +488,7 @@ All commands, their `keybindings.json` names, and default bindings:
 | Find in thread or file | `chat.find` | `Leader f t` | | Conversation, side or agent pane, file viewer, list |
 | Open settings | `settings.open` | `Leader s s` | | Workspace |
 | Open help | `help.open` | `Leader s h` | | Workspace |
+| Read the getting started guide | `help.gettingStarted` | `Leader s g` | | Anywhere |
 | Keyboard shortcuts | `keybindings.toggle` | `Leader k` or `Leader s k` | | Anywhere |
 | Check for updates | `settings.updates` | `Leader s u` | | Workspace |
 | Dismiss update notice | `settings.dismissUpdate` | `Leader s d` | | While notice visible |

@@ -304,8 +304,9 @@ fn a_command_from_help_still_acts_on_the_marked_thread() {
     shortcut(&app, "v l");
     choose(&app, "Deploy the site");
     shortcut(&app, "s h");
-    // Open Getting started and its shortcut menu, then pin the selected thread.
+    // Open Getting started and, from its second row, the shortcut menu, then pin the selected thread.
     app.press("enter");
+    app.press("down");
     app.press("enter");
     app.press("t");
     app.press("p");
