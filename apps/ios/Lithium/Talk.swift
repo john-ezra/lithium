@@ -3,8 +3,8 @@ import SwiftUI
 /// A thread's conversation: who and where it is at its head, what has been said, which follows the thread live, and at
 /// its foot what the agent is doing, what it asks where it asks something, and the message box.
 ///
-/// Every row is there from the start, and only those in sight are laid out. So nothing is ever added above what its
-/// reader sees as they scroll up, which SwiftUI would move them for.
+/// Every row is there from the start, and only those in sight are laid out, and the last ones, all together. So nothing
+/// is ever added above what its reader sees as they scroll up, which SwiftUI would move them for.
 ///
 /// The foot, and the keyboard that lifts it, stand over the conversation, which goes on under them and leaves them room
 /// under its last row. Were its room to shrink instead, iOS 26 would work out anew how high the rows out of sight are,
@@ -72,28 +72,20 @@ struct Talk: View {
 
     private var conversation: some View {
         ScrollView {
-            VStack(spacing: 0) {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    // The room over the first row and under the last stands among the rows. As padding about them, iOS 26
-                    // scrolls past it in a conversation shorter than the page.
-                    Color.clear.frame(height: Size.unit * 4)
-                    ForEach(showing.lines) { line in
-                        Drawn(row: line.row, first: line.id == showing.lines.first?.id, showing: showing)
-                            .padding(.horizontal, Size.reading)
-                            .onGeometryChange(for: CGRect.self) {
-                                $0.frame(in: .scrollView)
-                            } action: {
-                                showing.stands(line.id, at: $0)
-                            }
-                            .onDisappear { showing.gone(line.id) }
-                    }
-                    Color.clear.frame(height: Size.unit * 4)
+            LazyVStack(alignment: .leading, spacing: 0) {
+                // The room over the first row and under the last stands among the rows. As padding about them, iOS 26
+                // scrolls past it in a conversation shorter than the page.
+                Color.clear.frame(height: Size.unit * 4)
+                rows(showing.lines[..<showing.earlier])
+                // The lazy stack guesses how high the rows out of sight are from those it has laid out. Among rows of uneven
+                // height, going to the end lays out others, which moves the end again, until SwiftUI leaves the page where
+                // no row is. So the last rows are one row to it, which fills the page at the end whatever it guesses.
+                VStack(alignment: .leading, spacing: 0) {
+                    rows(showing.lines[showing.earlier...])
+                    Color.clear.frame(height: Size.unit * 4 + covered)
                 }
-                .scrollTargetLayout()
-                // Apart from the rows, whose heights SwiftUI guesses as one comes: it would guess this one far too low,
-                // and move the conversation by as much.
-                Color.clear.frame(height: covered)
             }
+            .scrollTargetLayout()
         }
         .defaultScrollAnchor(.bottom, for: .initialOffset)
         .defaultScrollAnchor(.top, for: .alignment)
@@ -130,6 +122,19 @@ struct Talk: View {
                 .padding(Size.unit * 3)
                 .padding(.bottom, covered)
             }
+        }
+    }
+
+    private func rows(_ lines: ArraySlice<Showing.Line>) -> some View {
+        ForEach(lines) { line in
+            Drawn(row: line.row, first: line.id == showing.lines.first?.id, showing: showing)
+                .padding(.horizontal, Size.reading)
+                .onGeometryChange(for: CGRect.self) {
+                    $0.frame(in: .scrollView)
+                } action: {
+                    showing.stands(line.id, at: $0)
+                }
+                .onDisappear { showing.gone(line.id) }
         }
     }
 
