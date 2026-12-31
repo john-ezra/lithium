@@ -443,6 +443,7 @@ All commands, their `keybindings.json` names, and default bindings:
 | Start in background | `composer.sendBackground` | `Leader m b` | | New thread |
 | Send and start new thread | `composer.sendAndNewThread` | `Leader m n` | | Thread page, side chat |
 | Edit from here | `thread.rewind` | `Leader m r` | | Page, side chat, list |
+| Attach files | `composer.attachFiles` | `Leader m a` | | Page, side chat on desktop |
 | Attach image from clipboard | `composer.pasteImage` | `Leader m i` | `Ctrl+V`, `Ctrl+Shift+V` in TUI; paste on desktop | Page, side chat |
 | Preview or remove attached image | `composer.openImage` | `Leader m o` | | Page, side chat |
 | Choose messages, steps, images | `thread.calls` | `Leader m m` | | Page, agent or side pane, list |

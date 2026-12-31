@@ -103,7 +103,7 @@ When the agent needs your approval or asks a question, press `Tab` to review it.
 
 ### Messages
 
-Press `Enter` to send, and `Shift+Enter`, or `Ctrl+J` in the terminal app, for a new line. In the message box, `/` lists commands, `$` lists skills, and `@` mentions a file in the thread's folder. To attach files from your computer, drop them on the conversation, or on the terminal's window in the terminal app. `Ctrl+V` attaches an image from the clipboard.
+Press `Enter` to send, and `Shift+Enter`, or `Ctrl+J` in the terminal app, for a new line. In the message box, `/` lists commands, `$` lists skills, and `@` mentions a file in the thread's folder. To attach files from your computer, drop them on the conversation, or on the terminal's window in the terminal app. In the desktop app, `Leader m a` opens your system's file chooser instead. `Ctrl+V` attaches an image from the clipboard.
 
 While the agent works you have three choices. `Enter` steers the running turn with your new message. `Leader m q` queues the message until the turn ends. `Leader t x` stops the turn. A message you send with a different model, effort, permission mode, or Plan setting is queued too.
 

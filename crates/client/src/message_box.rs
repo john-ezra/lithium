@@ -234,7 +234,7 @@ impl Stands {
     pub fn refuses(&self, command: Command) -> Option<&'static str> {
         Some(match command {
             Command::NewThread => return self.new_thread.then_some("This is already a new thread"),
-            Command::Image => return self.editing.then_some(EDITING),
+            Command::Attach | Command::Image => return self.editing.then_some(EDITING),
             Command::SendInBackground if !self.new_thread => "Start a new thread first",
             Command::SendInBackground if self.starting => STARTING,
             Command::SendInBackground if self.unplaced => UNPLACED,

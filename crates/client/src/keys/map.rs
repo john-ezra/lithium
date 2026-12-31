@@ -106,6 +106,7 @@ pub static THINGS: &[List] = &[
             Does("b", SendInBackground),
             Does("n", SendAndNew),
             Does("r", Rewind),
+            Does("a", Attach),
             Does("i", Image),
             Does("o", OpenImage),
             Does("m", Steps),
