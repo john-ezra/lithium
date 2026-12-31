@@ -7,6 +7,7 @@ use crate::message_box::untaken;
 use crate::new_thread::{self, NewThread};
 use crate::{Ink, ink};
 use lithium_client::client::{Client, Notice, Observer, Snapshot, StartFailed};
+use lithium_client::connection_log::ConnectionLog;
 use lithium_client::daemons::{self, Shown};
 use lithium_client::down;
 use lithium_client::family::Family;
@@ -18,14 +19,14 @@ use lithium_client::listing::{
 use lithium_client::machine::{Machine, Roster, ThreadAt};
 use lithium_client::new_thread::Carried;
 use lithium_client::palette::Tone;
-use lithium_client::phone::{PairedDaemon, said, sentence};
+use lithium_client::phone::{PairedDaemon, logged, said, sentence};
 use lithium_client::project_picker;
 use lithium_client::reopen::Typed;
 use lithium_client::review::Answers;
 use lithium_client::standing::{Mark, ThreadStanding};
 use lithium_client::thread_list::ThreadList;
 use lithium_client::unsent::DraftOf;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
@@ -52,6 +53,8 @@ pub(crate) struct Shared {
     listener: Arc<dyn Listener>,
     /// What the user began of answers they have yet to send, by thread, for as long as the session lasts.
     pub(crate) answers: Answers,
+    /// What became of the connection, for as long as the session lasts.
+    log: ConnectionLog,
 }
 
 struct State {
@@ -81,6 +84,8 @@ struct State {
     untaken: HashMap<DraftOf, String>,
     /// Whether something sent was yet to be taken as the app was last told.
     sending: bool,
+    /// Each machine whose link the log says is down, so that a link tried again and again is written once.
+    logged_down: HashSet<Machine>,
 }
 
 #[uniffi::export]
@@ -104,20 +109,26 @@ impl Session {
             last: None,
             untaken: HashMap::new(),
             sending: false,
+            logged_down: HashSet::new(),
         };
+        let log = ConnectionLog::new({
+            let listener = listener.clone();
+            move || listener.changed()
+        });
         let shared = Arc::new(Shared {
             name,
             state: Mutex::new(state),
             tried: Condvar::new(),
             listener,
             answers: Answers::default(),
+            log: log.clone(),
         });
         match paired {
             Ok(paired) => {
                 let starting = Arc::downgrade(&shared);
                 std::thread::Builder::new()
                     .name("lithium-session".to_owned())
-                    .spawn(move || start(&starting, &paired))
+                    .spawn(move || start(&starting, &paired, &log))
                     .ok();
             }
             Err(reason) => shared.state().failed = Some(Disconnected { reason, outage: Outage::Refused }),
@@ -128,6 +139,7 @@ impl Session {
     /// The app is in front, maybe after the system held it still: what the page shows is brought up to date within
     /// moments, a machine that could not be reached is tried at once, and a conversation that shows is seen.
     pub fn woke(&self) {
+        self.shared.log.note(logged::FRONT);
         let mut state = self.shared.state();
         (state.woke, state.front) = (true, true);
         if let Some(client) = &state.client {
@@ -140,7 +152,14 @@ impl Session {
 
     /// The app is no longer in front, so a turn that ends has not been seen.
     pub fn left(&self) {
+        self.shared.log.note(logged::BACKGROUND);
         self.shared.state().front = false;
+    }
+
+    /// What became of the connection to the machine since the app began, oldest first. The listener is told as it
+    /// grows.
+    pub fn log(&self) -> Vec<Logged> {
+        self.shared.log.entries().into_iter().map(|entry| Logged { at: entry.at, said: entry.said }).collect()
     }
 
     /// Opens the conversation of a thread the list, or a card of another conversation, names, telling `listener` of
@@ -334,6 +353,30 @@ impl Shared {
         self.visit();
     }
 
+    /// Writes a link's going down, once however often it is tried again, and its coming back.
+    fn log_link(&self, notice: &Notice) {
+        let (machine, down) = match notice {
+            Notice::Dropped { machine, .. } => (*machine, true),
+            Notice::Reconnected(machine) => (*machine, false),
+            _ => return,
+        };
+        let mut state = self.state();
+        let name = match (machine, &state.client) {
+            (Machine::HERE, _) | (_, None) => self.name.clone(),
+            (machine, Some(client)) => client.snapshot().roster().name(machine),
+        };
+        let said = match down {
+            true if !state.logged_down.insert(machine) => return,
+            true => logged::link_down(&name),
+            false => {
+                state.logged_down.remove(&machine);
+                logged::link_back(&name)
+            }
+        };
+        drop(state);
+        self.log.note(said);
+    }
+
     /// The user sees the conversation that shows, where the app is in front.
     pub(crate) fn visit(&self) {
         let state = self.state();
@@ -366,10 +409,12 @@ impl State {
 
 /// Tries to start until it does, or until nothing but pairing again can bring the machine back, or the app lets the
 /// session go.
-fn start(starting: &Weak<Shared>, paired: &PairedDaemon) {
+fn start(starting: &Weak<Shared>, paired: &PairedDaemon, log: &ConnectionLog) {
+    // Why the last try did not start, which the log says once for as long as each try gives it.
+    let mut logged_failed = None;
     loop {
         let told = Box::new(Told(starting.clone()));
-        let started = Client::start_paired(paired.clone(), None, told, Typed::default());
+        let started = Client::start_paired(paired.clone(), None, told, Typed::default(), log.clone());
         let Some(shared) = starting.upgrade() else { return };
         let mut state = shared.state();
         match started {
@@ -381,6 +426,10 @@ fn start(starting: &Weak<Shared>, paired: &PairedDaemon) {
                 return;
             }
             Err(StartFailed { reason, outage }) => {
+                if logged_failed.as_ref() != Some(&reason) {
+                    log.note(logged::not_started(&reason));
+                    logged_failed = Some(reason.clone());
+                }
                 state.failed = Some(Disconnected { reason, outage });
                 drop(state);
                 shared.listener.changed();
@@ -408,6 +457,7 @@ struct Told(Weak<Shared>);
 impl Observer for Told {
     fn notice(&self, notice: Notice) {
         let Some(shared) = self.0.upgrade() else { return };
+        shared.log_link(&notice);
         if !matches!(notice, Notice::Thread(_) | Notice::Answered { .. }) {
             shared.listener.changed();
         }
@@ -434,6 +484,14 @@ impl Observer for Told {
             shared.listener.changed();
         }
     }
+}
+
+/// An entry of the connection log.
+#[derive(uniffi::Record)]
+pub struct Logged {
+    /// When it happened, in milliseconds since the Unix epoch, which the app says in the phone's own time.
+    pub at: u64,
+    pub said: String,
 }
 
 /// What the phone shows of the machine it is paired with.

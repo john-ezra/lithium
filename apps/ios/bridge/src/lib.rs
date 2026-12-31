@@ -78,6 +78,8 @@ pub fn words() -> Words {
         copied: said::COPIED.to_owned(),
         failed: said::FAILED.to_owned(),
         close: said::CLOSE.to_owned(),
+        log: said::LOG.to_owned(),
+        log_kept: said::LOG_KEPT.to_owned(),
     }
 }
 
@@ -102,6 +104,8 @@ pub struct Words {
     pub copied: String,
     pub failed: String,
     pub close: String,
+    pub log: String,
+    pub log_kept: String,
 }
 
 /// A color the library tells something in, in light and in dark, so that what is drawn follows the system's appearance

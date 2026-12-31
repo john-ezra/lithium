@@ -34,6 +34,7 @@ mod command_lists;
 pub mod commands;
 pub mod comments;
 pub mod confirm;
+pub mod connection_log;
 pub mod conversation;
 pub mod daemons;
 pub mod data;

@@ -3,6 +3,7 @@
 //!
 //! Nothing here starts a program or looks for a daemon on the phone.
 
+use crate::connection_log::ConnectionLog;
 use crate::link::{ConnectFailure, Outage};
 use crate::search::capitalized;
 use lithium_protocol::machines::{name_fault, read_phone_link};
@@ -69,6 +70,10 @@ pub mod said {
     /// Closes why a message was not sent, as a screen reader names it.
     pub const CLOSE: &str = "Close";
 
+    /// The page that lists what became of the phone's connection, and what it says of how long that is kept.
+    pub const LOG: &str = "Connection log";
+    pub const LOG_KEPT: &str = "Kept on this phone while the app runs, and sent nowhere.";
+
     /// Of one of Lithium's own slash commands, as `/model`, sent from a phone, which carries out none of them yet.
     pub fn command_elsewhere(typed: &str) -> String {
         format!("This phone cannot carry out {typed} yet. Use it at a machine.")
@@ -105,6 +110,63 @@ pub mod said {
 
     pub fn replace_says(name: &str) -> String {
         format!("This phone works through one machine at a time. Once the new pairing works, it forgets {name}.")
+    }
+}
+
+/// What the connection log says, so that every entry of a kind reads alike.
+pub mod logged {
+    use super::sentence;
+    use std::io;
+    use std::net::SocketAddr;
+    use std::time::Duration;
+
+    pub const FRONT: &str = "The app came to the front.";
+    pub const BACKGROUND: &str = "The app went to the background.";
+
+    pub fn dialing(name: &str) -> String {
+        format!("Dialing {name}.")
+    }
+
+    pub fn connected(name: &str, at: SocketAddr, took: Duration) -> String {
+        format!("Connected to {name} at {at} after {}.", seconds(took))
+    }
+
+    /// `why` is what came of the dial, without what the page advises.
+    pub fn not_connected(took: Duration, why: &str) -> String {
+        format!("Not connected after {}. {}", seconds(took), sentence(why))
+    }
+
+    /// Of a connection that ended with nothing of the phone's asking it to: what the network said of it.
+    pub fn ended(name: &str, ended: &io::Result<()>) -> String {
+        match ended {
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => format!("{name} closed the connection."),
+            Err(error) => format!("The connection to {name} ended. {}", sentence(&error.to_string())),
+            Ok(()) => format!("The connection to {name} ended."),
+        }
+    }
+
+    /// Of a connection the phone gave up on, where its machine went unheard: `why` says what it waited for.
+    pub fn given_up(name: &str, why: &str) -> String {
+        format!("This phone ended the connection to {name}. {}", sentence(why))
+    }
+
+    /// Without the page's reason, which says a daemon closed a connection whoever ended it: the entries of the
+    /// connection itself say what became of it.
+    pub fn link_down(name: &str) -> String {
+        format!("The link to {name} is down.")
+    }
+
+    pub fn link_back(name: &str) -> String {
+        format!("The link to {name} is back.")
+    }
+
+    /// Of the app's start, where it did not: `reason` is what the page says of it.
+    pub fn not_started(reason: &str) -> String {
+        format!("Not started. {}", sentence(reason))
+    }
+
+    fn seconds(took: Duration) -> String {
+        format!("{:.1} seconds", took.as_secs_f32())
     }
 }
 
@@ -208,6 +270,7 @@ pub(crate) struct Remote {
     daemon: PublicKey,
     addresses: Vec<SocketAddr>,
     connection: Mutex<Connection>,
+    log: ConnectionLog,
 }
 
 #[derive(Default)]
@@ -220,11 +283,19 @@ struct Connection {
 
 /// Ends the whole connection a stream is on, where the daemon has stopped answering on it. The next stream asked for
 /// makes another.
-pub(crate) struct Carrying(AbortHandle);
+pub(crate) struct Carrying {
+    task: AbortHandle,
+    name: String,
+    log: ConnectionLog,
+}
 
 impl Carrying {
-    pub(crate) fn end(&self) {
-        self.0.abort();
+    /// `why` is what went unanswered, for the log, which says nothing of a connection that had ended already.
+    pub(crate) fn end(&self, why: &str) {
+        if !self.task.is_finished() {
+            self.log.note(logged::given_up(&self.name, why));
+        }
+        self.task.abort();
     }
 }
 
@@ -232,6 +303,13 @@ impl TryFrom<PairedDaemon> for Remote {
     type Error = String;
 
     fn try_from(kept: PairedDaemon) -> Result<Self, String> {
+        Self::logging(kept, ConnectionLog::default())
+    }
+}
+
+impl Remote {
+    /// What becomes of its connection is written to `log`.
+    pub(crate) fn logging(kept: PairedDaemon, log: ConnectionLog) -> Result<Self, String> {
         let damaged = || DAMAGED.to_owned();
         let PairedDaemon { name, addresses, daemon_key, private_key } = kept;
         let addresses: Result<Vec<_>, _> = addresses.iter().map(|address| address.parse()).collect();
@@ -241,11 +319,14 @@ impl TryFrom<PairedDaemon> for Remote {
             daemon: PublicKey(parse_hex(&daemon_key).ok_or_else(damaged)?),
             addresses: addresses.map_err(|_| damaged())?,
             connection: Mutex::default(),
+            log,
         })
     }
-}
 
-impl Remote {
+    fn carrying(&self, task: &AbortHandle) -> Carrying {
+        Carrying { task: task.clone(), name: self.name.clone(), log: self.log.clone() }
+    }
+
     /// Whoever asks while another is dialing waits for that attempt and shares what comes of it, so that a daemon out of
     /// reach is dialed once and not once for each link. A phone the daemon removed is never dialed again.
     pub(crate) async fn open(&self) -> Result<(DuplexStream, Carrying), ConnectFailure> {
@@ -254,7 +335,7 @@ impl Remote {
         if let Some((streams, task)) = &connection.live
             && let Ok(stream) = streams.open().await
         {
-            return Ok((stream, Carrying(task.clone())));
+            return Ok((stream, self.carrying(task)));
         }
         connection.live = None;
         if let Some((at, outage, reason)) = &connection.failed
@@ -262,27 +343,33 @@ impl Remote {
         {
             return Err(ConnectFailure { outage: *outage, error: io::Error::other(reason.clone()) });
         }
+        self.log.note(logged::dialing(&self.name));
         let dialed = match phone::connect(&self.own, &self.daemon, &self.addresses, connection.last).await {
             Ok((address, Connected::Taken(secured))) => Ok((address, secured)),
             Ok((_, Connected::Removed)) => {
                 let reason = format!("This phone was removed from {}. Pair it again to use it", self.name);
-                Err((Outage::Removed, reason))
+                Err((Outage::Removed, reason, "it removed this phone".to_owned()))
             }
-            Err(tried) => Err((Outage::Retrying, self.not_connected(&tried))),
+            Err(tried) => Err((Outage::Retrying, self.not_connected(&tried), why(&tried))),
         };
-        let (address, secured) = dialed.map_err(|(outage, reason)| {
+        let (address, secured) = dialed.map_err(|(outage, reason, why)| {
+            self.log.note(logged::not_connected(asked.elapsed(), &why));
             connection.failed = Some((Instant::now(), outage, reason.clone()));
             ConnectFailure { outage, error: io::Error::other(reason) }
         })?;
+        self.log.note(logged::connected(&self.name, address, asked.elapsed()));
         connection.last = Some(address);
         let (streams, driver) = Streams::pair(true);
         // The daemon opens none.
         let refused = |_| Err(io::ErrorKind::InvalidData.into());
-        let task = tokio::spawn(carry(driver, secured, refused)).abort_handle();
+        let (name, log) = (self.name.clone(), self.log.clone());
+        // A connection this phone ends is dropped where it stands, and whoever ended it says why.
+        let carried = async move { log.note(logged::ended(&name, &carry(driver, secured, refused).await)) };
+        let task = tokio::spawn(carried).abort_handle();
         connection.live = Some((streams.clone(), task.clone()));
         drop(connection);
         let stream = streams.open().await.map_err(ConnectFailure::unanswered)?;
-        Ok((stream, Carrying(task)))
+        Ok((stream, self.carrying(&task)))
     }
 
     /// A stream on the connection that is up, where one is: none is made, and none being made is waited for.
@@ -290,7 +377,7 @@ impl Remote {
         let connection = self.connection.try_lock().ok()?;
         let (streams, task) = connection.live.as_ref()?;
         let stream = streams.open().await.ok()?;
-        Some((stream, Carrying(task.clone())))
+        Some((stream, self.carrying(task)))
     }
 
     fn not_connected(&self, tried: &Tried) -> String {
@@ -307,12 +394,18 @@ impl Remote {
 }
 
 fn unreached(name: &str, tried: &Tried) -> String {
-    let why = match tried.first() {
-        Some((_, Fault::Unreached(error) | Fault::Failed(error))) => error.to_string(),
-        _ => "no answer after ten seconds".to_owned(),
-    };
     format!(
-        "Cannot reach {name} ({why}). Check that it is awake and running Lithium, and that this phone is on the same \
-         Tailscale account or local network"
+        "Cannot reach {name} ({}). Check that it is awake and running Lithium, and that this phone is on the same \
+         Tailscale account or local network",
+        why(tried)
     )
+}
+
+/// What came of dialing the first address tried, in a few words.
+fn why(tried: &Tried) -> String {
+    match tried.first() {
+        Some((_, Fault::Unreached(error) | Fault::Failed(error))) => error.to_string(),
+        Some((_, Fault::NotAllowed)) => "it did not take this phone's connection".to_owned(),
+        _ => "no answer after ten seconds".to_owned(),
+    }
 }

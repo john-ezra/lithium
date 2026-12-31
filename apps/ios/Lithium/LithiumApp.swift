@@ -36,6 +36,7 @@ private struct Root: View {
                             switch opened {
                             case .conversation(let showing): Talk(showing: showing)
                             case .new(let starting): NewThreadPage(starting: starting)
+                            case .log: ConnectionLog(machine: page.machine, entries: phone.logged)
                             }
                         }
                 }

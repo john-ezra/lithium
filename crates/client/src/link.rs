@@ -439,7 +439,10 @@ async fn still_answers(route: &Route) {
     let mut reader = BufReader::new(reader);
     let said = tokio::time::timeout(WAKE_WITHIN, greet(&mut reader, &mut writer, &encode(&Hello::current()))).await;
     if !matches!(said, Ok(Ok(_))) {
-        carrying.end();
+        carrying.end(&format!(
+            "It did not answer within {} seconds of the app coming to the front",
+            WAKE_WITHIN.as_secs_f32()
+        ));
     }
 }
 
@@ -772,17 +775,15 @@ impl Link {
             .await
             .map_err(|_| {
                 // As when the phone slept or changed networks, which breaks a connection without a word of it.
+                let unheard = format!(
+                    "{} did not say hello within {} seconds, as a daemon does at once",
+                    route.answerer(),
+                    hello_within.as_secs_f32()
+                );
                 if let Some(shared) = &shared {
-                    shared.end();
+                    shared.end(&unheard);
                 }
-                ConnectFailure::unanswered(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "{} did not say hello within {} seconds, as a daemon does at once",
-                        route.answerer(),
-                        hello_within.as_secs_f32()
-                    ),
-                ))
+                ConnectFailure::unanswered(io::Error::new(io::ErrorKind::TimedOut, unheard))
             })?
             .map_err(ConnectFailure::unanswered)?;
         let no_daemon = |why: String| {

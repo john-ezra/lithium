@@ -139,12 +139,14 @@ async fn sealed(stream: TcpStream, transport: snow::TransportState, wire: Duplex
                 Err(_) => 0,
             };
             let sealed = noise::seal(&mut transport.lock().unwrap_or_else(PoisonError::into_inner), &plain[..length])?;
-            tokio::time::timeout(SILENT_FOR, noise::write_frame(&mut to, &sealed)).await??;
+            tokio::time::timeout(SILENT_FOR, noise::write_frame(&mut to, &sealed)).await.map_err(|_| unsent())??;
         }
     };
     let receiving = async {
         loop {
-            let frame = tokio::time::timeout(SILENT_FOR, noise::read_frame(&mut from, usize::from(u16::MAX))).await??;
+            let frame = tokio::time::timeout(SILENT_FOR, noise::read_frame(&mut from, usize::from(u16::MAX)))
+                .await
+                .map_err(|_| unheard())??;
             let plain = noise::open(&mut transport.lock().unwrap_or_else(PoisonError::into_inner), &frame)?;
             writer.write_all(&plain).await?;
         }
@@ -153,6 +155,17 @@ async fn sealed(stream: TcpStream, transport: snow::TransportState, wire: Duplex
         result = sending => result,
         result = receiving => result,
     }
+}
+
+/// Why a connection that went quiet was ended, for whoever says so to its user.
+fn unheard() -> io::Error {
+    let said = format!("Nothing was heard on it for {} seconds", SILENT_FOR.as_secs());
+    io::Error::new(io::ErrorKind::TimedOut, said)
+}
+
+fn unsent() -> io::Error {
+    let said = format!("Nothing could be sent on it for {} seconds", SILENT_FOR.as_secs());
+    io::Error::new(io::ErrorKind::TimedOut, said)
 }
 
 enum Frame {

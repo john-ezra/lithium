@@ -35,7 +35,7 @@ struct Projects: View {
     }
 
     /// The heading, how many threads ask, the machine's name and each other machine of its group that is down, the button
-    /// that opens the new thread's page, and the menu that forgets the machine.
+    /// that opens the new thread's page, and the menu that opens the connection log and forgets the machine.
     private var head: some View {
         VStack(alignment: .leading, spacing: Size.unit) {
             HStack(spacing: Size.unit * 2) {
@@ -58,6 +58,7 @@ struct Projects: View {
                     .accessibilityLabel(start)
                 }
                 Menu {
+                    Button(said.log) { phone.showLog() }
                     Button(said.forget, role: .destructive) { forget() }
                 } label: {
                     Icon(name: "More", color: Color(look.palette.muted))
