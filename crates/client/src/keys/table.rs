@@ -16,6 +16,8 @@ pub enum Command {
     Threads,
     ThreadsColumn,
     DetailsColumn,
+    /// Lists the threads by status, or by project again.
+    GroupByStatus,
     Find,
     Git,
     Worktree,
@@ -444,6 +446,7 @@ pub const COMMANDS: &[CommandEntry] = &[
     first(entry(Command::AddToMachine, Owner::Dialog(DialogKind::Settings), "project.addToMachine", CommandPlace::PageOrList, "add to machine", "Add project to another machine", &["add project", "machine", "clone", "copy", "set up"])),
     reaching(Reach::BUT_TERMINAL, first(entry(Command::ThreadsColumn, Owner::Shell, "sidebar.collapse", CommandPlace::PageOrList, "projects column", "Hide projects column", &["sidebar", "projects", "threads", "column", "collapse", "hide", "show"]))),
     reaching(Reach::BUT_TERMINAL, first(entry(Command::DetailsColumn, Owner::Shell, "threadPanel.toggle", CommandPlace::PageOrList, "details column", "Hide details column", &["details", "panel", "column", "hide", "show"]))),
+    reaching(Reach::BUT_TERMINAL, first(entry(Command::GroupByStatus, Owner::Shell, "sidebar.groupByStatus", CommandPlace::PageOrList, "thread grouping", "Group threads by status", &["sidebar", "projects", "threads", "group", "sort", "status", "state", "project", "needs you", "working", "idle", "waiting", "unread"]))),
     reaching(Reach::BUT_TERMINAL, first(entry(Command::Settings, Owner::Dialog(DialogKind::Settings), "settings.open", CommandPlace::PageOrList, "settings", "Open settings", &["settings", "preferences", "configuration", "keybindings"]))),
     first(entry(Command::Pair, Owner::Dialog(DialogKind::Machines), "machines.pair", CommandPlace::PageOrList, "pair", "Pair a machine", &["add machine", "connect", "pairing code", "tailscale", "tailnet"])),
     first(entry(Command::FormGroup, Owner::Dialog(DialogKind::Machines), "machines.formGroup", CommandPlace::PageOrList, "form group", "Form a group with another machine", &["pair", "start a group", "connect"])),

@@ -27,7 +27,7 @@ use lithium_client::client::{Notice, Part, Ticket};
 use lithium_client::daemons::Page;
 use lithium_client::data::ThreadPlace;
 use lithium_client::down;
-use lithium_client::listing::{self, Beside, DraftId, Listing, Row, Spot};
+use lithium_client::listing::{self, Beside, By, DraftId, Listing, Row, Spot};
 use lithium_client::machine::{ProjectAt, ThreadAt};
 use lithium_client::unsent::{DraftOf, has_draft};
 use prompts::Asking;
@@ -96,8 +96,14 @@ impl Threads {
     }
 
     fn listing(&self, read: &Listed, cx: &App) -> Listing {
-        let here = Showing::global(cx).page().thread();
-        Listing::Projects { here: listing::row_shown(read.list(), read.family(), here), open: self.settled_open }
+        let here = listing::row_shown(read.list(), read.family(), Showing::global(cx).page().thread());
+        Listing::Projects { here, open: self.settled_open, by: preferences::threads_by(cx) }
+    }
+
+    /// The rows by project with the shelf open, whatever the list shows: every settled thread, and every project that
+    /// has a row of its own there.
+    fn every_row<'a>(&self, read: &'a Listed, cx: &App) -> Vec<Row<'a>> {
+        self.ordered(read, Listing::Projects { here: None, open: true, by: By::Project }, cx)
     }
 
     fn ordered<'a>(&self, read: &'a Listed, listing: Listing, cx: &App) -> Vec<Row<'a>> {
@@ -109,7 +115,7 @@ impl Threads {
     }
 
     fn order(&self, read: &Listed, cx: &App) -> Vec<Spot> {
-        self.ordered(read, self.listing(read, cx), cx).iter().map(Row::spot).collect()
+        self.ordered(read, self.listing(read, cx), cx).iter().filter_map(Row::spot).collect()
     }
 
     fn jump_rows(&self, read: &Listed, cx: &App) -> Vec<Spot> {
@@ -154,7 +160,7 @@ impl Threads {
         let rows = self.ordered(&read, self.listing(&read, cx), cx);
         let shown = Showing::global(cx).page().thread();
         self.cursor = listing::chosen_on_showing(&rows, read.list(), read.family(), shown, self.cursor);
-        let order = rows.iter().map(Row::spot).collect();
+        let order = rows.iter().filter_map(Row::spot).collect();
         self.remember(&read, order);
     }
 
@@ -317,7 +323,8 @@ impl View for Threads {
                 self.rows_moved(cx);
                 cx.notify();
             }
-            // Which projects it lists follows "Projects in the list".
+            // Which projects it lists follows "Projects in the list", and what its threads are under the command that
+            // switches it.
             heard if preferences::moved(heard) => {
                 self.rows_moved(cx);
                 cx.notify();

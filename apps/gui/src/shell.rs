@@ -19,7 +19,7 @@ mod workspace;
 
 use crate::Places;
 use crate::daemons::{self, Daemons, Told};
-use crate::feature::{Features, Heard, Opening, Place, Registered};
+use crate::feature::{Features, Heard, Opening, Place, Registered, Remark, Word};
 use crate::features;
 use crate::frame::{self, EDGE, Frame};
 use crate::keys::{
@@ -28,6 +28,7 @@ use crate::keys::{
 };
 use crate::look::{self, HAIRLINE, LINE, Look, TEXT, UNIT};
 use crate::parts::{self, Icon, Lit};
+use crate::preferences;
 use crate::shown::{PaneOf, Showing};
 use asks::Wanted;
 use confirming::{Asker, Confirming};
@@ -464,6 +465,7 @@ impl Shell {
             Command::Quit
             | Command::ThreadsColumn
             | Command::DetailsColumn
+            | Command::GroupByStatus
             | Command::Leader
             | Command::GettingStarted => Some(true),
             Command::Threads => Some(self.column == Some(Column::Threads) || !starting),
@@ -544,6 +546,7 @@ impl Shell {
             command @ Command::Jump(_) => self.list_runs(command, window, cx),
             command if command.cycles() => self.list_runs(command, window, cx),
             Command::DetailsColumn => self.toggle(Column::Details, window, cx),
+            Command::GroupByStatus => self.switch_grouping(window, cx),
             Command::PreviousAgents => {
                 if let Some(details) = self.features.at(Place::Details) {
                     details.run(command, window, cx);
@@ -679,7 +682,12 @@ impl Shell {
     fn shell_title(&self, command: Command, cx: &App) -> &'static str {
         let open = Showing::global(cx).panes().companions();
         let terminals = open.iter().any(|pane| matches!(pane, PaneOf::Terminal(_)));
-        lithium_client::panes::title(command, self.stack(cx), terminals, |column| self.frame.shows(column))
+        match command {
+            Command::GroupByStatus => preferences::threads_by(cx).switch_title(),
+            command => {
+                lithium_client::panes::title(command, self.stack(cx), terminals, |column| self.frame.shows(column))
+            }
+        }
     }
 
     /// Each command the palette lists, as it stands under the palette.
@@ -769,6 +777,18 @@ impl Shell {
             self.column = None;
         }
         self.give_keys(window, cx);
+    }
+
+    /// Lists the threads by status, or by project again, and says so where the list does not show.
+    fn switch_grouping(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let by = preferences::threads_by(cx).other();
+        preferences::list_threads_by(by, cx);
+        self.tell_all(Heard::Word(&Word::Preferences), window, cx);
+        let shared = self.frame.share(window.viewport_size().width, Self::panes_wanted(window, cx));
+        if shared.threads == px(0.) && self.column != Some(Column::Threads) {
+            self.remark(Remark::done(by.said().to_owned()), window, cx);
+        }
+        cx.notify();
     }
 
     /// GPUI focuses what has the keys, so that what is typed goes there.

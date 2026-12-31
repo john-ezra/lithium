@@ -75,6 +75,11 @@ pub(super) const TOPICS: &[Page] = &[
                 Some(Command::NewThread),
             ),
             Row::new(
+                "See what needs you",
+                "Group the threads by status to list those waiting for you first, then those at work, then the idle. Run it again to list them by project.",
+                Some(Command::GroupByStatus),
+            ),
+            Row::new(
                 "Link a Linear issue",
                 "Connect Linear in Settings > Group, then choose teams for the project. Open Issues to link work to the thread.",
                 Some(Command::Issues),

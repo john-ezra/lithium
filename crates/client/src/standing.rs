@@ -1,6 +1,7 @@
 //! How a thread stands, apart from what any app draws for it: which of a few standings it is in, by its state, its
 //! terminal and the commands its agent left running, as its page tells it or as a list of threads does, and the mark,
 //! the word and the color each standing shows, the mark turning for work under way, and the word for its pull requests.
+//! A list that groups its threads by status takes each thread's group from the standing its mark is drawn for.
 
 use crate::agents::task_name;
 use crate::data::{PullRequestStanding, Task, TaskStatus, Thread, ThreadState, ThreadSummary};
@@ -83,6 +84,18 @@ impl ThreadStanding {
         }
     }
 
+    /// The group a list by status puts a thread under whose row is marked so. One whose state is not confirmed goes
+    /// with the idle, so that a link that drops puts none of its machine's threads among those that wait on their user.
+    pub fn status(self) -> Status {
+        match self {
+            Self::In(ThreadState::Asking | ThreadState::Failed) | Self::TerminalBlocked | Self::Done => {
+                Status::NeedsYou
+            }
+            Self::Running | Self::In(ThreadState::Working | ThreadState::Waiting) => Status::Working,
+            Self::Deleting | Self::Unconfirmed | Self::TerminalOpen | Self::In(ThreadState::Idle) => Status::Idle,
+        }
+    }
+
     /// Whether a list says it in a word beside the mark, where it has room for words: always of a thread that asks,
     /// and never of one with nothing to say.
     pub fn said(self, room: bool) -> bool {
@@ -156,6 +169,28 @@ impl ThreadStanding {
             Self::TerminalBlocked => Mark::Blocked,
             Self::TerminalOpen => Mark::Terminal,
             Self::Deleting => Mark::Deleting,
+        }
+    }
+}
+
+/// What a list that groups its threads by status lists a thread under, in the order it lists the groups: those that
+/// wait on their user, those at work, and the rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    NeedsYou,
+    Working,
+    Idle,
+}
+
+impl Status {
+    pub const ALL: [Self; 3] = [Self::NeedsYou, Self::Working, Self::Idle];
+
+    /// The group's heading.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::NeedsYou => "Needs you",
+            Self::Working => "Working",
+            Self::Idle => "Idle",
         }
     }
 }

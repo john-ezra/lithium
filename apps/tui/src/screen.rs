@@ -136,6 +136,7 @@ pub fn build(
     let mut daemons = Daemons::new(transport, inbox, machines.clone());
     let mut list = List::new(app, &threads, home.clone(), &daemons, keys.clone(), &clicks);
     list.list_every_project(interface.lists_every_project());
+    list.list_by(interface.threads_by());
     let named = || KeysLine::new(&clicks);
     let mut companions = Companions::new(app, height, &clicks, home.clone());
     let popup = dialog::Layer::new(app, &clicks, dialog::VIEW);
@@ -1168,7 +1169,7 @@ impl Screen {
             }
             Command::Back | Command::Forward => !self.starting() && self.destination(command).is_some(),
             Command::Threads => self.stack().place() == CommandPlace::List || !self.starting(),
-            Command::ThreadsColumn | Command::DetailsColumn => true,
+            Command::ThreadsColumn | Command::DetailsColumn | Command::GroupByStatus => true,
             Command::Jump(row) => !self.starting() && self.can_jump(row),
             Command::Focus(toward) => self.focus_to(toward).is_some(),
             _ => self.pane_works(app, command),
@@ -1202,6 +1203,7 @@ impl Screen {
             Command::Threads => self.show_list(app),
             Command::ThreadsColumn => self.toggle_column(app, Column::Threads),
             Command::DetailsColumn => self.toggle_column(app, Column::Details),
+            Command::GroupByStatus => self.switch_grouping(app),
             Command::Jump(_) => {
                 let choice = self.destination(command).and_then(choice);
                 self.list_chose(app, choice);
@@ -1224,6 +1226,7 @@ impl Screen {
         let terminals = !self.companions.terminals().is_empty();
         match command {
             Command::PreviousAgents if self.previous_open() => lithium_client::agents::HIDE_PREVIOUS,
+            Command::GroupByStatus => self.interface.threads_by().switch_title(),
             command => panes::title(command, self.stack(), terminals, |column| self.interface.shows(column)),
         }
     }
@@ -1973,6 +1976,18 @@ impl Screen {
         self.list.unsay();
         if columns(self.columns) == were {
             self.remark(app, Note::done(column_said(column, shows)));
+        }
+        self.marks.all(app);
+    }
+
+    /// Lists the threads by status, or by project again, and says so where the list does not show.
+    fn switch_grouping(&mut self, app: &App) {
+        let by = self.interface.threads_by().other();
+        self.interface.list_threads_by(by);
+        self.list.list_by(by);
+        self.list.unsay();
+        if !self.threads_show() {
+            self.remark(app, Note::done(by.said().to_owned()));
         }
         self.marks.all(app);
     }

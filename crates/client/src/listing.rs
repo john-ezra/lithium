@@ -1,16 +1,20 @@
 //! The rows of the projects list and their order, as every app lists them: pinned threads first, then each project
 //! the most lately active first with its new threads and its active threads under it, then the Settled shelf; or, in
-//! the archive, each project with its archived threads. Which row a key steps to, jumps to, or goes on to after a
-//! thread leaves its row is worked out here too, so that an app keeps only which row is chosen and draws.
+//! the archive, each project with its archived threads. Where its user has the list by status, the threads between the
+//! pinned and the shelf stand under how they stand instead, whatever their project. Which row a key steps to, jumps
+//! to, or goes on to after a thread leaves its row is worked out here too, so that an app keeps only which row is
+//! chosen and draws.
 
 use crate::family::{ActivityKind, Family};
 use crate::group::{self, Group, GroupKey};
 use crate::keys::{Command, Hint, entry_of};
 use crate::machine::{Machine, ProjectAt, ThreadAt};
 use crate::palette::Tone;
+use crate::standing::{Status, ThreadStanding};
 use crate::thread_list::ThreadList;
 use lithium_protocol::{Action, OrganizeAction, ThreadPlace, ThreadState};
 use lithium_protocol::{Project, RemovableWorktree, SendId, ThreadSummary, UncommittedCounts};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -103,9 +107,15 @@ impl Spot {
 }
 
 pub enum Row<'a> {
-    Draft(DraftId),
+    /// With the title of its project where it is listed apart from it, by status.
+    Draft {
+        id: DraftId,
+        project: Option<&'a str>,
+    },
     Project(Group<'a>),
-    /// With the title of its project where it is listed apart from it, pinned or settled.
+    /// The heading over the threads that stand so, in a list by status. It is no row to choose.
+    Status(Status),
+    /// With the title of its project where it is listed apart from it: pinned, settled, or by status.
     Thread {
         machine: Machine,
         thread: &'a ThreadSummary,
@@ -119,12 +129,52 @@ pub enum Row<'a> {
 }
 
 impl Row<'_> {
-    pub fn spot(&self) -> Spot {
+    /// What the row is chosen by, or none for a heading, which the keys step over and a click does nothing to.
+    pub fn spot(&self) -> Option<Spot> {
         match self {
-            Row::Draft(id) => Spot::Draft(*id),
-            Row::Project(group) => Spot::Project(group.key),
-            Row::Thread { machine, thread, .. } => Spot::Thread(ThreadAt::new(*machine, thread.id)),
-            Row::Settled { .. } => Spot::Settled,
+            Row::Draft { id, .. } => Some(Spot::Draft(*id)),
+            Row::Project(group) => Some(Spot::Project(group.key)),
+            Row::Status(_) => None,
+            Row::Thread { machine, thread, .. } => Some(Spot::Thread(ThreadAt::new(*machine, thread.id))),
+            Row::Settled { .. } => Some(Spot::Settled),
+        }
+    }
+}
+
+/// What the list puts its threads under, but for the pinned, which lead it either way, and the settled, which end it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum By {
+    /// Each under its project.
+    #[default]
+    Project,
+    /// Each under how it stands, as [`ThreadStanding::status`] says of the standing its mark is drawn for, with its
+    /// project named on its row.
+    Status,
+}
+
+impl By {
+    /// The one the command that switches between them goes to.
+    pub fn other(self) -> Self {
+        match self {
+            Self::Project => Self::Status,
+            Self::Status => Self::Project,
+        }
+    }
+
+    /// What that command is called while the list is so.
+    pub fn switch_title(self) -> &'static str {
+        match self {
+            Self::Project => entry_of(Command::GroupByStatus).title,
+            Self::Status => "Group threads by project",
+        }
+    }
+
+    /// What an app says of the list once it is so, where the list does not show to say it itself.
+    pub fn said(self) -> &'static str {
+        match self {
+            Self::Project => "Threads are grouped by project.",
+            Self::Status => "Threads are grouped by status.",
         }
     }
 }
@@ -133,10 +183,12 @@ impl Row<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Listing {
     Archive,
-    /// `here` is the row of the thread the page shows, as [`row_shown`] gives it, and `open` whether the shelf is.
+    /// `here` is the row of the thread the page shows, as [`row_shown`] gives it, `open` whether the shelf is, and `by`
+    /// what the threads are under.
     Projects {
         here: Option<ThreadAt>,
         open: bool,
+        by: By,
     },
 }
 
@@ -179,7 +231,7 @@ impl Listing {
     /// Whether a member has a row: a settled thread only while the shelf is open, or while the page shows it.
     pub fn visible(self, at: ThreadAt, thread: &ThreadSummary) -> bool {
         match self {
-            Self::Projects { here, open: false } => thread.place.settled.is_none() || Some(at) == here,
+            Self::Projects { here, open: false, .. } => thread.place.settled.is_none() || Some(at) == here,
             _ => true,
         }
     }
@@ -204,7 +256,13 @@ pub fn row_shown(list: &ThreadList, family: &Family, here: Option<ThreadAt>) -> 
 /// The row chosen where none was: the first thread's, or else the first.
 pub fn first(rows: &[Row]) -> Option<Spot> {
     let thread = rows.iter().find(|row| matches!(row, Row::Thread { .. }));
-    thread.or(rows.first()).map(Row::spot)
+    thread.and_then(Row::spot).or_else(|| rows.iter().find_map(Row::spot))
+}
+
+/// The threads of a project or of a status, the most lately active first. A thread's number says which is newer only
+/// among its own daemon's, so those of a daemon that gives no time show together, last.
+fn newest_first(machine: Machine, thread: &ThreadSummary) -> impl Ord + use<> {
+    (std::cmp::Reverse(thread.active), machine, std::cmp::Reverse(thread.id.0))
 }
 
 /// The rows in order, with `groups` as [`crate::group::groups`] orders them.
@@ -226,8 +284,15 @@ pub fn ordered<'a>(
             under.entry(ProjectAt::new(at.machine, thread.project)).or_default().push((at.machine, thread));
         }
     }
+    let by = match listing {
+        Listing::Projects { by, .. } => by,
+        Listing::Archive => By::Project,
+    };
     let mut folders = Vec::with_capacity(list.projects.len() + list.threads.len());
     let (mut pinned, mut settled) = (Vec::new(), Vec::new());
+    // By status: each thread neither pinned nor settled with the status its mark says, and the new threads not yet
+    // started.
+    let (mut standing, mut unstarted) = (Vec::new(), Vec::new());
     let drafts = if archive { &[][..] } else { beside.drafts };
     for group in groups {
         let title = group.title();
@@ -253,22 +318,25 @@ pub fn ordered<'a>(
                 _ => active.push((machine, thread)),
             }
         }
+        let in_group = drafts.iter().filter(|(project, _)| group.members().any(|(at, _)| at == *project));
+        let mut in_group = in_group.map(|(_, id)| *id).peekable();
+        if by == By::Status {
+            unstarted.extend(in_group.map(|id| Row::Draft { id, project: Some(title) }));
+            standing.extend(active.into_iter().map(|(machine, thread)| {
+                let activity = family.activity(list, ThreadAt::new(machine, thread.id));
+                let stands = ThreadStanding::listed(thread, &activity, list.activity_current(machine), false);
+                (stands.marked(thread.unseen).status(), machine, thread, title)
+            }));
+            continue;
+        }
         let drafted = group.members().any(|(at, _)| Some(at) == beside.drafting);
-        let mut in_group = drafts
-            .iter()
-            .filter_map(|(project, id)| group.members().any(|(at, _)| at == *project).then_some(Row::Draft(*id)))
-            .peekable();
         if active.is_empty() && !drafted && in_group.peek().is_none() && !beside.every_project {
             continue;
         }
         let at = folders.len();
-        folders.extend(in_group);
+        folders.extend(in_group.map(|id| Row::Draft { id, project: None }));
         folders.insert(at, Row::Project(group));
-        // A thread's number says which is newer only among its own daemon's, so those of a daemon that gives no time
-        // show together, last.
-        active.sort_unstable_by_key(|(machine, thread)| {
-            (std::cmp::Reverse(thread.active), *machine, std::cmp::Reverse(thread.id.0))
-        });
+        active.sort_unstable_by_key(|(machine, thread)| newest_first(*machine, thread));
         folders.extend(active.into_iter().map(in_folder));
     }
     let apart = |(machine, thread, title): (Machine, &'a ThreadSummary, &'a str)| Row::Thread {
@@ -280,6 +348,18 @@ pub fn ordered<'a>(
         (std::cmp::Reverse((thread.place.pinned, thread.id.0)), *machine)
     });
     let mut rows: Vec<Row> = pinned.into_iter().map(apart).chain(folders).collect();
+    standing.sort_unstable_by_key(|(_, machine, thread, _)| newest_first(*machine, thread));
+    for status in Status::ALL {
+        let stood = standing.iter().filter(|(stands, ..)| *stands == status);
+        let stood = stood.map(|&(_, machine, thread, title)| apart((machine, thread, title)));
+        // A new thread waits on nobody and nothing is at work in it, so those lead the idle.
+        let unstarted = if status == Status::Idle { std::mem::take(&mut unstarted) } else { Vec::new() };
+        let mut stood = unstarted.into_iter().chain(stood).peekable();
+        if stood.peek().is_some() {
+            rows.push(Row::Status(status));
+            rows.extend(stood);
+        }
+    }
     if let Listing::Projects { open, .. } = listing
         && count > 0
     {
@@ -294,7 +374,7 @@ pub fn ordered<'a>(
 
 /// The rows a number jumps to and the cycling keys step through: the threads and new threads, in order.
 pub fn jump_rows(rows: &[Row]) -> Vec<Spot> {
-    rows.iter().map(Row::spot).filter(|spot| matches!(spot, Spot::Thread(_) | Spot::Draft(_))).collect()
+    rows.iter().filter_map(Row::spot).filter(|spot| matches!(spot, Spot::Thread(_) | Spot::Draft(_))).collect()
 }
 
 /// Every thread the Settled shelf counts, of rows ordered with the shelf open.
@@ -302,7 +382,7 @@ pub fn on_shelf(rows: &[Row]) -> Vec<ThreadAt> {
     let shelf = rows.iter().skip_while(|row| !matches!(row, Row::Settled { .. }));
     shelf
         .filter_map(|row| match row.spot() {
-            Spot::Thread(at) => Some(at),
+            Some(Spot::Thread(at)) => Some(at),
             _ => None,
         })
         .collect()
@@ -391,14 +471,14 @@ pub fn chosen_on_showing(
 ) -> Option<Spot> {
     let shown = row_shown(list, family, shown).map(Spot::Thread);
     let asking = rows.iter().find_map(|row| match row.spot() {
-        Spot::Thread(at)
+        Some(Spot::Thread(at))
             if Some(Spot::Thread(at)) != shown && family.activity(list, at).kind() == Some(ActivityKind::Asking) =>
         {
             Some(Spot::Thread(at))
         }
         _ => None,
     });
-    let shows = |spot: &Spot| rows.iter().any(|row| row.spot() == *spot);
+    let shows = |spot: &Spot| rows.iter().any(|row| row.spot() == Some(*spot));
     asking.or(shown.filter(shows)).or(before.filter(shows)).or_else(|| first(rows))
 }
 

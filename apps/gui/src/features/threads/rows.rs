@@ -23,7 +23,7 @@ use lithium_client::unsent::DraftOf;
 /// The least of a row's title that shows, however much stands at its right: about eight letters.
 const TITLE_LEAST: Pixels = px(56.);
 
-/// Limit the project name alongside a pinned or settled thread so its title has room.
+/// Limit the project name alongside a thread listed apart from its project so its title has room.
 const PROJECT_MOST: Pixels = px(96.);
 
 /// Between one group of rows and the next.
@@ -33,8 +33,8 @@ const APART: Pixels = px(14.);
 fn parted(row: &Row, nth: usize) -> bool {
     match row {
         Row::Settled { .. } => true,
-        Row::Project(_) => nth > 0,
-        Row::Draft(_) | Row::Thread { .. } => false,
+        Row::Project(_) | Row::Status(_) => nth > 0,
+        Row::Draft { .. } | Row::Thread { .. } => false,
     }
 }
 
@@ -149,7 +149,7 @@ impl Threads {
         // the window. So it builds what a list that high could show: about the row to bring into view, or from where
         // it was scrolled to, held to the list's start and end, which a turn of the wheel may have gone past.
         let followed = std::mem::take(&mut self.follow)
-            .then(|| rows.iter().position(|row| Some(row.spot()) == self.cursor))
+            .then(|| self.cursor.and_then(|cursor| rows.iter().position(|row| row.spot() == Some(cursor))))
             .flatten();
         let reach = window.viewport_size().height;
         let (from, to) = match followed {
@@ -165,7 +165,7 @@ impl Threads {
             let spot = row.spot();
             let ends = tops.get(at + 1).copied().unwrap_or(all);
             // The row a menu is open on holds the menu, which stays in the window wherever the row is scrolled to.
-            let holds = matches!(self.asking, Some(Asking::Actions(on, _)) if on == spot);
+            let holds = matches!(self.asking, Some(Asking::Actions(on, _)) if Some(on) == spot);
             if !holds && (ends < from || tops[at] > to) {
                 skipped += ends - tops[at];
                 continue;
@@ -173,9 +173,13 @@ impl Threads {
             if skipped > px(0.) {
                 drawn.push(room(std::mem::take(&mut skipped)));
             }
-            if followed == Some(at) {
-                self.scroll.scroll_to_item(drawn.len());
-            }
+            // A heading is no row to choose: nothing lights it, and a click on it does nothing.
+            let Some(spot) = spot else {
+                let said = self.row(read, row, Lit::No, false, narrow, cx);
+                let line = parts::row(Lit::Off, cx).flex_none().child(said);
+                drawn.push(if parted(row, at) { line.mt(APART) } else { line }.into_any_element());
+                continue;
+            };
             // The row the keys are on is told from the page's, which it may also be.
             let lit = match () {
                 () if Some(spot) == chosen => Lit::Marked,
@@ -205,11 +209,26 @@ impl Threads {
                 )
                 .child(said)
                 .children(self.menu(spot, cx));
-            drawn.push(match row {
+            let line = match row {
                 // The shelf and the rows after it sit at the foot of the column where there is room.
                 Row::Settled { .. } => div().flex_none().mt_auto().pt(APART).child(line).into_any_element(),
                 _ if parted(row, at) => line.mt(APART).into_any_element(),
                 _ => line.into_any_element(),
+            };
+            if followed != Some(at) {
+                drawn.push(line);
+                continue;
+            }
+            // The keys never reach a heading to bring it into view, so the one over this row comes with it, as one
+            // element to scroll to.
+            let heading = match at.checked_sub(1).map(|above| &rows[above]) {
+                Some(Row::Status(_)) => drawn.pop(),
+                _ => None,
+            };
+            self.scroll.scroll_to_item(drawn.len());
+            drawn.push(match heading {
+                Some(heading) => div().flex_none().flex().flex_col().child(heading).child(line).into_any_element(),
+                None => line,
             });
         }
         if skipped > px(0.) {
@@ -238,17 +257,20 @@ impl Threads {
             title(name).text_size(SMALL).font_weight(EMPHASIS).text_color(ink)
         };
         match row {
-            Row::Draft(id) => {
+            Row::Draft { id, project } => {
                 let aside = read.snapshot().new_thread().aside;
                 let typed = match aside.get(*id) {
                     Some(parked) => one_line(&parked.input.text),
                     None => one_line(&read.snapshot().draft(DraftOf::New).text),
                 };
                 let named = if typed.is_empty() { NEW_THREAD.to_owned() } else { typed };
+                let project = project.map(|project| name(one_line(project), quiet, cx).max_w(PROJECT_MOST));
                 line.child(parts::icon(Icon::Draft, quiet))
                     .child(title(named).when(is_open, |named| named.font_weight(EMPHASIS)))
+                    .children(project)
                     .when(!narrow, |line| line.child(parts::tag(Tone::Muted, cx).child(DRAFT)))
             }
+            Row::Status(status) => line.child(label(status.title().to_owned())),
             Row::Project(group) => {
                 let says = listing::project_says(group, |at| read.snapshot().removing(at));
                 let roster = read.snapshot().roster();

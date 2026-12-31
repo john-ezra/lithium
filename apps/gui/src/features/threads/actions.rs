@@ -172,7 +172,7 @@ impl Threads {
             _ if held => false,
             Command::AddToMachine => self.addable(&read, cx).is_some(),
             Command::ArchiveSettled => {
-                let rows = self.ordered(&read, listing::Listing::Projects { here: None, open: true }, cx);
+                let rows = self.every_row(&read, cx);
                 let chosen = Chosen { shelf: !listing::on_shelf(&rows).is_empty(), ..self.chosen(None, &read) };
                 listing::offers(command, &chosen)
             }
@@ -211,8 +211,9 @@ impl Threads {
                 let machine = Showing::global(cx).machine();
                 let avoided = read.snapshot().avoided();
                 let current = read.current_group(cx);
-                let rows = self.ordered(read, self.listing(read, cx), cx);
-                let projects: Vec<GroupKey> = rows
+                // The projects that have a row where the list is by project, in its order, whatever it shows.
+                let projects: Vec<GroupKey> = self
+                    .every_row(read, cx)
                     .into_iter()
                     .filter_map(|row| {
                         let listing::Row::Project(group) = row else { return None };
@@ -289,7 +290,10 @@ impl Threads {
             (Command::RenameProject, Some(Spot::Project(key))) => {
                 let Some(group) = read.group(key) else { return };
                 let (at, project) = group.acts_on(on);
-                self.cursor = row;
+                // The keys go to the project's own row where the list has one, which by status it does not.
+                if self.order(read, cx).contains(&Spot::Project(key)) {
+                    self.cursor = row;
+                }
                 self.ask(Asking::Project(at), &project.title.clone(), window, cx);
                 self.acting = from_page;
             }
@@ -398,8 +402,7 @@ impl Threads {
         if self.shelving.is_some() {
             return self.say("They are being archived already: a daemon has yet to answer.".to_owned(), true);
         }
-        let rows = self.ordered(read, listing::Listing::Projects { here: None, open: true }, cx);
-        let threads = listing::on_shelf(&rows);
+        let threads = listing::on_shelf(&self.every_row(read, cx));
         let named = threads.iter().filter_map(|at| Some((*at, one_line(&read.list().threads.get(at)?.title))));
         self.shelving = Some(Shelving::of(named.collect()));
         let Some(client) = Daemons::global(cx).client() else { return };

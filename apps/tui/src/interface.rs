@@ -12,7 +12,7 @@ use lithium_client::data::Channel;
 use lithium_client::data::SendId;
 use lithium_client::home::LastProject;
 use lithium_client::keys::Column;
-use lithium_client::listing;
+use lithium_client::listing::{self, By};
 use lithium_client::local::edit_interface;
 use lithium_client::panes::kept::Layouts;
 use lithium_client::panes::{Panes, StoredChild};
@@ -103,6 +103,15 @@ impl Interface {
 
     pub fn list_every_project(&mut self, every: bool) {
         self.preferences.list_every_project(every);
+    }
+
+    /// What the list puts its threads under.
+    pub fn threads_by(&self) -> By {
+        self.preferences.threads_by()
+    }
+
+    pub fn list_threads_by(&mut self, by: By) {
+        self.preferences.list_threads_by(by);
     }
 
     pub fn shows_loaded_skills(&self) -> bool {
