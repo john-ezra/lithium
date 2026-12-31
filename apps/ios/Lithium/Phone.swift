@@ -28,10 +28,13 @@ final class Phone {
     enum Opened: Hashable {
         case conversation(Showing)
         case new(Starting)
+        case log
     }
 
     /// The pages open over the list, each opened from the one before it, of which the last shows.
     var open: [Opened] = []
+    /// What became of the connection, as the library wrote it, oldest first, while the page that shows it is open.
+    private(set) var logged: [Logged] = []
     private var session: Session?
     /// The app is in front, and what it shows is seen.
     private var front = false
@@ -169,6 +172,11 @@ final class Phone {
         open.append(.new(starting))
     }
 
+    func showLog() {
+        open.append(.log)
+        readLog()
+    }
+
     func showSettled(_ open: Bool) {
         session?.showSettled(open: open)
     }
@@ -211,6 +219,7 @@ final class Phone {
         open = []
         session = nil
         page = nil
+        readLog()
         askForTime()
     }
 
@@ -225,7 +234,14 @@ final class Phone {
             if page != nil, !paired() {
                 open = []
             }
+            readLog()
         }
+    }
+
+    /// Only while its page is open: the library tells of every change, as often as a conversation that streams has
+    /// one, and each reading copies the whole log.
+    private func readLog() {
+        logged = open.contains(.log) ? session?.log() ?? [] : []
     }
 }
 
