@@ -32,6 +32,8 @@ The four permission modes:
 - **Auto** approves routine actions where the provider supports that, and asks otherwise.
 - **Full access** allows commands and edits without asking.
 
+![The Permissions dialog in the terminal app before a first message, with Supervised highlighted above Auto-accept edits, Auto and Full access](FIRST-PERMISSIONS.png)
+
 On Linux and macOS, Lithium asks the machine doing the work to stay awake, even on battery. You can still lock the screen and let the display turn off. To opt out, open **Settings**, choose **This machine** or a computer under **Remote machines**, then turn off **Keep awake while agents work** under **Thread defaults**. See [when the machine can sleep](TECHNICAL.md#keeping-a-machine-awake).
 
 ## Finding your way
@@ -40,15 +42,17 @@ Both apps share three columns. **Projects** on the left lists threads by project
 
 Keyboard and mouse work everywhere. In the desktop app, click outside a dialog to close it. Three keys reach everything else:
 
-- The *leader* key opens the shortcut menu. Press and release `Ctrl+Space` on Linux and Windows, or `Ctrl+X` on macOS, then press a category letter and an action letter. `Leader t n` starts a new thread. Pause after either step to see what comes next, or type straight through once you know it. Unavailable actions are dimmed, and `Esc` steps back.
+- The *leader* key opens the [shortcut menu](SHORTCUTS-TERMINAL.png). Press and release `Ctrl+Space` on Linux and Windows, or `Ctrl+X` on macOS, then press a category letter and an action letter. `Leader t n` starts a new thread. Pause after either step to see what comes next, or type straight through once you know it. Unavailable actions are dimmed, and `Esc` steps back.
 - `Ctrl+P` searches. It finds commands, settings pages, projects, and threads, and the messages on the machine that runs the thread you have open.
 - `Ctrl+K` opens the command palette. Type an action such as "rename".
 
+![The Shortcuts menu in the desktop app, listing ten categories by letter, then Keyboard shortcuts](SHORTCUTS-DESKTOP.png)
+
 An embedded terminal keeps `Ctrl+P` and `Ctrl+K` for its shell, so use `Leader f f` and `Leader f c` there. If a Linux input method like fcitx5 claims `Ctrl+Space`, free it there or pick another leader in [custom keybindings](TECHNICAL.md#custom-keybindings).
 
-Help lives in the app. Click **Help** at the foot of Projects or press `Leader s h` for a guide to each feature, shown with your own keys. `Leader k` opens Keyboard shortcuts, which lists every shortcut with those for your current view first. The manual has the [full table of commands and keys](TECHNICAL.md#keys).
+Help lives in the app. Click **Help** at the foot of Projects or press `Leader s h` for a guide to each feature, shown with your own keys. `Leader k` opens [Keyboard shortcuts](KEYBOARD-SHORTCUTS.png), which lists every shortcut with those for your current view first. The manual has the [full table of commands and keys](TECHNICAL.md#keys).
 
-![Help in the desktop app, with the three main shortcuts alongside the list of topics](HELP.png)
+![Help in the desktop app on Getting started, which offers this guide, the shortcut menu, search and the command palette, beside the list of topics](HELP.png)
 
 ## What you can do
 
