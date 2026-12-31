@@ -150,9 +150,10 @@ pub mod logged {
         format!("This phone ended the connection to {name}. {}", sentence(why))
     }
 
-    /// `reason` is what the page says of it.
-    pub fn link_down(name: &str, reason: &str) -> String {
-        format!("The link to {name} is down. {}", sentence(reason))
+    /// Without the page's reason, which says a daemon closed a connection whoever ended it: the entries of the
+    /// connection itself say what became of it.
+    pub fn link_down(name: &str) -> String {
+        format!("The link to {name} is down.")
     }
 
     pub fn link_back(name: &str) -> String {

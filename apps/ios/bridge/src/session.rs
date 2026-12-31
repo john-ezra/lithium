@@ -26,7 +26,7 @@ use lithium_client::review::Answers;
 use lithium_client::standing::{Mark, ThreadStanding};
 use lithium_client::thread_list::ThreadList;
 use lithium_client::unsent::DraftOf;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
@@ -84,9 +84,8 @@ struct State {
     untaken: HashMap<DraftOf, String>,
     /// Whether something sent was yet to be taken as the app was last told.
     sending: bool,
-    /// What the log last said of each machine's link while it is down, so that a link tried again and again is
-    /// written once for each reason it gives.
-    logged_down: HashMap<Machine, String>,
+    /// Each machine whose link the log says is down, so that a link tried again and again is written once.
+    logged_down: HashSet<Machine>,
 }
 
 #[uniffi::export]
@@ -110,7 +109,7 @@ impl Session {
             last: None,
             untaken: HashMap::new(),
             sending: false,
-            logged_down: HashMap::new(),
+            logged_down: HashSet::new(),
         };
         let log = ConnectionLog::new({
             let listener = listener.clone();
@@ -354,11 +353,11 @@ impl Shared {
         self.visit();
     }
 
-    /// Writes a link's going down, once for each reason it gives, and its coming back.
+    /// Writes a link's going down, once however often it is tried again, and its coming back.
     fn log_link(&self, notice: &Notice) {
         let (machine, down) = match notice {
-            Notice::Dropped { machine, disconnected, .. } => (*machine, Some(&disconnected.reason)),
-            Notice::Reconnected(machine) => (*machine, None),
+            Notice::Dropped { machine, .. } => (*machine, true),
+            Notice::Reconnected(machine) => (*machine, false),
             _ => return,
         };
         let mut state = self.state();
@@ -367,12 +366,9 @@ impl Shared {
             (machine, Some(client)) => client.snapshot().roster().name(machine),
         };
         let said = match down {
-            Some(reason) if state.logged_down.get(&machine) == Some(reason) => return,
-            Some(reason) => {
-                state.logged_down.insert(machine, reason.clone());
-                logged::link_down(&name, reason)
-            }
-            None => {
+            true if !state.logged_down.insert(machine) => return,
+            true => logged::link_down(&name),
+            false => {
                 state.logged_down.remove(&machine);
                 logged::link_back(&name)
             }
