@@ -1,6 +1,6 @@
 # Getting Started
 
-Lithium puts Claude Code, Codex, and Antigravity in one workspace across your machines, in the terminal or the experimental desktop apps for Linux and macOS. Need to install it first? Start with the [README](../README.md#installing).
+Lithium puts Claude Code, Codex, and Antigravity in one workspace across your machines, in the terminal or the desktop app for Linux and macOS. Need to install it first? Start with the [README](../README.md#installing).
 
 ## First launch and layout
 

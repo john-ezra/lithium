@@ -457,7 +457,7 @@ index() {
 require_desktop() {
     grep -q "^lithium-gui .* $platform " "$stage/index" &&
         getconf GNU_LIBC_VERSION 2>/dev/null | awk -F '[ .]' '$2>2 || ($2==2 && $3>=35) { ok=1 } END { exit !ok }' ||
-        fail "the experimental desktop app needs a Linux archive and glibc 2.35 or newer"
+        fail "the desktop app needs a Linux archive and glibc 2.35 or newer"
 }
 
 # The first four columns come from the actual binaries. The last is how much of dev
