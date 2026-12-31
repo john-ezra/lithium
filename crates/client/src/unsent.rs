@@ -423,6 +423,15 @@ impl Unsent {
         Some(machine)
     }
 
+    /// The folder of a project on `machine` was `was` and is `folder`: the new threads put aside in it stay in it.
+    pub(crate) fn relocate(&mut self, machine: Machine, was: &str, folder: &str) {
+        if self.aside.parked.iter().any(|(_, parked)| parked.machine == machine && parked.new.folder == was) {
+            for parked in Arc::make_mut(&mut self.aside).parked_in(machine, was) {
+                Arc::make_mut(&mut parked.new).folder = folder.to_owned();
+            }
+        }
+    }
+
     pub(crate) fn forget_machine(&mut self, machine: Machine) {
         self.drafts.retain(|id, _| id.machine != machine);
         self.put.retain(|of, _| !matches!(of, DraftOf::Thread(id) if id.machine == machine));

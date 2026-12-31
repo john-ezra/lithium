@@ -52,6 +52,13 @@ pub fn add_on(roster: &Roster, down: impl Fn(Machine) -> bool) -> Vec<Machine> {
     up
 }
 
+/// The path a folder's locating opens with: the folder it was in, where one renamed is still beside its neighbours.
+pub fn locate_from(folder: &str) -> String {
+    let above = folder.trim_end_matches(['/', '\\']);
+    let cut = above.rfind(['/', '\\']).map_or(0, |at| at + 1);
+    if cut == 0 { ADD_FROM.to_owned() } else { above[..cut].to_owned() }
+}
+
 /// The folder a typed path names. A path from `.` or `..` starts at `from`, the folder of the project open on the
 /// machine, and needs one; any other goes as typed, since only the daemon knows its home directory.
 pub fn folder_from(typed: &str, from: Option<&str>) -> Result<String, &'static str> {

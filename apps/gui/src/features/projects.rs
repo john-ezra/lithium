@@ -174,6 +174,7 @@ impl View for Projects {
         self.mode = match *opening {
             Opening::ProjectMachine(on) => Mode::Machine(on),
             Opening::ProjectFolder { on, first } => Mode::Folder(Folder::open(on, first, &self.input, window, cx)),
+            Opening::LocateFolder(project) => Mode::Folder(Folder::locate(project, &self.input, window, cx)),
             _ => {
                 self.input.update(cx, |input, cx| {
                     input.set_placeholder(ASKS, window, cx);

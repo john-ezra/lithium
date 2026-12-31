@@ -16,12 +16,12 @@ use gpui::{
 };
 use gpui_component::input::InputState;
 use lithium_client::asking::{self, ADD_FROM};
-use lithium_client::browse::{Browser, Key, Line, Step};
+use lithium_client::browse::{Browser, Key, Line, Sought, Step};
 use lithium_client::client::{Outcome, Ticket};
 use lithium_client::daemons::Page;
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, ProjectAt};
-use lithium_client::project_picker::ADD;
+use lithium_client::project_picker::{ADD, LOCATE};
 use lithium_client::response::Response;
 use lithium_client::response::project::ProjectResponse;
 
@@ -59,6 +59,21 @@ impl Folder {
         let path = if first { lithium_client::welcome::project_path(on) } else { ADD_FROM.to_owned() };
         let mut folder =
             Self { browser: Browser::new(on, start_from(on, cx)), first, adding: None, refused: None, follow: true };
+        folder.set_path(path, input, window, cx);
+        folder
+    }
+
+    /// Asks where the folder of `project` went, from the folder it was in.
+    pub(super) fn locate(
+        project: ProjectAt,
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Projects>,
+    ) -> Self {
+        let was = Daemons::global(cx).snapshot().list().projects.get(&project).map(|kept| kept.folder.clone());
+        let path = was.map_or_else(|| ADD_FROM.to_owned(), |folder| asking::locate_from(&folder));
+        let browser = Browser::locating(project, start_from(project.machine, cx));
+        let mut folder = Self { browser, first: false, adding: None, refused: None, follow: true };
         folder.set_path(path, input, window, cx);
         folder
     }
@@ -132,9 +147,12 @@ impl Folder {
                 let on = self.browser.machine();
                 match asking::folder_from(&path, start_from(on, cx).as_deref()) {
                     Err(why) => self.refused = Some(why.to_owned()),
-                    Ok(folder) => match Daemons::global(cx).client() {
-                        Some(client) => self.adding = Some(client.add_project(on, folder)),
-                        None => self.refused = Some(UNREACHED.to_owned()),
+                    Ok(folder) => match (Daemons::global(cx).client(), self.browser.sought()) {
+                        (Some(client), Sought::New) => self.adding = Some(client.add_project(on, folder)),
+                        (Some(client), Sought::Moved(project)) => {
+                            self.adding = Some(client.locate_project(project, folder));
+                        }
+                        (None, _) => self.refused = Some(UNREACHED.to_owned()),
                     },
                 }
             }
@@ -160,6 +178,7 @@ impl Folder {
         }
         self.adding = None;
         match outcome {
+            Outcome::Response(Response::Project(ProjectResponse::Changed)) => cx.emit(Ask::Close),
             Outcome::Response(Response::Project(ProjectResponse::Made(id))) => {
                 let project = ProjectAt::new(on, *id);
                 let snapshot = Daemons::global(cx).snapshot();
@@ -184,7 +203,8 @@ impl Folder {
                     Outcome::Dropped => DROPPED,
                     _ => UNREACHED,
                 };
-                self.refused = Some(format!("Cannot add it: {reason}"));
+                let cannot = if self.browser.sought() == Sought::New { "Cannot add it" } else { "Cannot locate it" };
+                self.refused = Some(format!("{cannot}: {reason}"));
                 cx.notify();
             }
         }
@@ -211,9 +231,22 @@ impl Folder {
         let on = self.browser.machine();
         let snapshot = Daemons::global(cx).snapshot();
         let machine = snapshot.roster().paired_name(on).map(|name| format!("on {}", one_line(&name)));
-        let mut frame = dialog::frame(ADD, machine, cx).child(dialog::field(Icon::Folder, input, cx));
+        let sought = self.browser.sought();
+        let (title, beside) = match sought {
+            Sought::New => (ADD, machine),
+            Sought::Moved(project) => {
+                let title = snapshot.list().projects.get(&project).map(|kept| one_line(&kept.title));
+                let named = match (title, machine) {
+                    (Some(title), Some(on)) => Some(format!("{title} {on}")),
+                    (title, on) => title.or(on),
+                };
+                (LOCATE, named)
+            }
+        };
+        let mut frame = dialog::frame(title, beside, cx).child(dialog::field(Icon::Folder, input, cx));
         if self.adding.is_some() {
-            frame = frame.child(dialog::said("Adding project…", cx));
+            let doing = if sought == Sought::New { "Adding project…" } else { "Locating folder…" };
+            frame = frame.child(dialog::said(doing, cx));
         } else if self.first {
             let without = parts::button(false, cx)
                 .id("without-project")
@@ -224,7 +257,7 @@ impl Folder {
                 }))
                 .child("Start without a project");
             frame = frame.child(div().flex().flex_none().px(MARGIN).pt(UNIT * 2.).child(without));
-        } else if let Some(offer) = snapshot.offer(on) {
+        } else if let (Sought::New, Some(offer)) = (sought, snapshot.offer(on)) {
             let mode = lithium_client::chooser::mode_name(offer.default_mode);
             frame = frame
                 .child(parts::aside(format!("{mode} · /permissions in chat"), cx).flex_none().px(MARGIN).pt(UNIT * 2.));

@@ -1130,7 +1130,13 @@ impl Daemons {
     }
 
     pub(crate) fn list_project(&mut self, machine: Machine, project: &Project) {
+        let at = ProjectAt::new(machine, project.id);
+        let was = self.list.read().projects.get(&at).map(|kept| kept.folder.clone());
         self.list.change(|list| list.list_project(machine, project));
+        // Its folder was located elsewhere, and what was drafted in the project is still drafted in it.
+        if let Some(was) = was.filter(|was| *was != project.folder) {
+            self.unsent.relocate(machine, &was, &project.folder);
+        }
     }
 
     pub(crate) fn unlist(&mut self, machine: Machine, thread: ThreadId) {

@@ -425,8 +425,30 @@ impl Git {
         if removed.code == Some(0) { Ok(()) } else { Err("Git would not remove the worktree".to_owned()) }
     }
 
+    /// Git keeps a repository and each of its worktrees by the other's absolute path, so a repository that has moved
+    /// has lost them, and they it. Asked in the moved repository, at `folder` or above it, Git links them again, and
+    /// changes nothing where no link is broken.
+    pub(crate) async fn repair_worktrees(&self, folder: &Path) -> Result<(), String> {
+        let repaired = self.run(folder, Purpose::Act, PRINTED, ["worktree", "repair"]).await?;
+        repaired.succeeded("Git would not repair the repository's worktrees").map(drop)
+    }
+
+    /// Where the worktree's repository is: as recorded when it was made or, once that has moved, as Git says in the
+    /// worktree.
+    async fn repository_of(&self, worktree: &Worktree) -> PathBuf {
+        let recorded = PathBuf::from(&worktree.repository);
+        if recorded.is_dir() {
+            return recorded;
+        }
+        let asked = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+        match self.run(Path::new(&worktree.path), Purpose::Read, PRINTED, asked).await {
+            Ok(said) if said.code == Some(0) && Path::new(said.value()).is_absolute() => PathBuf::from(said.value()),
+            _ => recorded,
+        }
+    }
+
     pub(crate) async fn remove_worktree(&self, worktree: &Worktree) -> Result<(), String> {
-        let repository = Path::new(&worktree.repository);
+        let repository = &self.repository_of(worktree).await;
         let removed = self.remove_checkout(repository, &worktree.path).await?;
         if removed.code == Some(0) {
             return Ok(());

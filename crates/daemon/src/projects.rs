@@ -404,6 +404,51 @@ impl Projects {
         .await
     }
 
+    /// Where a project whose folder is not there would work once that folder is said to be at `folder`, which is named
+    /// as for [`Self::add`] but must be there: where the project is kept, and where it would be.
+    pub(crate) async fn moved(self: &Arc<Self>, id: ProjectId, folder: String) -> Result<(String, String), String> {
+        self.off("locating the project", move |projects| {
+            projects.standing.borrow().require_work()?;
+            let kept = |held: &ProjectsFile| held.projects.iter().find(|kept| kept.id == id).cloned();
+            let was = kept(&projects.lock()).ok_or_else(|| no_such_project(id))?.folder;
+            if is_there(&was) {
+                return Err(format!("{was} is still there, so the project has no folder to locate."));
+            }
+            let folder = resolve_folder(&typed_folder(&folder)?)?;
+            // Where the browser of folders opens, so what Enter pressed at once names: no folder moves to one above it.
+            if Path::new(&was).starts_with(&folder) {
+                return Err(format!("{folder} is a folder the project's folder was in, not the project's folder."));
+            }
+            let held = projects.lock();
+            match held.projects.iter().find(|other| other.folder == folder) {
+                Some(other) => {
+                    Err(format!("{folder} is already the project {}.", projects.listed_as(&held, other).title))
+                }
+                None => Ok((was, folder)),
+            }
+        })
+        .await
+    }
+
+    /// The project kept in `was` is kept in `folder` from now on.
+    pub(crate) async fn relocate(self: &Arc<Self>, id: ProjectId, was: String, folder: String) -> Result<u64, String> {
+        self.off("locating the project", move |projects| {
+            let mut held = projects.lock();
+            let held = &mut *held;
+            let Some(at) = held.projects.iter().position(|kept| kept.id == id && kept.folder == was) else {
+                return Err(no_such_project(id));
+            };
+            held.projects[at].folder = folder;
+            if let Err(error) = projects.write(held) {
+                held.projects[at].folder = was;
+                return Err(format!("the daemon cannot keep where the project is: {error}"));
+            }
+            held.missing.remove(&id);
+            Ok(projects.list.send(ListChange::Project(projects.listed_as(held, &held.projects[at]))))
+        })
+        .await
+    }
+
     /// Tells of each project whose folder has gone, or has come back, for as long as it is polled.
     pub(crate) async fn watch_folders(self: Arc<Self>) {
         loop {
@@ -477,8 +522,17 @@ fn given_remote(url: &str) -> Result<Remote, String> {
     remote.ok_or_else(|| "This project needs a supported Git remote.".to_owned())
 }
 
-/// Made, with those above it, if it is not there. `~` names the home directory.
+/// Made, with those above it, if it is not there.
 fn made_folder(typed: &str) -> Result<String, String> {
+    let path = typed_folder(typed)?;
+    if std::fs::symlink_metadata(&path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+        std::fs::create_dir_all(&path).map_err(|error| format!("cannot make the folder {path}: {error}"))?;
+    }
+    resolve_folder(&path)
+}
+
+/// The absolute path a client named. `~` names the home directory.
+fn typed_folder(typed: &str) -> Result<String, String> {
     let typed = typed.trim();
     let home = || lithium_protocol::home()?.into_os_string().into_string().ok();
     let path = match typed.strip_prefix('~') {
@@ -488,13 +542,10 @@ fn made_folder(typed: &str) -> Result<String, String> {
         }
         _ => typed.to_owned(),
     };
-    if !Path::new(&path).is_absolute() {
-        return Err(format!("the folder \"{typed}\" is not an absolute path"));
+    match Path::new(&path).is_absolute() {
+        true => Ok(path),
+        false => Err(format!("the folder \"{typed}\" is not an absolute path")),
     }
-    if std::fs::symlink_metadata(&path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
-        std::fs::create_dir_all(&path).map_err(|error| format!("cannot make the folder {path}: {error}"))?;
-    }
-    resolve_folder(&path)
 }
 
 /// As a thread asks before each message it gives its agent.
@@ -528,7 +579,7 @@ fn kept_as_actions(actions: &[ProjectAction]) -> Result<(), String> {
     Ok(())
 }
 
-fn title_of(folder: &str) -> String {
+pub(crate) fn title_of(folder: &str) -> String {
     folder.rsplit(['/', std::path::MAIN_SEPARATOR]).find(|name| !name.is_empty()).unwrap_or(folder).to_owned()
 }
 

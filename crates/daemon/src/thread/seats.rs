@@ -7,6 +7,7 @@ use crate::accounts::LaunchState;
 use crate::agent::{self, Agent, Conversation, EndedFuture, Turn, TurnFailed, TurnFuture, TurnOpener, TurnStart};
 use crate::thread::TurnRecord;
 use lithium_protocol::{Limits, Selection, WaitingMessage};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Poll;
@@ -34,8 +35,8 @@ impl Agent for Removed {
     }
 }
 
-/// Makes the agent of a name to work in a thread's folder; `None` where the daemon has none.
-pub(crate) type Seating = Arc<dyn Fn(&str, Conversation) -> Option<Seated> + Send + Sync>;
+/// Makes the agent of a name to work in the folder given, which is its thread's; `None` where the daemon has none.
+pub(crate) type Seating = Arc<dyn Fn(&str, Conversation, &Path) -> Option<Seated> + Send + Sync>;
 
 /// What is asked of a thread's agents from outside the task that answers its messages.
 pub(super) struct Attending {
@@ -163,10 +164,26 @@ impl Seats {
         if let Some(at) = self.seats.iter().position(|seat| seat.name == name) {
             return Some(at);
         }
-        let seated = (self.seating)(name, self.record.conversation(name))?;
+        let seated = self.seated(name, self.record.conversation(name))?;
         self.attendance.lock().ended.push(seated.agent.ended(self.record.id()));
         self.seats.push(Seat::new(name.to_owned(), seated));
         Some(self.seats.len() - 1)
+    }
+
+    fn seated(&self, name: &str, conversation: Conversation) -> Option<Seated> {
+        (self.seating)(name, conversation, Path::new(&self.record.0.folder()))
+    }
+
+    /// The thread's folder is elsewhere now: each agent is made again to work there, taking up what it kept of the
+    /// conversation, as a daemon newly started would make it. Only between turns.
+    pub(super) fn work_elsewhere(&mut self) {
+        for at in 0..self.seats.len() {
+            let name = self.seats[at].name.clone();
+            let Some(seated) = self.seated(&name, self.record.conversation(&name)) else { continue };
+            self.attendance.lock().ended.push(seated.agent.ended(self.record.id()));
+            let seat = &mut self.seats[at];
+            (seat.agent, seat.listening) = (seated.agent, true);
+        }
     }
 
     /// Dropped, it loses nothing. While the daemon `works`, each agent that may run is asked whether it woke.
@@ -265,7 +282,9 @@ impl Seats {
     pub(super) fn refork(&mut self) -> bool {
         let seat = &mut self.seats[self.on];
         let Some(conversation) = fork::conversation(&self.record.0, &seat.name) else { return false };
-        let Some(seated) = (self.seating)(&seat.name, conversation) else { return false };
+        let Some(seated) = (self.seating)(&seat.name, conversation, Path::new(&self.record.0.folder())) else {
+            return false;
+        };
         seat.agent = seated.agent;
         true
     }

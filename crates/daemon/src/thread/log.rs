@@ -307,6 +307,7 @@ impl Log {
         if thread.state() != summary.state
             || thread.agent != summary.agent
             || thread.project != summary.project
+            || thread.folder != summary.folder
             || thread.title() != summary.title
             || thread.head != summary.head
             || thread.unseen() != summary.unseen

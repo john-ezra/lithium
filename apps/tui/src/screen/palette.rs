@@ -27,9 +27,10 @@ impl Origin {
     fn prioritize(&self, palette: &mut searching::Palette) {
         use Command::*;
         let (title, actions): (_, &[Command]) = match (self.focus, self.row) {
-            (_, Some(Spot::Project(_))) => {
-                ("Project actions", &[NewThread, RenameProject, ProjectSettings, AddToMachine, RemoveProject])
-            }
+            (_, Some(Spot::Project(_))) => (
+                "Project actions",
+                &[NewThread, RenameProject, LocateProject, ProjectSettings, AddToMachine, RemoveProject],
+            ),
             (_, Some(Spot::Settled)) => ("Settled threads", &[ArchiveSettled]),
             (_, Some(Spot::Draft(_))) => ("Draft actions", &[NewThread, Delete]),
             (Layer::Pane(Companion::Terminal(_)), _) => (
@@ -77,6 +78,7 @@ impl SearchTarget {
                 Command::Settle => self.placement.map(|p| p.settled) == current.placement.map(|p| p.settled),
                 Command::AddToMachine
                 | Command::RemoveProject
+                | Command::LocateProject
                 | Command::RenameProject
                 | Command::ProjectSettings
                 | Command::Delete

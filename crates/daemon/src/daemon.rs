@@ -10,7 +10,7 @@ use crate::git_actions::ActionContext;
 use crate::linear::{self, Linear};
 use crate::machines::{Machines, Standing};
 use crate::naming::BranchNaming;
-use crate::projects::{Projects, home_of, no_such_project, resolve_folder};
+use crate::projects::{Projects, home_of, no_such_project, resolve_folder, title_of};
 use crate::proxies::{Proxies, affinity};
 use crate::remembered::Remembered;
 use crate::rereads::Rereads;
@@ -129,12 +129,12 @@ fn forget(starting: &mut HashMap<SendId, Arc<PendingStart>>, send_id: SendId, un
     }
 }
 
-/// Seats any agent the daemon has, a disabled one too, on a thread that works in `folder`.
-fn seating(agents: &Arc<Agents>, accounts: &Arc<Accounts>, folder: &str) -> Seating {
-    let (agents, accounts, folder) = (agents.clone(), accounts.clone(), PathBuf::from(folder));
-    Arc::new(move |name, conversation| {
+/// Seats any agent the daemon has, a disabled one too, on a thread, to work in the folder the thread has then.
+fn seating(agents: &Arc<Agents>, accounts: &Arc<Accounts>) -> Seating {
+    let (agents, accounts) = (agents.clone(), accounts.clone());
+    Arc::new(move |name, conversation, folder| {
         let (make, launching, chooses) = agents.restore(name)?;
-        let agent = make(&folder, conversation);
+        let agent = make(folder, conversation);
         let account = accounts.of(name, agent.as_ref(), launching);
         Some(Seated { agent, account, chooses })
     })
@@ -321,7 +321,7 @@ impl Daemon {
         stored.sort_unstable_by_key(|stored| stored.thread.id.0);
         for stored in stored {
             let name = stored.thread.agent.clone();
-            let seating = seating(&agents, &accounts, &stored.thread.folder);
+            let (seating, folder) = (seating(&agents, &accounts), PathBuf::from(&stored.thread.folder));
             let forked = stored.thread.forked_from.as_ref().and_then(|from| {
                 threads.get(&from.thread).and_then(|source: &ServedThread| source.thread.fork().point_of(from))
             });
@@ -334,7 +334,7 @@ impl Daemon {
                 }
                 (kept, _) => Conversation::kept(kept),
             };
-            let mut seated = seating(&name, conversation).unwrap_or_else(|| {
+            let mut seated = seating(&name, conversation, &folder).unwrap_or_else(|| {
                 let label = lithium_protocol::Account::label_from_id(&name).expect("only recognized agents are loaded");
                 Seated::removed(label)
             });
@@ -510,8 +510,8 @@ impl Daemon {
         origin.project = Some(project);
         let store = self.store.clone();
         // Made before the thread's file is, so that a making that fails in the agent's own code leaves no thread.
-        let seating = seating(&self.agents, &self.accounts, &path);
-        let Some(seated) = seating(agent, Conversation::New) else {
+        let seating = seating(&self.agents, &self.accounts);
+        let Some(seated) = seating(agent, Conversation::New, Path::new(&path)) else {
             return Err(self.unplaced(made, self.agents.none_named(agent)).await);
         };
         let new = NewThread { agent: agent.to_owned(), folder: path, origin, send_id, selection };
@@ -565,8 +565,8 @@ impl Daemon {
         self.agents.require(&point.agent)?;
         let (folder, mut origin, _) = self.place(point.folder.clone(), None, point.project, AskedBy::User).await?;
         origin.project = Some(point.project);
-        let seating = seating(&self.agents, &self.accounts, &folder);
-        let seated = seating(&point.agent, point.conversation(&point.agent));
+        let seating = seating(&self.agents, &self.accounts);
+        let seated = seating(&point.agent, point.conversation(&point.agent), Path::new(&folder));
         let seated = seated.ok_or_else(|| self.agents.none_named(&point.agent))?;
         let store = self.store.clone();
         let new = NewThread { agent: point.agent.clone(), folder, origin, send_id, selection: point.selection.take() };
@@ -675,8 +675,8 @@ impl Daemon {
             self.unplaced(made, String::new()).await;
             return Ok(None);
         }
-        let seating = seating(&self.agents, &self.accounts, &folder);
-        let Some(mut seated) = seating(&task.agent, Conversation::New) else {
+        let seating = seating(&self.agents, &self.accounts);
+        let Some(mut seated) = seating(&task.agent, Conversation::New, Path::new(&folder)) else {
             return Err(self.unplaced(made, self.agents.none_named(&task.agent)).await);
         };
         if let Some(relay) = relay {
@@ -842,6 +842,52 @@ impl Daemon {
             }
         }
         Ok(at)
+    }
+
+    /// Each thread of the project that worked in its folder, or under it, works at the same place in `folder`, and only
+    /// then is the project kept there: so one left partly moved by an error is still a project whose folder is not
+    /// there, and asking again ends what the first asking began.
+    pub(crate) async fn locate_project(&self, id: ProjectId, folder: String) -> Result<At, String> {
+        let (was, folder) = self.projects.moved(id, folder).await?;
+        let moving: Vec<(Arc<Thread>, String)> = {
+            let threads = self.lock();
+            let there = |served: &ServedThread| {
+                let held = served.thread.hold_summary()?;
+                let summary = held.summary();
+                // What is left of its folder past the project's: nothing, or a path below it.
+                let below = summary.folder.strip_prefix(was.as_str()).filter(|_| summary.project == id)?;
+                let within = below.is_empty() || below.starts_with(std::path::MAIN_SEPARATOR);
+                within.then(|| (served.thread.clone(), format!("{folder}{below}")))
+            };
+            threads.values().filter_map(there).collect()
+        };
+        if let Some((thread, _)) = moving.iter().find(|(thread, _)| thread.working()) {
+            return Err(format!("\"{}\" is still working. Finish or stop it first.", thread.title()));
+        }
+        let mut at = At::default();
+        for (thread, folder) in moving {
+            match thread.move_folder(folder) {
+                Ok(moved) => at = at.and(moved),
+                Err(_) => return Err(format!("Could not move \"{}\". Try again.", thread.title())),
+            }
+        }
+        let mut listed = self.projects.relocate(id, was.clone(), folder.clone()).await?;
+        // Its worktrees are the daemon's own folders, which have not moved, but Git finds the repository from each by
+        // the path it had. A folder outside a repository has none to repair.
+        if let Err(why) = self.git.repair_worktrees(Path::new(&folder)).await
+            && self.in_repository(&folder).await
+        {
+            eprintln!("lithiumd: the worktrees of {folder} were not linked to it again: {why}");
+        }
+        self.read_heads();
+        // A name the user gave it stays. One a group shares is renamed for the group, by the checkout it prefers.
+        let (named, name) = (title_of(&was), title_of(&folder));
+        if named != name && self.projects.get(id).is_some_and(|project| !project.checkout && project.title == named) {
+            let rename =
+                request::EditProject { machine: None, project: id, change: request::ProjectChange::Rename(name) };
+            listed = self.machines.edit_project(&self.projects, rename).await.unwrap_or(listed);
+        }
+        Ok(at.and(At::of(Source::Workspace, listed)))
     }
 
     /// Threads deleted before an error stay deleted.
@@ -1659,6 +1705,59 @@ mod tests {
             set(daemon, true);
             assert!(thread.send(SentMessage::typed("ready".to_owned())).is_ok());
         });
+    }
+
+    #[test]
+    fn a_located_project_and_its_threads_work_in_its_new_folder_and_stay_there_over_a_restart() {
+        let directory = TestDirectory::new();
+        let (was, is, other) = (directory.beside("carbon"), directory.beside("graphite"), directory.beside("other"));
+        let [was, is, other] = [was, is, other].map(|folder| folder.to_str().unwrap().to_owned());
+        std::fs::create_dir_all(&was).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let made_in = Arc::new(Mutex::new(Vec::new()));
+        let open = || {
+            let made_in = made_in.clone();
+            let agents = Agents::new().register("test", move |folder, _| {
+                made_in.lock().unwrap().push(folder.to_str().unwrap().to_owned());
+                Box::new(TestAgent::new(Duration::ZERO))
+            });
+            Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), no_terminals()).unwrap()
+        };
+        let placed = |daemon: &Daemon| {
+            let (mut threads, _, projects) = daemon.list();
+            threads.sort_unstable_by_key(|thread| thread.id.0);
+            let threads: Vec<String> = threads.into_iter().map(|thread| thread.folder).collect();
+            let mut projects: Vec<_> = projects.into_iter().map(|project| (project.title, project.folder)).collect();
+            projects.sort_unstable();
+            (threads, projects)
+        };
+        let first = {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let _entered = runtime.enter();
+            let daemon = open();
+            let start = |folder: &str| {
+                let thread = runtime.block_on(daemon.start(SendId::new().unwrap(), None, folder, None, None)).unwrap();
+                thread.send(SentMessage::typed("hello".to_owned())).unwrap();
+                thread
+            };
+            let (moved, also, apart) = (start(&was), start(&was), start(&other));
+            until("the end of every turn", &|| ![&moved, &also, &apart].iter().any(|thread| thread.working()));
+            std::fs::rename(&was, &is).unwrap();
+
+            runtime.block_on(daemon.locate_project(moved.project(), is.clone())).unwrap();
+
+            moved.send(SentMessage::typed("again".to_owned())).unwrap();
+            until("the turn's end", &|| !moved.working());
+            let kinds = moved.read(|thread| thread.items.iter().map(|item| item.kind).collect::<Vec<_>>()).unwrap();
+            assert_eq!(kinds.last(), Some(&ItemKind::AssistantText), "it was not answered where it works now");
+            assert_eq!(made_in.lock().unwrap().last(), Some(&is), "its agent was not made again where it works now");
+            placed(&daemon)
+        };
+        let projects = vec![("graphite".to_owned(), is.clone()), ("other".to_owned(), other.clone())];
+        assert_eq!(first, (vec![is.clone(), is, other], projects));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        assert_eq!(placed(&open()), first, "the daemon started again placed them otherwise");
     }
 
     #[test]

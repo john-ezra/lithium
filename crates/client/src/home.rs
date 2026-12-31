@@ -100,8 +100,8 @@ pub struct Placing {
     seeking: Seeking,
     /// Where home last placed it, by which a place the user chose is told from home's own.
     placed: Option<(Machine, String)>,
-    /// An explicit choice can be a folder outside the project list. Remember when it was a project.
-    within: Option<(Machine, String)>,
+    /// An explicit choice can be a folder outside the project list. Remember when it was a project, and which.
+    within: Option<(ProjectAt, String)>,
     only_in_projects: bool,
 }
 
@@ -143,13 +143,26 @@ impl Placing {
         let here = (machine, new.choices.folder);
         let scratch = |machine| snapshot.offer(machine).and_then(|offer| offer.scratch);
         let in_project = |(on, folder): &(Machine, String)| !folder.is_empty() && scratch(*on).as_ref() != Some(folder);
-        let listed = list.project_in(machine, &here.1).is_some();
+        let project = list.project_in(machine, &here.1).map(|project| ProjectAt::new(machine, project.id));
+        let listed = project.is_some();
         let current = list.activity_current(machine);
+        let within = self.within.as_ref().filter(|(at, folder)| (at.machine, folder) == (here.0, &here.1));
+        // Its project's folder was located elsewhere, and what is drafted in the project stays in it. Said once: the
+        // library moves the new thread on its own thread, so the snapshot may not show it moved yet.
+        if !listed
+            && let Some((at, _)) = within
+            && let Some(kept) = list.projects.get(at)
+        {
+            let moved = (machine, kept.folder.clone());
+            let said = self.placed.as_ref() == Some(&moved);
+            self.placed = Some(moved.clone());
+            return (!said).then_some(moved);
+        }
         // The page replacing a deleted conversation can inherit its folder after the project has already gone.
         let inherited = !held && self.placed.is_none() && in_project(&here);
-        let gone = current && !listed && (self.within.as_ref() == Some(&here) || inherited);
+        let gone = current && !listed && (within.is_some() || inherited);
         if listed || current {
-            self.within = listed.then(|| here.clone());
+            self.within = project.map(|at| (at, here.1.clone()));
         }
         if gone {
             self.seeking = Seeking::Home;

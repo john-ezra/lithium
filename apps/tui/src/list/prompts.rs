@@ -5,6 +5,7 @@ use crate::feature::{Answer, Ask, Context};
 use crate::fit::{columns, cut_end, one_line, shown_reason};
 use crate::keys;
 use lithium_client::asking::{self, ADD_FROM};
+use lithium_client::browse::Sought;
 use lithium_client::daemons::Ticket;
 use lithium_client::data::{FolderListing, OrganizeAction};
 use lithium_client::keys::{Command, CommandPlace, KeyContext, KeyResolution};
@@ -29,6 +30,8 @@ pub(super) enum Request {
     RenameProject,
     /// The folder as typed, to ask for again if the daemon cannot add it.
     AddProject(String),
+    /// The project whose folder moved, and where it went as typed, to ask for again if the daemon does not take it.
+    LocateProject(ProjectAt, String),
     /// The folder browser's, which tells its answers apart by their tickets.
     Browse,
 }
@@ -57,6 +60,18 @@ impl List {
             [] => self.say("No machine is available to add a folder.".into()),
             [first, ..] => self.asking = Some(ListPrompt::Machine(first)),
         }
+    }
+
+    /// Asks where the folder of `project` went, from the folder that `folder` was in.
+    pub(super) fn ask_to_locate(&mut self, project: ProjectAt, folder: &str) {
+        self.first_project = false;
+        self.ask_moved(project, &asking::locate_from(folder));
+    }
+
+    fn ask_moved(&mut self, project: ProjectAt, value: &str) {
+        let from = self.start_from(project.machine);
+        self.question.asked.to_first();
+        self.ask(ListPrompt::Folder(Browser::locating(project, from)), value);
     }
 
     pub(super) fn ask_rename(&mut self, target: Target, title: &str) {
@@ -213,7 +228,10 @@ impl List {
                     Step::Adds(path) => match self.folder_from(machine, &path) {
                         Ok(folder) => {
                             self.hide_question(app);
-                            self.add(machine, folder, cx);
+                            match browser.sought() {
+                                Sought::New => self.add(machine, folder, cx),
+                                Sought::Moved(project) => self.locate(project, folder, cx),
+                            }
                             return None;
                         }
                         Err(why) => Some(why),
@@ -372,6 +390,24 @@ impl List {
         }
     }
 
+    fn locate(&mut self, project: ProjectAt, folder: String, cx: &mut dyn Context) {
+        match cx.daemons().locate_project(project, folder.clone()) {
+            Ok(ticket) => {
+                cx.hear(ticket);
+                self.awaiting.insert(ticket, Awaiting::Prompt(Request::LocateProject(project, folder)));
+            }
+            Err(_) => self.tell("Not located, as the daemon could not be reached.".to_owned()),
+        }
+    }
+
+    /// Where the daemon does not take the folder, it is asked for again as typed while the list has the keys.
+    fn not_located(&mut self, app: &App, project: ProjectAt, folder: &str, reason: &str, cx: &mut dyn Context) {
+        self.tell(format!("Cannot locate it: {}", shown_reason(app, reason)));
+        if cx.model().has_keys() {
+            self.ask_moved(project, folder);
+        }
+    }
+
     /// Where the daemon does not add it, it is asked for again as typed while the list has the keys.
     fn not_added(&mut self, app: &App, machine: Machine, folder: &str, reason: &str, cx: &mut dyn Context) {
         self.tell(format!("Cannot add it: {}", shown_reason(app, reason)));
@@ -414,6 +450,12 @@ impl List {
                 self.not_added(app, machine, &folder, &reason, cx);
             }
             (Request::AddProject(folder), Answer::Dropped) => self.not_added(app, machine, &folder, DROPPED, cx),
+            (Request::LocateProject(project, folder), Answer::Response(Response::Refused(reason))) => {
+                self.not_located(app, project, &folder, &reason, cx);
+            }
+            (Request::LocateProject(project, folder), Answer::Dropped) => {
+                self.not_located(app, project, &folder, DROPPED, cx);
+            }
             (Request::Browse, Answer::Response(Response::Project(ProjectResponse::Browsed(listed)))) => {
                 self.browsed(machine, ticket, listed);
             }

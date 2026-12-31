@@ -309,7 +309,7 @@ impl Thread {
         list: ListSender,
         account: Account,
     ) -> Self {
-        Self::seated(stored, store, Seated { agent, account, chooses: false }, Arc::new(|_, _| None), list)
+        Self::seated(stored, store, Seated { agent, account, chooses: false }, Arc::new(|_, _, _| None), list)
     }
 
     #[cfg(test)]
@@ -679,6 +679,22 @@ impl Thread {
         Ok(state.log.at())
     }
 
+    /// The thread works in `folder` from its next turn, for which its agents are made again there.
+    pub(crate) fn move_folder(&self, folder: String) -> Result<At, String> {
+        let at = {
+            let state = &mut self.record.peek();
+            if state.log.thread().folder != folder {
+                if state.working() {
+                    return Err("it still has work in progress. Finish or stop it first.".to_owned());
+                }
+                state.log.publish_whole(ThreadEvent::FolderChanged { folder })?;
+            }
+            state.log.at()
+        };
+        self.wake_answering();
+        Ok(at)
+    }
+
     /// An interrupt of a turn that has ended, or has yet to start, changes nothing, then or later.
     pub fn interrupt(&self, turn: ItemId) -> At {
         self.interrupt_turn(Some(turn), false)
@@ -833,13 +849,19 @@ async fn answer(
     mut rewinds: mpsc::UnboundedReceiver<RewindRequest>,
 ) {
     let Answering { mut standing, record, store, checkpoints } = answering;
-    let folder = record.0.folder();
+    let mut folder = record.0.folder();
     // How many turns the thread had when the last turn here ended and its checkpoint was made, or found not makeable,
     // as it would be again before the next turn.
     let mut checkpointed = None;
     // What a rewind, a checkpoint, and a turn wait on is boxed, since a task is as large as its largest wait, and every
     // thread has this one from the daemon's start.
     loop {
+        // Its project's folder was located elsewhere, which only happens between turns.
+        let stands = record.0.folder();
+        if stands != folder {
+            seats.work_elsewhere();
+            folder = stands;
+        }
         // Finish a running turn through a role or provider change, but keep queued messages on disk until work resumes.
         let works = standing.borrow_and_update().takes_work();
         let next = record.first_to_answer(seats.state().removed()).map(|message| (seats.wanted(&message), message));
@@ -1482,7 +1504,7 @@ mod tests {
         let seated = || Seated { agent: Box::new(Keeps("kept")), account: Account::new(false), chooses: false };
         let seating: Seating = Arc::new({
             let given = given.clone();
-            move |_, conversation| {
+            move |_, conversation, _| {
                 *given.lock().unwrap() = Some(conversation);
                 Some(seated())
             }
@@ -2950,7 +2972,7 @@ mod tests {
         };
         let stored = store.create("one", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
         let first = seated("one", "first");
-        let seating: Seating = Arc::new(move |name, _| Some(seated(name, "second")));
+        let seating: Seating = Arc::new(move |name, _, _| Some(seated(name, "second")));
         let thread = Thread::seated(stored, store, first, seating, unlisted());
         let _following = thread.events().unwrap();
         let on = || thread.subscribe().unwrap().0.limits.pool().unwrap().account;

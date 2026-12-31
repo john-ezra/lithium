@@ -90,6 +90,7 @@ fn for_phones(message: &ClientMessage) -> bool {
         | Asked::ProjectFromThread(_)
         | Asked::EditProject(_)
         | Asked::RemoveProject(_)
+        | Asked::LocateProject(_)
         | Asked::Repositories(_)
         | Asked::Browse(_)
         | Asked::Files(_)

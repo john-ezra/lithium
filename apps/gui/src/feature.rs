@@ -402,6 +402,8 @@ pub enum Opening {
     ProjectMachine(Machine),
     /// First setup suggests the launch folder and continues to permissions.
     ProjectFolder { on: Machine, first: bool },
+    /// Where the folder of the project went, once it was renamed or moved outside Lithium.
+    LocateFolder(ProjectAt),
     /// Settings, adding the project to another machine.
     AddProject(ProjectAt),
     /// Pictures shown large, one at a time.
@@ -433,7 +435,7 @@ impl Opening {
             | Self::Project(_)
             | Self::AddProject(_) => DialogKind::Settings,
             Self::Welcome { .. } | Self::ResumeSetup => DialogKind::Welcome,
-            Self::ProjectMachine(_) | Self::ProjectFolder { .. } => DialogKind::Projects,
+            Self::ProjectMachine(_) | Self::ProjectFolder { .. } | Self::LocateFolder(_) => DialogKind::Projects,
             Self::Pairing(_) | Self::Connection(_) => DialogKind::Machines,
             Self::Writer(_) => DialogKind::Writer,
             Self::Private(..) => DialogKind::Private,

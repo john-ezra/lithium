@@ -10,6 +10,8 @@ pub const ASKS: &str = "Search projects...";
 pub const TITLE: &str = "Project";
 pub const NONE_FOUND: &str = "No matching projects.";
 pub const ADD: &str = "Add project";
+/// What asking where a project's folder went is called.
+pub const LOCATE: &str = "Locate project folder";
 pub const KEYS: &[Hint] = &[Hint::own("enter", "choose"), Hint::own("esc", "back"), Hint::own("↑↓", "move")];
 
 pub fn available(page: &impl Facts) -> bool {

@@ -131,7 +131,7 @@ pub fn package_info(name: &str) -> String {
 }
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 125;
+pub const PROTOCOL_VERSION: u32 = 126;
 
 pub const PROVIDER_PROFILES: &str = "provider_profiles";
 pub const PROVIDER_PREFERENCES: &str = "provider_preferences";
@@ -325,6 +325,7 @@ requests! {
         ProjectFromThread => (),
         EditProject => (),
         RemoveProject => (),
+        LocateProject => (),
         SetDefaultMode => (),
         LetAgentsStartFast => (),
         SetKeepAwake => (),
@@ -1328,6 +1329,11 @@ pub enum ThreadEvent {
     ProjectChanged {
         project: ProjectId,
     },
+    /// The folder it works in is elsewhere now, as its project's is once [`request::LocateProject`] has said where
+    /// that went. Absolute, on the daemon's machine.
+    FolderChanged {
+        folder: String,
+    },
     PullRequestLinked {
         link: Box<PullRequestLink>,
     },
@@ -1573,7 +1579,7 @@ pub struct Thread {
     /// At first the project of the folder it was started in, or for a delegated thread its parent's, until
     /// [`ThreadEvent::ProjectChanged`] moves it.
     pub project: ProjectId,
-    /// Absolute, on the daemon's machine.
+    /// Absolute, on the daemon's machine. Where it was started, until [`ThreadEvent::FolderChanged`] says otherwise.
     pub folder: String,
     /// In the order its items started.
     pub items: Vec<Item>,
@@ -2729,6 +2735,7 @@ impl Thread {
             ThreadEvent::Archived { at } => self.place.archived = Some(*at),
             ThreadEvent::Unarchived => self.place.archived = None,
             ThreadEvent::ProjectChanged { project } => self.project = *project,
+            ThreadEvent::FolderChanged { folder } => self.folder.clone_from(folder),
             ThreadEvent::PullRequestLinked { link } => {
                 if !self.pull_requests.iter().any(|held| held.names(&link.host, &link.repository, link.number)) {
                     self.pull_requests.push(link.as_ref().clone());

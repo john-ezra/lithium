@@ -1239,7 +1239,11 @@ impl Screen {
         match command {
             Command::AddProject | Command::ArchiveSettled | Command::NewWithoutProject => None,
             _ if self.stack().place() == CommandPlace::List => self.list.acted_on(command, self.list.chosen(app)),
-            Command::RenameProject | Command::RemoveProject | Command::ProjectSettings | Command::AddToMachine => {
+            Command::RenameProject
+            | Command::RemoveProject
+            | Command::LocateProject
+            | Command::ProjectSettings
+            | Command::AddToMachine => {
                 let project = self.here().2.or_else(|| self.new_project())?;
                 self.list.key_of(project).filter(|&key| key != GroupKey::NoProject).map(Spot::Project)
             }
@@ -1269,8 +1273,14 @@ impl Screen {
         }
         let row = self.action_row(app, command);
         // Only prompts and confirmations need the list to take the keyboard.
-        let asks =
-            matches!(command, Command::AddProject | Command::Delete | Command::RemoveProject | Command::RenameProject);
+        let asks = matches!(
+            command,
+            Command::AddProject
+                | Command::Delete
+                | Command::RemoveProject
+                | Command::RenameProject
+                | Command::LocateProject
+        );
         if asks {
             self.show_list(app);
         }

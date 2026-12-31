@@ -8,6 +8,8 @@ pub enum Command {
     Leader,
     RenameProject,
     RemoveProject,
+    /// Says where the folder of a project went, once it was renamed or moved outside Lithium.
+    LocateProject,
     Keys,
     Quit,
     Review,
@@ -429,6 +431,7 @@ pub const COMMANDS: &[CommandEntry] = &[
     reaching(Reach::SIDE_CHAT, on_row(first(entry(Command::Settle, Owner::Conversation, "thread.settle", CommandPlace::PageOrList, "settle", "Settle thread", &["settle", "done"])))),
     first(entry(Command::RenameProject, Owner::List, "project.rename", CommandPlace::PageOrList, "rename project", "Rename project", &["rename", "name"])),
     first(entry(Command::RemoveProject, Owner::List, "project.remove", CommandPlace::PageOrList, "remove project", "Remove project", &["delete", "remove"])),
+    first(entry(Command::LocateProject, Owner::List, "project.locate", CommandPlace::PageOrList, "locate folder", "Locate project folder", &["locate", "folder", "moved", "renamed", "missing", "not found"])),
     first(entry(Command::ProjectSettings, Owner::Dialog(DialogKind::Settings), "project.settings", CommandPlace::PageOrList, "project settings", "Project settings", &["defaults", "setup", "environment", "manage"])),
     first(entry(Command::Archive, Owner::List, "thread.archive", CommandPlace::PageOrList, "archive", "Archive thread", &["archive", "settled"])),
     first(entry(Command::ArchiveSettled, Owner::List, "thread.archiveSettled", CommandPlace::PageOrList, "archive settled", "Archive settled threads", &["archive", "settled", "all", "shelf"])),

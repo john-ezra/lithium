@@ -531,7 +531,9 @@ impl List {
     /// under, and renaming or deleting a thread leaves a project's row to them.
     pub fn acted_on(&self, command: Command, chosen: Option<Spot>) -> Option<Spot> {
         match (command, chosen?) {
-            (Command::RenameProject | Command::RemoveProject, spot) => self.project_row(spot).map(Spot::Project),
+            (Command::RenameProject | Command::RemoveProject | Command::LocateProject, spot) => {
+                self.project_row(spot).map(Spot::Project)
+            }
             (Command::Rename | Command::Delete, Spot::Project(_)) => None,
             (_, spot) => Some(spot),
         }
@@ -556,10 +558,15 @@ impl List {
             Some(Spot::Thread(id)) => list.threads.get(&id).map(|thread| (id, &**thread)),
             _ => None,
         };
+        let missing = match spot {
+            Some(Spot::Project(key)) => self.group(list, key).is_some_and(|group| group.missing()),
+            _ => false,
+        };
         Chosen {
             spot,
             thread: thread.map(|(_, thread)| thread),
             alone: thread.is_some_and(|(at, _)| self.alone(at)),
+            missing,
             page_folder: !self.page.folder.is_empty(),
             shelf: false,
         }
@@ -807,6 +814,14 @@ impl List {
                 let (id, project) = group.acts_on(cx.model().on());
                 let title = project.title.clone();
                 self.ask_rename(Target::Project(id), &title);
+            }
+            (Command::LocateProject, Some(Spot::Project(key))) => {
+                let list = self.copy.read();
+                let Some((id, project)) = self.group(&list, key).and_then(|group| group.lost(cx.model().on())) else {
+                    return;
+                };
+                let folder = project.folder.clone();
+                self.ask_to_locate(id, &folder);
             }
             (Command::Delete, Some(Spot::Draft(id))) => self.ask_delete(app, Target::Draft(id), cx),
             (Command::RemoveProject, Some(Spot::Project(key))) => {
