@@ -6,7 +6,7 @@ use crate::conversation::{Conversation, Held};
 use crate::message_box::untaken;
 use crate::new_thread::{self, NewThread};
 use crate::{Ink, ink};
-use lithium_client::client::{Client, Notice, Observer, Snapshot, StartFailed};
+use lithium_client::client::{Client, MachineState, Notice, Observer, Snapshot, StartFailed};
 use lithium_client::connection_log::ConnectionLog;
 use lithium_client::daemons::{self, Shown};
 use lithium_client::down;
@@ -28,10 +28,15 @@ use lithium_client::thread_list::ThreadList;
 use lithium_client::unsent::DraftOf;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Between one try to start and the next, while the machine cannot be reached, as the desktop app waits for its daemon.
 const AGAIN: Duration = Duration::from_secs(2);
+
+/// For as long as the pages take a machine as they last knew it once its link drops, counted from when a page first
+/// found it so or from when the app last came to the front. iOS holds an app still in the background, where its machine
+/// ends a connection it hears nothing on, so nearly every return finds the link down and has it back within this.
+const UNSAID: Duration = Duration::from_millis(500);
 
 /// Told whenever what [`Session::page`] gives has changed, on a thread of the library's own.
 #[uniffi::export(with_foreign)]
@@ -86,6 +91,9 @@ struct State {
     sending: bool,
     /// Each machine whose link the log says is down, so that a link tried again and again is written once.
     logged_down: HashSet<Machine>,
+    /// Each machine a page found with its link being brought back, or back and yet to list its threads again, and since
+    /// when [`UNSAID`] counts.
+    unsettled: HashMap<Machine, Instant>,
 }
 
 #[uniffi::export]
@@ -110,6 +118,7 @@ impl Session {
             untaken: HashMap::new(),
             sending: false,
             logged_down: HashSet::new(),
+            unsettled: HashMap::new(),
         };
         let log = ConnectionLog::new({
             let listener = listener.clone();
@@ -137,7 +146,8 @@ impl Session {
     }
 
     /// The app is in front, maybe after the system held it still: what the page shows is brought up to date within
-    /// moments, a machine that could not be reached is tried at once, and a conversation that shows is seen.
+    /// moments, a machine that could not be reached is tried at once, with [`UNSAID`] to come back in before a page says
+    /// so, and a conversation that shows is seen.
     pub fn woke(&self) {
         self.shared.log.note(logged::FRONT);
         let mut state = self.shared.state();
@@ -145,8 +155,14 @@ impl Session {
         if let Some(client) = &state.client {
             client.woke();
         }
+        let now = Instant::now();
+        state.unsettled.values_mut().for_each(|since| *since = now);
+        let unsettled = !state.unsettled.is_empty();
         self.shared.tried.notify_all();
         drop(state);
+        if unsettled {
+            self.shared.say_later();
+        }
         self.shared.visit();
     }
 
@@ -213,9 +229,10 @@ impl Session {
         let snapshot = client.snapshot();
         let machines = snapshot.machines();
         let roster = snapshot.roster();
+        let unsaid = self.shared.unsaid(&snapshot);
         let mut removed = false;
         for state in &machines {
-            let Some(down) = &state.down else { continue };
+            let Some(down) = unsaid.down(state) else { continue };
             if state.machine == Machine::HERE {
                 removed = down.outage == Outage::Removed;
                 page.connection = Connection::down(down, state.updating);
@@ -248,7 +265,7 @@ impl Session {
         };
         let starts = project_picker::any(&snapshot.pickable(daemons::Page::New(Machine::HERE)));
         page.new_thread = starts.then(|| NEW_THREAD.to_owned());
-        page.rows = rows.iter().map(|row| ListRow::of(row, &snapshot, &list, &family, &roster)).collect();
+        page.rows = rows.iter().map(|row| ListRow::of(row, &snapshot, &list, &family, &roster, &unsaid)).collect();
         page
     }
 }
@@ -353,7 +370,56 @@ impl Shared {
         self.visit();
     }
 
-    /// Writes a link's going down, once however often it is tried again, and its coming back.
+    /// The machines the pages take as they last knew them, of those the snapshot has unsettled: with a link that is down
+    /// and being brought back, or back with its threads yet to be listed again. A page that finds one so starts
+    /// [`UNSAID`] for it, and is told when that is over. What needs its user to act is never held back.
+    pub(crate) fn unsaid(self: &Arc<Self>, snapshot: &Snapshot) -> Unsaid {
+        let (list, now) = (snapshot.list(), Instant::now());
+        let (mut held, mut began) = (Vec::new(), false);
+        let mut state = self.state();
+        for MachineState { machine, down, .. } in snapshot.machines() {
+            let unsettled = match down {
+                Some(down) => matches!(down.outage, Outage::Untried | Outage::Retrying),
+                None => !list.activity_current(machine),
+            };
+            if !unsettled {
+                state.unsettled.remove(&machine);
+                continue;
+            }
+            let since = *state.unsettled.entry(machine).or_insert_with(|| {
+                began = true;
+                now
+            });
+            if now.duration_since(since) < UNSAID {
+                held.push(machine);
+            }
+        }
+        drop(state);
+        if began {
+            self.say_later();
+        }
+        Unsaid(held)
+    }
+
+    /// Has every page read again once [`UNSAID`] has passed, so that what was held back until then shows.
+    fn say_later(self: &Arc<Self>) {
+        let shared = Arc::downgrade(self);
+        let later = move || {
+            std::thread::sleep(UNSAID);
+            let Some(shared) = shared.upgrade() else { return };
+            let (open, new) = {
+                let state = shared.state();
+                (state.open.clone(), state.new.clone())
+            };
+            shared.listener.changed();
+            open.iter().for_each(|held| held.changed());
+            new.iter().for_each(|held| held.changed());
+        };
+        std::thread::Builder::new().name("lithium-unsaid".to_owned()).spawn(later).ok();
+    }
+
+    /// Writes a link's going down, once however often it is tried again, and its coming back, as each happens, whatever
+    /// the pages hold back.
     fn log_link(&self, notice: &Notice) {
         let (machine, down) = match notice {
             Notice::Dropped { machine, .. } => (*machine, true),
@@ -525,6 +591,10 @@ pub enum Connection {
         said: String,
     },
     Up,
+    /// It dropped and is being brought back, and no attempt has yet failed, so there is a word for it and no reason.
+    Dropped {
+        word: Said,
+    },
     /// In a word, and in a sentence that says why and what brings it back, with the way out the page offers.
     Down {
         word: Said,
@@ -539,14 +609,42 @@ pub enum Connection {
 impl Connection {
     pub(crate) fn down(down: &Disconnected, updating: bool) -> Self {
         let (word, tone) = down::word(Machine::HERE, down.outage, updating, false);
+        let word = Said { text: word.to_owned(), ink: ink(tone) };
+        let Some(why) = why(down) else { return Self::Dropped { word } };
         let over = !down.outage.ends();
         Self::Down {
-            word: Said { text: word.to_owned(), ink: ink(tone) },
-            said: sentence(&down.reason),
+            word,
+            said: sentence(why),
             over,
             leave: if over { said::PAIR_AGAIN } else { said::FORGET }.to_owned(),
         }
     }
+}
+
+/// The machines whose pages say nothing new of them yet: see [`Shared::unsaid`].
+pub(crate) struct Unsaid(Vec<Machine>);
+
+impl Unsaid {
+    /// Why the machine's link is down, as a page says it.
+    pub(crate) fn down<'a>(&self, state: &'a MachineState) -> Option<&'a Disconnected> {
+        state.down.as_ref().filter(|_| !self.0.contains(&state.machine))
+    }
+
+    /// Whether the link is up, as a page takes it.
+    pub(crate) fn up(&self, snapshot: &Snapshot, machine: Machine) -> bool {
+        snapshot.up(machine) || self.0.contains(&machine)
+    }
+
+    /// Whether what the list has of the machine's threads is up to date, as a page takes it.
+    pub(crate) fn current(&self, list: &ThreadList, machine: Machine) -> bool {
+        list.activity_current(machine) || self.0.contains(&machine)
+    }
+}
+
+/// Why the link is out of reach, once an attempt to reach its machine has ended. Until then the reason is only how the
+/// last connection ended, as its links saw it, which is the same whoever ended it.
+pub(crate) fn why(down: &Disconnected) -> Option<&str> {
+    (down.outage != Outage::Untried).then_some(&down.reason)
 }
 
 /// Words, and the ink they are drawn in.
@@ -581,7 +679,14 @@ pub enum ListRow {
 }
 
 impl ListRow {
-    fn of(row: &Row, snapshot: &Snapshot, list: &ThreadList, family: &Family, roster: &Roster) -> Self {
+    fn of(
+        row: &Row,
+        snapshot: &Snapshot,
+        list: &ThreadList,
+        family: &Family,
+        roster: &Roster,
+        unsaid: &Unsaid,
+    ) -> Self {
         let id = row.spot().map(|spot| format!("{spot:?}")).unwrap_or_default();
         match row {
             Row::Draft { .. } => Self::Project { id, title: NEW_THREAD.to_owned(), on: None, removing: None },
@@ -603,7 +708,7 @@ impl ListRow {
             },
             Row::Thread { machine, thread, project } => {
                 let activity = family.activity(list, ThreadAt::new(*machine, thread.id));
-                let stands = ThreadStanding::listed(thread, &activity, list.activity_current(*machine), false);
+                let stands = ThreadStanding::listed(thread, &activity, unsaid.current(list, *machine), false);
                 let mark = stands.marked(thread.unseen);
                 let titled = !thread.title.trim().is_empty();
                 let word = stands.said(true).then(|| Said { text: stands.word().to_owned(), ink: ink(stands.tone()) });

@@ -5,7 +5,7 @@
 
 use crate::message_box::{Writer, Writes};
 use crate::request::Reviewing;
-use crate::session::{Listener, Said, Shared};
+use crate::session::{Listener, Said, Shared, Unsaid, why};
 use crate::{Ink, ink};
 use lithium_client::client::{Client, Notice, Outcome, Part, Snapshot, Ticket};
 use lithium_client::conversation::activity::{self, Activity};
@@ -67,7 +67,8 @@ impl Conversation {
         if removed {
             return Update::of(state.rows.clear(), Around::default(), None);
         }
-        let mut around = Around::of(&snapshot, at, &self.shared.name);
+        let unsaid = self.shared.unsaid(&snapshot);
+        let mut around = Around::of(&snapshot, at, &self.shared.name, &unsaid);
         around.writes = state.closed.is_none();
         if let Some(why) = &state.closed {
             around.said = Some(why.clone());
@@ -75,7 +76,7 @@ impl Conversation {
         }
         let Some(of) = snapshot.thread(at) else {
             // Out of reach, the page says that alone, and the thread opens as the link comes back.
-            around.opening = snapshot.up(Machine::HERE) && snapshot.up(at.machine);
+            around.opening = unsaid.up(&snapshot, Machine::HERE) && unsaid.up(&snapshot, at.machine);
             around.said = around.opening.then(|| said::OPENING.to_owned());
             return Update::of(state.rows.clear(), around, None);
         };
@@ -262,11 +263,11 @@ pub struct Standing {
     pub word: String,
 }
 
-/// A machine that is out of reach, in a word and in a sentence.
+/// A machine that is out of reach, in a word, and in a sentence once there is a reason to give.
 #[derive(uniffi::Record)]
 pub struct Away {
     pub word: Said,
-    pub said: String,
+    pub said: Option<String>,
 }
 
 /// What the agent is doing, as the library's activity line says it.
@@ -284,13 +285,14 @@ pub struct Doing {
 impl Around {
     /// The head is what the desktop app's says of the thread, and under it the project and the machine, which a phone has
     /// a line for.
-    fn of(snapshot: &Snapshot, at: ThreadAt, paired: &str) -> Self {
+    fn of(snapshot: &Snapshot, at: ThreadAt, paired: &str, unsaid: &Unsaid) -> Self {
         let head = snapshot.page_head(at);
         let machine = match at.machine {
             Machine::HERE => paired.to_owned(),
             machine => snapshot.roster().name(machine),
         };
-        let current = snapshot.up(Machine::HERE) && snapshot.up(at.machine) && !head.catching_up;
+        let up = unsaid.up(snapshot, Machine::HERE) && unsaid.up(snapshot, at.machine);
+        let current = up && !head.catching_up;
         let stands = page_bar::marked(&head.activity, head.stands, current);
         let titled = !head.title.is_empty();
         let on = [head.project, machine].into_iter().filter(|on| !on.is_empty());
@@ -303,7 +305,7 @@ impl Around {
                 ink: ink(stands.tone()),
                 word: stands.word().to_owned(),
             }),
-            away: away(snapshot, at.machine),
+            away: away(snapshot, at.machine, unsaid),
             ..Self::default()
         }
     }
@@ -321,13 +323,16 @@ impl Doing {
     }
 }
 
-pub(crate) fn away(snapshot: &Snapshot, machine: Machine) -> Option<Away> {
+pub(crate) fn away(snapshot: &Snapshot, machine: Machine, unsaid: &Unsaid) -> Option<Away> {
     let machines = snapshot.machines();
     let state = machines.iter().find(|state| state.machine == machine && machine != Machine::HERE)?;
-    let down = state.down.as_ref()?;
+    let down = unsaid.down(state)?;
     let (word, tone) = down::word(machine, down.outage, state.updating, false);
-    let said = down::apart(&state.name, down.outage).unwrap_or_else(|| down.reason.clone());
-    Some(Away { word: Said { text: format!("{} {word}", state.name), ink: ink(tone) }, said: sentence(&said) })
+    let said = down::apart(&state.name, down.outage).or_else(|| why(down).map(str::to_owned));
+    Some(Away {
+        word: Said { text: format!("{} {word}", state.name), ink: ink(tone) },
+        said: said.as_deref().map(sentence),
+    })
 }
 
 /// Which of the agent's work a conversation shows: the group's preference, as a phone keeps none of its own.

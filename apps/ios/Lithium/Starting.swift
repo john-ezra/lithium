@@ -49,7 +49,7 @@ struct NewThreadPage: View {
         VStack(spacing: 0) {
             if let draft = starting.draft, let starts = draft.box?.starts {
                 Head(title: starts.title, titled: true, on: starts.on) {}
-                if let page = phone.page, case .down = page.connection {
+                if let page = phone.page, page.connection.said {
                     LinkStanding(connection: page.connection).padding(.top, Size.unit * 3)
                 } else if let away = starts.away {
                     AwayStanding(away: away).padding(.top, Size.unit * 3)
