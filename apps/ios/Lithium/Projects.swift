@@ -16,7 +16,7 @@ struct Projects: View {
             switch page.connection {
             case .linking(let linking):
                 Note(lines: [linking], working: true)
-            case .up, .down:
+            case .up, .dropped, .down:
                 if page.empty.isEmpty {
                     rows
                 } else {
@@ -113,8 +113,9 @@ struct Projects: View {
     }
 }
 
-/// How the link to the machine stands, where it is down: the library's word and why, and a way out. Where nothing but
-/// pairing again brings the machine back, the way out pairs again; elsewhere it forgets the machine.
+/// How the link to the machine stands, where it is down: the library's word, and once it has one to give, why and a way
+/// out. Where nothing but pairing again brings the machine back, the way out pairs again; elsewhere it forgets the
+/// machine.
 struct LinkStanding: View {
     @Environment(\.look) private var look
     let connection: Connection
@@ -122,8 +123,13 @@ struct LinkStanding: View {
     var forget: (() -> Void)?
 
     var body: some View {
-        if case .down(let word, let why, _, let leave) = connection {
-            VStack(alignment: .leading, spacing: Size.unit * 2) {
+        switch connection {
+        case .linking, .up:
+            EmptyView()
+        case .dropped(let word):
+            block { Tag(said: word) }
+        case .down(let word, let why, _, let leave):
+            block {
                 Tag(said: word)
                 Text(why)
                     .font(.sans(Size.small, relativeTo: .footnote))
@@ -141,6 +147,11 @@ struct LinkStanding: View {
                     .padding(.vertical, -Size.unit * 3)
                 }
             }
+        }
+    }
+
+    private func block(@ViewBuilder _ says: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: Size.unit * 2, content: says)
             .padding(Size.unit * 4)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color(look.tones.pane), in: .rect(cornerRadius: Round.block))
@@ -150,6 +161,15 @@ struct LinkStanding: View {
             }
             .padding(.horizontal, Size.margin - Size.unit * 2)
             .padding(.bottom, Size.unit * 3)
+    }
+}
+
+extension Connection {
+    /// Whether the page says anything of the link, as it does where it is down.
+    var said: Bool {
+        switch self {
+        case .linking, .up: false
+        case .dropped, .down: true
         }
     }
 }

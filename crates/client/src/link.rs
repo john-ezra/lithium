@@ -217,8 +217,11 @@ pub struct Disconnected {
 /// What a link that is down waits for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outage {
-    /// No attempt to reach the daemon has ended yet, so nothing says whether it can be reached.
+    /// No attempt to reach the daemon has ended since the link was last up, so nothing says whether it can be reached:
+    /// as of a link whose connection has just ended, whose `reason` says how that connection ended and not why the
+    /// daemon is out of reach.
     Untried,
+    /// An attempt to reach the daemon failed, as `reason` says, and another follows.
     Retrying,
     /// The daemon speaks an older protocol. It is tried again, since updating its machine brings the two level.
     Older,
@@ -1072,7 +1075,7 @@ async fn keep(
             let Some(reason) = up.serve(queue, &told).await else { return };
             refresh.mark_unchanged();
             waits.dropped_after(since.elapsed());
-            if !told.tell(Heard::Dropped(Disconnected { reason, outage: Outage::Retrying })).await {
+            if !told.tell(Heard::Dropped(Disconnected { reason, outage: Outage::Untried })).await {
                 return;
             }
         }
