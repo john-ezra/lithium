@@ -7,7 +7,7 @@
 
 use crate::agents::{self, Agent, Lineage};
 use crate::click::{Click, Clicks, RowClick};
-use crate::fit::{columns, cut_end, one_line, wrapped, wrapped_within};
+use crate::fit::{columns, cut_end, one_line, span_columns, wrapped, wrapped_within};
 use crate::frame::Room;
 use crate::limits::{self, Grid};
 use crate::links;
@@ -463,7 +463,7 @@ impl Pen<'_> {
             let title = one_line(self.app, title);
             if let Some((added, removed)) = *lines {
                 let counts = line_counts(added, removed, theme);
-                let used = self.width(&first) + self.width(&counts);
+                let used = span_columns(self.app, &first) + span_columns(self.app, &counts);
                 if used >= self.inside {
                     return vec![first, self.spread(title.fg(theme.muted), counts)];
                 }
@@ -590,15 +590,11 @@ impl Pen<'_> {
     fn row(&self, line: Line, marked: Option<bool>) -> Line {
         let margin = usize::from(MARGIN);
         let Some(first) = marked else { return [" ".repeat(margin).into()].into_iter().chain(line).collect() };
-        let width = self.width(&line);
+        let width = span_columns(self.app, &line);
         let lead = format!("{:margin$}", if first { "›" } else { "" }).fg(self.theme.highlight_fg);
         let rest = " ".repeat(self.inside.saturating_sub(width) + margin).into();
         let lit = |span: Span<'static>| Span { style: span.style.bg(self.theme.highlight_bg), ..span };
         [lead].into_iter().chain(line).chain([rest]).map(lit).collect()
-    }
-
-    fn width(&self, line: &[Span<'_>]) -> usize {
-        line.iter().map(|span| columns(self.app, &span.content)).sum()
     }
 
     fn heading(&self, name: &'static str, right: Option<Span<'static>>) -> Line {
@@ -620,7 +616,7 @@ impl Pen<'_> {
 
     fn spread(&self, left: Span<'static>, right: impl IntoIterator<Item = Span<'static>>) -> Line {
         let right: Line = right.into_iter().collect();
-        let beside = self.width(&right);
+        let beside = span_columns(self.app, &right);
         let room = self.inside.saturating_sub(beside + usize::from(!right.is_empty()));
         let cut = cut_end(self.app, &left.content, room);
         let gap = self.inside.saturating_sub(columns(self.app, &cut) + beside);

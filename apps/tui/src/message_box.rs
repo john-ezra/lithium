@@ -380,7 +380,7 @@ impl MessageBox {
 
     fn directive(command: Command, words: &str, from_box: bool, cx: &mut dyn Context) {
         let text = match command {
-            Command::Handoff => crate::handoff::REQUEST.to_owned(),
+            Command::Handoff => lithium_client::handoff::REQUEST.to_owned(),
             Command::Compact => "/compact".to_owned(),
             Command::Goal => format!("/goal {words}"),
             _ => unreachable!(),

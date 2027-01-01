@@ -477,10 +477,6 @@ impl Feature for Chooser {
     }
 }
 
-pub fn can_choose(model: &feature::Model, command: Command) -> bool {
-    chooser::can_choose(model, command)
-}
-
 fn want_worktree(cx: &mut (impl Context + ?Sized), wants: bool) {
     cx.daemons().want_new_worktree(wants);
     cx.queue(Ask::ShowWorktree(wants));

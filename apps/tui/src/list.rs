@@ -18,7 +18,6 @@ use crate::fit::{one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::Room;
 use crate::keys;
 use crate::keys_line::KeysLine;
-use crate::not_loaded;
 use crate::window::Window;
 pub use display::StandingWord;
 use lithium_client::daemons::{Daemons, Ticket};
@@ -304,7 +303,8 @@ impl List {
         machines.sort_unstable();
         let said = |machine: &Machine| {
             let named = self.machines.paired_name(*machine);
-            not_loaded::message(app, &list.not_loaded[machine], self.home.as_deref(), named.as_deref())
+            lithium_client::down::not_loaded(&list.not_loaded[machine], self.home.as_deref(), named.as_deref())
+                .map(|said| one_line(app, &said))
         };
         machines.into_iter().filter_map(said).collect()
     }

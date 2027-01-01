@@ -5,7 +5,7 @@ use crate::click::{Click, Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::feature::{Answer, Context, Feature};
-use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
+use crate::fit::{columns, cut_end, one_line, shown_reason, span_columns, wrapped};
 use crate::frame::Room;
 use crate::keys_line::{KeysLine, Line as ClickedLine, NamedKeys};
 use crate::limits::Grid;
@@ -138,7 +138,7 @@ impl Usage {
         let theme = app.theme();
         let title = self.tabs.spans(app, Tab::ALL.map(|tab| boxed(tab.name(), tab == self.chosen.tab, &theme)), "");
         // A column of the title hangs in the margin, and a column parts it from what is beside it.
-        let beside = inside.saturating_sub(title.iter().map(|span| columns(app, &span.content)).sum::<usize>());
+        let beside = inside.saturating_sub(span_columns(app, &title));
         self.title.set_text(title);
         let (mut lines, headings, turned) = match self.chosen.tab.measure() {
             Some(measure) => {
