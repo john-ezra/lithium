@@ -144,6 +144,7 @@ pub const ADD_CHECKOUT: &str = "add_checkout";
 pub const ASSIGN_CHECKOUT: &str = "assign_checkout";
 
 pub const ARCHIVE_SUBAGENTS: &str = "archive_subagents";
+pub const ARCHIVE_WORKTREE: &str = "archive_worktree";
 pub const KEEP_AWAKE: &str = "keep_awake";
 
 pub const PROXIES: &str = "proxies";
@@ -179,6 +180,7 @@ impl Hello {
                 ADD_CHECKOUT.into(),
                 ASSIGN_CHECKOUT.into(),
                 ARCHIVE_SUBAGENTS.into(),
+                ARCHIVE_WORKTREE.into(),
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 KEEP_AWAKE.into(),
                 PROXIES.into(),
@@ -312,7 +314,7 @@ requests! {
         Reply => (),
         Seen => (),
         MarkUnread => (),
-        Organize => (),
+        Organize => Option<ArchiveWorktree>,
         ArchiveSubagents => (),
         RegenerateTitle => Retitled,
         PullRequestAct => PullRequestActOutcome,
@@ -329,6 +331,7 @@ requests! {
         SetDefaultMode => (),
         LetAgentsStartFast => (),
         SetKeepAwake => (),
+        SetRemoveWorktreesOnArchive => (),
         SetWriter => (),
         MergeFavorites => (),
         ChangeAccount => (),
@@ -432,6 +435,20 @@ pub struct Deleted {
     /// deleted either way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_removed: Option<String>,
+}
+
+/// What happened to the thread's worktree. The archive succeeded in every case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveWorktree {
+    Removed,
+    Uncommitted,
+    UncheckedFiles,
+    NestedCheckout,
+    InUse,
+    NoBranch,
+    Unverified,
+    GitRefused,
 }
 
 /// Files whose paths match, best first. `truncated` says more matched than these. A folder that cannot be read has
@@ -543,6 +560,9 @@ pub struct Workspace {
     /// Ask to postpone idle sleep while agents work here. Absent on daemons without this choice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_awake: Option<bool>,
+    /// Absent on daemons without this choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove_worktrees_on_archive: Option<bool>,
     /// The agent the user last sent a message on, if the daemon remembers one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_agent: Option<String>,
@@ -608,6 +628,8 @@ pub enum WorkspaceUpdate {
         agents_start_fast: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         keep_awake: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remove_worktrees_on_archive: Option<bool>,
     },
     Writer {
         writer: Option<Writer>,

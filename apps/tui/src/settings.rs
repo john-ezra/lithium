@@ -31,7 +31,7 @@ use crate::sidebar::{self, Sidebar};
 use crate::theme;
 use crate::window::Window;
 pub use configuration::Configuring;
-use lithium_client::daemons::{Ticket, WriterOffer};
+use lithium_client::daemons::{Daemons, NotSent, Ticket, WriterOffer};
 use lithium_client::data::{Account, AccountChange, RuntimeMode};
 use lithium_client::data::{PreferenceAction, Profile, Values};
 use lithium_client::keys::{Command, DialogKind, Hint};
@@ -179,6 +179,7 @@ pub struct SettingsValues {
     pub mode: RuntimeMode,
     pub agents_start_fast: bool,
     pub keep_awake: Option<bool>,
+    pub remove_worktrees_on_archive: Option<bool>,
     pub projects: Vec<ProjectHeld>,
 }
 
@@ -685,7 +686,15 @@ impl Settings {
             Section::Accounts => lines = self.logins.lines(&held.providers, &self.sign_ins, &fit),
             Section::AllAccounts => lines = self.logins.overview(&held.providers, &fit),
             Section::Providers => lines = self.providers(held, &fit),
-            Section::Threads => lines = settings::threads(held.mode, held.agents_start_fast, held.keep_awake),
+            Section::Threads => {
+                lines = settings::threads(
+                    held.mode,
+                    held.agents_start_fast,
+                    held.keep_awake,
+                    held.remove_worktrees_on_archive,
+                    &fit,
+                )
+            }
             Section::Projects if let Some(homing) = self.homing => {
                 if let Some(project) = projects::homing(&held.projects, homing) {
                     lines = projects::homes(project);
@@ -812,16 +821,10 @@ impl Dialog for Settings {
         }
         match choice {
             Some(SettingsChoice::Act(Act::Chose(Choice::KeepAwake(enabled)))) => {
-                if self.preference_request.is_none() {
-                    match around.daemons().set_keep_awake(self.target(), enabled) {
-                        Ok(ticket) => {
-                            around.hear(ticket);
-                            self.preference_request = Some(ticket);
-                        }
-                        Err(_) => self.tell("Cannot reach this machine."),
-                    }
-                }
-                DialogOutcome::Took
+                self.thread_setting(around, enabled, Daemons::set_keep_awake)
+            }
+            Some(SettingsChoice::Act(Act::Chose(Choice::RemoveWorktreesOnArchive(enabled)))) => {
+                self.thread_setting(around, enabled, Daemons::set_remove_worktrees_on_archive)
             }
             Some(SettingsChoice::Act(Act::Chose(Choice::Archived(at, command)))) => {
                 around.queue(Ask::Archived(at, command));
@@ -933,6 +936,24 @@ impl Settings {
 
     fn provider_pending(&self, act: Act) -> bool {
         self.provider_requests.iter().any(|(_, pending)| *pending == act)
+    }
+
+    fn thread_setting(
+        &mut self,
+        around: &mut dyn DialogSurroundings,
+        enabled: bool,
+        set: fn(&Daemons, Machine, bool) -> Result<Ticket, NotSent>,
+    ) -> DialogOutcome {
+        if self.preference_request.is_none() {
+            match set(around.daemons(), self.target(), enabled) {
+                Ok(ticket) => {
+                    around.hear(ticket);
+                    self.preference_request = Some(ticket);
+                }
+                Err(_) => self.tell("Cannot reach this machine."),
+            }
+        }
+        DialogOutcome::Took
     }
 
     fn provider_action(&mut self, machine: Machine, act: Act, cx: &mut dyn DialogSurroundings) {
@@ -1144,7 +1165,7 @@ impl Feature for Settings {
                 Answer::Response(Response::Machines(
                     lithium_client::response::machines::MachinesResponse::Preferences(_),
                 )) => {}
-                Answer::Response(Response::Agent(AgentResponse::KeepAwakeSet)) => {}
+                Answer::Response(Response::Agent(AgentResponse::ThreadSettingChanged)) => {}
                 Answer::Response(Response::Refused(why)) => self.tell(&shown_reason(app, &why)),
                 _ => self.tell("Connection lost. Check the preference when the machine reconnects."),
             }

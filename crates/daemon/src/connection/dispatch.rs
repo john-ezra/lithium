@@ -312,6 +312,10 @@ impl<W> Connection<'_, W> {
                 let set = daemon.remembered().set_keep_awake(asked.enabled);
                 Replying::Now(asked.replier(request).reply(listed(set.map(|at| ((), at)))))
             }
+            ClientMessage::SetRemoveWorktreesOnArchive(asked) => {
+                let set = daemon.remembered().set_remove_worktrees_on_archive(asked.enabled);
+                Replying::Now(asked.replier(request).reply(listed(set.map(|at| ((), at)))))
+            }
             ClientMessage::ArchiveSubagents(asked) => {
                 let reply = asked.replier(request);
                 if !self.caller.is_linked() {
@@ -326,7 +330,17 @@ impl<W> Connection<'_, W> {
             ClientMessage::Organize(asked) => {
                 let reply = asked.replier(request);
                 let request::Organize { thread, change } = asked;
-                Replying::Now(reply.reply(done_at(daemon.organize(thread, change).map_err(Failure::refused))))
+                let organized = daemon.organize(thread, change.clone()).map_err(Failure::refused);
+                if let Ok(at) = &organized
+                    && change == lithium_protocol::OrganizeAction::Archive
+                    && self.hello.offers(lithium_protocol::ARCHIVE_WORKTREE)
+                    && daemon.remembered().remove_worktrees_on_archive()
+                {
+                    let (daemon, at) = (daemon.clone(), at.clone());
+                    Replying::run(reply, async move { (Ok(daemon.archive_worktree(thread).await), at) })
+                } else {
+                    Replying::Now(reply.reply(done(organized.map(|at| (None, at)))))
+                }
             }
             ClientMessage::ProviderSignIn(asked) => {
                 let daemon = daemon.clone();
@@ -564,16 +578,18 @@ impl<W> Connection<'_, W> {
                 let acting =
                     daemon.acting(asked.thread).ok_or_else(|| Failure::not_found(no_such_thread(asked.thread)));
                 let act = asked.act.clone();
-                let source = acting.map(|acting| {
+                let source = acting.and_then(|acting| {
+                    let using = daemon.using_worktree(&acting.thread.folder()).map_err(Failure::refused)?;
                     let (tell, told) = mpsc::unbounded_channel();
                     tokio::spawn(async move {
+                        let _using = using;
                         // Fails only once the stream has been left, when no one waits for the rest.
                         let progress = |step: &str| drop(tell.send(Streamed::Item(step.to_owned())));
                         let acted = crate::git_actions::act(acting, act, progress).await;
                         let end = acted.map_or_else(|reason| Ended::Failed(Failure::failed(reason)), Ended::Completed);
                         let _ = tell.send(Streamed::End(end));
                     });
-                    told
+                    Ok(told)
                 });
                 self.open_stream(asked.replier(request), asked.streamer(request), source)
             }
@@ -596,6 +612,7 @@ impl<W> Connection<'_, W> {
                 let request::Switch { folder, branch, create } = asked;
                 let daemon = daemon.clone();
                 Replying::run(reply, async move {
+                    let _using = daemon.using_worktree(&folder).map_err(Failure::refused)?;
                     let folder = Path::new(&folder);
                     daemon
                         .git()

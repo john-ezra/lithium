@@ -202,6 +202,7 @@ pub(crate) enum ListChange {
     AgentSettings {
         agents_start_fast: bool,
         keep_awake: Option<bool>,
+        remove_worktrees_on_archive: bool,
     },
     Accounts,
     Models(String, lithium_protocol::ModelList),
@@ -609,6 +610,12 @@ impl Thread {
     pub(crate) fn settled(&self) -> bool {
         let state = self.record.peek();
         !state.turn.running() && state.log.thread().waiting.is_empty()
+    }
+
+    pub(crate) fn idle_in_archive(&self) -> bool {
+        let state = self.record.peek();
+        let thread = state.log.thread();
+        thread.place.archived.is_some() && !state.working() && !state.setup.running() && thread.commands.is_empty()
     }
 
     pub(crate) fn working(&self) -> bool {

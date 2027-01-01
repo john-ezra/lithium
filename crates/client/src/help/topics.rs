@@ -220,6 +220,11 @@ pub(super) const TOPICS: &[Page] = &[
                 Some(Command::Worktree),
             ),
             Row::new(
+                "Archive a worktree thread",
+                "Turn on Remove clean worktrees on archive in the machine’s Thread defaults to free up space. The branch stays. Ignored files go with the worktree.",
+                Some(Command::Archive),
+            ),
+            Row::new(
                 "Review changes",
                 "Compare one turn or the whole thread. Select lines in the diff and leave a comment to send with your next message.",
                 Some(Command::Changes),

@@ -79,6 +79,10 @@ impl Client {
     pub fn set_keep_awake(&self, machine: Machine, enabled: bool) -> Ticket {
         self.ask(move |daemons| daemons.set_keep_awake(machine, enabled))
     }
+
+    pub fn set_remove_worktrees_on_archive(&self, machine: Machine, enabled: bool) -> Ticket {
+        self.ask(move |daemons| daemons.set_remove_worktrees_on_archive(machine, enabled))
+    }
 }
 
 impl Snapshot {

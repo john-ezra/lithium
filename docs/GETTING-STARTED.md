@@ -207,6 +207,10 @@ Before a thread's first message, you choose where it works:
 
 Lithium makes the worktree under `~/.lithium/worktrees`, on a new branch named after your first message. The worktree starts from the branch you pick, or else the repository's default branch, so uncommitted changes in your own checkout do not come along. Lithium copies in the private files you chose for the project and runs the project's setup command. You set both under **Settings > Projects**. Deleting the thread offers to remove its worktree too, and the branch stays.
 
+Archiving keeps the worktree by default. To free up space, open **Settings**, choose the machine that runs the thread, and turn on **Thread defaults > Remove clean worktrees on archive**. This also applies to **Archive settled threads**. Lithium removes only worktrees it created for those threads. It keeps the worktree if Git finds uncommitted changes or untracked files, another unarchived thread uses it, or Lithium cannot confirm that removal is safe. The confirmation tells you why.
+
+The local branch and its commits stay, even if you never pushed them. **Ignored files disappear with the worktree**, including local `.env` files and installed dependencies. Unarchiving in **Settings > Archive** restores the conversation. To resume work, check out the branch in a worktree at its original path and restore any private files and dependencies you need.
+
 `Leader g g` commits, pushes, or opens a pull request. Leave the commit message blank and Lithium writes one. Once a thread has a pull request, `Leader g p` shows its diff, reviews, and checks. You can reply, rerun failed jobs, or merge from the same pane.
 
 ### Delegation

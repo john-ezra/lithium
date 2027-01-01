@@ -11,7 +11,7 @@ fn agents() -> Agents {
 
 /// Why it was refused, if it was.
 async fn organize(client: &mut Client, thread: ThreadId, change: OrganizeAction) -> Result<(), String> {
-    client.call(request::Organize { thread, change }).await.map_err(|failure| failure.message)
+    client.call(request::Organize { thread, change }).await.map(drop).map_err(|failure| failure.message)
 }
 
 #[test]

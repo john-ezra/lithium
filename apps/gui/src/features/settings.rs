@@ -221,7 +221,13 @@ impl Settings {
                 settings::general(page, &DesktopFit)
             }
             Section::Threads => match snapshot.offer(on) {
-                Some(offer) => settings::threads(offer.default_mode, offer.agents_start_fast, offer.keep_awake),
+                Some(offer) => settings::threads(
+                    offer.default_mode,
+                    offer.agents_start_fast,
+                    offer.keep_awake,
+                    offer.remove_worktrees_on_archive,
+                    &DesktopFit,
+                ),
                 None => vec![Line::Said("Asking the daemon…".to_owned())],
             },
             Section::AllAccounts => self.logins.overview(&hosts(cx), &DesktopFit),

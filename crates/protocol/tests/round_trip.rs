@@ -808,6 +808,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         default_mode: RuntimeMode::Auto,
         agents_start_fast: true,
         keep_awake: Some(false),
+        remove_worktrees_on_archive: Some(true),
         last_agent: Some(text.clone()),
         writer: writer.clone(),
         writers: vec![text.clone()],
@@ -826,6 +827,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         default_mode: RuntimeMode::FullAccess,
         agents_start_fast: false,
         keep_awake: None,
+        remove_worktrees_on_archive: None,
         last_agent: None,
         writer: None,
         writers: Vec::new(),
@@ -906,7 +908,12 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&WorkspaceUpdate::NewThreads { mode: RuntimeMode::FullAccess, agent: None });
     round_trip(&ClientMessage::LetAgentsStartFast(request::LetAgentsStartFast { allowed: true }));
     round_trip(&ClientMessage::SetKeepAwake(request::SetKeepAwake { enabled: false }));
-    round_trip(&WorkspaceUpdate::AgentSettings { agents_start_fast: true, keep_awake: Some(true) });
+    round_trip(&ClientMessage::SetRemoveWorktreesOnArchive(request::SetRemoveWorktreesOnArchive { enabled: true }));
+    round_trip(&WorkspaceUpdate::AgentSettings {
+        agents_start_fast: true,
+        keep_awake: Some(true),
+        remove_worktrees_on_archive: Some(false),
+    });
     round_trip(&ClientMessage::Seen(request::Seen { thread, turn: item }));
     round_trip(&ClientMessage::MarkUnread(request::MarkUnread { thread }));
     reply_round_trip(project.clone());

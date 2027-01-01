@@ -1,13 +1,13 @@
 //! Replies to [`crate::commands::thread`].
 
-use lithium_protocol::{RemovableWorktree, ThreadId};
+use lithium_protocol::{ArchiveWorktree, RemovableWorktree, ThreadId};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ThreadResponse {
     /// The worktree that deleting the thread may remove; none where it could remove none.
     Worktree(Option<RemovableWorktree>),
     /// The thread shows the change.
-    Organized,
+    Organized(Option<ArchiveWorktree>),
     /// The thread is deleted and gone from the list, with, where its worktree was to be removed and was not, why.
     Deleted(Option<String>),
     /// The thread asked for, a fork, or a side chat, now held and followed.

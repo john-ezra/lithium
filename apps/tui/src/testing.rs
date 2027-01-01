@@ -326,6 +326,7 @@ impl From<WholeList> for WorkspaceUpdate {
             default_mode: Default::default(),
             agents_start_fast: false,
             keep_awake: None,
+            remove_worktrees_on_archive: None,
             last_agent: None,
             writer: None,
             writers: Vec::new(),
