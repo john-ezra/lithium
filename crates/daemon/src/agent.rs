@@ -17,7 +17,7 @@ use std::io;
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use tokio::sync::{mpsc, oneshot};
 
@@ -366,7 +366,7 @@ pub struct Turn {
     /// The route that ran out of usage, if the provider gave no reset time.
     limited: Option<Arc<dyn crate::accounts::Through>>,
     /// The turn's [`ItemKind::Todos`] item, once the agent has said its list, with the list as it last said it.
-    todos: Option<(ItemId, Vec<Todo>)>,
+    todos: Mutex<Option<(ItemId, Vec<Todo>)>>,
 }
 
 /// Kept with the provider's program; dropped, it tells that none runs.
@@ -501,7 +501,7 @@ impl Turn {
             attached,
             set_aside: false,
             limited: None,
-            todos,
+            todos: Mutex::new(todos),
         };
         Some((turn, interrupted))
     }
@@ -521,7 +521,7 @@ impl Turn {
             attached: Vec::new(),
             set_aside: false,
             limited: None,
-            todos: None,
+            todos: Mutex::default(),
         })
     }
 
@@ -554,12 +554,12 @@ impl Turn {
     }
 
     /// Whole in the thread's file once this returns, or not at all.
-    pub(crate) fn record_run(&mut self, line: RunLine) -> Result<(), RecordFailure> {
+    pub(crate) fn record_run(&self, line: RunLine) -> Result<(), RecordFailure> {
         self.record.record_run(line)
     }
 
     /// Does nothing for a turn already open.
-    pub fn taken_up(&mut self) {
+    pub fn taken_up(&self) {
         self.record.take_up();
     }
 
@@ -584,11 +584,17 @@ impl Turn {
         }
     }
 
+    /// What [`Self::from_user`] would have returned from here on, for an agent that does several things at once in the
+    /// turn and hears the user beside them.
+    pub(crate) fn hears_user(&mut self) -> mpsc::UnboundedReceiver<FromUser> {
+        std::mem::replace(&mut self.from_user, mpsc::unbounded_channel().1)
+    }
+
     /// `text` is one line. The request stays open until the answer comes from [`Self::from_user`]; an agent that no
     /// longer needs the answer fails it, and one still open when the turn ends fails with it. A request asked after an
     /// interrupt ends at once, unanswered.
     pub async fn ask(
-        &mut self,
+        &self,
         text: &str,
         call: Option<&OpenItem>,
         input: Option<&str>,
@@ -598,7 +604,7 @@ impl Turn {
     }
 
     pub(crate) async fn ask_for(
-        &mut self,
+        &self,
         native: Option<&str>,
         text: &str,
         call: Option<&OpenItem>,
@@ -616,11 +622,11 @@ impl Turn {
     }
 
     /// They fail as a request from [`Self::ask`] does. Questions asked after an interrupt end at once, unanswered.
-    pub fn ask_questions(&mut self, questions: Vec<Question>) -> OpenItem {
+    pub fn ask_questions(&self, questions: Vec<Question>) -> OpenItem {
         self.ask_questions_for(None, questions)
     }
 
-    pub(crate) fn ask_questions_for(&mut self, native: Option<&str>, questions: Vec<Question>) -> OpenItem {
+    pub(crate) fn ask_questions_for(&self, native: Option<&str>, questions: Vec<Question>) -> OpenItem {
         self.record.take_up();
         OpenItem(self.record.ask_questions(native, questions))
     }
@@ -714,24 +720,25 @@ impl Turn {
         self.opening
     }
 
-    pub fn start_item(&mut self, kind: ItemKind, text: &str) -> OpenItem {
+    pub fn start_item(&self, kind: ItemKind, text: &str) -> OpenItem {
         self.record.take_up();
         let text = text.to_owned();
         OpenItem(self.record.start(|item| ThreadEvent::ItemStarted { item, kind, text, at: None }))
     }
 
     /// For an item that is whole as it starts.
-    pub fn say(&mut self, kind: ItemKind, text: &str) {
+    pub fn say(&self, kind: ItemKind, text: &str) {
         let item = self.start_item(kind, text);
         self.complete(item);
     }
 
     /// The agent's list of its own work, whole, as it now stands. The first the turn is told starts its
     /// [`ItemKind::Todos`] item, and each after that records only what changed.
-    pub(crate) fn todos(&mut self, todos: Vec<Todo>) {
+    pub(crate) fn todos(&self, todos: Vec<Todo>) {
         self.record.take_up();
-        let (item, was) = match self.todos.take() {
-            Some(held) => held,
+        let mut held = self.todos.lock().expect("the list is only ever replaced");
+        let (item, was) = match held.take() {
+            Some(said) => said,
             None => {
                 let started =
                     |item| ThreadEvent::ItemStarted { item, kind: ItemKind::Todos, text: String::new(), at: None };
@@ -741,22 +748,22 @@ impl Turn {
         if let Some(changed) = ThreadEvent::todos_changed(item, &was, &todos) {
             self.record.publish(changed);
         }
-        self.todos = Some((item, todos));
+        *held = Some((item, todos));
     }
 
-    pub fn append(&mut self, item: &OpenItem, text: &str) {
+    pub fn append(&self, item: &OpenItem, text: &str) {
         self.record.append(item.0, text);
     }
 
     /// On an error the item is left without it.
-    pub async fn attach(&mut self, item: &OpenItem, media_type: &str, content: Vec<u8>) -> io::Result<()> {
+    pub async fn attach(&self, item: &OpenItem, media_type: &str, content: Vec<u8>) -> io::Result<()> {
         let attachment = self.kept(media_type, content).await?;
         self.record.publish(ThreadEvent::AttachmentAdded { item: item.0, attachment });
         Ok(())
     }
 
     /// Whole, in place of anything said of it before. If it cannot be kept, the call says why in its place.
-    pub(crate) async fn give_input(&mut self, item: &OpenItem, given: ItemInput) {
+    pub(crate) async fn give_input(&self, item: &OpenItem, given: ItemInput) {
         const WHAT: &str = "the input this call was given";
         let input = match given {
             ItemInput::Command(command) => {
@@ -853,11 +860,11 @@ impl Turn {
         self.record.show_starting(starting);
     }
 
-    pub fn complete(&mut self, OpenItem(item): OpenItem) {
+    pub fn complete(&self, OpenItem(item): OpenItem) {
         self.record.end(item, ThreadEvent::ItemCompleted { item, at: None });
     }
 
-    pub(crate) fn fail(&mut self, OpenItem(item): OpenItem) {
+    pub(crate) fn fail(&self, OpenItem(item): OpenItem) {
         self.record.end(item, ThreadEvent::ItemFailed { item, at: None });
     }
 

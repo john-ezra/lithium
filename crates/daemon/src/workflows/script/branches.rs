@@ -1,0 +1,247 @@
+//! The branches of a script that runs: its body, and each function it gives `parallel`, all alike. A branch is a
+//! coroutine that makes one call after another and waits for each. The body is the branch at the empty place, and the
+//! second branch of its third call is at `[3, 2]`, so a call's place, and with it its answer on record, never depends
+//! on which branch got there first.
+
+use super::{Answer, Called, Declaration, Ending, Engine, Moved, Said, read_call, said};
+use mlua::thread::ThreadStatus;
+use mlua::{Function, IntoLuaMulti, Lua, MultiValue, Table, Thread, Value};
+use std::collections::{BTreeMap, VecDeque};
+
+type Place = Vec<u32>;
+
+pub(super) struct Branches<'a> {
+    engine: &'a Engine,
+    declaration: &'a Declaration,
+    /// Those that have yet to end.
+    open: BTreeMap<Place, Branch>,
+    made: u32,
+    /// What [`Said::In`] last told.
+    within: Vec<String>,
+}
+
+struct Branch {
+    thread: Thread,
+    made: u32,
+    /// The one it began last, and after it those that branches of its own failed in, which are not done for that.
+    steps: Vec<String>,
+    gathering: Option<Gathering>,
+}
+
+/// The branches a branch waits for.
+struct Gathering {
+    results: Table,
+    all: usize,
+    ended: usize,
+    /// By the branch's number.
+    failed: BTreeMap<u32, String>,
+}
+
+/// What a script asks for.
+pub(super) enum Asked {
+    Step(String),
+    Call(super::Call),
+    Parallel(Vec<Function>),
+    Stop(String),
+}
+
+impl<'a> Branches<'a> {
+    pub(super) fn new(engine: &'a Engine, declaration: &'a Declaration) -> Self {
+        Self { engine, declaration, open: BTreeMap::new(), made: 0, within: Vec::new() }
+    }
+
+    pub(super) fn begin(&mut self, task: &str) -> Moved {
+        self.moved(|branches| {
+            branches.branch(Place::new(), &branches.declaration.body)?;
+            Ok((Place::new(), task.into_lua_multi(&branches.engine.lua)?))
+        })
+    }
+
+    pub(super) fn answer(&mut self, mut at: Place, answer: Answer) -> Moved {
+        self.moved(|branches| {
+            at.pop();
+            Ok((at, answered(&branches.engine.lua, answer)?))
+        })
+    }
+
+    fn moved(&mut self, given: impl FnOnce(&mut Self) -> mlua::Result<(Place, MultiValue)>) -> Moved {
+        let mut said = Vec::new();
+        let gone_on = given(self).and_then(|(at, given)| self.go_on(at, given, &mut said));
+        let ended = gone_on.unwrap_or_else(|error| Some(Ending::Failed(self.engine.why(&error))));
+        Moved { said, ended }
+    }
+
+    fn branch(&mut self, at: Place, body: &Function) -> mlua::Result<()> {
+        let thread = self.engine.lua.create_thread(body.clone())?;
+        self.open.insert(at, Branch { thread, made: 0, steps: Vec::new(), gathering: None });
+        Ok(())
+    }
+
+    /// Until every branch waits for an answer, or the script ends. An error ends it too.
+    fn go_on(&mut self, at: Place, given: MultiValue, said: &mut Vec<Said>) -> mlua::Result<Option<Ending>> {
+        let lua = &self.engine.lua;
+        let mut ready = VecDeque::from([(at, given)]);
+        while let Some((at, given)) = ready.pop_front() {
+            let Some(branch) = self.open.get(&at) else { continue };
+            let thread = branch.thread.clone();
+            let resumed = self.engine.resume(&thread, given);
+            if self.engine.limits.passed.get().is_some() {
+                return resumed.map(|_| None);
+            }
+            if thread.status() != ThreadStatus::Resumable {
+                let ended = resumed.map(|returned| returned.into_iter().next().unwrap_or(Value::Nil));
+                let ended = ended.map_err(|error| super::said(&error));
+                if at.is_empty() {
+                    return Ok(Some(ended.map_or_else(Ending::Failed, |_| Ending::Finished)));
+                }
+                ready.extend(self.end(&at, ended)?);
+                self.tell_steps(said);
+                continue;
+            }
+            let asked = match self.read(resumed?) {
+                Ok(asked) => asked,
+                Err(why) => {
+                    ready.push_front((at, (false, why).into_lua_multi(lua)?));
+                    continue;
+                }
+            };
+            self.made += 1;
+            if self.made > self.declaration.max_calls {
+                return Ok(Some(Ending::Failed(too_many(self.declaration.max_calls))));
+            }
+            let Some(branch) = self.open.get_mut(&at) else { continue };
+            branch.made += 1;
+            let place = [&at[..], &[branch.made]].concat();
+            match asked {
+                Asked::Stop(reason) => return Ok(Some(Ending::Stopped(reason))),
+                Asked::Step(step) => {
+                    branch.steps = vec![step];
+                    self.tell_steps(said);
+                    ready.push_front((at, true.into_lua_multi(lua)?));
+                }
+                Asked::Call(call) => said.push(Said::Called(Called { at: place, call, step: self.step(&at) })),
+                Asked::Parallel(bodies) if bodies.is_empty() => {
+                    ready.push_front((at, (true, lua.create_table()?).into_lua_multi(lua)?));
+                }
+                Asked::Parallel(bodies) => {
+                    let (results, failed) = (lua.create_table()?, BTreeMap::new());
+                    branch.gathering = Some(Gathering { results, all: bodies.len(), ended: 0, failed });
+                    for (number, body) in (1..).zip(&bodies) {
+                        let at = [&place[..], &[number]].concat();
+                        self.branch(at.clone(), body)?;
+                        ready.push_back((at, MultiValue::new()));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn read(&self, mut asked: MultiValue) -> Result<Asked, String> {
+        let mut next = || asked.pop_front().unwrap_or(Value::Nil);
+        let (name, first, second) = (next(), next(), next());
+        let name = name.as_string().map(|name| name.to_string_lossy()).unwrap_or_default();
+        let asked = read_call(&name, first, second)?;
+        match &asked {
+            Asked::Step(step) if !self.declaration.declared.steps.contains(step) => {
+                Err(format!("step \"{step}\" is not among the steps the workflow declares"))
+            }
+            _ => Ok(asked),
+        }
+    }
+
+    /// The branch that waits for this one, once it waits for no other, with what it is given.
+    fn end(&mut self, at: &[u32], ended: Result<Value, String>) -> mlua::Result<Option<(Place, MultiValue)>> {
+        let lua = &self.engine.lua;
+        let Some(branch) = self.open.remove(at) else { return Ok(None) };
+        let (outer, number) = (at[..at.len() - 2].to_vec(), at[at.len() - 1]);
+        let Some(waits) = self.open.get_mut(&outer) else { return Ok(None) };
+        let Some(gathering) = &mut waits.gathering else { return Ok(None) };
+        gathering.ended += 1;
+        match ended {
+            // A list with a nil in it would seem to end there.
+            Ok(Value::Nil) => gathering.results.raw_set(number, false)?,
+            Ok(value) => gathering.results.raw_set(number, value)?,
+            Err(why) => {
+                gathering.failed.insert(number, why);
+                waits.steps.extend(branch.steps);
+            }
+        }
+        if gathering.ended < gathering.all {
+            return Ok(None);
+        }
+        let gathered = waits.gathering.take().map(|Gathering { results, all, failed, .. }| match failed.is_empty() {
+            true => (true, results).into_lua_multi(lua),
+            false => (false, told(all, &failed)).into_lua_multi(lua),
+        });
+        gathered.map(|given| Ok((outer, given?))).transpose()
+    }
+
+    /// The one the branch is in, which until it begins one of its own is that of the branch it came from.
+    fn step(&self, mut at: &[u32]) -> Option<String> {
+        loop {
+            if let Some(step) = self.open.get(at).and_then(|branch| branch.steps.first()) {
+                return Some(step.clone());
+            }
+            at = at.get(..at.len().checked_sub(2)?)?;
+        }
+    }
+
+    fn tell_steps(&mut self, said: &mut Vec<Said>) {
+        let begun = |step: &&String| self.open.values().any(|branch| branch.steps.contains(step));
+        let within: Vec<String> = self.declaration.declared.steps.iter().filter(begun).cloned().collect();
+        if within != self.within {
+            self.within = within;
+            said.push(Said::In(self.within.clone()));
+        }
+    }
+}
+
+fn told(all: usize, failed: &BTreeMap<u32, String>) -> String {
+    let each: Vec<String> = failed.iter().map(|(number, why)| format!("Branch {number}: {why}")).collect();
+    format!("{} of {all} parallel branches failed. {}", failed.len(), each.join("\n"))
+}
+
+fn too_many(most: u32) -> String {
+    format!(
+        "The workflow made {most} calls to Lithium, which is the most a run of it may make, so it was stopped. It may \
+         loop by mistake. One that needs more sets max_calls beside its steps."
+    )
+}
+
+/// The error names what is wrong in words for the one who wrote the script.
+pub(super) fn bodies(given: Value) -> Result<Vec<Function>, String> {
+    const SHAPE: &str = "parallel takes a list of functions, one for each branch, as {function() return agent{brief = \
+                         \"...\"} end, function() ... end}";
+    let Value::Table(given) = given else { return Err(SHAPE.to_owned()) };
+    let count = given.pairs::<Value, Value>().count();
+    let bodies: Vec<Value> = given.sequence_values().collect::<mlua::Result<_>>().map_err(|error| said(&error))?;
+    if bodies.len() != count {
+        return Err(SHAPE.to_owned());
+    }
+    let body = |value: Value| value.as_function().cloned().ok_or_else(|| SHAPE.to_owned());
+    bodies.into_iter().map(body).collect()
+}
+
+fn answered(lua: &Lua, answer: Answer) -> mlua::Result<MultiValue> {
+    let told = lua.create_table()?;
+    match answer {
+        Answer::Done => return true.into_lua_multi(lua),
+        Answer::Refused(why) => return (false, why).into_lua_multi(lua),
+        Answer::Read { text } => return (true, text).into_lua_multi(lua),
+        Answer::Agent { reply, thread } => {
+            told.set("reply", reply)?;
+            told.set("thread", thread.0.to_string())?;
+        }
+        Answer::Ran { code, output, .. } => {
+            told.set("ok", code == Some(0))?;
+            told.set("code", code)?;
+            told.set("output", output)?;
+        }
+        Answer::Asked { choice, text } => {
+            told.set("choice", choice)?;
+            told.set("text", text)?;
+        }
+    }
+    (true, told).into_lua_multi(lua)
+}

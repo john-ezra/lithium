@@ -1,22 +1,18 @@
 use super::*;
 
 async fn said_by(body: &str) -> Vec<String> {
-    let mut playing = Playing::start(&format!("workflow('w', {{steps = {{'a'}}}}, function()\n{body}\nend)"), "");
+    let script = format!("workflow('w', {{steps = {{'a'}}}}, function()\n{body}\nend)");
+    let (mut playing, mut moved) = Playing::start(&script, "").await.unwrap_or_else(|why| panic!("{why}"));
     let mut said = Vec::new();
-    loop {
-        match playing.next().await {
-            Said::Called(Call::Say(text), answering) => {
-                said.push(text);
-                let _ = answering.send(Answer::Done);
-            }
-            Said::Step(step, _) => panic!("it entered step {step:?}"),
-            Said::Called(call, _) => panic!("it asked for {call:?}"),
-            Said::Ended(ending) => {
-                assert_eq!(ending, Ending::Finished);
-                return said;
-            }
-        }
+    while moved.ended.is_none() {
+        let Some(Said::Called(Called { at, call: Call::Say(text), .. })) = moved.said.pop() else {
+            panic!("it asked for {:?}", moved.said);
+        };
+        said.push(text);
+        moved = playing.answer(at, Answer::Done).await;
     }
+    assert_eq!(moved.ended, Some(Ending::Finished));
+    said
 }
 
 /// Anything more, as a clock or a random number, would differ as a run goes on after a restart, and the script would
@@ -38,7 +34,7 @@ async fn a_script_reaches_nothing_but_plain_values_and_what_is_recorded() {
     .await;
 
     let expected = [
-        "_G _VERSION agent ask assert error getmetatable ipairs math next pairs pcall rawequal rawget rawlen rawset read \
+        "_G _VERSION agent ask assert error getmetatable ipairs math next pairs parallel pcall rawequal rawget rawlen rawset read \
          run say select setmetatable step stop string table tonumber tostring type utf8 workflow xpcall",
         "abs acos asin atan atan2 ceil cos cosh deg exp floor fmod frexp huge ldexp log log10 max maxinteger min \
          mininteger modf pi pow rad sin sinh sqrt tan tanh tointeger type ult",

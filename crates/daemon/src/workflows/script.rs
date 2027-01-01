@@ -3,14 +3,19 @@
 //! in the answers to its calls. Given the same answers it therefore asks for the same things again, which is how a run
 //! goes on after a restart. Nothing else in the daemon knows of Lua.
 
+mod branches;
+
 use crate::agent;
+use branches::{Asked, Branches, bodies};
 use lithium_protocol::ThreadId;
 use mlua::chunk::ChunkMode;
-use mlua::{Function, HookTriggers, IntoLuaMulti, Lua, LuaOptions, MultiValue, StdLib, Table, Value, VmState};
+use mlua::thread::ThreadStatus;
+use mlua::{Function, HookTriggers, IntoLuaMulti, Lua, LuaOptions, MultiValue, StdLib, Table, Thread, Value, VmState};
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
@@ -31,8 +36,11 @@ const ENDS_WITHIN: Duration = Duration::from_secs(5);
 /// How often the time is looked at, in Lua's instructions.
 const LOOKS_EVERY: u32 = 10_000;
 
-/// So that a script that loops over its calls ends too, and its record with it.
-const CALLS: u32 = 10_000;
+/// So that a script that loops over its calls ends too, before it has spent much. A script may set its own.
+const MAX_CALLS: u32 = 500;
+
+/// How many agents work at once where the script does not say.
+const AGENTS_AT_ONCE: u32 = 4;
 
 const STACK: usize = 8 << 20;
 
@@ -40,8 +48,6 @@ const TOO_LONG: &str = "The workflow's script worked for 10 seconds without aski
                         stopped. It may loop forever.";
 
 const TOO_MUCH: &str = "The workflow's script used more than 64 MB of memory, so it was stopped.";
-
-const TOO_MANY: &str = "The workflow made 10,000 calls, which is the most one run may make, so it was stopped.";
 
 const INSIDE_LUA: &str = "The workflow's script called Lithium from a function it gave table.sort or string.gsub, which \
                           cannot wait for an answer. Make the call outside it.";
@@ -63,11 +69,6 @@ pub(crate) enum Call {
     Read { path: String },
     Ask { title: String, choices: Vec<String> },
     Say(String),
-}
-
-enum Requested {
-    Step(String),
-    Call(Call),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -118,45 +119,82 @@ pub(crate) enum Ending {
     Failed(String),
 }
 
+/// What a script did from when it was last given something until every branch of it waited, or it ended.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Moved {
+    /// In the order it came to them.
+    pub(crate) said: Vec<Said>,
+    pub(crate) ended: Option<Ending>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Said {
-    Step(String, oneshot::Sender<Answer>),
-    Called(Call, oneshot::Sender<Answer>),
-    Ended(Ending),
+    /// The steps its branches are in from here on.
+    In(Vec<String>),
+    Called(Called),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Called {
+    /// As the record of a run names it.
+    pub(crate) at: Vec<u32>,
+    pub(crate) call: Call,
+    /// The step the branch that makes it is in.
+    pub(crate) step: Option<String>,
 }
 
 /// A script that runs, on a thread of its own, which ends soon after this is dropped.
+///
+/// It is given one answer at a time and heard out before it is given the next, so all it does follows from the answers
+/// and their order, whatever its branches share.
 pub(crate) struct Playing {
-    said: mpsc::UnboundedReceiver<Said>,
-    ended: bool,
+    pub(crate) agents_at_once: usize,
+    answering: std_mpsc::Sender<(Vec<u32>, Answer)>,
+    moved: mpsc::UnboundedReceiver<Moved>,
 }
 
 impl Playing {
-    pub(crate) fn start(script: &str, task: &str) -> Self {
-        let (saying, said) = mpsc::unbounded_channel();
+    /// The error is why the script cannot run.
+    pub(crate) async fn start(script: &str, task: &str) -> Result<(Self, Moved), String> {
+        let (opening, opened) = oneshot::channel();
+        let (answering, answers) = std_mpsc::channel();
+        let (moving, moved) = mpsc::unbounded_channel();
         let (script, task) = (script.to_owned(), task.to_owned());
-        let closing = saying.clone();
-        let started = on_its_own(move || {
-            let ending = play(&script, &task, &saying).unwrap_or_else(|ending| ending);
-            let _ = saying.send(Said::Ended(ending));
-        });
-        if let Err(why) = started {
-            let _ = closing.send(Said::Ended(Ending::Failed(why)));
-        }
-        Self { said, ended: false }
+        on_its_own(move || {
+            let gone = moving.clone();
+            let read = Engine::new(move || gone.is_closed()).and_then(|engine| Ok((engine.read(&script)?, engine)));
+            match read {
+                Err(why) => drop(opening.send(Err(why))),
+                Ok((declaration, engine)) => {
+                    let _ = opening.send(Ok(declaration.agents_at_once as usize));
+                    play(&engine, &declaration, &task, &answers, &moving);
+                }
+            }
+        })?;
+        let agents_at_once = in_time(async { opened.await.ok() }).await??;
+        let mut playing = Self { agents_at_once, answering, moved };
+        let first = playing.hear().await;
+        Ok((playing, first))
     }
 
-    /// Dropping what this returns loses nothing. It is asked again only once the last call was answered.
-    pub(crate) async fn next(&mut self) -> Said {
-        if self.ended {
-            return std::future::pending().await;
-        }
-        let said = match tokio::time::timeout(THINKS_FOR + ENDS_WITHIN, self.said.recv()).await {
-            Ok(Some(said)) => said,
-            Ok(None) => Said::Ended(Ending::Failed("The workflow's script ended unexpectedly.".to_owned())),
-            Err(_) => Said::Ended(Ending::Failed(TOO_LONG.to_owned())),
-        };
-        self.ended = matches!(said, Said::Ended(_));
-        said
+    /// `at` names a call the script waits on.
+    pub(crate) async fn answer(&mut self, at: Vec<u32>, answer: Answer) -> Moved {
+        // Where the script has ended, so has what it is heard by.
+        let _ = self.answering.send((at, answer));
+        self.hear().await
+    }
+
+    async fn hear(&mut self) -> Moved {
+        let moved = in_time(self.moved.recv()).await;
+        moved.unwrap_or_else(|why| Moved { said: Vec::new(), ended: Some(Ending::Failed(why)) })
+    }
+}
+
+/// What the script's thread has to say, which is nothing where it ended without a word.
+async fn in_time<T>(said: impl Future<Output = Option<T>>) -> Result<T, String> {
+    match tokio::time::timeout(THINKS_FOR + ENDS_WITHIN, said).await {
+        Ok(said) => said.ok_or_else(|| "The workflow's script ended unexpectedly.".to_owned()),
+        Err(_) => Err(TOO_LONG.to_owned()),
     }
 }
 
@@ -165,15 +203,10 @@ pub(crate) async fn declared(script: &str) -> Result<Declared, String> {
     let (saying, said) = oneshot::channel();
     let script = script.to_owned();
     on_its_own(move || {
-        let (unheard, _hearing) = mpsc::unbounded_channel();
-        let read = Engine::new(&unheard).and_then(|engine| engine.read(&script));
+        let read = Engine::new(|| false).and_then(|engine| engine.read(&script));
         let _ = saying.send(read.map(|declaration| declaration.declared));
     })?;
-    match tokio::time::timeout(THINKS_FOR + ENDS_WITHIN, said).await {
-        Ok(Ok(read)) => read,
-        Ok(Err(_)) => Err("The workflow's script ended unexpectedly.".to_owned()),
-        Err(_) => Err(TOO_LONG.to_owned()),
-    }
+    in_time(async { said.await.ok() }).await?
 }
 
 /// Apart from the daemon's own threads, which a script at work would hold up.
@@ -185,181 +218,115 @@ fn on_its_own(run: impl FnOnce() + Send + 'static) -> Result<(), String> {
     started.map(|_| ()).map_err(|error| format!("The workflow's script could not be started: {error}."))
 }
 
-fn play(script: &str, task: &str, saying: &mpsc::UnboundedSender<Said>) -> Result<Ending, Ending> {
-    let engine = Engine::new(saying).map_err(Ending::Failed)?;
-    let declaration = engine.read(script).map_err(Ending::Failed)?;
-    let failed = |error| Ending::Failed(engine.why(&error));
-    engine.limits.running.set(true);
-    let running = engine.lua.create_thread(declaration.body).map_err(failed)?;
-    let running = running.into_async::<()>(task.to_owned()).map_err(failed)?;
-    let runtime = tokio::runtime::Builder::new_current_thread().build();
-    let runtime = runtime.map_err(|error| Ending::Failed(format!("The workflow could not be started: {error}.")))?;
-    runtime.block_on(async {
-        tokio::select! {
-            biased;
-            // The run is over, as after `stop`, which the script is never told of: it cannot catch it then.
-            () = saying.closed() => Ok(Ending::Finished),
-            ran = running => match ran {
-                Ok(()) => engine.limits.passed().map_or(Ok(Ending::Finished), |why| Err(Ending::Failed(why.to_owned()))),
-                Err(error) => Err(failed(error)),
-            },
+/// Returns once the script has ended, or no one hears it any more.
+fn play(
+    engine: &Engine,
+    declaration: &Declaration,
+    task: &str,
+    answers: &std_mpsc::Receiver<(Vec<u32>, Answer)>,
+    moving: &mpsc::UnboundedSender<Moved>,
+) {
+    engine.running.set(true);
+    let mut branches = Branches::new(engine, declaration);
+    let mut moved = branches.begin(task);
+    loop {
+        let ended = moved.ended.is_some();
+        if moving.send(moved).is_err() || ended {
+            return;
         }
-    })
+        let Ok((at, answer)) = answers.recv() else { return };
+        engine.limits.since.set(Instant::now());
+        moved = branches.answer(at, answer);
+    }
 }
 
 struct Declaration {
     declared: Declared,
+    agents_at_once: u32,
+    max_calls: u32,
     body: Function,
 }
 
 struct Engine {
     lua: Lua,
     limits: Rc<Limits>,
+    /// Whether the function given to `workflow` runs, which alone may call Lithium.
+    running: Rc<Cell<bool>>,
     declaration: Rc<RefCell<Option<Declaration>>>,
 }
 
 struct Limits {
     /// When the script was last given something to work on.
     since: Cell<Instant>,
-    calls: Cell<u32>,
     passed: Cell<Option<&'static str>>,
-    /// Whether the function given to `workflow` runs, which alone may call Lithium.
-    running: Cell<bool>,
-}
-
-impl Limits {
-    fn passed(&self) -> Option<&'static str> {
-        self.passed.get()
-    }
 }
 
 impl Engine {
-    fn new(saying: &mpsc::UnboundedSender<Said>) -> Result<Self, String> {
-        let libraries = StdLib::STRING | StdLib::TABLE | StdLib::MATH | StdLib::UTF8;
+    /// `gone` tells whether no one hears the script any more.
+    fn new(gone: impl Fn() -> bool + 'static) -> Result<Self, String> {
+        let libraries = StdLib::COROUTINE | StdLib::STRING | StdLib::TABLE | StdLib::MATH | StdLib::UTF8;
         let lua = Lua::new_with(libraries, LuaOptions::default()).map_err(|error| error.to_string())?;
-        let limits = Rc::new(Limits {
-            since: Cell::new(Instant::now()),
-            calls: Cell::new(0),
-            passed: Cell::new(None),
-            running: Cell::new(false),
-        });
-        let engine = Self { lua, limits, declaration: Rc::default() };
-        engine.seal(saying).map_err(|error| engine.why(&error))?;
+        let limits = Rc::new(Limits { since: Cell::new(Instant::now()), passed: Cell::new(None) });
+        let engine = Self { lua, limits, running: Rc::default(), declaration: Rc::default() };
+        engine.seal(gone).map_err(|error| engine.why(&error))?;
         Ok(engine)
     }
 
-    fn seal(&self, saying: &mpsc::UnboundedSender<Said>) -> mlua::Result<()> {
+    fn seal(&self, gone: impl Fn() -> bool + 'static) -> mlua::Result<()> {
         let lua = &self.lua;
         lua.set_memory_limit(MEMORY)?;
-        let (limits, heard) = (self.limits.clone(), saying.clone());
+        let limits = self.limits.clone();
         lua.set_global_hook(HookTriggers::new().every_nth_instruction(LOOKS_EVERY), move |lua, _| {
-            if limits.passed().is_none() {
-                if limits.since.get().elapsed() < THINKS_FOR && !heard.is_closed() {
-                    return Ok(VmState::Continue);
-                }
-                limits.passed.set(Some(TOO_LONG));
+            if limits.since.get().elapsed() < THINKS_FOR && !gone() {
+                return Ok(VmState::Continue);
             }
-            tighten(lua, &limits)
+            limits.passed.set(Some(TOO_LONG));
+            // From here every instruction fails, so a script that catches one failure meets the next before it does
+            // anything.
+            let each = HookTriggers::new().every_nth_instruction(1);
+            lua.set_global_hook(each, |_, _| Err(mlua::Error::runtime(TOO_LONG)))?;
+            Err(mlua::Error::runtime(TOO_LONG))
         })?;
-        let call = {
-            let (saying, limits) = (saying.clone(), self.limits.clone());
-            let declaration = self.declaration.clone();
-            lua.create_async_function(move |lua, (name, first, second): (String, Value, Value)| {
-                let call = match limits.running.get() {
-                    true => read_call(&name, first, second).and_then(|call| {
-                        let steps = declaration.borrow();
-                        let declared = steps.as_ref().map_or(&[][..], |declaration| &declaration.declared.steps);
-                        match &call {
-                            Requested::Step(step) if !declared.contains(step) => {
-                                Err(format!("step \"{step}\" is not among the steps the workflow declares"))
-                            }
-                            _ => Ok(call),
-                        }
-                    }),
-                    false => Err(format!("{name} can only be called inside the function given to workflow")),
-                };
-                let (saying, limits) = (saying.clone(), limits.clone());
-                async move {
-                    let call = match call {
-                        Ok(call) => call,
-                        Err(why) => return (false, why).into_lua_multi(&lua),
-                    };
-                    limits.calls.set(limits.calls.get() + 1);
-                    if limits.calls.get() > CALLS {
-                        limits.passed.set(Some(TOO_MANY));
-                        tighten(&lua, &limits)?;
-                    }
-                    let (answering, answer) = oneshot::channel();
-                    let _ = saying.send(match call {
-                        Requested::Step(step) => Said::Step(step, answering),
-                        Requested::Call(call) => Said::Called(call, answering),
-                    });
-                    // Never answered, as once the run is over, it waits until the thread ends.
-                    let Ok(answer) = answer.await else { return std::future::pending().await };
-                    limits.since.set(Instant::now());
-                    answered(&lua, answer)
+        let (kept, running) = (self.declaration.clone(), self.running.clone());
+        let declare = lua.create_function(move |_, (name, declared, body): (Value, Value, Value)| {
+            if running.get() || kept.borrow().is_some() {
+                return Ok(Some("a script declares one workflow, once".to_owned()));
+            }
+            Ok(match read_declaration(name, declared, body) {
+                Ok(declaration) => {
+                    *kept.borrow_mut() = Some(declaration);
+                    None
                 }
-            })?
-        };
-        let stop = {
-            let (saying, limits) = (saying.clone(), self.limits.clone());
-            lua.create_async_function(move |_, reason: Value| {
-                let (saying, running) = (saying.clone(), limits.running.get());
-                async move {
-                    let reason = match reason {
-                        _ if !running => return Ok("stop can only be called inside the function given to workflow"),
-                        Value::String(reason) => reason.to_string_lossy(),
-                        _ => return Ok("stop takes the reason, as text"),
-                    };
-                    let _ = saying.send(Said::Ended(Ending::Stopped(reason)));
-                    std::future::pending().await
-                }
-            })?
-        };
-        let declare = {
-            let (kept, limits) = (self.declaration.clone(), self.limits.clone());
-            lua.create_function(move |_, (name, declared, body): (Value, Value, Value)| {
-                if limits.running.get() || kept.borrow().is_some() {
-                    return Ok(Some("a script declares one workflow, once".to_owned()));
-                }
-                Ok(match read_declaration(name, declared, body) {
-                    Ok(declaration) => {
-                        *kept.borrow_mut() = Some(declaration);
-                        None
-                    }
-                    Err(why) => Some(why),
-                })
-            })?
-        };
-        lua.load(PRELUDE).set_name("=lithium").call((call, stop, declare))
+                Err(why) => Some(why),
+            })
+        })?;
+        lua.load(PRELUDE).set_name("=lithium").call(declare)
     }
 
     fn read(&self, script: &str) -> Result<Declaration, String> {
+        let why = |error| self.why(&error);
         let chunk = self.lua.load(script).set_name(CHUNK).set_mode(ChunkMode::Text);
-        let read = chunk.into_function().and_then(|script| script.call::<()>(()));
-        if let Some(why) = self.limits.passed() {
-            return Err(why.to_owned());
+        let reading = chunk.into_function().and_then(|script| self.lua.create_thread(script)).map_err(why)?;
+        let mut asked: MultiValue = self.resume(&reading, MultiValue::new()).map_err(why)?;
+        while reading.status() == ThreadStatus::Resumable {
+            let name = asked.pop_front().and_then(|name| name.as_string().map(|name| name.to_string_lossy()));
+            let only = format!("{} can only be called inside the function given to workflow", name.unwrap_or_default());
+            let refused = (false, only).into_lua_multi(&self.lua).map_err(why)?;
+            asked = self.resume(&reading, refused).map_err(why)?;
         }
-        read.map_err(|error| self.why(&error))?;
-        let declaration = self.declaration.borrow();
-        let declaration =
-            declaration.as_ref().ok_or("the script never calls workflow(name, {steps = {...}}, function)")?;
-        Ok(Declaration { declared: declaration.declared.clone(), body: declaration.body.clone() })
+        let declaration = self.declaration.take();
+        declaration.ok_or_else(|| "the script never calls workflow(name, {steps = {...}}, function)".to_owned())
+    }
+
+    /// An error once the script has passed its limits, even where it caught that.
+    fn resume(&self, thread: &Thread, given: MultiValue) -> mlua::Result<MultiValue> {
+        let resumed = thread.resume(given);
+        self.limits.passed.get().map_or(resumed, |why| Err(mlua::Error::runtime(why)))
     }
 
     fn why(&self, error: &mlua::Error) -> String {
-        match self.limits.passed() {
-            Some(why) => why.to_owned(),
-            None => said(error),
-        }
+        self.limits.passed.get().map_or_else(|| said(error), str::to_owned)
     }
-}
-
-/// From here every instruction fails, so a script that catches one failure meets the next before it does anything.
-fn tighten(lua: &Lua, limits: &Rc<Limits>) -> mlua::Result<VmState> {
-    let why = limits.passed().unwrap_or(TOO_LONG);
-    lua.set_global_hook(HookTriggers::new().every_nth_instruction(1), move |_, _| Err(mlua::Error::runtime(why)))?;
-    Err(mlua::Error::runtime(why))
 }
 
 /// Without the traceback, which names Lithium's own lines.
@@ -379,35 +346,12 @@ fn said(error: &mlua::Error) -> String {
     }
 }
 
-fn answered(lua: &Lua, answer: Answer) -> mlua::Result<MultiValue> {
-    let told = lua.create_table()?;
-    match answer {
-        Answer::Done => return true.into_lua_multi(lua),
-        Answer::Refused(why) => return (false, why).into_lua_multi(lua),
-        Answer::Read { text } => return (true, text).into_lua_multi(lua),
-        Answer::Agent { reply, thread } => {
-            told.set("reply", reply)?;
-            told.set("thread", thread.0.to_string())?;
-        }
-        Answer::Ran { code, output, .. } => {
-            told.set("ok", code == Some(0))?;
-            told.set("code", code)?;
-            told.set("output", output)?;
-        }
-        Answer::Asked { choice, text } => {
-            told.set("choice", choice)?;
-            told.set("text", text)?;
-        }
-    }
-    (true, told).into_lua_multi(lua)
-}
-
 fn read_declaration(name: Value, declared: Value, body: Value) -> Result<Declaration, String> {
     const SHAPE: &str = "workflow takes a name, {steps = {...}} and a function";
     let (Value::String(name), Value::Table(declared), Value::Function(body)) = (name, declared, body) else {
         return Err(SHAPE.to_owned());
     };
-    let declared = Fields::new("workflow's second argument", declared, &["steps"])?;
+    let declared = Fields::new("workflow's second argument", declared, &["steps", "agents_at_once", "max_calls"])?;
     let name = name.to_string_lossy().trim().to_owned();
     if name.is_empty() || name.contains('\n') {
         return Err("a workflow's name is one line of text".to_owned());
@@ -417,10 +361,12 @@ fn read_declaration(name: Value, declared: Value, body: Value) -> Result<Declara
     if steps.is_empty() || named.len() != steps.len() || steps.iter().any(|step| step.trim().is_empty()) {
         return Err("steps is a list of one or more names, each used once".to_owned());
     }
-    Ok(Declaration { declared: Declared { name, steps }, body })
+    let agents_at_once = declared.count("agents_at_once")?.unwrap_or(AGENTS_AT_ONCE);
+    let max_calls = declared.count("max_calls")?.unwrap_or(MAX_CALLS);
+    Ok(Declaration { declared: Declared { name, steps }, agents_at_once, max_calls, body })
 }
 
-fn read_call(name: &str, first: Value, second: Value) -> Result<Requested, String> {
+fn read_call(name: &str, first: Value, second: Value) -> Result<Asked, String> {
     let text = |value: Value, what: &str| match value {
         Value::String(text) => Ok(text.to_string_lossy()),
         other => Err(format!("{name} takes {what}, as text, not a {}", other.type_name())),
@@ -429,10 +375,10 @@ fn read_call(name: &str, first: Value, second: Value) -> Result<Requested, Strin
         Value::Table(table) => Ok(table),
         other => Err(format!("{name} takes a table, not a {}", other.type_name())),
     };
-    if name == "step" {
-        return Ok(Requested::Step(text(first, "a step's name")?));
-    }
-    Ok(Requested::Call(match name {
+    Ok(Asked::Call(match name {
+        "parallel" => return bodies(first).map(Asked::Parallel),
+        "stop" => return text(first, "the reason").map(Asked::Stop),
+        "step" => return text(first, "a step's name").map(Asked::Step),
         "say" => Call::Say(text(first, "what to say")?),
         "run" => {
             let command = text(first, "a command")?;
@@ -529,6 +475,14 @@ impl Fields {
             _ => Err(format!("{}: {key} is a list of texts", self.of)),
         });
         texts.collect::<Result<_, _>>().map(Some)
+    }
+
+    fn count(&self, key: &str) -> Result<Option<u32>, String> {
+        match self.value(key)? {
+            Value::Nil => Ok(None),
+            Value::Integer(count @ 1..=0xffff_ffff) => Ok(Some(count as u32)),
+            _ => Err(format!("{}: {key} is a whole number, 1 or more", self.of)),
+        }
     }
 
     fn thread(&self, key: &str) -> Result<Option<ThreadId>, String> {

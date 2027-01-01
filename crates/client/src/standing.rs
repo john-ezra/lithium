@@ -4,7 +4,7 @@
 //! A list that groups its threads by status takes each thread's group from the standing its mark is drawn for.
 
 use crate::agents::task_name;
-use crate::data::{PullRequestStanding, Task, TaskStatus, Thread, ThreadState, ThreadSummary};
+use crate::data::{PullRequestStanding, Task, TaskStatus, Thread, ThreadState};
 use crate::family::{Activity, ActivityKind};
 use crate::palette::Tone;
 use std::time::Duration;
@@ -122,24 +122,25 @@ impl ThreadStanding {
         }
     }
 
-    /// How a thread stands in a list of threads, by its summary and what its family is doing. `current` is whether the
-    /// list's activity for the thread's machine is up to date, without which a thread's standing is not known, and
-    /// `deleting` whether the user has asked for the thread to be deleted.
-    pub fn listed(thread: &ThreadSummary, activity: &Activity, current: bool, deleting: bool) -> Self {
+    /// How a thread stands in a list of threads, by its own `state`, whether the list takes it to hold a reply
+    /// `unseen`, and what its family is doing. `current` is whether the list's activity for the thread's machine is up
+    /// to date, without which a thread's standing is not known, and `deleting` whether the user has asked for the
+    /// thread to be deleted.
+    pub fn listed(state: ThreadState, unseen: bool, activity: &Activity, current: bool, deleting: bool) -> Self {
         match activity.kind() {
             _ if deleting => Self::Deleting,
             Some(ActivityKind::Asking) => Self::In(ThreadState::Asking),
             Some(ActivityKind::TerminalBlocked) => Self::TerminalBlocked,
-            _ if !current && thread.unseen => Self::Done,
+            _ if !current && unseen => Self::Done,
             _ if !current => Self::Unconfirmed,
-            _ if thread.state == ThreadState::Failed && thread.unseen => Self::In(ThreadState::Failed),
-            _ if thread.state == ThreadState::Working => Self::In(ThreadState::Working),
+            _ if state == ThreadState::Failed && unseen => Self::In(ThreadState::Failed),
+            _ if state == ThreadState::Working => Self::In(ThreadState::Working),
             Some(ActivityKind::Unconfirmed) => Self::Unconfirmed,
             Some(ActivityKind::Waiting) => Self::In(ThreadState::Waiting),
             Some(ActivityKind::Working) => Self::In(ThreadState::Working),
             Some(ActivityKind::Running | ActivityKind::TerminalWorking) => Self::Running,
             Some(ActivityKind::TerminalOpen) => Self::TerminalOpen,
-            None if thread.unseen => Self::Done,
+            None if unseen => Self::Done,
             None => Self::In(ThreadState::Idle),
         }
     }

@@ -462,7 +462,7 @@ fn carried(
                 attached.extend(pictures.take().map(|pictures| div().py(UNIT).child(pictures).into_any_element()))
             }
             None => {
-                let said = crate::pictures::named(number, &held(attachment).unwrap_or_else(|e| e));
+                let said = placing::named(number, &held(attachment).unwrap_or_else(|e| e));
                 attached.push(div().text_color(colors.muted).child(said).into_any_element());
             }
         }
