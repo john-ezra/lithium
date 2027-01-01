@@ -174,11 +174,6 @@ impl<T: Copy + PartialEq> Form<T> {
             .collect()
     }
 
-    /// Whether it waits on the answer to its saving, during which no key changes it.
-    pub fn waits(&self) -> bool {
-        self.sent.is_some()
-    }
-
     pub fn sent_as(&self) -> Option<T> {
         self.sent
     }

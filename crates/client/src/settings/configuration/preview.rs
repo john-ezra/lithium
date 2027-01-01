@@ -1,5 +1,5 @@
 use super::machines::Target;
-use super::{Action, AgentSettings, Configures, Fit, Line, choice, shown_reason};
+use super::{Action, AgentSettings, Configures, Fit, Line, choice};
 use crate::data::{
     Configuration, Import, ImportChange, ImportChoice, ImportLibrary, ImportPlan, PeerUpdates, PersonalSkill,
     PersonalSkills,
@@ -228,7 +228,7 @@ impl<T: Copy + Eq> Preview<T> {
                 lines.push(row(Page::Skill(i), &fit.one_line(&skill.name), &detail));
             }
         } else if let Err(reason) = result {
-            say(lines, &shown_reason(fit, reason));
+            say(lines, &fit.reason(reason));
             lines.push(row(Page::Refresh, "Refresh", "Try again"));
         }
     }

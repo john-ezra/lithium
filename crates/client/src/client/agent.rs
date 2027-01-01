@@ -18,7 +18,7 @@ impl Client {
         self.change(move |daemons| daemons.ask_models(machine, agent));
     }
 
-    /// The models listed anew are read as [`Snapshot::models_listed_at`] moves.
+    /// The models listed anew are read as [`chooser::Models::listed_at`] moves.
     pub fn refresh_models(&self, machine: Machine, agent: String) -> Ticket {
         self.ask(move |daemons| daemons.refresh_models(machine, agent))
     }
@@ -92,23 +92,13 @@ impl Snapshot {
     }
 
     /// The models the agent lists on the machine, once it has listed them.
-    pub fn models(&self, machine: Machine, agent: String) -> Option<ModelList> {
+    pub(super) fn models(&self, machine: Machine, agent: String) -> Option<ModelList> {
         self.models.lists.get(&(machine, agent)).cloned()
-    }
-
-    /// Where the agent's models were last listed, whether or not they differ from those before, as a view that waits for
-    /// them to be listed again compares.
-    pub fn models_listed_at(&self, machine: Machine, agent: String) -> Option<Revision> {
-        self.models.listed_at.get(&(machine, agent)).copied()
     }
 
     /// The model's name as the agent lists it, or its id where it does not, or has not yet.
     pub fn model_name(&self, machine: Machine, agent: String, id: String) -> String {
         models::name_in(self.models.lists.get(&(machine, agent)), &id)
-    }
-
-    pub fn favorite(&self, machine: Machine, agent: String, id: String) -> bool {
-        models::favorite_in(&self.models.favorites, self.offers.of.get(&machine), &agent, &id)
     }
 
     /// As the daemon last listed them, or why it would not, once asked with [`Client::ask_commands`] or told.

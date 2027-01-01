@@ -93,10 +93,6 @@ impl Client {
         self.change(move |daemons| _ = daemons.end_edit(at, how));
     }
 
-    pub fn edit_gone(&self, at: ThreadAt) {
-        self.change(move |daemons| _ = daemons.edit_gone(at));
-    }
-
     /// What the user typed that no daemon has taken, for the app that takes this one's place after an update to take
     /// up. Waits for the library's thread to read it, and is empty where that thread has ended.
     pub fn typed(&self) -> Typed {

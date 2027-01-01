@@ -66,11 +66,6 @@ impl Client {
         self.ask(move |daemons| daemons.reply_privately(at, request, value))
     }
 
-    /// What the thread's next message runs on.
-    pub fn choose(&self, at: ThreadAt, agent: String, selection: Selection) {
-        self.change(move |daemons| daemons.choose(at, agent, selection));
-    }
-
     /// As [`daemons::Daemons::apply_choice`].
     pub fn apply_choice(&self, thread: Option<ThreadAt>, agent: String, selection: Selection, part: Part) {
         self.change(move |daemons| daemons.apply_choice(thread, agent, selection, part));
@@ -104,10 +99,6 @@ impl Client {
         self.ask(move |daemons| daemons.regenerate_title(at))
     }
 
-    pub fn look_at_thread(&self, at: ThreadAt) -> Ticket {
-        self.ask(move |daemons| daemons.look_at_thread(at))
-    }
-
     /// The thread shows as [`OfThread::rewinding`] until the daemon answers.
     pub fn rewind(&self, at: ThreadAt, message: ItemId, files: bool) -> Ticket {
         self.ask(move |daemons| daemons.rewind(at, message, files))
@@ -132,11 +123,6 @@ impl Snapshot {
     /// until then, so an app its system is about to hold still asks for time to finish.
     pub fn sending(&self) -> bool {
         self.new_thread.starting || self.threads.values().any(|of| of.unsettled())
-    }
-
-    /// Every thread a copy is held of.
-    pub fn threads(&self) -> Vec<ThreadAt> {
-        self.threads.keys().copied().collect()
     }
 
     fn outlined(&self, at: ThreadAt) -> Option<&Outlined> {
@@ -336,7 +322,7 @@ impl OfThread {
         self.standing.next.selection.clone()
     }
 
-    pub fn runs_next(&self) -> &NextMessage {
+    pub(super) fn runs_next(&self) -> &NextMessage {
         &self.standing.next
     }
 
@@ -364,7 +350,7 @@ impl OfThread {
     }
 
     /// Whether a compaction asked from here has yet to show in the thread or be refused.
-    pub fn submitting_compaction(&self) -> bool {
+    fn submitting_compaction(&self) -> bool {
         self.standing.submitting_compaction
     }
 }

@@ -189,11 +189,6 @@ impl Stands {
         self.holds_queue && !self.typed && !self.carries
     }
 
-    /// Whether what the box holds would join the turn that runs.
-    pub fn steers(&self) -> bool {
-        self.primary(None) == Primary::Steer
-    }
-
     /// What the button does, where `halts` is the command the table puts on it while that command can run.
     pub fn primary(&self, halts: Option<Command>) -> Primary {
         match halts {

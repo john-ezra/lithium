@@ -652,10 +652,6 @@ impl Link {
         self.machines.as_ref().is_some_and(|hello| hello.supports(name))
     }
 
-    pub fn supports_thread(&self, name: &str) -> bool {
-        self.threads.offers(name)
-    }
-
     fn offered(&self) -> Vec<String> {
         self.threads.capabilities.clone()
     }

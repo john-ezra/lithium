@@ -176,14 +176,6 @@ impl<T> Default for AgentSettings<T> {
     }
 }
 
-/// A reason a daemon gave, where nothing of it shows, as words that say so.
-fn shown_reason(fit: &dyn Fit, reason: &str) -> String {
-    match fit.one_line(reason) {
-        reason if reason.is_empty() => "the reason given shows as nothing".to_owned(),
-        reason => reason,
-    }
-}
-
 /// Whether the path names itself on this machine, with no link in its place, so that what opens is what the library
 /// named.
 fn unmoved(path: &Path) -> bool {
@@ -333,7 +325,7 @@ impl<T: Copy + Eq> AgentSettings<T> {
                 }
             }
             Some(Response::Refused(why) | Response::Machines(MachinesResponse::Unanswered(why))) => {
-                self.error = Some(shown_reason(fit, why))
+                self.error = Some(fit.reason(why))
             }
             _ => self.error = Some("Connection lost. Refresh to check.".into()),
         }
@@ -453,7 +445,7 @@ impl<T: Copy + Eq> AgentSettings<T> {
             return;
         };
         if let Some(why) = status.unsupported() {
-            lines.push(Line::Said(shown_reason(fit, why)));
+            lines.push(Line::Said(fit.reason(why)));
             return;
         }
         if let Some(draft) = &self.draft {

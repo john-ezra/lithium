@@ -130,7 +130,8 @@ impl Daemons {
 
     pub(super) fn drafts_take(&mut self, id: ThreadAt) {
         if self.shown.page == Page::Thread(id) || self.shown.panes.contains(&id) {
-            self.edit_gone(id);
+            // A delivery while the box is open recovers the same words as reopening it after delivery.
+            _ = self.take_up_edit(id);
         }
     }
 }

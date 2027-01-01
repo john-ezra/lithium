@@ -888,11 +888,6 @@ impl Chooser {
         }
     }
 
-    /// Whether the choice is a model the user starred.
-    pub fn starred(&self, models: &impl Models, choice: &Choice) -> bool {
-        matches!(choice, Choice::Model(agent, model) if self.favorite(models, agent, model))
-    }
-
     /// The choice's name, and what it does.
     pub fn named(&self, models: &impl Models, choice: &Choice) -> (String, String) {
         match choice {

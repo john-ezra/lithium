@@ -80,11 +80,6 @@ impl Snapshot {
         told.family.get_or_init(|| Arc::new(Family::of(&told.list.threads, &self.roster()))).clone()
     }
 
-    /// Of the times the machine's daemon listed its threads and projects anew, in place of all that was held of them.
-    pub fn relisted(&self, machine: Machine) -> Revision {
-        self.list.told.relisted.get(&machine).copied().unwrap_or_default()
-    }
-
     /// Which projects the listed one is one with, as the daemons last said.
     pub fn group_of(&self, at: ProjectAt) -> Option<GroupKey> {
         self.list.told.groups.get(&at).copied()
@@ -185,7 +180,6 @@ struct Told {
     list: Arc<ThreadList>,
     /// Every snapshot that shares this part has the same machines, whose revision is among those above.
     family: OnceLock<Arc<Family>>,
-    relisted: HashMap<Machine, Revision>,
     groups: HashMap<ProjectAt, GroupKey>,
     any_project: bool,
 }
@@ -205,11 +199,11 @@ impl Read for Listed {
         let told = match revisions == before.told.revisions {
             true => before.told.clone(),
             false => {
-                let (relisted, list) = (list.every_relisted(), list.read());
+                let list = list.read();
                 let groups = list.projects.iter().map(|(at, project)| (*at, grouping.key_of(*at, &project.folder)));
                 let groups = groups.collect();
                 let any_project = daemons.any_project();
-                Arc::new(Told { revisions, list, family: OnceLock::new(), relisted, groups, any_project })
+                Arc::new(Told { revisions, list, family: OnceLock::new(), groups, any_project })
             }
         };
         Some(Self { told, removing })
