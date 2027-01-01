@@ -173,6 +173,7 @@ To add extra Claude Code or Codex logins on a machine, open **Settings > This ma
 ### Changes and terminals
 
 - **Diffs and inline comments.** In a Git repository, click **Changes** under **Panes** in the right panel or press `Leader g c`. Press `←` and `→` to move between individual turns and the whole thread. Press `c` in the diff to mark lines and leave a comment that attaches to your next message.
+- **Browser.** In the desktop app, choose **New pane** and press `b` to [test a local site beside the conversation](GUIDE.md#using-the-browser). The thread’s machine needs Chromium or Google Chrome.
 - **Persistent terminals.** Click **Terminal** in the right panel or press `Leader v t` to open a shell in the thread's folder. Press `Leader v t` again or `Leader w h` to hide it while keeping your processes running, even after you quit Lithium. Press `Leader w x` to close a pane; closing a terminal asks before ending its shell.
 
 ### Organizing threads

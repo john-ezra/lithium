@@ -2,7 +2,7 @@
 
 This guide covers everyday workflows in Lithium once you have it running. If you're setting Lithium up for the first time, start with [Getting Started](GETTING-STARTED.md). To link several computers or pair an iPhone, see [Machines and Phone](MACHINES.md). For CLI flags, file paths, and the full keymap, see the [technical manual](TECHNICAL.md).
 
-The terminal app and the desktop app share the same shortcuts and workflows. Throughout this guide, `Leader` means `Ctrl+Space` on Linux and Windows, or `Ctrl+X` on macOS. Press and release it, then press the next letters.
+The terminal and desktop apps share most shortcuts and workflows. Throughout this guide, `Leader` means `Ctrl+Space` on Linux and Windows, or `Ctrl+X` on macOS. Press and release it, then press the next letters.
 
 ## Projects and folders
 
@@ -138,6 +138,20 @@ You can run shells, test watchers, and side-by-side views inside a thread's work
 
 > [!TIP]
 > Because `lithiumd` owns every terminal session, your shells and dev servers keep running when you hide a terminal or quit the app.
+
+### Using the browser
+
+In the desktop app, click **New pane** in **Details**, then press `b` for **Browser**. The machine running your thread needs [Chromium or Google Chrome](TECHNICAL.md#the-thread-browser). If you start a development server in the thread’s terminal, enter its address, for example `localhost:5173`, in the pane. The browser runs next to the server, even on a machine with no display. You can leave the server bound to localhost.
+
+![The Browser pane shows a local dashboard on the thread’s machine. A picture of the selected button and its CSS selector are in the unsent draft.](THREAD-BROWSER.png)
+
+To open a web address from a reply, press `Leader m l`, select the link, and press `b`. Clicking the link or pressing `Enter` still opens your usual browser.
+
+- **Navigate.** Press `Ctrl+L` for the address, `Ctrl+R` to reload, and `Ctrl+[` or `Ctrl+]` for back and forward. Use `Cmd` in place of `Ctrl` on macOS.
+- **Point something out.** Click the picker beside the address and then an element on the page, or tab to the element and press `Ctrl+Shift+C`. Lithium adds a cropped picture, the page path, a CSS selector, dimensions and styling to your draft. Add a note and check the attachment before sending. Picking gives the agent no control over the tab.
+- **Work in the same tab.** Choose **Allow agent** and confirm. The agent in this thread can read page content and operate the page, including sites you sign in to. Ask it to use the shared browser. Choose **Take control** to stop access. `Ctrl+Shift+A` operates the same button. The agent can also hand control back.
+- **Step away.** **Hide** (`Leader w h`), switching threads, and disconnecting leave the tab and any agent access in place. Open **Browser** again to rejoin. Take control first if you want the agent to stop.
+- **End the session.** **Close** (`Leader w x`) asks before ending the browser for everyone viewing the thread. Archiving or deleting the thread and stopping its daemon also end the session. Save your work first. Sign-ins and unsaved page state go away with the tab.
 
 ## Git, worktrees, and pull requests
 

@@ -6,12 +6,12 @@ Lithium links your own computers into a private group so you can start threads, 
 
 Linking your computers puts them in a **group** connected over direct, encrypted links on Tailscale or your local network. There is no Lithium account and no central relay server.
 
-Every computer in the group runs its own `lithiumd` daemon. Repositories, thread history, files, and terminals stay on the machine that runs them. One always-on full member is the **hub**. It tracks group membership, roles, shared preferences, and project metadata, passes each project's [workflows](GUIDE.md#workflows) between full members, and introduces machines when they connect. If the hub goes offline, open direct links between machines keep working until a machine reconnects or membership changes.
+Every computer in the group runs its own `lithiumd` daemon. Repositories, thread history, files, terminals, and [browser sessions](GUIDE.md#using-the-browser) stay on the machine that runs them. One always-on full member is the **hub**. It tracks group membership, roles, shared preferences, and project metadata, passes each project's [workflows](GUIDE.md#workflows) between full members, and introduces machines when they connect. If the hub goes offline, open direct links between machines keep working until a machine reconnects or membership changes.
 
 ![Single-machine and multi-machine Lithium architecture](ARCHITECTURE.svg)
 
 > [!WARNING]
-> **Pair only your own machines.** Full members can open conversations, files, and terminals on other machines in the group and run agents under the provider accounts signed in there. [Anthropic's terms](https://www.anthropic.com/legal/consumer-terms) prohibit sharing your account with other people.
+> **Pair only your own machines.** Full members can open conversations, files, terminals, and browser sessions on other machines in the group and run agents under the provider accounts signed in there. [Anthropic's terms](https://www.anthropic.com/legal/consumer-terms) prohibit sharing your account with other people.
 
 ## Machine roles
 

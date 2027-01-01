@@ -1,6 +1,6 @@
 # Lithium Privacy Policy
 
-Pre-release draft · December 29, 2026
+Pre-release draft · January 1, 2027
 
 Lithium runs on your machines without a Lithium account. Your agents talk directly to their providers unless you route them through a proxy. Null.ltd, the developer of Lithium, runs no relay and receives no copy of your code or conversations through the app.
 
@@ -47,6 +47,16 @@ Lithium reads files to show their contents and changes. Local Git snapshots for 
 A proxy connection's name, address and routing choice are saved with the settings of the machine you connected it on. Its management key is saved in a file of its own that only your user can read, and goes only to that connection's address. Changing the address or removing the connection deletes the saved key. The limits read through the proxy stay in memory, and nothing the proxy or a provider answered is written to a log.
 
 Lithium keeps conversations out of diagnostic logs. Terminal history can include secrets printed on screen. Lithium clears that history when you end the terminal, its shell exits or you archive or delete the thread.
+
+### The desktop browser pane
+
+Opening **Browser** starts or rejoins a separate Chromium session on the machine running the thread. It uses a temporary profile, without importing your personal browser history, cookies, passwords or extensions. Websites and the services they load receive requests directly from that machine, bypassing system web proxies. The browser can reach sites on that machine’s private network.
+
+The pane sends input to the machine and receives pictures of the page over the thread connection. Other full members of your group can open the same tab. Lithium does not record this stream in the conversation. Picking an element adds a screenshot and page details to your draft. If you send them, they go to the provider like other message attachments.
+
+Choosing **Allow agent** lets the thread’s agent read page content and act on sites, including sites where you have signed in. The provider can receive that content and actions can appear in tool results. Hiding the pane or disconnecting leaves access in place until you take control, the agent releases control or the session ends.
+
+Closing the browser, archiving or deleting the thread, or stopping the daemon ends the session. Lithium removes the temporary profile on normal shutdown. An abrupt shutdown can leave temporary files behind. Ending the session does not recall information already sent to a website or provider.
 
 ## What deletion removes
 
