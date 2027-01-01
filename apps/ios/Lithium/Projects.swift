@@ -277,11 +277,12 @@ private struct Listed: View {
                 .contentShape(.rect)
                 .accessibilityElement(children: .combine)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(Tapped())
             .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                 if let settling {
+                    // The system writes its word in white in either appearance, so the dark look's ground is under it.
                     Button(settling.title) { phone.act(at, settling.act) }
-                        .tint(Color(look.palette.fill))
+                        .tint(Color(Look.dark.palette.raised))
                 }
             }
             .contextMenu { ThreadMenu(thread: at) }
@@ -328,6 +329,14 @@ private struct Listed: View {
         case (true, true): Color(look.palette.foreground)
         case (true, false): Color(look.tones.rest)
         }
+    }
+}
+
+/// A button that takes only a tap. The system's own takes a finger that slid along it too, so that a swipe on a thread
+/// that offers none would open it.
+private struct Tapped: PrimitiveButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.onTapGesture(perform: configuration.trigger)
     }
 }
 
