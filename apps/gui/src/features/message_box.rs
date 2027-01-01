@@ -9,9 +9,14 @@
 //! It copies, cuts, pastes, selects and undoes with the keys every text field in the desktop does, and a pasted image
 //! attaches.
 //!
+//! An image attached is placed in the text where the caret is, as a chip that names it by its number among the
+//! draft's images, which its thumbnail over the text then carries too. The text is all that says where an image is:
+//! [`chips`] works the chips out from it, and the library keeps it right as the draft's files change.
+//!
 //! A side chat's pane has a box of its own, made by [`MessageBox::of`] for its thread: it writes to the side chat as
 //! the page's writes to the page's thread.
 
+mod chips;
 mod handoff;
 mod placement;
 
@@ -33,7 +38,7 @@ use gpui::{
     InteractiveElement, IntoElement, Keystroke, ParentElement, PathPromptOptions, Pixels, Render, SharedString,
     Stateful, StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, div, px, relative,
 };
-use gpui_component::input::{InputEvent, Textarea, TextareaState};
+use gpui_component::input::{InlineTokenClickEvent, InputEvent, Textarea, TextareaState};
 use lithium_client::chooser;
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
 use lithium_client::daemons::Page;
@@ -45,7 +50,9 @@ use lithium_client::message_box::menu::{MOST_SHOWN, Menu, MenuContext, MenuKey, 
 use lithium_client::message_box::recall::{self, Direction};
 use lithium_client::message_box::slash::{self, Here, Typed};
 use lithium_client::message_box::typing::Typing;
-use lithium_client::message_box::{PLACEHOLDER, Primary, RunSettings, SendMode, Sending, Stands, Stopping, attach};
+use lithium_client::message_box::{
+    PLACEHOLDER, Primary, RunSettings, SendMode, Sending, Stands, Stopping, attach, placing,
+};
 use lithium_client::pictures::{Shape, THUMBNAIL_ROWS};
 use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
@@ -94,6 +101,9 @@ pub struct MessageBox {
     side_chats: Vec<(Ticket, ThreadAt)>,
     /// The draft's images as drawn, each by its name and size, made once; none where it cannot be shown.
     pictures: Vec<Thumbnail>,
+    /// How many images the box attached that its text has yet to place, which it does once the library shows the
+    /// draft with them: only then are their numbers known.
+    owed: usize,
     /// How wide what the draft carries is laid out, as last drawn, by which the strip of its images shows as many as fit.
     tray_wide: Pixels,
     _typing: Subscription,
@@ -133,6 +143,7 @@ impl MessageBox {
             recalled: None,
             side_chats: Vec::new(),
             pictures: Vec::new(),
+            owed: 0,
             tray_wide: px(0.),
             _typing: typing,
             _moving: moving,
@@ -266,18 +277,26 @@ impl MessageBox {
         if of != self.of {
             self.of = of;
             self.typing = Typing::default();
+            self.owed = 0;
             self.fit(DRAFT_ROWS, MOST_SHOWN, cx);
         }
         let snapshot = Daemons::global(cx).snapshot();
         self.draft = snapshot.draft(of);
         self.runs = snapshot.runs_on(page);
+        let taken = self.typing.taken(snapshot);
         let held = self.typing.follow(snapshot, of, &self.input.read(cx).value());
         self.pictures = pictures(&self.draft.files, std::mem::take(&mut self.pictures), cx);
-        if let Some(held) = held {
-            self.input.update(cx, |input, cx| {
-                input.set_value(held.clone(), window, cx);
+        let images = self.images(cx);
+        self.input.update(cx, |input, cx| match held {
+            Some(held) => {
+                input.set_value(chips::content(&held, images), window, cx);
                 input.set_selected_range(held.len()..held.len(), cx);
-            });
+            }
+            // The text stands, and an image it names may have come or gone.
+            None => chip(input, images, cx),
+        });
+        if taken {
+            self.place(window, cx);
         }
         self.follow_menu(false, cx);
         if self.thread.is_none() {
@@ -286,11 +305,40 @@ impl MessageBox {
         cx.notify();
     }
 
-    /// Each edit of the box goes to the library as the page's draft.
+    /// Each edit of the box goes to the library as the page's draft, and the chips are those of what it then holds.
     fn typed(&mut self, cx: &mut Context<Self>) {
+        let images = self.images(cx);
+        self.input.update(cx, |input, cx| chip(input, images, cx));
         self.tell(self.input.read(cx).value().to_string(), cx);
         self.follow_menu(true, cx);
         cx.notify();
+    }
+
+    /// How many images the markers of the box's text number: those of the waiting message it edits, which stay as
+    /// they were sent, or else the draft's.
+    fn images(&self, cx: &App) -> usize {
+        let Some(edit) = &self.draft.edit else { return images(&self.draft) };
+        let thread = self.page(cx).thread().and_then(|at| Daemons::global(cx).snapshot().thread(at));
+        let thread = thread.map(|of| of.thread());
+        let edited = thread.as_ref().and_then(|thread| thread.waiting.iter().find(|held| held.id == edit.message));
+        edited.map_or(0, |edited| placing::images(edited.attachments.iter().map(|held| held.media_type())))
+    }
+
+    /// The images the box attached since it last placed any are the draft's last, as attaching adds them there. Each
+    /// is placed at the caret as though typed, now that the library shows the draft with them.
+    fn place(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let owed = std::mem::take(&mut self.owed);
+        if owed == 0 || self.draft.edit.is_some() {
+            return;
+        }
+        let images = images(&self.draft);
+        let numbers = images.saturating_sub(owed) + 1..=images;
+        self.input.update(cx, |input, cx| {
+            let written = placing::written(&input.value(), input.cursor(), numbers);
+            if !written.is_empty() {
+                input.insert(written, window, cx);
+            }
+        });
     }
 
     /// How the page stands for Lithium's commands, given to `with`.
@@ -366,8 +414,9 @@ impl MessageBox {
 
     /// The box holds `text`, with the cursor at the byte `cursor`, as though typed.
     fn hold(&mut self, text: String, cursor: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let content = chips::content(&text, self.images(cx));
         self.input.update(cx, |input, cx| {
-            input.set_value(text.clone(), window, cx);
+            input.set_value(content, window, cx);
             input.set_selected_range(cursor..cursor, cx);
         });
         self.tell(text, cx);
@@ -592,14 +641,16 @@ impl MessageBox {
         .detach();
     }
 
-    /// A waiting message's files stay as they were sent, so none attach while one is edited.
+    /// A waiting message's files stay as they were sent, so none attach while one is edited. Each image attached is
+    /// owed its place in the text.
     fn attach(&mut self, files: Result<Vec<Upload>, String>, cx: &mut Context<Self>) {
         if self.draft.edit.is_some() {
             return cx.emit(Ask::Note("Files cannot be attached while a waiting message is edited".to_owned()));
         }
         match (files, Daemons::global(cx).client()) {
             (Ok(files), Some(client)) => {
-                client.attach_files(self.of, files);
+                self.owed += files.iter().filter(|file| file.is_image()).count();
+                self.typing.attached(client, self.of, files);
                 cx.emit(Ask::Say(Word::Typed));
             }
             (Err(why), _) => cx.emit(Ask::Note(why)),
@@ -699,14 +750,37 @@ impl MessageBox {
         cx.emit(Ask::PutUp(Opening::Large(enlarged)));
     }
 
+    /// The image a chip of the box's text names shown large, among the draft's, and the caret after the chip, which the
+    /// click selected: what is typed next would otherwise take its place. A waiting message's images are not the
+    /// box's to show.
+    fn open(&mut self, chip: &InlineTokenClickEvent, cx: &mut Context<Self>) {
+        let after = chip.range().end;
+        self.input.update(cx, |input, cx| input.set_selected_range(after..after, cx));
+        if self.draft.edit.is_some() {
+            return;
+        }
+        let named = chips::number(chip.token()).and_then(|number| number.checked_sub(1));
+        let file = named.and_then(|at| lithium_client::pictures::drafted(&self.draft).nth(at)).map(|(index, _)| index);
+        if file.is_some() {
+            self.enlarge(file, cx);
+        }
+    }
+
     /// What the draft carries, over its text: its images as thumbnails in a row, the latest that fit after the count of
     /// those before them, each opening large where it is clicked; and under them its other files and its contexts as
-    /// pills. Each has a mark that takes it off.
+    /// pills. Each has a mark that takes it off. Where the draft's text places any of its images, each image carries
+    /// the number the text names it by.
     fn tray(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if !self.draft.carries() {
             return None;
         }
         let tones = Look::global(cx).tones;
+        // While a waiting message is edited the field holds that message's words, and the draft's own are set aside.
+        let media_types = self.draft.files.iter().map(|file| file.media_type.as_str());
+        let numbers = match self.draft.edit {
+            Some(_) => placing::numbers(&self.draft.text, media_types),
+            None => placing::numbers(&self.input.read(cx).value(), media_types),
+        };
         let remove = |id: (&'static str, usize), index: Option<usize>, cx: &mut Context<Self>| {
             div()
                 .id(id)
@@ -745,7 +819,8 @@ impl MessageBox {
                 None => Standing::Failed,
             };
             let label = format!("[{}]", attach::upload_label(file));
-            let picture = crate::pictures::drawn(standing, Shape::Square(THUMBNAIL_ROWS), side, &label, false, cx);
+            let shape = Shape::Square(THUMBNAIL_ROWS);
+            let picture = crate::pictures::drawn(standing, shape, side, &label, false, numbers[index], cx);
             let opens = div()
                 .id(("thumbnail", index))
                 .cursor_pointer()
@@ -764,7 +839,7 @@ impl MessageBox {
             if lithium_client::pictures::thumbnailed(file) {
                 continue;
             }
-            let chip = chip(attach::upload_label(file), cx);
+            let chip = chip(crate::pictures::named(numbers[index], &attach::upload_label(file)), cx);
             chips = chips.child(chip.child(remove(("unattach", index), Some(index), cx)));
         }
         let files = self.draft.files.len();
@@ -869,6 +944,18 @@ fn chooser(id: (&'static str, usize), text: String, command: Command, cx: &mut C
 fn alone(machine: Machine, cx: &App) -> bool {
     let snapshot = Daemons::global(cx).snapshot();
     snapshot.offer(machine).and_then(|offer| offer.scratch) == Some(snapshot.new_thread().choices.folder)
+}
+
+/// How many of the draft's files the markers of its text number.
+fn images(draft: &Draft) -> usize {
+    placing::images(draft.files.iter().map(|file| file.media_type.as_str()))
+}
+
+/// The field's chips are those of the text it holds, for a message of so many `images`. The kit refuses them while
+/// the caret stands inside a marker being typed, or a character is being composed, and the next edit works them out
+/// again.
+fn chip(input: &mut TextareaState, images: usize, cx: &mut Context<TextareaState>) {
+    _ = input.set_tokens(chips::content(&input.value(), images), cx);
 }
 
 /// A draft's image as drawn, by the name and size of its file: none where its bytes are not an image that shows.
@@ -1104,8 +1191,22 @@ impl Render for MessageBox {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let keyed = self.input.focus_handle(cx).is_focused(window);
         let stands = self.stands(cx);
+        // Each chip's miniature by the number it names, which the box holds only of its own draft's images.
+        let miniatures: Vec<Option<Arc<Image>>> = match self.draft.edit {
+            Some(_) => Vec::new(),
+            None => lithium_client::pictures::drafted(&self.draft)
+                .map(|(_, file)| thumbnail(&self.pictures, file))
+                .collect(),
+        };
+        let miniature = move |number: usize| miniatures.get(number.checked_sub(1)?).cloned().flatten();
+        let opens = cx.weak_entity();
         // The kit's text area keeps its own room about its text, and the box a little more.
-        let text = Textarea::new(&self.input).appearance(false).text_size(READING).line_height(READING_LINE);
+        let text = Textarea::new(&self.input)
+            .appearance(false)
+            .text_size(READING)
+            .line_height(READING_LINE)
+            .token(move |chip, _, cx| chips::chip(chip, chips::number(chip.token()).and_then(&miniature), cx))
+            .on_token_click(move |chip, _, cx| _ = opens.update(cx, |this, cx| this.open(chip, cx)));
         let field = parts::message_field(if keyed { Edge::Keyed } else { Edge::Rest }, cx)
             .w_full()
             .max_w(preferences::lane(cx))

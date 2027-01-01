@@ -1246,21 +1246,18 @@ impl Daemons {
         }
     }
 
-    /// Back in the thread's box, above what it holds.
+    /// Back in the thread's box, above what it holds, in the order they were sent. Each is put back on its own, the
+    /// last first, as the markers of its text name its own files.
     fn give_back(&mut self, id: ThreadAt, unsent: Vec<SubmittedMessage>) {
-        let mut texts = Vec::new();
-        let (mut files, mut contexts) = (Vec::new(), Vec::new());
-        for SubmittedMessage { text, files: sent_files, contexts: sent_contexts, command, .. } in unsent {
-            if command {
-                self.refused_actions.insert(DraftOf::Thread(id), text);
-                continue;
+        let mut messages = Vec::new();
+        for message in unsent {
+            match message.command {
+                true => _ = self.refused_actions.insert(DraftOf::Thread(id), message.text),
+                false => messages.push(message),
             }
-            texts.push(text);
-            files.extend(sent_files);
-            contexts.extend(sent_contexts);
         }
-        if !texts.is_empty() {
-            self.unsent.put(DraftOf::Thread(id), texts, files, contexts);
+        for SubmittedMessage { text, files, contexts, .. } in messages.into_iter().rev() {
+            self.unsent.put(DraftOf::Thread(id), text, files, contexts);
         }
     }
 
@@ -1269,7 +1266,7 @@ impl Daemons {
         if command {
             self.refused_actions.insert(DraftOf::New, first);
         } else {
-            self.unsent.put(DraftOf::New, vec![first], files, contexts);
+            self.unsent.put(DraftOf::New, first, files, contexts);
         }
     }
 
@@ -1660,7 +1657,7 @@ impl Daemons {
     /// Told as a start its daemon refused is, the box's words put back in it, as an app empties its field as it sends.
     fn refuse_start(&mut self, reason: String) {
         let Draft { text, files, contexts, .. } = self.unsent.take(DraftOf::New);
-        self.unsent.put(DraftOf::New, vec![text], files, contexts);
+        self.unsent.put(DraftOf::New, text, files, contexts);
         self.start_refused = Some(reason);
         self.told.push_back(Notice::NotStarted);
     }
@@ -1890,6 +1887,11 @@ impl Daemons {
         self.unsent.attach(of, files);
     }
 
+    /// As [`Self::attach_files`], of a field that may be ahead of what it was last told.
+    pub(crate) fn attach_ahead(&mut self, of: DraftOf, files: Vec<Upload>, number: u64) {
+        self.unsent.attach_ahead(of, files, number);
+    }
+
     pub fn remove_file(&mut self, of: DraftOf, index: usize) {
         self.unsent.remove_file(of, index);
     }
@@ -1914,7 +1916,7 @@ impl Daemons {
 
     /// Words given back go into the box above what it holds.
     pub fn put_back(&mut self, of: DraftOf, text: String) {
-        self.unsent.put(of, vec![text], Vec::new(), Vec::new());
+        self.unsent.put(of, text, Vec::new(), Vec::new());
     }
 
     /// Empties the box of its words, files, and contexts; an edit under way stays.

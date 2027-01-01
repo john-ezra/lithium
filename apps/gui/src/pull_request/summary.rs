@@ -236,7 +236,7 @@ fn prose(pane: &PullRequest, blocks: &[Block], room: Pixels, cx: &mut Context<Pu
 fn embedded(pane: &PullRequest, at: usize, room: Pixels, cx: &mut Context<PullRequest>) -> AnyElement {
     let (source, label) = &pane.state.prose.images[at];
     let standing = pane.pictures.read(cx).peek(source);
-    let drawing = pictures::drawn(standing, Hung::Said.shape(1), room, &line(label), false, cx);
+    let drawing = pictures::drawn(standing, Hung::Said.shape(1), room, &line(label), false, None, cx);
     let (cache, source) = (pane.pictures.clone(), source.clone());
     div()
         .flex()
