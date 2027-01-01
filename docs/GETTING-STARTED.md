@@ -1,40 +1,90 @@
 # Getting Started
 
-This guide says what Lithium is, how to begin, and what you can do with it. Need to install it first? Start with the [README](../README.md#installing).
+Lithium brings Claude Code, Codex, and Antigravity together across your computers. The terminal and desktop apps share the same conversations and keyboard shortcuts. You can start work in one and pick it up in the other.
 
-## What Lithium is
+[Install Lithium](../README.md#installing) on Linux or macOS. You sign in with your agent provider. There is no Lithium account, no relay, and no analytics.
 
-Lithium runs coding agents on your own machines and shows them in one workspace. It works with Claude Code, Codex, and Antigravity.
+## Your first project
 
-Each machine runs one background program, the daemon `lithiumd`, which owns that machine's agents, conversations, and terminals. The apps are windows onto it. Close the app and the agents and terminals keep running. Open it again and they are where you left them.
+Pick a folder you already work in. You'll ask an agent how to run the project, check the answer against your files, then add the instructions to the project's README. The screenshots show Atlas, an example app that maps hiking trails. You can follow along in your own folder without Git.
 
-There are two apps, the terminal app `lithium` and the desktop app for Linux and macOS. They show the same threads from the same daemon, with the same layout and the same keys, so choose by taste and switch whenever you like.
+### Choose an agent
 
-Lithium runs each provider's own program, signed in as you, in your folder. Your settings, instructions, and skills load as they do when you run that program yourself. There is no Lithium account, no relay, and no analytics.
+You need one agent on the computer that holds your files. If you already use it in a terminal, Lithium uses the same login, settings, and skills. Otherwise, install one of the following and run its command in a terminal to sign in.
 
-## Your first few minutes
+| Agent | Command |
+| --- | --- |
+| [Claude Code](https://code.claude.com/docs/en/setup) | `claude` |
+| [Codex](https://developers.openai.com/codex/cli/) | `codex` |
+| [Antigravity](https://antigravity.google/download) | `agy` |
 
-Four steps take you from a fresh install to your first reply. None of them needs a Git repository.
+Open the desktop app or run `lithium` from your project folder in a terminal. On the welcome screen, choose **Start working on this machine**. If your files live on another computer, see [Several machines](#several-machines).
 
-1. **Open Lithium.** Run `lithium` in a terminal or open the desktop app. The daemon starts on its own.
-2. **Choose an agent.** On a new machine, pick **Start working on this machine**. Lithium shows which agent programs are installed, and you turn one on. It does not sign you in here. It shows how to install a missing program and which command signs you in. The README lists [what each agent needs](../README.md#installing).
-3. **Pick a folder, or none.** Lithium offers the folder you launched it from, and any folder works as a project. To start without one, press `Esc`, or choose **Start without a project** in the desktop app. The thread then gets a scratch folder of its own, which you can turn into a project later.
-4. **Choose permissions and send a message.** Before your first message goes out, Lithium asks how much the agent may do without asking you. Your choice becomes the default for new conversations on that machine.
+![Welcome to Lithium with Start working on this machine selected](FIRST-LAUNCH.png)
 
-![Lithium offers local work, forming a group with another machine, and joining an existing group](FIRST-LAUNCH.png)
+Choose your agent with the arrow keys and press `Enter`. **Installed · Enable** means Lithium found the program. You can leave the others marked **Missing**.
 
-The welcome screen's other two choices, **Form a group with another machine** and **Join an existing group**, link this computer to others first. A computer that only watches work on other machines needs no agent of its own. See [Several machines](#several-machines).
+![Choose an agent with Claude installed and Codex and Antigravity missing](FIRST-AGENT.png)
 
-The four permission modes:
+If your agent still shows as **Missing** after you install it, choose **Skip for now**. Open **Settings > This machine > Providers**, choose **Refresh providers**, then enable your agent there.
 
-- **Supervised** asks before commands and file changes. Lithium offers it first.
-- **Auto-accept edits** approves file edits and asks before other actions.
-- **Auto** approves routine actions where the provider supports that, and asks otherwise.
-- **Full access** allows commands and edits without asking.
+### Add your folder
 
-![The Permissions dialog in the terminal app before a first message, with Supervised highlighted above Auto-accept edits, Auto and Full access](FIRST-PERMISSIONS.png)
+In Lithium, a *project* starts with a folder. During setup, **Add project** opens after you choose an agent. It suggests the folder you ran `lithium` from.
 
-On Linux and macOS, Lithium asks the machine doing the work to stay awake, even on battery. You can still lock the screen and let the display turn off. To opt out, open **Settings**, choose **This machine** or a computer under **Remote machines**, then turn off **Keep awake while agents work** under **Thread defaults**. See [when the machine can sleep](TECHNICAL.md#keeping-a-machine-awake).
+If you finished or skipped setup, press `Ctrl+K`, type `Add project`, and press `Enter`. The browser starts in your home folder (`~/`).
+
+Check the path at the top. To change it, paste the full path or use the arrow keys and `Enter` to browse. Once the path shows the folder you want, press `Enter` to add it. Lithium creates the folder if it doesn't exist.
+
+![Add project with the path ending in Atlas, its docs, src and tests folders below it, and no subfolder selected](FIRST-PROJECT.png)
+
+Adding an existing folder leaves your files unchanged. The agent works directly in that folder, on the current branch if you use Git. It reads the same instructions, such as `CLAUDE.md` or `AGENTS.md`, that it uses outside Lithium.
+
+### Ask about the project
+
+During setup, **Permissions** opens next. Choose **Supervised** to review commands and file changes. Your [permission mode](#permissions) becomes the default for new conversations on this machine.
+
+![Permissions with Supervised selected for new conversations on this machine](FIRST-PERMISSIONS.png)
+
+You're ready to start a *thread*, a conversation with an agent in this project. Type a question in the message box and press `Enter`.
+
+> What does this project do, and how do I run it locally? Link to the files you used. Don't change anything.
+
+If you skipped setup, **Permissions** opens the first time you try to send. Choose a mode, then press `Enter` again to send your draft.
+
+If **Approval waiting** appears, press `Tab` to read the request. Use the left and right arrows to choose **Allow once** or **Deny**, then press `Enter`.
+
+![In the Atlas thread, the agent links to README.md and the Makefile and explains how to start the map with make serve](FIRST-REPLY.png)
+
+Click a file link in the reply to read it. In Atlas, the Makefile tells us how to start the app, but the README leaves that step out. Press `Esc` to close the file and return to the conversation.
+
+### Make a small change
+
+Pick a small edit you can check. In Atlas, we can add the missing instructions by sending a follow-up in the same thread. The agent can refer back to the steps it just found.
+
+> Add a short "Run locally" section to README.md with those steps. Change only that file.
+
+When the agent asks to edit the file, press `Tab` and check the path and the proposed change. Use `Ctrl+PageDown` to read any further pages. Choose **Allow once** if the edit looks right.
+
+![The second page of the proposed edit to Atlas/README.md with Allow once selected](FIRST-APPROVAL.png)
+
+### Check the result
+
+Open `README.md` in your editor or click its link in the reply. Check that the instructions match the project. You can ask for a revision in the same thread, such as "Add a step explaining how to stop the server."
+
+If your folder is a Git repository with at least one commit, press `Ctrl+K`, type `Show changes`, and press `Enter`. The first view compares your files with the commit where the thread started, so it can include earlier edits. Press `←` to see just the latest turn, the work since your last message. Press `Esc` to close the pane.
+
+![Changes in the latest turn shows five lines added to README.md and no other files changed](FIRST-CHANGES.png)
+
+### Pick up where you left off
+
+You can close either app while an agent works. Lithium starts a background program, `lithiumd`, that keeps agents and terminals running. Quitting discards unsent drafts, so copy any you want to keep first.
+
+When you reopen Lithium, select the conversation under **Projects** or press `Ctrl+P` and choose it under **Recent Threads**. You can also type part of its title and press `Enter` on the matching thread.
+
+![Run Atlas locally selected under Recent Threads in search](FIRST-THREAD.png)
+
+For a different task in the same project, press `Ctrl+K`, type `New thread`, and press `Enter`. You get a fresh conversation in the same folder. If you want to keep two sets of edits apart, start the new thread in a [Git worktree](#git-worktrees-and-pull-requests).
 
 ## Finding your way
 
@@ -60,7 +110,9 @@ Each section says what a feature is for and how to begin. Where a feature needs 
 
 ### Projects and threads
 
-A project is a folder. A thread is one conversation with an agent, working in that folder. Add a project with `Leader p n` and start a thread in it with `Leader t n`. For a question with no folder in mind, `Leader t w` starts a thread without a project, in a scratch folder under `~/.lithium/scratch`. `Leader p t` turns that folder into a project later.
+Add a folder as a project with `Leader p n`. Lithium opens a blank conversation for a new project. Use `Leader t n` to start another thread in it.
+
+To try an idea without choosing a folder, press `Esc` in **Add project** during first setup, or choose **Start without a project** in the desktop app. After setup, `Leader t w` starts a thread without a project. Each gets a scratch folder under `~/.lithium/scratch`. `Leader p t` turns that folder into a project later.
 
 The mark beside a thread says where it stands: working, finished with a reply you have not read, waiting for your approval or an answer, or failed.
 
@@ -75,12 +127,9 @@ When a thread is done, put it away under `Leader t`:
 
 #### A folder you already work in
 
-If you already have work in progress, add its folder as a project and carry on.
+You can [add an existing folder](#add-your-folder) at any point, including a Git worktree you made yourself. Each worktree you add this way appears as its own project.
 
-- Adding a folder changes nothing inside it. Threads work in it as it stands, on the branch it has checked out.
-- The agent reads the instruction files and skills it reads when you run it yourself, such as `CLAUDE.md` or `AGENTS.md`.
-- Conversations you started in Claude Code, Codex, or Antigravity outside Lithium do not appear, and Lithium cannot continue them. It lists only the threads it started. To carry one on, ask the old session to summarize where the work stands, then paste that into a new thread.
-- A Git worktree you made yourself can be added as a project of its own, since any folder works.
+Lithium lists only the threads it started. To pick up work from a conversation you started outside Lithium, ask the agent in that session to summarize where the work stands. Paste the summary into a new thread in the same folder.
 
 #### Without Git
 
@@ -103,6 +152,15 @@ When the agent needs your approval or asks a question, press `Tab` to review it.
 
 **What it needs.** Each provider's program must be installed and signed in on the machine that runs the thread. Turn providers on under **Providers** in that machine's settings. Manage Claude Code and Codex logins under **Accounts** there, or press `Leader a s` in a thread to sign in again without losing your draft.
 
+#### Permissions
+
+Press `Leader a p` to change how much the agent can do without asking you in this thread.
+
+- **Supervised** asks before commands and file changes. Lithium offers it first.
+- **Auto-accept edits** approves file edits and asks before other actions.
+- **Auto** approves routine actions where the provider supports that, and asks otherwise.
+- **Full access** allows commands and edits without asking.
+
 ### Messages
 
 Press `Enter` to send, and `Shift+Enter`, or `Ctrl+J` in the terminal app, for a new line. In the message box, `/` lists commands, `$` lists skills, and `@` mentions a file in the thread's folder. To attach files from your computer, drop them on the conversation, or on the terminal's window in the terminal app. In the desktop app, `Leader m a` opens your system's file chooser instead. `Ctrl+V` attaches an image from the clipboard.
@@ -122,9 +180,9 @@ Four tools keep a long piece of work manageable.
 
 ### Checking the agent's work
 
-**Changes** shows what the agent did to your files. Press `Leader g c` for the diff of one turn or of the whole thread. Mark lines in it, and your comment goes out with your next message.
+Press `Leader g c` to open **Changes**. The whole thread's diff can include edits you made before the thread began. Press `←` and `→` to move between turns and the whole thread. Mark lines in the diff to attach a comment to your next message.
 
-Changes needs a Git repository. Lithium saves a checkpoint before and after each turn as a Git ref under `refs/lithium/checkpoints`, and leaves your files, index, and branches alone.
+The whole thread's diff needs a Git repository with at least one commit. Lithium saves a checkpoint before and after each turn as a Git ref under `refs/lithium/checkpoints`, and leaves your files, index, and branches alone.
 
 Click a file path in the conversation, or press `Leader m l`, to read the file in a pane beside the thread. Markdown opens as a preview and pictures open as pictures. When the file is on the computer in front of you, you can also open it in your own editor.
 
@@ -196,6 +254,8 @@ A scheduled task sends a prompt on a timetable, for work you want done without a
 ### Settings and updates
 
 `Leader s s` opens Settings. Type to search every page and option. Both apps check for updates when they start and install nothing until you confirm, under **Settings > Updates** or with `Leader s u`.
+
+On Linux and macOS, Lithium asks the machine doing the work to stay awake, even on battery. You can still lock the screen and let the display turn off. To opt out, open **Settings**, choose **This machine** or a computer under **Remote machines**, then turn off **Keep awake while agents work** under **Thread defaults**. See [when the machine can sleep](TECHNICAL.md#keeping-a-machine-awake).
 
 ## Where to go next
 
