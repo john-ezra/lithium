@@ -12,6 +12,7 @@
 //! fell too far behind for does, so a change that goes missing is always noticed.
 
 use crate::packed::Packed;
+use crate::reply::raw;
 use crate::{Call, DaemonLine, Failure, Hello, PACKED_WHOLES, RequestId, ThreadId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -106,10 +107,6 @@ impl<I: Serialize, O: Serialize> Streamer<I, O> {
     }
 }
 
-fn raw(value: &impl Serialize) -> Box<RawValue> {
-    serde_json::value::to_raw_value(value).expect("protocol messages have string keys and always encode")
-}
-
 /// One line of a stream, its values still to be read as the types its request names.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -125,7 +122,7 @@ pub enum StreamLine {
         number: u64,
         value: Box<RawValue>,
     },
-    /// As `Whole`, or as `Item` where it is a `change`, only to a reader that offered [`PACKED_WHOLES`].
+    /// As `Whole`, or as `Item` where it is a `change`, only to a reader that offered `PACKED_WHOLES`.
     Packed {
         number: u64,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -222,7 +219,7 @@ pub enum End {
 
 impl End {
     /// An outcome that is not an `O` is a failure of the daemon's.
-    pub fn read<O: DeserializeOwned>(&self) -> Ended<O> {
+    fn read<O: DeserializeOwned>(&self) -> Ended<O> {
         match self {
             Self::Left => Ended::Left,
             Self::Deleted => Ended::Deleted,

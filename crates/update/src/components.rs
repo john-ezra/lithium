@@ -24,7 +24,7 @@ pub struct Components {
 }
 
 impl Components {
-    pub fn read(folder: &Path) -> Result<Option<Self>, String> {
+    fn read(folder: &Path) -> Result<Option<Self>, String> {
         match std::fs::read_to_string(folder.join(RECORD)) {
             Ok(text) => Self::parse(text).map(Some),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),

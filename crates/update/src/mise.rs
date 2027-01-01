@@ -266,7 +266,7 @@ pub(crate) fn remove_unused(mise: &Path, installs: &Path) -> Vec<(PathBuf, io::E
 }
 
 /// Run where mise reads the user's own configuration and no project's.
-fn command(mise: &Path) -> Command {
+pub(crate) fn command(mise: &Path) -> Command {
     let mut command = Command::new(mise);
     command.stdin(Stdio::null()).env(NO_NEWER_MISE.0, NO_NEWER_MISE.1);
     if let Some(home) = lithium_protocol::home().filter(|home| home.is_dir()) {
@@ -275,7 +275,7 @@ fn command(mise: &Path) -> Command {
     command
 }
 
-fn run(command: &mut Command) -> Result<String, String> {
+pub(crate) fn run(command: &mut Command) -> Result<String, String> {
     let output = command.output().map_err(|error| match error.kind() {
         io::ErrorKind::NotFound => "there is no mise on PATH".to_owned(),
         _ => format!("cannot run mise: {error}"),
