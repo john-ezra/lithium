@@ -32,7 +32,7 @@ Next, [install Lithium](../README.md#installing) on Linux or macOS. If this mach
 
 ## Your first project
 
-Pick a folder you already work in. You'll ask an agent how the project runs, check the answer against your files, and review a small edit. The screenshots show Atlas, an example app that maps hiking trails, and you can follow along in any folder even without Git.
+This short walkthrough uses a real folder of yours to finish first-launch setup, send a read-only question to an agent, review a small edit, and inspect the diff. The screenshots use Atlas, an example hiking-trail map, and you can follow along in any folder even without Git.
 
 ### Choose an agent
 
@@ -62,6 +62,14 @@ Adding an existing folder leaves your files untouched. The agent works right ins
 > [!TIP]
 > Skipped setup or want to add another folder later? Press `Ctrl+K` to open the command palette, type `Add project`, and press `Enter`, or press `Leader p n`.
 
+### Choose permissions
+
+The last setup screen asks you to choose a default permission mode for new threads on this machine. Choose **Supervised** so the agent asks before running commands or editing files.
+
+![Permissions with Supervised selected for new conversations on this machine](FIRST-PERMISSIONS.png)
+
+If you skipped setup, **Permissions** opens the first time you try to send a message. Choose a mode, then press `Enter` again to send your draft.
+
 ### The workspace at a glance
 
 ![The Lithium desktop workspace showing the Projects sidebar, the Atlas thread conversation, and the Details panel](WORKSPACE.png)
@@ -72,23 +80,18 @@ Here is how the main window is laid out in both apps:
 - **Workspace** in the center holds your active conversation and any companion panes you open beside it, such as diffs, files, or terminals.
 - **Details** on the right shows the thread's permissions, context size, live provider limits, tasks, running commands, subagents, linked pull requests and issues, and loaded skills. Quick buttons at the bottom under **Panes** open **New pane**, **Changes**, and **Terminal**.
 
-You can trigger actions in three ways:
+You can trigger actions in four ways:
 
 - **Click in the interface.** Buttons, file links, tabs, and dialogs work with the mouse in both apps.
+- **Press the `Leader` key.** Press and release `Ctrl+Space` on Linux and Windows, or `Ctrl+X` on macOS, to open the guided shortcut menu (covered in [Finding your way](#finding-your-way)).
 - **Press `Ctrl+K`.** Opens the command palette so you can type any action name, such as `Add project` or `Show changes`.
 - **Press `Ctrl+P`.** Jumps across projects, threads, commands, settings pages, and messages on the machine running your open thread.
 
-### Ask about the project
+### Send your first message
 
-During setup, **Permissions** opens next. Choose **Supervised** so the agent asks before running commands or editing files. Your choice becomes the default for new threads on this machine.
-
-![Permissions with Supervised selected for new conversations on this machine](FIRST-PERMISSIONS.png)
-
-Type a read-only question in the message box and press `Enter`:
+Now try a read-only question in the message box and press `Enter`:
 
 > What does this project do, and how do I run it locally? Link to the files you used. Don't change anything.
-
-If you skipped setup, **Permissions** opens the first time you try to send. Choose a mode, then press `Enter` again to send your draft.
 
 If **Approval waiting** appears in the conversation, press `Tab` to inspect the request. Pick **Allow once** or **Deny** with the arrow keys or mouse, then press `Enter`.
 
@@ -104,7 +107,7 @@ Send a follow-up in the same thread so the agent can use what it just read:
 
 When the agent asks to edit `README.md`, press `Tab` to open the approval card and check the path and proposed diff. Longer diffs split into pages, marked with labels like `Page 2 of 2` at the bottom of the preview. Press `Ctrl+PageDown` and `Ctrl+PageUp` to move between pages. Choose **Allow once** to apply the edit, **Deny** to reject it, or **Deny with feedback** to tell the agent what to change.
 
-![The second page of the proposed edit to Atlas/README.md with Allow once selected](FIRST-APPROVAL.png)
+![Approval card proposing the Run locally edit to Atlas/README.md with Allow once, Deny, and Deny with feedback](FIRST-APPROVAL.png)
 
 ### Check the result
 
@@ -112,7 +115,7 @@ Click the `README.md` link in the reply or check it in your editor to verify the
 
 In a Git repository with at least one commit, open the diff by clicking **Changes** under **Panes** in the right panel, or by pressing `Ctrl+K`, typing `Show changes`, and pressing `Enter`. The first view compares your files with the commit where the thread started, so it can include earlier edits. Press `←` to see just the latest turn, and press `Esc` to close the pane.
 
-![Changes in the latest turn shows five lines added to README.md and no other files changed](FIRST-CHANGES.png)
+![The desktop workspace with the Changes pane open beside the Atlas thread, showing five lines added to README.md](FIRST-CHANGES.png)
 
 ### Pick up where you left off
 
@@ -123,7 +126,7 @@ Close the app whenever you want, even while an agent is mid-turn. Because `lithi
 
 When you reopen Lithium, select the thread in the **Projects** sidebar, or press `Ctrl+P` to pick it under **Recent Threads**. You can also type part of its title and press `Enter`.
 
-![Run Atlas locally selected under Recent Threads in search](FIRST-THREAD.png)
+![Search for Atlas with Run Atlas locally selected under Threads](FIRST-THREAD.png)
 
 To start a second task in the same project, click **+** next to **Projects** in the desktop sidebar, or press `Ctrl+K`, type `New thread`, and press `Enter`. You get a fresh conversation in the same folder. If you want two threads to edit files at the same time without colliding, use a [Git worktree](#parallel-work-with-git-worktrees).
 
