@@ -5,10 +5,6 @@ members = ["apps/tui", "crates/update", "crates/protocol", "crates/local", "crat
 # UniFFI never enters this build: see apps/ios.
 exclude = ["apps/gui", "apps/ios"]
 
-[workspace.metadata]
-# The previous release workflow on main still reads this from dev until the first promotion.
-release-line = "0.28"
-
 [workspace.metadata.release-lines]
 # Use the current Stable minor for fixes or the next minor for features. Keep that line until Stable ships.
 lithiumd = "0.34"
