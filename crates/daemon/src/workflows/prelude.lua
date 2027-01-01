@@ -114,6 +114,7 @@ end
 _G.step = asking("step", true)
 _G.agent = asking("agent", true)
 _G.run = asking("run")
+_G.run_workflow = asking("run_workflow", true)
 _G.read = asking("read", true)
 _G.ask = asking("ask", true)
 _G.say = asking("say", true)

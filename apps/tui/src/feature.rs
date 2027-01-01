@@ -322,7 +322,11 @@ impl<'a> Model<'a> {
 
     /// The models the agent lists on the page's machine, once it has listed them.
     pub fn models(&self, agent: &str) -> Option<ModelList> {
-        self.daemons.models().list(self.on, agent)
+        self.models_on(self.on, agent)
+    }
+
+    pub fn models_on(&self, machine: Machine, agent: &str) -> Option<ModelList> {
+        self.daemons.models().list(machine, agent)
     }
 
     pub fn machine_name(&self, machine: Machine) -> String {

@@ -151,6 +151,9 @@ pub const PULL_REQUEST_IMAGES: &str = "pull_request_images";
 pub const KEEP_AWAKE: &str = "keep_awake";
 pub const WORKFLOWS: &str = "workflows";
 
+/// Takes a new scheduled task that runs a workflow.
+pub const SCHEDULED_WORKFLOWS: &str = "scheduled_workflows";
+
 pub const PROXIES: &str = "proxies";
 pub const PROXY_ROUTING: &str = "proxy_routing";
 
@@ -192,6 +195,7 @@ impl Hello {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 KEEP_AWAKE.into(),
                 WORKFLOWS.into(),
+                SCHEDULED_WORKFLOWS.into(),
                 PROXIES.into(),
                 PROXY_ROUTING.into(),
                 PARTS.into(),

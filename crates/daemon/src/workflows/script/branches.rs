@@ -3,6 +3,7 @@
 //! second branch of its third call is at `[3, 2]`, so a call's place, and with it its answer on record, never depends
 //! on which branch got there first.
 
+use super::super::record::RunEnd;
 use super::{Answer, Called, Declaration, Ending, Engine, Moved, Said, read_call, said};
 use mlua::thread::ThreadStatus;
 use mlua::{Function, IntoLuaMulti, Lua, MultiValue, Table, Thread, Value};
@@ -92,7 +93,7 @@ impl<'a> Branches<'a> {
                 let ended = resumed.map(|returned| returned.into_iter().next().unwrap_or(Value::Nil));
                 let ended = ended.map_err(|error| super::said(&error));
                 if at.is_empty() {
-                    return Ok(Some(ended.map_or_else(Ending::Failed, |_| Ending::Finished)));
+                    return Ok(Some(ended.and_then(result).map_or_else(Ending::Failed, Ending::Finished)));
                 }
                 ready.extend(self.end(&at, ended)?);
                 self.tell_steps(said);
@@ -119,7 +120,9 @@ impl<'a> Branches<'a> {
                     self.tell_steps(said);
                     ready.push_front((at, true.into_lua_multi(lua)?));
                 }
-                Asked::Call(call) => said.push(Said::Called(Called { at: place, call, step: self.step(&at) })),
+                Asked::Call(call) => {
+                    said.push(Said::Called(Box::new(Called { at: place, call, step: self.step(&at) })))
+                }
                 Asked::Parallel(bodies) if bodies.is_empty() => {
                     ready.push_front((at, (true, lua.create_table()?).into_lua_multi(lua)?));
                 }
@@ -197,6 +200,19 @@ impl<'a> Branches<'a> {
     }
 }
 
+/// What the script's function returned, as the result of its run.
+fn result(returned: Value) -> Result<Option<String>, String> {
+    match returned {
+        Value::Nil => Ok(None),
+        Value::String(text) => Ok(Some(text.to_string_lossy())),
+        Value::Integer(_) | Value::Number(_) => returned.to_string().map(Some).map_err(|error| said(&error)),
+        other => Err(format!(
+            "The workflow returned a {}. What a workflow returns is its result, which is text.",
+            other.type_name()
+        )),
+    }
+}
+
 fn told(all: usize, failed: &BTreeMap<u32, String>) -> String {
     let each: Vec<String> = failed.iter().map(|(number, why)| format!("Branch {number}: {why}")).collect();
     format!("{} of {all} parallel branches failed. {}", failed.len(), each.join("\n"))
@@ -260,6 +276,10 @@ fn answered(lua: &Lua, answer: Answer) -> mlua::Result<MultiValue> {
             told.set("reply", reply)?;
             told.set("thread", thread.0.to_string())?;
             told.set("answer", answer.map(|answer| plain(lua, answer)).transpose()?)?;
+        }
+        Answer::Workflow(RunEnd { result, stopped }) => {
+            told.set("result", result)?;
+            told.set("stopped", stopped)?;
         }
         Answer::Ran { code, output, .. } => {
             told.set("ok", code == Some(0))?;

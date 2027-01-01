@@ -97,9 +97,13 @@ pub struct NewSchedule {
     pub project: ProjectId,
     #[serde(default)]
     pub worktree: bool,
-    /// None for the daemon's first agent.
+    /// None for the daemon's first agent. [`crate::WORKFLOW_AGENT`] only for a daemon that offers
+    /// [`crate::SCHEDULED_WORKFLOWS`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// Of that agent's, as a workflow's id is. None for what a new thread on the agent starts on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

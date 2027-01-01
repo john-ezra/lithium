@@ -2,8 +2,8 @@ use super::{Draft, Trigger, no_such_task, run, time};
 use crate::daemon::Daemon;
 use crate::projects::no_such_project;
 use lithium_protocol::{
-    At, NewSchedule, ProjectId, RunStatus, RuntimeMode, Schedule, ScheduleAct, ScheduleId, ScheduledTask, Selection,
-    Source, ThreadId, ThreadMode,
+    At, NewSchedule, Options, ProjectId, RunStatus, RuntimeMode, Schedule, ScheduleAct, ScheduleId, ScheduledTask,
+    Selection, Source, ThreadId, ThreadMode, WORKFLOW_AGENT,
 };
 use std::sync::Arc;
 
@@ -37,6 +37,9 @@ pub(crate) async fn add(daemon: &Daemon, asked: ScheduleRequest) -> Result<Sched
     if daemon.project(asked.project).is_none() {
         return Err(no_such_project(asked.project));
     }
+    if runs_no_workflow(daemon, asked.project, &asked.agent, asked.selection.as_ref()) {
+        return Err("This project does not have that workflow.".to_owned());
+    }
     let worktree = asked.worktree && asked.thread.is_none() && holds_worktrees(daemon, asked.project).await;
     let now = time::now();
     let mut task = ScheduledTask {
@@ -62,6 +65,17 @@ pub(crate) async fn add(daemon: &Daemon, asked: ScheduleRequest) -> Result<Sched
     task.next_run_at = time::next_run(&task, now);
     future_once(&task, now)?;
     daemon.schedules().add(Draft { task, request: asked.request })
+}
+
+/// Whether it is to run a workflow that the project does not have, or has no longer.
+pub(super) fn runs_no_workflow(
+    daemon: &Daemon,
+    project: ProjectId,
+    agent: &str,
+    selection: Option<&Selection>,
+) -> bool {
+    let model = selection.and_then(|selection| selection.model.as_deref());
+    agent == WORKFLOW_AGENT && daemon.workflows().chosen(project, model).is_none()
 }
 
 /// Not where the project's folder is in no repository, as the scratch folder is.
@@ -137,7 +151,17 @@ fn enable(daemon: &Daemon, id: ScheduleId, enabled: bool) -> Result<ScheduledTas
 
 fn user_task(daemon: &Daemon, new: NewSchedule) -> Result<ScheduleRequest, String> {
     let project = daemon.project(new.project).ok_or_else(|| no_such_project(new.project))?;
-    let (agent, started) = daemon.starts_on(project, new.agent)?;
+    let (agent, started) = match new.agent {
+        // No thread starts on one unasked, so the daemon has none to start it on.
+        Some(agent) if agent == WORKFLOW_AGENT => (agent, Selection::default()),
+        agent => daemon.starts_on(project, agent)?,
+    };
+    let started = match new.model {
+        Some(model) if started.model.as_ref() != Some(&model) => {
+            Selection { model: Some(model), options: Options::new(), ..started }
+        }
+        _ => started,
+    };
     let selection = daemon.agents().chooses(&agent).then_some(Selection { mode: RuntimeMode::FullAccess, ..started });
     Ok(ScheduleRequest {
         title: new.title,

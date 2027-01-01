@@ -17,14 +17,14 @@ use gpui::{
 use gpui_component::input::{Input, InputState};
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
 use lithium_client::daemons::Page;
-use lithium_client::data::{Project, ScheduleAct, ScheduleId};
+use lithium_client::data::{ScheduleAct, ScheduleId, WORKFLOW_AGENT};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::palette::Tone;
 use lithium_client::response::Response;
 use lithium_client::response::schedule::ScheduleResponse;
 use lithium_client::schedules::{
-    Chosen, DELETE_CHOICES, Field, Tasks, Typed, WEEKDAYS, delete_question, last_run, under, when,
+    Chosen, DELETE_CHOICES, Field, Offered, Tasks, Typed, WEEKDAYS, delete_question, last_run, under, when,
 };
 use std::time::Duration;
 
@@ -61,13 +61,13 @@ pub(super) fn page_project(cx: &App) -> Option<ProjectAt> {
     }
 }
 
-/// The projects on the machine a task can run in, in the list's order.
-fn projects(on: Machine, cx: &App) -> Vec<Project> {
+/// The projects on the machine a task can run in, in the list's order, and their workflows.
+fn offered_on(on: Machine, cx: &App) -> Offered {
     let snapshot = Daemons::global(cx).snapshot();
     if !snapshot.roster().hosts_projects(on) {
-        return Vec::new();
+        return Offered::default();
     }
-    snapshot.list().projects_on(on)
+    Offered::new(snapshot.list().projects_on(on), snapshot.models(on, WORKFLOW_AGENT.to_owned()))
 }
 
 impl Schedules {
@@ -82,7 +82,7 @@ impl Schedules {
             Field::Time => Some(&self.time),
             Field::When => Some(&self.when),
             Field::Every => Some(&self.every),
-            Field::Project | Field::Workspace | Field::Repeats | Field::Days => None,
+            Field::Project | Field::Runs | Field::Workspace | Field::Repeats | Field::Days => None,
         }
     }
 
@@ -145,6 +145,7 @@ impl Schedules {
             && let Some(client) = daemons.client()
         {
             client.follow_schedules(on);
+            client.ask_models(on, WORKFLOW_AGENT.to_owned());
         }
         let held = daemons.snapshot().schedules(on);
         self.tasks.show_on(on, held.as_ref());
@@ -166,7 +167,7 @@ impl Schedules {
         if self.tasks.tasks().is_empty() {
             return vec![dialog::said(self.tasks.empty(), cx).into_any_element()];
         }
-        let (zone, now) = (self.tasks.zone().clone(), crate::now_ms());
+        let (zone, now, offered) = (self.tasks.zone().clone(), crate::now_ms(), offered_on(self.on(), cx));
         let tasks = self.tasks.tasks().iter().enumerate();
         tasks
             .map(|(at, task)| {
@@ -180,8 +181,8 @@ impl Schedules {
                     .gap(UNIT * 2.)
                     .child(div().min_w_0().truncate().child(look::one_line(&task.title)))
                     .children(state);
-                let (said, said_tone) = under(task);
-                let under = dialog::under(look::one_line(said), on, cx);
+                let (said, said_tone) = under(task, &offered);
+                let under = dialog::under(look::one_line(&said), on, cx);
                 let under = if said_tone == Tone::Muted { under } else { under.text_color(look::tone(said_tone, cx)) };
                 dialog::row(("task", at), on, name, Some(when(task, &zone, now).into()), cx)
                     .child(under)
@@ -202,9 +203,9 @@ impl Schedules {
         let Some(form) = self.tasks.form() else { return Vec::new() };
         let look = Look::global(cx);
         let (colors, tones) = (look.colors, look.tones);
-        let projects = projects(self.on(), cx);
+        let offered = offered_on(self.on(), cx);
         let mut rows: Vec<AnyElement> = form
-            .fields()
+            .fields(&offered)
             .into_iter()
             .map(|field| {
                 let chosen = field == form.field();
@@ -226,7 +227,7 @@ impl Schedules {
                         .into_any_element(),
                     (_, Some(input)) => boxed().child(typed(input)).into_any_element(),
                     (_, None) => {
-                        let value = form.value(field, &projects, look::one_line).unwrap_or_default();
+                        let value = form.value(field, &offered, look::one_line).unwrap_or_default();
                         let turn = |turns: Icon| chosen.then(|| parts::small_icon(turns, colors.muted));
                         boxed()
                             .children(turn(Icon::Earlier))
@@ -251,12 +252,12 @@ impl Schedules {
                     .child(label)
                     .child(div().flex_1().min_w_0().child(value))
                     .on_click(cx.listener(move |schedules, _, window, cx| {
-                        let projects = self::projects(schedules.on(), cx);
+                        let offered = offered_on(schedules.on(), cx);
                         if let Some(form) = schedules.tasks.form_mut()
                             && form.choose(field)
                             && field.turns()
                         {
-                            form.turn(1, &projects);
+                            form.turn(1, &offered);
                         }
                         schedules.focus_field(window, cx);
                         cx.notify();
@@ -324,11 +325,11 @@ impl View for Schedules {
             return false;
         }
         let on = self.on();
-        let (projects, now) = (projects(on, cx), crate::now_ms());
+        let (offered, now) = (offered_on(on, cx), crate::now_ms());
         let here = page_project(cx).filter(|at| at.machine == on).map(|at| at.id);
         let reachable = Daemons::global(cx).reaches(on);
         let typed = self.typed(cx);
-        let chosen = self.tasks.key(&press, &projects, here, now, reachable, || typed);
+        let chosen = self.tasks.key(&press, &offered, here, now, reachable, || typed);
         self.chosen(chosen, window, cx);
         cx.notify();
         true
@@ -368,7 +369,7 @@ impl View for Schedules {
                     cx.notify();
                 }
             }
-            Heard::Notice(Notice::Changed(Part::Machines | Part::List)) | Heard::Link => {
+            Heard::Notice(Notice::Changed(Part::Machines | Part::List | Part::Models)) | Heard::Link => {
                 // A machine come back is followed again; the library keeps following it from the first asking.
                 cx.notify();
             }

@@ -10,7 +10,7 @@ pub(crate) use journal::{Journal, RecordFailure, WholeLines};
 
 use crate::search::{self, KeptMessages};
 use crate::usage::{self, Reporting, Usage, Used};
-use crate::workflows::{HandedIn, RecordedRun, RunLine};
+use crate::workflows::{HandedIn, RecordedRun, RunEnd, RunLine};
 use content::{Content, sync_directory};
 use journal::{OnDisk, ThreadFile};
 use lithium_protocol::runs::ListedItems;
@@ -102,6 +102,8 @@ pub(crate) struct LoadedThread {
     pub cut: Option<RecordedRun>,
     /// As [`StoredThread::stopped`] says.
     pub stopped: HashSet<ItemId>,
+    /// As [`StoredThread::ended_run`] says.
+    pub ended_run: Option<(ItemId, RunEnd)>,
     /// As [`StoredThread::rested`] says.
     pub rested: Option<Rested>,
     file: ThreadFile,
@@ -127,6 +129,8 @@ pub(crate) struct StoredThread {
     pub cut: Option<RecordedRun>,
     /// The turns that ended only because the daemon stopped, each by the item that opened it.
     pub stopped: HashSet<ItemId>,
+    /// How a workflow's run last ended in the thread, and the item that opened its turn.
+    pub ended_run: Option<(ItemId, RunEnd)>,
     /// Its conversation was set aside, as [`Thread::rest`] does, and [`Store::conversation`] reads it back.
     pub rested: Option<Rested>,
     pub journal: Journal,
@@ -645,6 +649,7 @@ impl Store {
             usage: Usage::default(),
             cut: None,
             stopped: HashSet::new(),
+            ended_run: None,
             rested: None,
             journal: self.journal(open, file),
         })
@@ -670,11 +675,24 @@ impl Store {
         if id.0 > MAX_ID {
             return Err(refuse(format!("its id is above the largest a thread may have, {MAX_ID}").into()));
         }
-        let ReplayedThread { thread, next_item, kept, origin, handed, activity, usage, cut, stopped, whole } =
+        let ReplayedThread { thread, next_item, kept, origin, handed, activity, usage, cut, stopped, ended_run, whole } =
             replay(id, &contents).map_err(refuse)?;
         let (length, whole) = (contents.len() as u64, whole as u64);
         let file = ThreadFile { path, target: Arc::new(OnDisk), length, whole };
-        Ok(LoadedThread { thread, next_item, kept, origin, handed, activity, usage, cut, stopped, rested: None, file })
+        Ok(LoadedThread {
+            thread,
+            next_item,
+            kept,
+            origin,
+            handed,
+            activity,
+            usage,
+            cut,
+            stopped,
+            ended_run,
+            rested: None,
+            file,
+        })
     }
 
     /// The items of a thread whose conversation was set aside, read back from its file. The error, which holds
@@ -685,14 +703,39 @@ impl Store {
     }
 
     pub(crate) fn resume(&self, loaded: LoadedThread) -> StoredThread {
-        let LoadedThread { thread, next_item, kept, origin, handed, activity, usage, cut, stopped, rested, file } =
-            loaded;
+        let LoadedThread {
+            thread,
+            next_item,
+            kept,
+            origin,
+            handed,
+            activity,
+            usage,
+            cut,
+            stopped,
+            ended_run,
+            rested,
+            file,
+        } = loaded;
         let open = self.0.open.read().expect("the store's state is consistent");
         if file.length > file.whole && *open {
             eprintln!("lithiumd: {} ends in a line cut short, which is dropped", file.path.display());
         }
         let journal = self.journal(&open, file);
-        StoredThread { thread, next_item, kept, origin, handed, activity, usage, cut, stopped, rested, journal }
+        StoredThread {
+            thread,
+            next_item,
+            kept,
+            origin,
+            handed,
+            activity,
+            usage,
+            cut,
+            stopped,
+            ended_run,
+            rested,
+            journal,
+        }
     }
 
     /// Only a thread the store has made or loaded, and not deleted, keeps content. Blocks on the disk.
@@ -934,6 +977,7 @@ struct ReplayedThread {
     usage: Usage,
     cut: Option<RecordedRun>,
     stopped: HashSet<ItemId>,
+    ended_run: Option<(ItemId, RunEnd)>,
     whole: usize,
 }
 
@@ -974,6 +1018,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
     // Of the turn that runs, or whose message is about to open it.
     let mut run: Option<RecordedRun> = None;
     let mut stopped = HashSet::new();
+    let mut ended_run = None;
     for (number, line) in (2..).zip(lines) {
         let change: Change = decode(line).map_err(|error| format!("line {number} is {error}"))?;
         match change {
@@ -1033,6 +1078,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
                     run.handed_in.insert((at, attempt), answer);
                 }
             }
+            Change::Run(RunLine::Ended(ended)) => ended_run = thread.running_turn.map(|turn| (turn, ended)),
         }
     }
     if !visited {
@@ -1042,7 +1088,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
     // A run about to begin has done nothing yet, so its message is given again as one never handed over.
     let handed = handed.filter(|handed| run.is_none() && thread.waiting.iter().any(|message| message.id == *handed));
     let cut = run.filter(|_| thread.running_turn.is_some());
-    Ok(ReplayedThread { thread, next_item, kept, origin, handed, activity, usage, cut, stopped, whole })
+    Ok(ReplayedThread { thread, next_item, kept, origin, handed, activity, usage, cut, stopped, ended_run, whole })
 }
 
 /// Gives back to the system what the loaders freed. glibc keeps what a thread frees in that thread's own arena, and the

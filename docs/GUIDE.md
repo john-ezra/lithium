@@ -252,6 +252,8 @@ Agents working in a bound project can also read, file, edit, and comment on Line
 
 Create recurring prompts under **Settings > Scheduled tasks**. Choose **New task**, write your prompt, pick a project, and set the task to run once, at an interval of 1 minute or more, or on selected days of the week. In a Git project, you can run each execution in a fresh worktree so scheduled runs don't collide with your local edits. You can test a task at any time with **Run now** or pause it.
 
+In a project that has [workflows](#workflows), **Runs** chooses between an agent and one of them. A workflow takes the prompt as its task. If you remove the workflow later, the scheduled task stays, and each run fails and says why until you delete it or ask an agent to give it another workflow. A scheduled task runs only on the machine it was made on.
+
 > [!WARNING]
 > Every scheduled task run starts a new thread with **Full access** permissions so it can finish unattended. Write prompts and pick projects with that access level in mind.
 
@@ -263,13 +265,19 @@ A workflow runs a job whose order is fixed: which agents start and with what bri
 2. Start a new thread in the project, press `Leader a m`, and choose the workflow under **Workflow**. Your message is its task.
 3. Follow it like any other thread. **Details** shows its steps under **Tasks** and each agent it started as a subagent.
 
+There are three more ways to start one:
+
+- **On a schedule.** Make a [scheduled task](#scheduled-tasks) and choose the workflow under **Runs**, or ask an agent to schedule it. A question the run asks waits until you answer it, so one that runs while you are away is best without any.
+- **From another workflow.** Ask for a workflow that runs another by name and uses what it returns, such as "Make a release workflow that runs Check first and stops if it finds anything." The first is given only what the second returns, not the messages it shows on the way, so when you ask for a workflow that others will run, say what it should return, such as "return the problems found, or nothing if there are none." The second one is listed under the first as a subagent. It works in the same folder with the same permissions, and stopping the first stops it. If it fails, so does the first, unless that one says what to do about it. A workflow cannot run itself, directly or through another.
+- **From an agent.** Ask the agent in a thread to run the workflow. When the run ends, it is told what the workflow returned, or that it stopped and why, and goes on from there. A workflow that returns nothing leaves it with the last message the run showed.
+
 A workflow can also act on what an agent concludes. Name the conclusions you want it to tell apart, such as "have a reviewer say ship or revise, send its findings back to the builder on revise, at most three times, and ask me before you ship." The agent then has to hand in one of those, and Lithium refuses anything else, so the workflow never guesses from the wording of a reply. To see the answer, open the agent's line in the run's conversation. It is still the agent's own judgment: have the workflow run your tests as well. An agent that hands in nothing usable is asked twice more, and then the run fails unless the workflow says what to do about it.
 
 A workflow can split a job between several agents that work at once. Say how many may, such as "one agent for each module, two at a time"; it is four if you don't. **Tasks** shows which agents are waiting for a place. If one fails, the others finish first, and then the run fails unless the workflow says what to do about it. Stopping the run stops them all.
 
 If the daemon restarts in the middle, the run goes on without being asked. What had finished is not done again; an agent or a command that was at work is started again, except an agent that had handed in its answer. A run ends as failed after 500 calls to Lithium, in case its script loops by mistake, and a workflow that needs more can raise that. To run the workflow once more, send another message in the thread.
 
-In a [group](MACHINES.md), a project's workflows are on every Controller and Both machine, and each keeps its own copy. You can run or change one while the other machines are out of reach. The change reaches them when the machines reconnect. Lithium matches projects by their Git remote, so the workflows of a folder without one stay on that machine. A workflow never starts by arriving: it runs when you or a scheduled task starts it.
+In a [group](MACHINES.md), a project's workflows are on every Controller and Both machine, and each keeps its own copy. You can run or change one while the other machines are out of reach. The change reaches them when the machines reconnect. Lithium matches projects by their Git remote, so the workflows of a folder without one stay on that machine. A workflow never starts by arriving: it runs when you, a scheduled task, another workflow, or an agent you are working with starts it.
 
 - **Changed on two machines while apart.** Both versions stay. The later one keeps its place and the other is listed beside it with a number after its name, as in "Fix and review 2". Ask an agent to combine them, or remove one in **Settings > Projects > Workflows**, where the earlier one says what it is an earlier version of.
 - **Removed on one machine and changed on another while apart.** The changed workflow stays.

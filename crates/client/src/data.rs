@@ -36,7 +36,8 @@ pub use lithium_protocol::{
     ScheduledTask, SeenWorkflow, Selection, SendId, Since, Skill, Switch, Task, TaskStatus, TeamIssues, TerminalEvent,
     TerminalId, TerminalNumber, TerminalSize, Thread, ThreadId, ThreadNotLoaded, ThreadOutline, ThreadPlace,
     ThreadState, ThreadSummary, Todo, TodoState, Tokens, UncommittedCounts, Upload, UsageReport, Verdict,
-    WORKFLOW_SCRIPT_MOST, WaitingMessage, Workflow, WorkflowAnswer, WorkflowAsk, Writer, checks_standing, folded,
+    WORKFLOW_AGENT, WORKFLOW_SCRIPT_MOST, WaitingMessage, Workflow, WorkflowAnswer, WorkflowAsk, Writer,
+    checks_standing, folded,
 };
 pub use lithium_protocol::{Foreground, ProgramKind, ProgramReport, ProgramState, TerminalActivity, TerminalHint};
 pub use lithium_protocol::{LoginScreen, LoginStatus, SignIn};

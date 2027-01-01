@@ -1,6 +1,6 @@
 //! The models each machine's agents list. A selection holds a model's id alone, so every view takes the name from here.
 
-use crate::daemons::{DaemonOffer, Offers};
+use crate::daemons::{DaemonOffer, Offers, WORKFLOW};
 use crate::machine::Machine;
 use crate::revision::Revision;
 use lithium_protocol::{Account, Favorites, ModelList, WORKFLOW_AGENT};
@@ -149,6 +149,7 @@ pub fn provider_name(kind: &str) -> &str {
         "claude" => "Claude",
         "codex" => "Codex",
         "antigravity" => "Antigravity",
+        WORKFLOW_AGENT => WORKFLOW,
         other => Account::label_from_id(other).unwrap_or(other),
     }
 }

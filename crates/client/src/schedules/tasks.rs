@@ -3,8 +3,8 @@
 //! first, by each app in its own way, with [`delete_question`] and [`DELETE_CHOICES`].
 
 use super::ScheduledTasks;
-use super::form::{Form, FormKey, Typed};
-use crate::data::{Project, ProjectId, RunStatus, Schedule, ScheduleAct, ScheduleId, ScheduledTask};
+use super::form::{Form, FormKey, Offered, Typed};
+use crate::data::{ProjectId, RunStatus, Schedule, ScheduleAct, ScheduleId, ScheduledTask};
 use crate::keys::{Hint, Press};
 use crate::link::DROPPED;
 use crate::machine::Machine;
@@ -169,20 +169,20 @@ impl<T: Copy + Eq + Hash> Tasks<T> {
         self.form.as_mut()
     }
 
-    /// What the press asks, `None` where nothing of the app's: `projects` are in the list's order, and `here` is the
-    /// project of the page shown, which a new task starts in. `typed` reads what the form's text fields hold, only as
+    /// What the press asks, `None` where nothing of the app's: `offered` is what the machine has for a
+    /// task, and `here` is the project of the page shown, which a new task starts in. `typed` reads what the form's text fields hold, only as
     /// it is saved. `now` is milliseconds since the Unix epoch.
     pub fn key(
         &mut self,
         press: &Press,
-        projects: &[Project],
+        offered: &Offered,
         here: Option<ProjectId>,
         now: u64,
         reachable: bool,
         typed: impl FnOnce() -> Typed,
     ) -> Option<Chosen> {
         if let Some(form) = &mut self.form {
-            let key = form.key(press, projects)?;
+            let key = form.key(press, offered)?;
             self.said = None;
             return match key {
                 FormKey::Cancel => {
@@ -190,7 +190,7 @@ impl<T: Copy + Eq + Hash> Tasks<T> {
                     Some(Chosen::Ended)
                 }
                 FormKey::Took => None,
-                FormKey::Save => match form.drafted(&typed(), projects, &self.zone, now) {
+                FormKey::Save => match form.drafted(&typed(), offered, &self.zone, now) {
                     Ok(task) => self.act(ScheduleAct::Add { task }, reachable),
                     Err(why) => {
                         self.said = Some(why);
@@ -206,7 +206,7 @@ impl<T: Copy + Eq + Hash> Tasks<T> {
             () if press.matches("up") => self.cursor = self.cursor.saturating_sub(1),
             () if press.matches("down") => self.cursor = (self.cursor + 1).min(last),
             () if press.matches("escape") => return Some(Chosen::Back),
-            () if press.matches("n") => match Form::begin(projects, here, now, &self.zone) {
+            () if press.matches("n") => match Form::begin(offered, here, now, &self.zone) {
                 Some((form, typed)) => {
                     self.form = Some(form);
                     return Some(Chosen::Begun(typed));
@@ -333,11 +333,15 @@ pub fn last_run(task: &ScheduledTask) -> (&'static str, Tone) {
     }
 }
 
-/// Said under the task: why its last run failed, where it did, and else its prompt.
-pub fn under(task: &ScheduledTask) -> (&str, Tone) {
+/// Said under the task: why its last run failed, where it did, and else its prompt, after the workflow it is given to
+/// where it runs one.
+pub fn under(task: &ScheduledTask, offered: &Offered) -> (String, Tone) {
     match (&task.last_run_error, task.last_run_status) {
-        (Some(error), RunStatus::Failed) => (error, Tone::Error),
-        _ => (&task.prompt, Tone::Muted),
+        (Some(error), RunStatus::Failed) => (error.clone(), Tone::Error),
+        _ => {
+            let workflow = offered.workflow_of(task).map(|name| format!("{name} · ")).unwrap_or_default();
+            (format!("{workflow}{}", task.prompt), Tone::Muted)
+        }
     }
 }
 
