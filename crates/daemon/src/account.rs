@@ -31,7 +31,7 @@ pub struct Subscription {
 }
 
 impl Subscription {
-    pub fn new(provider: &'static str, address: &str, workspace: Option<String>) -> Self {
+    pub(crate) fn new(provider: &'static str, address: &str, workspace: Option<String>) -> Self {
         Self { provider, address: address.to_lowercase(), workspace }
     }
 

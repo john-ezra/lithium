@@ -183,7 +183,7 @@ impl Threads {
 
     /// Enter on the row chosen: a thread opens, a project opens on its thread, the page's new thread shows, and the
     /// shelf opens or shuts. The keys go back to the page but for the shelf's.
-    fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn enter(&mut self, cx: &mut Context<Self>) {
         let Some(spot) = self.cursor else { return };
         match spot {
             Spot::Settled => {
@@ -202,7 +202,6 @@ impl Threads {
             }
             Spot::Draft(id) => self.open_draft(id, cx),
         }
-        _ = window;
     }
 
     /// The page's own new thread's row puts the column away, and another's shows that one.
@@ -289,7 +288,7 @@ impl View for Threads {
                 true
             }
             "enter" => {
-                self.enter(window, cx);
+                self.enter(cx);
                 true
             }
             _ => false,

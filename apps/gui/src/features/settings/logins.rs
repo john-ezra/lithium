@@ -58,11 +58,7 @@ impl Settings {
     }
 
     pub(super) fn login_answer(&mut self, ticket: Ticket, outcome: &Outcome, cx: &App) {
-        let response = match outcome {
-            Outcome::Response(response) => Some(response),
-            Outcome::Dropped | Outcome::NotSent(_) | Outcome::Ended => None,
-            Outcome::Taken | Outcome::Sent(_) | Outcome::Draft(_) => return,
-        };
+        let Some(response) = crate::daemons::finished(outcome) else { return };
         if !self.logins.heard(ticket, response) && self.logins.showing() {
             self.follow_logins(cx);
         }

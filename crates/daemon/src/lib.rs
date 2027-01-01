@@ -62,18 +62,16 @@ mod watch;
 mod workflows;
 mod writer;
 
-pub use accounts::{LaunchSetup, Provider, ProviderParts, Setup, StandardSpeed};
+pub use accounts::{Provider, ProviderParts};
 pub use agent::{
-    Agent, Background, Commander, CommandsFuture, Constructor, Conversation, EndedFuture, Fork, FromUser, GoesOn,
-    ItemInput, ListFuture, Lister, NotRewound, OpenItem, RewindFuture, Turn, TurnFailed, TurnFuture, TurnStart,
-    WakeFuture, end_on_panics_outside_agents,
+    Agent, Commander, Conversation, FromUser, GoesOn, Lister, NotRewound, RewindFuture, Turn, TurnFailed, TurnFuture,
+    TurnStart, WakeFuture, end_on_panics_outside_agents,
 };
 pub use agents::Agents;
-pub use antigravity::{Antigravity, AntigravityAgent};
-pub use attachments::Attached;
+pub use antigravity::Antigravity;
 pub use child::Adapter;
-pub use claude::{Claude, ClaudeAgent};
-pub use codex::{Codex, CodexAgent};
+pub use claude::Claude;
+pub use codex::Codex;
 pub use doctor::{COMMAND as DOCTOR_COMMAND, command as doctor};
 pub use git::Git;
 pub use git::SETTINGS as GIT_SETTINGS;
@@ -88,9 +86,9 @@ pub use store::{Store, VERSION as THREAD_VERSION, read_thread};
 pub use terminal::Terminals;
 pub use test_agent::{REPLY, TestAgent};
 pub(crate) use thread::private_prompt;
-pub use tools::{Bridge, MODE as TOOLS_MODE, Tools, bridge};
+pub use tools::{Bridge, MODE as TOOLS_MODE, bridge};
 pub use uninstall::{COMMAND as UNINSTALL_COMMAND, command as uninstall};
-pub use writer::{WriteFn, WriteFuture, WriteInput, claude as claude_writer, codex as codex_writer};
+pub use writer::{WriteFn, WriteInput, claude as claude_writer, codex as codex_writer};
 
 use connection::Caller;
 use daemon::Daemon;

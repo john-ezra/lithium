@@ -2850,7 +2850,7 @@ mod tests {
             let (settings, limits) = self.said.pop_front().unwrap_or_default();
             Box::pin(async move {
                 turn.settings(settings);
-                turn.limits(limits);
+                turn.account().hear(limits);
                 let reply = turn.start_item(ItemKind::AssistantText, "Answered");
                 turn.complete(reply);
                 Ok(())

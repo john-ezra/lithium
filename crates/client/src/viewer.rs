@@ -10,6 +10,7 @@
 use crate::data::folded;
 use crate::find;
 use crate::keys::{Hint, Key, Press};
+use crate::message_box::not_taken;
 use std::cell::OnceCell;
 use std::ops::Range;
 use std::sync::Arc;
@@ -29,8 +30,7 @@ pub const UNDRAWN: &str = "it does not hold an image that can be shown";
 
 /// Said where the file would show, of a read that failed for `reason`, in the daemon's words or the link's.
 pub fn refused(reason: &str) -> String {
-    let reason = if reason.is_empty() { "the reason given shows as nothing" } else { reason };
-    format!("Cannot show it: {reason}")
+    format!("Cannot show it: {}", not_taken::reason(reason.to_owned()))
 }
 
 /// Whether the file at `path` opens in Preview: a Markdown file, by its extension.

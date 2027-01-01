@@ -28,7 +28,7 @@ use runner::Runner;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use shared::{Content, Record, Version};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -438,9 +438,9 @@ fn listed(held: &WorkflowsFile) -> ModelList {
             .into_iter()
             .flat_map(|project| held.of(project).into_iter().map(move |workflow| model(project, workflow)))
             .collect(),
-        options: HashMap::new().into_iter().collect(),
+        options: BTreeMap::new(),
         default: None,
-        resolved: HashMap::new().into_iter().collect(),
+        resolved: BTreeMap::new(),
     }
 }
 

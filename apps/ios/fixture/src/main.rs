@@ -11,7 +11,6 @@
 //! lithium-ios-fixture <socket> unread            the titles of the threads with a reply not yet read, a line each
 //! lithium-ios-fixture <socket> link              a link that pairs a phone, as `lithium pair --phone` prints
 //! lithium-ios-fixture <socket> phones            the names of the phones paired now, a line each
-//! lithium-ios-fixture <socket> forget <name>     removes the phone, as `lithium pair --forget-phone` does
 
 use lithium_client::chooser::mode_name;
 use lithium_client::client::{Client, Notice, Observer, Outcome, Snapshot, StartFailed};
@@ -88,16 +87,9 @@ fn main() {
             MachinesResponse::Phones(phones) => phones.paired.iter().for_each(|phone| println!("{}", phone.name)),
             other => fail(&format!("the daemon listed no phones: {other:?}")),
         },
-        [socket, "forget", name] => {
-            let name = name.to_owned();
-            match on_the_machine(socket, async |link| link.forget_phone(name).await) {
-                MachinesResponse::Done => {}
-                other => fail(&format!("the daemon did not forget the phone: {other:?}")),
-            }
-        }
         _ => fail(
             "lithium-ios-fixture <socket> seed <folder> | start <folder> <message> | send <title> <message> | runs <title> | \
-             unread | link | phones | forget <name>",
+             unread | link | phones",
         ),
     }
 }

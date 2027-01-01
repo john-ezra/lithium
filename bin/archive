@@ -98,7 +98,6 @@ archive() {
 
 archive "$name" "$@"
 case "$name" in
-    *-windows-x64) exit 0 ;;
     lithium-desktop-macos-*)
         # The Mac's download for a person: the app beside a link to the Applications folder, so that installing is
         # one drag, in the window bin/mac-disk-image lays out, which says so with an arrow. The image is signed and
@@ -124,18 +123,5 @@ case "$name" in
         fi
         mv "$image.dmg" "$dest/$name.dmg"
         checksum "$name.dmg"
-        exit 0 ;;
+        ;;
 esac
-
-# The pre-promotion workflow still expects a second archive from the combined build.
-[ -f "$root/bin/lithium" ] && [ -f "$root/bin/lithiumd" ] || exit 0
-headless="lithiumd-${name#lithium-}"
-daemon="$work/$headless"
-mkdir -p "$daemon/bin"
-cp -RP "$root/bin/lithiumd" "$daemon/bin/"
-if [ -d "$root/lib/Lithium.app" ]; then
-    mkdir -p "$daemon/lib"
-    cp -RP "$root/lib/Lithium.app" "$daemon/lib/"
-fi
-cp -R "$root/licenses" "$root/LICENSE.md" "$root/install.sh" "$daemon/"
-archive "$headless" "$@"

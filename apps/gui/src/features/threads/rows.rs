@@ -199,7 +199,7 @@ impl Threads {
                         window.focus(&threads.focus, cx);
                         threads.cursor = Some(spot);
                         threads.said = None;
-                        threads.enter(window, cx);
+                        threads.enter(cx);
                         cx.notify();
                     }),
                 )

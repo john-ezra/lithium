@@ -176,21 +176,7 @@ impl Validators {
     }
 }
 
-/// `iso` as GitHub writes a time, `2026-11-28T09:30:00Z`, to the second or finer, in UTC.
+/// `iso` as GitHub writes a time, `2026-11-28T09:30:00Z`, in milliseconds since the Unix epoch.
 pub(super) fn millis(iso: &str) -> Option<u64> {
-    let (date, time) = iso.trim().strip_suffix('Z')?.split_once('T')?;
-    let mut date = date.splitn(3, '-').map(|part| part.parse::<i64>().ok());
-    let (year, month, day) = (date.next()??, date.next()??, date.next()??);
-    let (time, fraction) = time.split_once('.').unwrap_or((time, ""));
-    let mut time = time.splitn(3, ':').map(|part| part.parse::<i64>().ok());
-    let (hour, minute, second) = (time.next()??, time.next()??, time.next()??);
-    let fraction: String = fraction.chars().chain("000".chars()).take(3).collect();
-    let millis: i64 = fraction.parse().ok()?;
-    // Howard Hinnant's days from civil, for the proleptic Gregorian calendar.
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let of_era = year - era * 400;
-    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-    let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
-    u64::try_from(((days * 24 + hour) * 60 + minute) * 60_000 + second * 1000 + millis).ok()
+    u64::try_from(iso.trim().parse::<jiff::Timestamp>().ok()?.as_millisecond()).ok()
 }

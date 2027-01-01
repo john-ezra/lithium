@@ -137,18 +137,7 @@ impl Machines {
         self.dispatch_management(origin, route, action).await
     }
 
-    /// The caller's identity must come from its authenticated connection to this hub.
-    pub(super) async fn route_management(
-        self: &Arc<Self>,
-        group: [u8; 16],
-        origin: PublicKey,
-        target: PublicKey,
-        action: Management,
-    ) -> Result<Managed, String> {
-        let hub = self.key()?.public();
-        self.dispatch_management(hub, Route { group, hub, origin, target }, action).await
-    }
-
+    /// The caller's identity must come from its authenticated connection to this hub or from the hub itself.
     pub(super) async fn receive_management(
         self: &Arc<Self>,
         caller: PublicKey,
@@ -156,10 +145,9 @@ impl Machines {
         action: Management,
     ) -> Result<Managed, String> {
         let own = self.key()?.public();
-        if own == route.hub && caller == route.origin {
-            return self.route_management(route.group, caller, route.target, action).await;
-        }
-        if own != route.target || caller != route.hub {
+        let hub_receiving = own == route.hub && caller == route.origin;
+        let target_receiving = own == route.target && caller == route.hub;
+        if !hub_receiving && !target_receiving {
             return Err(DISABLED.into());
         }
         self.dispatch_management(own, route, action).await

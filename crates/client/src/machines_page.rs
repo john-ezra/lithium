@@ -782,7 +782,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                     }
                     return;
                 }
-                Err(reason) => shown_reason(fit, &reason),
+                Err(reason) => fit.reason(&reason),
                 Ok(_) => NOT_ASKED.to_owned(),
             };
             if let (Asked::SetReachability(by), Some(_)) = (asked, &self.choosing) {
@@ -798,7 +798,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                     let name = machine.as_deref().map(|name| fit.one_line(name));
                     pairing::kind_set(name.as_deref(), kind, now)
                 }
-                Err(reason) => Err(shown_reason(fit, &reason)),
+                Err(reason) => Err(fit.reason(&reason)),
                 Ok(_) => Err(NOT_ASKED.to_owned()),
             };
             match (set, &self.choosing) {
@@ -819,7 +819,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
             }
             return;
         }
-        let failed = |doing: &str, reason: &str| (format!("Cannot {doing}: {}", shown_reason(fit, reason)), true);
+        let failed = |doing: &str, reason: &str| (format!("Cannot {doing}: {}", fit.reason(reason)), true);
         let doing = match &asked {
             Asked::Hub(HubAction::Create) => "create a group",
             Asked::Hub(HubAction::Move { .. }) => "transfer the hub",
@@ -1898,7 +1898,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
 
     /// A member's phones as it last told them, and else that it is asked, or why it could not be.
     fn their_phone_lines(&self, lines: &mut Lines) {
-        let failed = self.theirs.failed.as_ref().map(|reason| shown_reason(lines.fit, reason));
+        let failed = self.theirs.failed.as_ref().map(|reason| lines.fit.reason(reason));
         match (self.phones(), failed) {
             (Some(phones), failed) => {
                 self.phone_lines(lines, phones);
@@ -2063,7 +2063,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
             lines.said(&self.direct_link(member), 0);
         }
         if let Some(disconnected) = disconnected {
-            let reason = shown_reason(fit, &disconnected.reason);
+            let reason = fit.reason(&disconnected.reason);
             let said = |action: &str| format!("{action} outgoing connection. {reason}");
             let said = match (down::apart(&name, disconnected.outage), disconnected.outage) {
                 (Some(apart), _) => format!("{apart}."),
@@ -2109,7 +2109,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         let cells = vec![Cell::new(state, Tone::Foreground), Cell::new(hint, Tone::Muted)];
         lines.setting(Row::Startup, "Start server at login", width, cells);
         if let Some(Startup::Failed(reason)) = &self.startup {
-            lines.said(&shown_reason(lines.fit, reason), 4);
+            lines.said(&lines.fit.reason(reason), 4);
         }
     }
 
@@ -2200,14 +2200,6 @@ impl Lines<'_> {
 
     fn said_in(&mut self, said: &str, indent: u8, tone: Tone) {
         self.drawn.push(Line::Said { text: said.to_owned(), indent, tone });
-    }
-}
-
-/// If nothing of it shows, words that say so, so that the words around it still say something true.
-fn shown_reason(fit: &dyn Fit, reason: &str) -> String {
-    match fit.one_line(reason) {
-        reason if reason.is_empty() => "the reason given shows as nothing".to_owned(),
-        reason => reason,
     }
 }
 

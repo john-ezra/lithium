@@ -2,7 +2,7 @@ use super::Caller;
 use super::arguments::{
     interaction_mode, invalid, number, object, one_of, options, options_input, runtime_mode, text, timeout,
 };
-use super::mcp::{Access, CallFuture, Failure, NOT_ACTIVE, Tool};
+use super::mcp::{Access, CallFuture, Failure, Tool};
 use crate::delegation::{self, DelegationRequest, ModelRequest, mode_name, option_ids, remote, status_name};
 use lithium_protocol::{ItemKind, ItemState, ProjectId, RuntimeMode, Task, ThreadState};
 use serde_json::{Map, Value, json};
@@ -148,13 +148,10 @@ fn delegate(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         };
         let machine = text(&target, "environmentId", usize::MAX)?;
         let project = number(&target, "projectId", 0)?.map(|project| ProjectId(project as u64));
-        let refused = |refusal: delegation::Refusal| Failure { code: refusal.code, message: refusal.message };
         let task = match machine {
             Some(machine) => {
-                let gone =
-                    || Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() };
-                let parent = caller.daemon.thread(caller.thread).ok_or_else(gone)?;
-                remote::delegate(&caller.daemon, parent, machine, project, asked).await.map_err(refused)?
+                let parent = caller.own()?;
+                remote::delegate(&caller.daemon, parent, machine, project, asked).await?
             }
             None => {
                 let parent = caller.daemon.thread(caller.thread).map(|parent| parent.project());
@@ -165,7 +162,7 @@ fn delegate(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
                             .to_owned(),
                     ));
                 }
-                delegation::delegate(&caller.daemon, caller.thread, asked).await.map_err(refused)?
+                delegation::delegate(&caller.daemon, caller.thread, asked).await?
             }
         };
         let waited = match waits {
@@ -198,8 +195,7 @@ fn cancel(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         // Read only to refuse one too long; only a task on another machine is told the reason.
         let reason = text(&arguments, "reason", REASON_LIMIT)?;
         text(&arguments, "clientRequestId", REQUEST_LIMIT)?;
-        let gone = || Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() };
-        let parent = caller.daemon.thread(caller.thread).ok_or_else(gone)?;
+        let parent = caller.own()?;
         // A subagent its provider runs is no task the thread delegated.
         let Some(task) = parent.tasks().get(id).filter(|task| !task.is_native()) else {
             return Err(Failure { code: "task_not_found", message: format!("This thread delegated no task {id}.") });
@@ -219,8 +215,7 @@ enum Reading {
 }
 
 async fn read(caller: &Caller, id: u32, reading: Reading) -> Result<Value, Failure> {
-    let gone = || Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() };
-    let parent = caller.daemon.thread(caller.thread).ok_or_else(gone)?;
+    let parent = caller.own()?;
     let Some(mut task) = parent.tasks().get(id) else {
         return Err(Failure { code: "task_not_found", message: format!("This thread delegated no task {id}.") });
     };
@@ -231,11 +226,11 @@ async fn read(caller: &Caller, id: u32, reading: Reading) -> Result<Value, Failu
             let reading = remote::read(&caller.daemon.machines, machine, task.child, task.member.as_ref());
             let answer = tokio::time::timeout(Duration::from_secs(5), reading).await;
             // A final result delivered during the read takes precedence over the snapshot or a lost link.
-            task = parent.tasks().get(id).ok_or_else(gone)?;
+            task = parent.tasks().get(id).ok_or_else(Caller::gone)?;
             match answer {
                 _ if task.ended.is_some() => None,
                 Ok(Ok(child)) => Some(child),
-                Ok(Err(refused)) => return Err(Failure { code: refused.code, message: refused.message }),
+                Ok(Err(refused)) => return Err(refused.into()),
                 Err(_) => {
                     return Err(Failure {
                         code: "timeout",

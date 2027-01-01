@@ -10,8 +10,8 @@
 //! only as long as it is good.
 
 use super::settings::{Menu, Menus, select};
-use crate::daemons::{Daemons, Link};
-use crate::dialog;
+use crate::daemons::{self, Daemons, Link};
+use crate::dialog::{self, DesktopFit};
 use crate::feature::{Ask, Confirmation, Feature, Heard, KeyState, Opening, Place, View};
 use crate::keys::{self, Command, DialogKind, Hint, Owner};
 use crate::look::{self, CHOICE, DETAIL, LINE, Look, MARGIN, TEXT, UNIT};
@@ -22,7 +22,7 @@ use gpui::{
     Keystroke, ParentElement, Pixels, Render, ScrollHandle, StatefulInteractiveElement, Styled, Task, Window, canvas,
     div, fill, point, px, size,
 };
-use lithium_client::client::{Client, Notice, Outcome, Part, Snapshot, Ticket};
+use lithium_client::client::{Client, Notice, Part, Snapshot, Ticket};
 use lithium_client::daemons::{MachinesListed, Reachability};
 use lithium_client::data::{Phones, ReleaseAction};
 use lithium_client::home::pairing_title;
@@ -32,9 +32,9 @@ use lithium_client::machine::Machine;
 use lithium_client::machines_page::{self, Asked, Asking, Cell, Leave, Line, Mark, Qr, Row, Switch};
 use lithium_client::palette::Tone;
 use lithium_client::revision::Revision;
-use lithium_client::settings::{Fit, Section};
+use lithium_client::settings::Section;
 use lithium_client::welcome::Setup;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// How wide a setting's name is set, so that the values beside the names line up.
 const NAMES: Pixels = px(200.);
@@ -113,23 +113,6 @@ impl Asking for Asks<'_> {
     fn reachability(&mut self) -> Option<Reachability> {
         self.snapshot.reachability()
     }
-}
-
-/// A name on one line, and a reason as it is, which its line wraps.
-struct DesktopFit;
-
-impl Fit for DesktopFit {
-    fn one_line(&self, text: &str) -> String {
-        look::one_line(text)
-    }
-
-    fn wrapped(&self, text: &str) -> Vec<String> {
-        vec![self.one_line(text)]
-    }
-}
-
-fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_secs())
 }
 
 impl Machines {
@@ -498,11 +481,8 @@ impl View for Machines {
     fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {
         match heard {
             Heard::Notice(Notice::Answered { ticket, outcome, .. }) => {
-                let answer = match outcome {
-                    Outcome::Response(response) => Some(response.clone()),
-                    Outcome::Dropped | Outcome::NotSent(_) | Outcome::Ended => None,
-                    Outcome::Taken | Outcome::Sent(_) | Outcome::Draft(_) => return,
-                };
+                let Some(answer) = daemons::finished(outcome) else { return };
+                let answer = answer.cloned();
                 if self.with(cx, |model, asks| model.heard(*ticket, answer, asks, &DesktopFit)) == Some(true) {
                     self.scroll_to_cursor();
                 }
@@ -562,7 +542,7 @@ impl Feature for Machines {
 impl Render for Machines {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.drawn = Instant::now();
-        self.model.at(now());
+        self.model.at(crate::now_secs());
         let colors = Look::global(cx).colors;
         let snapshot = Daemons::global(cx).snapshot();
         let machines = snapshot.machines();

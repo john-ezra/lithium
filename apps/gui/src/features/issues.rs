@@ -8,7 +8,7 @@
 
 use super::schedules::page_project;
 use crate::daemons::Daemons;
-use crate::dialog;
+use crate::dialog::{self, DesktopFit};
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View};
 use crate::keys::{self, Command, DialogKind, Hint, Owner};
 use crate::look::{self, EMPHASIS, LINE, Look, MARGIN, SMALL, UNIT, tabular};
@@ -24,7 +24,6 @@ use lithium_client::issues::{self, Awaited, Here, LOADING, NO_ISSUES, PASTE_KEY,
 use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::response::Response;
 use lithium_client::response::linear::LinearResponse;
-use lithium_client::settings::Fit;
 
 /// An issue's key, in a column of its own, as "ENG-123".
 const KEY: Pixels = px(88.);
@@ -59,19 +58,6 @@ impl Around {
     fn here(&self) -> Here<'_> {
         let project = self.project.as_ref().map(|(id, title)| (*id, title.as_str()));
         Here { thread: self.thread, linked: &self.linked, project, starts: self.starts }
-    }
-}
-
-/// How the app sets a name on one line, and a reason as it is, which the row wraps.
-struct DesktopFit;
-
-impl Fit for DesktopFit {
-    fn one_line(&self, text: &str) -> String {
-        look::one_line(text)
-    }
-
-    fn wrapped(&self, text: &str) -> Vec<String> {
-        vec![look::one_line(text)]
     }
 }
 

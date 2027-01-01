@@ -19,6 +19,7 @@ use gpui::{
     WindowAppearance, div, px,
 };
 use gpui_base::{TextViewDefaults, TextViewStyle};
+use gpui_component::highlighter::Language;
 use lithium_client::palette::{Mode, Palette, Rgb, Tone, code_style};
 use lithium_client::panel::{self, Rgba};
 use lithium_client::theme::{self, ThemeChoice};
@@ -402,4 +403,21 @@ pub use lithium_client::conversation::words::one_line;
 /// The palette's color for what the client library says is drawn in that tone.
 pub fn tone(tone: Tone, cx: &App) -> Hsla {
     hsla(Look::global(cx).palette.tone(tone))
+}
+
+/// The kit knows its grammar names and most extensions. Add the file names and aliases it misses.
+pub fn language(path: &str) -> &'static str {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_lowercase();
+    let extension = name.rsplit_once('.').map_or(name.as_str(), |(_, extension)| extension);
+    match (name.as_str(), extension) {
+        (".bashrc" | ".bash_profile" | ".profile" | ".zshrc" | ".zprofile", _) | (_, "zsh") => "bash",
+        (_, "h") => "c",
+        (_, "cc" | "cxx" | "hh" | "hpp" | "hxx") => "cpp",
+        (_, "htm") => "html",
+        (_, "mjs" | "cjs" | "jsx") => "javascript",
+        (_, "mdown" | "mkd") => "markdown",
+        (_, "pyi") => "python",
+        (_, "mts" | "cts") => "typescript",
+        _ => Language::from_str(extension).name(),
+    }
 }

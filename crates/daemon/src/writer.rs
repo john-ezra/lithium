@@ -20,18 +20,18 @@ use std::time::Duration;
 pub(crate) const WRITING_LIMIT: Duration = Duration::from_secs(180);
 
 pub struct WriteInput {
-    pub folder: PathBuf,
+    pub(crate) folder: PathBuf,
     pub prompt: String,
-    pub schema: Value,
+    pub(crate) schema: Value,
     /// Shown to it only where it takes images.
-    pub images: Vec<Attached>,
+    pub(crate) images: Vec<Attached>,
     /// Writes in a folder of its own rather than the thread's.
-    pub apart: bool,
+    pub(crate) apart: bool,
     /// Only automatic choices may select a light model from the session's offers.
-    pub automatic: bool,
+    pub(crate) automatic: bool,
     /// `None` for the provider's own default.
-    pub model: Option<String>,
-    pub options: Options,
+    pub(crate) model: Option<String>,
+    pub(crate) options: Options,
 }
 
 pub type WriteFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
@@ -61,41 +61,24 @@ pub(crate) struct Writer {
 
 pub(crate) struct WriteRequest {
     pub(crate) prompt: String,
-    pub(crate) keys: &'static [(&'static str, Kind)],
+    pub(crate) keys: &'static [&'static str],
     pub(crate) images: Vec<Attached>,
     pub(crate) apart: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Kind {
-    Text,
-    /// The provider may leave it out when it is false.
-    Flag,
-}
-
 impl WriteRequest {
-    pub(crate) fn texts(prompt: String, keys: &'static [(&'static str, Kind)]) -> Self {
+    pub(crate) fn texts(prompt: String, keys: &'static [&'static str]) -> Self {
         Self { prompt, keys, images: Vec::new(), apart: false }
     }
 
     fn schema(&self) -> Value {
-        let kind = |kind: Kind| match kind {
-            Kind::Text => json!({ "type": "string" }),
-            Kind::Flag => json!({ "type": "boolean" }),
-        };
         let properties: serde_json::Map<String, Value> =
-            self.keys.iter().map(|(key, of)| ((*key).to_owned(), kind(*of))).collect();
-        let required: Vec<&str> = self.keys.iter().map(|(key, _)| *key).collect();
-        json!({ "type": "object", "properties": properties, "required": required, "additionalProperties": false })
+            self.keys.iter().map(|key| ((*key).to_owned(), json!({ "type": "string" }))).collect();
+        json!({ "type": "object", "properties": properties, "required": self.keys, "additionalProperties": false })
     }
 
     fn fits(&self, written: &Value) -> bool {
-        self.keys.iter().all(|(key, kind)| match (kind, written.get(key)) {
-            (Kind::Text, Some(value)) => value.is_string(),
-            (Kind::Text, None) => false,
-            (Kind::Flag, Some(value)) => value.is_boolean(),
-            (Kind::Flag, None) => true,
-        })
+        self.keys.iter().all(|key| written.get(key).is_some_and(Value::is_string))
     }
 }
 
@@ -220,7 +203,7 @@ echo '[{"type":"system"},{"type":"result","result":"Done.","structured_output":{
         let directory = TestDirectory::new();
         let (writer, bin) = claude_stand_in(&directory, LaunchSetup::default());
 
-        let asked = WriteRequest::texts("Write it.".to_owned(), &[("subject", Kind::Text), ("body", Kind::Text)]);
+        let asked = WriteRequest::texts("Write it.".to_owned(), &["subject", "body"]);
         let written = writer.write(&bin, &asked).await.unwrap();
 
         assert_eq!(written, json!({ "subject": "Add the greeting", "body": "" }));
@@ -244,7 +227,7 @@ echo '[{"type":"system"},{"type":"result","result":"Done.","structured_output":{
         }"#;
         std::fs::write(bin.join("account.json"), account).unwrap();
 
-        let asked = WriteRequest::texts("Write it.".to_owned(), &[("subject", Kind::Text), ("body", Kind::Text)]);
+        let asked = WriteRequest::texts("Write it.".to_owned(), &["subject", "body"]);
         writer.write(&bin, &asked).await.unwrap();
 
         let args = std::fs::read_to_string(bin.join("claude.args")).unwrap();

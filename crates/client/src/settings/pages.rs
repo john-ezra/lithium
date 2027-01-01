@@ -21,6 +21,11 @@ pub trait Fit {
     fn one_line(&self, text: &str) -> String;
     fn wrapped(&self, text: &str) -> Vec<String>;
 
+    /// A reason as given, on one line, or words that say nothing of it shows.
+    fn reason(&self, text: &str) -> String {
+        crate::message_box::not_taken::reason(self.one_line(text))
+    }
+
     /// As [`Fit::wrapped`], with every space kept, as a path or a file's line reads.
     fn pre_wrapped(&self, text: &str) -> Vec<String> {
         self.wrapped(text)

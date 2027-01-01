@@ -36,7 +36,7 @@ use lithium_client::palette::Tone;
 use lithium_client::revision::Revision;
 use lithium_client::standing;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// How often what it says of time is said again: how old the limits are, and when each window resets, which the
 /// library says in minutes at the finest.
@@ -115,7 +115,7 @@ impl Details {
     /// The page's thread's agents, as the agents' view lists them.
     fn lineage(cx: &App) -> Option<Lineage> {
         let at = Showing::global(cx).page().thread()?;
-        Daemons::global(cx).snapshot().lineage(at, now())
+        Daemons::global(cx).snapshot().lineage(at, crate::now_secs())
     }
 
     /// What the library is told of the page.
@@ -140,7 +140,7 @@ impl Details {
             runs_on,
             offer: snapshot.offer(showing.machine()),
             starts_on: snapshot.new_thread().agent,
-            now: now(),
+            now: crate::now_secs(),
             skills,
             workspace,
         }
@@ -151,11 +151,6 @@ impl Details {
 /// column asks once that frame is done.
 fn drawn_again(window: &mut Window, cx: &mut Context<Details>) {
     cx.on_next_frame(window, |_, _, cx| cx.notify());
-}
-
-/// Seconds since the Unix epoch.
-fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
 }
 
 impl gpui::EventEmitter<Ask> for Details {}

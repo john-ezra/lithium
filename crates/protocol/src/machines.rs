@@ -157,7 +157,7 @@ pub const PHONES: &str = "phones";
 /// Takes those and [`MachinesRequest::Revoke`] with a machine named. A daemon without it would read each as asked of
 /// itself.
 pub const MEMBER_PHONES: &str = "member_phones";
-pub const MACHINE_CAPABILITIES: &[&str] =
+const MACHINE_CAPABILITIES: &[&str] =
     &[RELEASE, PAIRING_LINKS, REVIEW_PAIRING, PAIRING_WAIT, STOP, PHONES, MEMBER_PHONES];
 
 /// Sent first by a client to speak the machines protocol, and answered with the daemon's own.

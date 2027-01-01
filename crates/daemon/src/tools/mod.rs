@@ -220,9 +220,16 @@ struct Caller {
 }
 
 impl Caller {
+    fn own(&self) -> Result<Arc<Thread>, Failure> {
+        self.daemon.thread(self.thread).ok_or_else(Self::gone)
+    }
+
+    fn gone() -> Failure {
+        Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() }
+    }
+
     fn held(&self) -> Result<Selection, Failure> {
-        let gone = || Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() };
-        Ok(self.daemon.thread(self.thread).ok_or_else(gone)?.selection().unwrap_or_default())
+        Ok(self.own()?.selection().unwrap_or_default())
     }
 
     fn thread(&self, id: ThreadId) -> Result<Arc<Thread>, Failure> {
