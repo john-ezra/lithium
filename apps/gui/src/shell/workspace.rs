@@ -315,18 +315,18 @@ impl Shell {
                 self.arrange(|panes, space| panes.resize(toward, menu::RESIZE_STEP, space), window, cx);
             }
             Command::ClosePane => match keyed {
-                // A terminal's pane ends its shell as it closes, which its view asks about first.
-                Some(pane @ PaneOf::Terminal(_)) => {
-                    if let Some(terminal) = self.workspace.view(pane) {
-                        terminal.run(command, window, cx);
+                // Closing ends a session on the thread's machine, so its view asks first.
+                Some(pane @ (PaneOf::Terminal(_) | PaneOf::Browser)) => {
+                    if let Some(view) = self.workspace.view(pane) {
+                        view.run(command, window, cx);
                     }
                 }
                 Some(pane) => self.close_pane(pane, window, cx),
                 None => {}
             },
             Command::HidePane => {
-                if let Some(terminal) = keyed {
-                    self.pane_action(Action::Hide(terminal), window, cx);
+                if let Some(pane) = keyed {
+                    self.pane_action(Action::Hide(pane), window, cx);
                 }
             }
             Command::MovePane(toward) => self.pane_action(Action::Arrange(Adjustment::Edge(toward)), window, cx),

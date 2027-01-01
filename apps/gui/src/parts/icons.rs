@@ -62,6 +62,7 @@ icons! {
     Blocked = lucide!("triangle-alert"),
     /// A thread's branch.
     Branch = lucide!("git-branch"),
+    Browser = lucide!("globe"),
     /// A check that was cancelled.
     Cancelled = lucide!("circle-slash"),
     /// The changes pane.
@@ -140,6 +141,7 @@ icons! {
     Passed = lucide!("circle-check"),
     /// The choice picked, of a question that takes one.
     Picked = lucide!("check"),
+    PickElement = lucide!("square-dashed-mouse-pointer"),
     /// The section of Settings for the providers each machine offers.
     Providers = lucide!("plug"),
     /// A pull request's pane, and a pull request that is open.
@@ -148,6 +150,7 @@ icons! {
     PullRequestClosed = lucide!("git-pull-request-closed"),
     /// A pull request still a draft.
     PullRequestDraft = lucide!("git-pull-request-draft"),
+    Reload = lucide!("rotate-cw"),
     /// What takes a thing off a draft.
     Remove = lucide!("x"),
     Remote = lucide!("server"),
