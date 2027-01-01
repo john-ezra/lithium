@@ -1592,7 +1592,9 @@ impl Daemons {
     pub fn runs_next(&self, id: ThreadAt) -> NextMessage {
         let Some(thread) = self.thread(id) else { return NextMessage::default() };
         let (agent, selection) = self.next_choice(id);
-        let changes_settings = !thread.can_steer_with(agent.as_deref(), selection.as_ref());
+        // A workflow's script takes no message while it runs: one sent then runs the workflow again after.
+        let changes_settings =
+            thread.agent == WORKFLOW_AGENT || !thread.can_steer_with(agent.as_deref(), selection.as_ref());
         let agent = agent.unwrap_or_else(|| thread.agent.clone());
         let selection = if agent == thread.agent && thread.selection.is_none() {
             None

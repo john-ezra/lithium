@@ -309,9 +309,9 @@ The [script reference](TECHNICAL.md#workflow-scripts) explains every call.
 
 ### Starting, watching, and stopping a run
 
-1. In the terminal app or the desktop app, start a new thread in the project, press `Leader a m`, and choose the workflow under **Workflow**.
+1. In the terminal app or the desktop app, start a new thread in the project, press `Leader a m`, and choose the workflow under **Workflow**. In the iPhone app, start a new thread in the project, tap the model in the message box, and choose it there.
 2. Type the task and send it. The script gets your message as its task.
-3. Follow it like any other thread. **Details** shows its steps under **Tasks**, and each agent it started under **Agents**. Open an agent's line in the conversation to see its reply, and its verdict if the script asked for one.
+3. Follow it like any other thread. **Details** shows its steps under **Tasks**, and each agent it started under **Agents**. On an iPhone, the line above the message box says which step the run is on, and tapping it lists them all. Open an agent's line in the conversation to see its reply, and its verdict if the script asked for one.
 
 When the run asks you something, press `Tab` to answer. You can pick a choice or type your own answer. What a typed answer does is up to the script.
 

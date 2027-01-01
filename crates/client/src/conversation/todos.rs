@@ -1,14 +1,23 @@
 //! The agent's list of its own work, as the conversation's row for it and the details column show it.
 
-use crate::data::{ItemKind, Thread, Todo, TodoState};
+use crate::data::{Item, ItemKind, Thread, Todo, TodoState};
 use crate::palette::Tone;
+use lithium_protocol::WORKFLOW_AGENT;
 
 pub const HEADING: &str = "Tasks";
 
 /// The list the agent last said, in the last turn it said one in; `None` where that list is empty.
 pub fn latest(thread: &Thread) -> Option<&[Todo]> {
-    let last = thread.items.iter().rfind(|item| item.kind == ItemKind::Todos)?;
-    Some(&last.todos[..]).filter(|todos| !todos.is_empty())
+    last(thread).map(|list| &list.todos[..])
+}
+
+/// [`latest`], where the thread runs a workflow, whose steps it then is.
+pub fn steps(thread: &Thread) -> Option<&Item> {
+    last(thread).filter(|_| thread.agent == WORKFLOW_AGENT)
+}
+
+fn last(thread: &Thread) -> Option<&Item> {
+    thread.items.iter().rfind(|item| item.kind == ItemKind::Todos).filter(|list| !list.todos.is_empty())
 }
 
 pub fn done(todos: &[Todo]) -> usize {

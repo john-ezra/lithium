@@ -59,7 +59,7 @@ pub struct Stands {
     /// Whether the thread takes messages; a new thread does.
     pub takes: bool,
     pub running: Option<ItemId>,
-    /// The next message needs its own turn for its choice to take effect.
+    /// The next message needs its own turn, for its choice to take effect or because a workflow runs.
     pub changes_settings: bool,
     /// Whether the daemon holds the thread's waiting messages until a person sends.
     pub holds_queue: bool,
