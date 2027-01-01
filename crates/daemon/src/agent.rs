@@ -450,6 +450,8 @@ impl TurnOpener {
 pub(crate) enum TurnOutcome {
     Completed,
     Failed(TurnFailed),
+    /// The daemon stopped in it, which the thread keeps apart from the words that say so.
+    Stopped(String),
     Interrupted(String),
 }
 
@@ -874,6 +876,10 @@ impl Turn {
                 None
             }
             TurnOutcome::Failed(TurnFailed(reason)) => Some((ItemKind::Failure, reason)),
+            TurnOutcome::Stopped(reason) => {
+                self.record.stopped_in(self.opening);
+                Some((ItemKind::Failure, reason))
+            }
             TurnOutcome::Interrupted(reason) => Some((ItemKind::Interruption, reason)),
         };
         self.record.end_open(|item, kind| match why {

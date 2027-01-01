@@ -704,6 +704,10 @@ impl TurnRecord {
         state.turn.set_aside(&mut state.log)
     }
 
+    pub(crate) fn stopped_in(&self, opening: ItemId) {
+        self.0.lock().log.stopped_in(opening);
+    }
+
     pub(crate) fn end_turn(&self) {
         let state = &mut *self.0.lock();
         state.turn.end(&mut state.log);

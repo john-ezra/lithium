@@ -20,7 +20,7 @@ use lithium_protocol::{
     private_file, private_folder, unfollowed,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -100,6 +100,8 @@ pub(crate) struct LoadedThread {
     pub usage: Usage,
     /// As [`StoredThread::cut`] says.
     pub cut: Option<RecordedRun>,
+    /// As [`StoredThread::stopped`] says.
+    pub stopped: HashSet<ItemId>,
     /// As [`StoredThread::rested`] says.
     pub rested: Option<Rested>,
     file: ThreadFile,
@@ -123,6 +125,8 @@ pub(crate) struct StoredThread {
     pub usage: Usage,
     /// The run of a workflow that the daemon stopped in the middle of, which goes on.
     pub cut: Option<RecordedRun>,
+    /// The turns that ended only because the daemon stopped, each by the item that opened it.
+    pub stopped: HashSet<ItemId>,
     /// Its conversation was set aside, as [`Thread::rest`] does, and [`Store::conversation`] reads it back.
     pub rested: Option<Rested>,
     pub journal: Journal,
@@ -290,6 +294,10 @@ pub(crate) struct AgentSessionState {
 #[serde(tag = "type", rename = "handed_over")]
 pub(crate) struct HandedOver {
     pub message: ItemId,
+    /// Written again of a turn that ended only because the daemon stopped, by the item that opened it. It is a field of
+    /// this line, since a daemon before it was kept cannot read a file with a line it does not know.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
 }
 
 /// A line of the thread's file, written at each message sent, so that the last one stands. Only the daemon reads it.
@@ -636,6 +644,7 @@ impl Store {
             activity,
             usage: Usage::default(),
             cut: None,
+            stopped: HashSet::new(),
             rested: None,
             journal: self.journal(open, file),
         })
@@ -661,11 +670,11 @@ impl Store {
         if id.0 > MAX_ID {
             return Err(refuse(format!("its id is above the largest a thread may have, {MAX_ID}").into()));
         }
-        let ReplayedThread { thread, next_item, kept, origin, handed, activity, usage, cut, whole } =
+        let ReplayedThread { thread, next_item, kept, origin, handed, activity, usage, cut, stopped, whole } =
             replay(id, &contents).map_err(refuse)?;
         let (length, whole) = (contents.len() as u64, whole as u64);
         let file = ThreadFile { path, target: Arc::new(OnDisk), length, whole };
-        Ok(LoadedThread { thread, next_item, kept, origin, handed, activity, usage, cut, rested: None, file })
+        Ok(LoadedThread { thread, next_item, kept, origin, handed, activity, usage, cut, stopped, rested: None, file })
     }
 
     /// The items of a thread whose conversation was set aside, read back from its file. The error, which holds
@@ -676,13 +685,14 @@ impl Store {
     }
 
     pub(crate) fn resume(&self, loaded: LoadedThread) -> StoredThread {
-        let LoadedThread { thread, next_item, kept, origin, handed, activity, usage, cut, rested, file } = loaded;
+        let LoadedThread { thread, next_item, kept, origin, handed, activity, usage, cut, stopped, rested, file } =
+            loaded;
         let open = self.0.open.read().expect("the store's state is consistent");
         if file.length > file.whole && *open {
             eprintln!("lithiumd: {} ends in a line cut short, which is dropped", file.path.display());
         }
         let journal = self.journal(&open, file);
-        StoredThread { thread, next_item, kept, origin, handed, activity, usage, cut, rested, journal }
+        StoredThread { thread, next_item, kept, origin, handed, activity, usage, cut, stopped, rested, journal }
     }
 
     /// Only a thread the store has made or loaded, and not deleted, keeps content. Blocks on the disk.
@@ -923,6 +933,7 @@ struct ReplayedThread {
     activity: Activity,
     usage: Usage,
     cut: Option<RecordedRun>,
+    stopped: HashSet<ItemId>,
     whole: usize,
 }
 
@@ -962,6 +973,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
     let mut usage = Usage::default();
     // Of the turn that runs, or whose message is about to open it.
     let mut run: Option<RecordedRun> = None;
+    let mut stopped = HashSet::new();
     for (number, line) in (2..).zip(lines) {
         let change: Change = decode(line).map_err(|error| format!("line {number} is {error}"))?;
         match change {
@@ -1006,7 +1018,8 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
                 thread.apply(&event);
             }
             Change::Kept(AgentSessionState { kept: value }) => drop(kept.insert(thread.agent.clone(), value)),
-            Change::HandedOver(HandedOver { message }) => handed = Some(message),
+            Change::HandedOver(HandedOver { message, stopped: false }) => handed = Some(message),
+            Change::HandedOver(HandedOver { message, stopped: true }) => drop(stopped.insert(message)),
             Change::Activity(held) => activity = Activity { made: activity.made, ..held },
             Change::Used(used) => usage.add(used),
             Change::Run(RunLine::Begun(begun)) => run = Some(RecordedRun::new(begun)),
@@ -1024,7 +1037,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
     // A run about to begin has done nothing yet, so its message is given again as one never handed over.
     let handed = handed.filter(|handed| run.is_none() && thread.waiting.iter().any(|message| message.id == *handed));
     let cut = run.filter(|_| thread.running_turn.is_some());
-    Ok(ReplayedThread { thread, next_item, kept, origin, handed, activity, usage, cut, whole })
+    Ok(ReplayedThread { thread, next_item, kept, origin, handed, activity, usage, cut, stopped, whole })
 }
 
 /// Gives back to the system what the loaders freed. glibc keeps what a thread frees in that thread's own arena, and the

@@ -213,9 +213,9 @@ pub(crate) enum ListChange {
 
 pub(crate) const STOP_WITHIN: Duration = Duration::from_secs(5);
 
-pub(crate) const STOPPED_DURING: &str = "The daemon stopped during this turn, so it ended here.";
+const STOPPED_DURING: &str = "The daemon stopped during this turn, so it ended here.";
 
-pub(crate) const HANDED_BEFORE_STOPPING: &str = "The daemon stopped after handing this message to the agent, so it does not know whether the agent took it, and \
+const HANDED_BEFORE_STOPPING: &str = "The daemon stopped after handing this message to the agent, so it does not know whether the agent took it, and \
      has not sent it again.";
 
 const INTERRUPTED: &str = "You interrupted this turn.";
@@ -349,14 +349,14 @@ impl Thread {
             // A subagent's child says it was cut short, as its task does once its parent is served.
             turn.finish(match native_child {
                 true => TurnOutcome::Interrupted(crate::subagents::CUT_SHORT.to_owned()),
-                false => TurnOutcome::Failed(TurnFailed(STOPPED_DURING.to_owned())),
+                false => TurnOutcome::Stopped(STOPPED_DURING.to_owned()),
             });
         }
         let handed = record.peek().log.thread().next_waiting().filter(|message| Some(message.id) == handed).cloned();
         if let Some((turn, _)) = handed.and_then(|message| {
             Turn::begin(turn_record.clone(), store.clone(), account, &TurnOpener::Message(message), None)
         }) {
-            turn.finish(TurnOutcome::Failed(TurnFailed(HANDED_BEFORE_STOPPING.to_owned())));
+            turn.finish(TurnOutcome::Stopped(HANDED_BEFORE_STOPPING.to_owned()));
         }
         // For tasks that ended as the daemon stopped, before the agent was told of them; the answering task below finds
         // the wake.
@@ -589,6 +589,11 @@ impl Thread {
 
     pub(crate) fn delegated_from(&self) -> Option<DelegatedFrom> {
         self.record.peek().log.thread().delegated_from.clone()
+    }
+
+    /// Whether the daemon's stopping ended the turn `message` opened, or one since.
+    pub(crate) fn stopped_since(&self, message: SendId) -> bool {
+        self.record.lock().log.stopped_since(message)
     }
 
     pub(crate) fn title(&self) -> String {

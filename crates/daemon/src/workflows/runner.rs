@@ -10,10 +10,10 @@ use crate::agent::{
 use crate::attachments::with_paths;
 use crate::child::watched::{failure, watched};
 use crate::daemon::Daemon;
-use crate::delegation::{self, Author, DelegationRequest, ModelRequest, Taken, option_ids};
+use crate::delegation::{self, Author, DelegationRequest, ModelRequest, Taken, held_speed, option_ids};
 use crate::setup::shell_command;
 use crate::store::RecordFailure;
-use crate::thread::{HANDED_BEFORE_STOPPING, STOPPED_DURING, SentMessage, Thread};
+use crate::thread::{SentMessage, Thread};
 use lithium_protocol::{
     AcceptedAnswers, Answer as Allowed, Choice, ItemKind, Question, Reply, RuntimeMode, SendId, Task, TaskEnd,
     TaskStatus, ThreadEvent, ThreadId, Todo, TodoState, WORKFLOW_AGENT,
@@ -370,7 +370,7 @@ impl<'a> Run<'a> {
                 own.tasks().deliver(task.id);
             }
             let said = delegation::result_text(self.daemon.store(), &end.result).await;
-            if end.status == TaskStatus::Failed && cut_by_the_stop(&said) {
+            if end.status == TaskStatus::Failed && self.cut_by_the_stop(&task) {
                 child = self.daemon.thread(task.child).map(|child| child.id()).or(child);
                 continue;
             }
@@ -380,6 +380,15 @@ impl<'a> Run<'a> {
             });
         }
         unreachable!("the attempts end only by returning")
+    }
+
+    /// Whether the task failed only because the daemon stopped. One whose child was deleted ends as cancelled, so a failed
+    /// one without a child is one the daemon stopped before making.
+    fn cut_by_the_stop(&self, task: &Task) -> bool {
+        match self.daemon.thread(task.child) {
+            Some(child) => task.child_message.is_some_and(|message| child.stopped_since(message)),
+            None => true,
+        }
     }
 
     /// Names one attempt at a call, the same after a restart.
@@ -399,7 +408,12 @@ impl<'a> Run<'a> {
             None => {
                 let project = self.daemon.project(own.project()).ok_or("The run's project is gone.")?;
                 let (agent, started) = self.daemon.starts_on(project, None)?;
-                let options = option_ids(&started.options);
+                let mut options = option_ids(&started.options);
+                // The child is held to standard speed without a word, where asking for the speed kept would be refused.
+                let accounts = self.daemon.accounts().listed(self.daemon.agents());
+                if let Some((speed, _)) = held_speed(&self.daemon, &accounts, &agent) {
+                    options.remove(speed.as_str());
+                }
                 let held = options.into_iter().map(|(id, value)| (id.to_owned(), value.to_owned())).collect();
                 let model = match call.model.is_some() {
                     true => ModelRequest { model: call.model.clone(), options: call.options.clone() },
@@ -482,13 +496,6 @@ async fn ended(daemon: &Arc<Daemon>, parent: ThreadId, task: u32) -> TaskEnd {
     }
     // The thread was deleted, and its turn is about to be dropped.
     std::future::pending().await
-}
-
-/// Whether the child's turn ended only because the daemon did.
-fn cut_by_the_stop(said: &str) -> bool {
-    said.starts_with(STOPPED_DURING)
-        || said.starts_with(HANDED_BEFORE_STOPPING)
-        || said == delegation::STOPPED_BEFORE_STARTING
 }
 
 /// Made from what it names, so that the message sent again after a restart is known to be the same one.

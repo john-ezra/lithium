@@ -32,7 +32,7 @@ use tokio::sync::broadcast::error::RecvError;
 /// the wake never reads it from elsewhere.
 const WAKE_BUDGET: usize = 16_000;
 
-pub(crate) const STOPPED_BEFORE_STARTING: &str = "The daemon stopped before this task's child thread was made.";
+const STOPPED_BEFORE_STARTING: &str = "The daemon stopped before this task's child thread was made.";
 
 pub(crate) struct DelegationRequest {
     pub task: String,
