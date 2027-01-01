@@ -385,10 +385,10 @@ impl View for Conversation {
         }
     }
 
-    fn hints(&self, _cx: &App) -> Vec<Hint> {
+    fn hints(&self, cx: &App) -> Vec<Hint> {
         match self.finding() {
             true => lithium_client::find::hints(),
-            false => self.links_hints().or_else(|| self.steps_hints()).unwrap_or_default(),
+            false => self.links_hints(cx).or_else(|| self.steps_hints()).unwrap_or_default(),
         }
     }
 

@@ -1,8 +1,8 @@
 //! Choosing among the files and web addresses the replies shown name, as the terminal's Links command does: a mark
 //! starts at the last in sight and moves through them, and enter follows the one marked. A web address opens in the
 //! browser, a pull request in its pane, and a file in the file pane at the line it names; `e` opens the file in the
-//! user's editor instead, and `b` the pull request in the browser. A click on what a reply names follows it as enter
-//! does.
+//! user's editor instead. `b` opens a pull request in the system browser or a web address in the thread's browser.
+//! A click on what a reply names follows it as enter does.
 
 use super::Conversation;
 use crate::feature::{Ask, Word};
@@ -78,14 +78,15 @@ impl Conversation {
         true
     }
 
-    /// While choosing, the keys it names: enter follows the link, `e` opens a file in the editor where the thread's
-    /// files are on this machine, which the editor here can reach, and `b` a pull request in the browser.
-    pub(super) fn links_hints(&self) -> Option<Vec<Hint>> {
+    pub(super) fn links_hints(&self, cx: &App) -> Option<Vec<Hint>> {
         let links = self.links.as_ref()?;
         let (enter, elsewhere) = match &links.found[links.at].target {
             Target::File { .. } => ("show", (self.at.machine == Machine::HERE).then(|| Hint::own("e", "editor"))),
             Target::PullRequest { .. } => ("show", Some(Hint::own("b", "browser"))),
-            Target::Web(_) => ("open in browser", None),
+            Target::Web(_) => {
+                let here = Showing::global(cx).page().thread() == Some(self.at);
+                ("system browser", here.then(|| Hint::own("b", "browser pane")))
+            }
         };
         let hints =
             [Some(Hint::own("↑↓", "link")), Some(Hint::own("enter", enter)), elsewhere, Some(Hint::own("esc", "back"))];
@@ -112,6 +113,14 @@ impl Conversation {
             ("b", true) if matches!(target, Target::PullRequest { .. }) => {
                 self.end_links(cx);
                 self.follow(target, true, cx);
+            }
+            ("b", true)
+                if let Target::Web(url) = target
+                    && Showing::global(cx).page().thread() == Some(self.at) =>
+            {
+                self.end_links(cx);
+                cx.emit(Ask::OpenPane(PaneOf::Browser));
+                cx.emit(Ask::Say(Word::Browse(self.at, url)));
             }
             ("escape", true) => self.end_links(cx),
             _ => {
