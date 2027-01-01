@@ -371,9 +371,9 @@ Press `Leader g g` in a thread to see the current branch and changed files. Lith
 
 ### Choose files to commit
 
-1. Press `c` to review a commit. All changed files start selected.
-2. In the file list, move with the arrows and press `Space` to leave a file out or include it again. Press `a` to clear or restore the whole selection.
-3. Press `Tab` to move between the list and the commit message. Write a message or leave it blank for Lithium to generate one.
+1. Press `c` to review a commit. All changed files start selected, and the cursor starts in the commit message.
+2. Press `Tab` to move to the file list. Use the arrow keys and press `Space` to leave a file out or include it again. Press `a` to clear or restore the whole selection.
+3. Press `Tab` again to return to the commit message. Write one or leave it blank for Lithium to generate one.
 4. Check the branch name. Press `Enter` to commit on that branch or `Alt+N` to commit on a new branch.
 
 To inspect the diff first, leave the Git dialog with `Esc` and open [Changes](#reviewing-changes).
@@ -398,7 +398,9 @@ If you push over HTTPS instead of SSH, run `gh auth setup-git` as well so Git re
 
 ### Open a pull request
 
-After you [commit your changes](#git-actions), press `Leader g g` to open **Git actions**. Press `r` to start a pull request.
+[Commit your changes](#git-actions) on a branch of their own. If you're on the default branch, press `Alt+N` instead of `Enter` when you commit to create a new branch.
+
+Press `Leader g g` to open **Git actions**, then `r` to start a pull request.
 
 ### Review and merge
 

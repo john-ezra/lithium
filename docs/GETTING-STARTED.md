@@ -29,7 +29,7 @@ Sign in on the computer that will run the agent. If you only want to control ano
 
 Type a message and press `Enter`. Each conversation is a **thread**. Try asking about the folder you just opened.
 
-> What's in this folder? Tell me where to start reading. Don't change any files.
+> What's in this folder? If it's a project, how do I run it locally? Don't change any files.
 
 If the folder is empty, try asking for a short project outline instead. When the agent asks for approval, press `Tab` to review the request. Choose **Allow once** or **Deny** and press `Enter`.
 
