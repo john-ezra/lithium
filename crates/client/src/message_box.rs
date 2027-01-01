@@ -15,6 +15,7 @@ pub mod typing;
 use crate::chooser::{Facts, PLAN, mode_name};
 use crate::daemons::{self, NextMessage};
 use crate::keys::{Command, entry_of};
+use crate::models::name_in;
 use crate::search::capitalized;
 use crate::unsent::Draft;
 use lithium_protocol::{Action, ItemId, ModelList, OptionValue, Selection, Thread};
@@ -293,7 +294,8 @@ impl RunSettings {
     /// Of the next message, or else as the thread last ran. A new thread may have no choice yet.
     pub fn of(thread: Option<&Thread>, next: NextMessage, listed: Option<&ModelList>) -> Option<Self> {
         let NextMessage { agent, selection, changes_settings } = next;
-        let Some(thread) = thread else { return Some(chosen(selection?, None, listed)) };
+        let Some(thread) = thread else { return Some(chosen(selection?, None, agent.as_deref(), listed)) };
+        let runs = agent.as_ref().unwrap_or(&thread.agent);
         Some(match selection {
             Some(mut selection) => {
                 // A follow-up keeps a session grant. An explicit choice can take it back.
@@ -304,12 +306,12 @@ impl RunSettings {
                         (None, plan) => selection.plan |= plan,
                     }
                 }
-                chosen(selection, thread.settings.model.as_deref().filter(|_| here), listed)
+                chosen(selection, thread.settings.model.as_deref().filter(|_| here), Some(runs), listed)
             }
             None => {
-                let model = thread.settings.model.as_deref().map(|id| name(listed, id)).unwrap_or_default();
+                let model = thread.settings.model.as_deref().map(|id| name_in(listed, runs, id)).unwrap_or_default();
                 let mode = thread.settings.mode.as_deref().unwrap_or_default().to_owned();
-                Self { model: model.to_owned(), options: Vec::new(), mode }
+                Self { model, options: Vec::new(), mode }
             }
         })
     }
@@ -320,21 +322,22 @@ impl RunSettings {
     }
 }
 
-fn name<'a>(listed: Option<&'a ModelList>, id: &'a str) -> &'a str {
-    listed.and_then(|listed| listed.model(id)).map_or(id, |model| &model.name)
-}
-
-fn chosen(selection: Selection, reported: Option<&str>, listed: Option<&ModelList>) -> RunSettings {
+fn chosen(
+    selection: Selection,
+    reported: Option<&str>,
+    agent: Option<&str>,
+    listed: Option<&ModelList>,
+) -> RunSettings {
     let Selection { model, mode, plan, options } = selection;
     let mode = if plan { format!("{} · {PLAN}", mode_name(mode)) } else { mode_name(mode).to_owned() };
     let default = || match listed? {
         ModelList::Listed { models, default, .. } => {
-            models.iter().find(|model| Some(&model.id) == default.as_ref()).map(|model| model.name.as_str())
+            models.iter().find(|model| Some(&model.id) == default.as_ref()).map(|model| model.name.clone())
         }
         ModelList::Unavailable { .. } => None,
     };
     let id = model.as_deref().or(reported);
-    let model = id.map(|id| name(listed, id)).or_else(default).unwrap_or_default().to_owned();
+    let model = id.map(|id| name_in(listed, agent.unwrap_or_default(), id)).or_else(default).unwrap_or_default();
     // Until the model's options are listed, only options chosen otherwise than their default can be named.
     let values: Vec<(&str, &OptionValue)> = match listed.map_or(&[][..], |listed| listed.options_of(id)) {
         [] => options.values().filter(|value| !value.default).map(|value| ("", value)).collect(),

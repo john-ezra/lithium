@@ -19,6 +19,7 @@ pub mod projects;
 pub mod proxies;
 mod sign_ins;
 mod updates;
+pub mod workflows;
 
 pub use index::NONE_FOUND;
 pub use kept::{Kept, StoredToolCalls, in_force, keeps_lane};
@@ -168,7 +169,7 @@ impl Section {
             Section::Accounts => "Sign in to Claude and Codex",
             Section::Threads => "Permissions, delegation and background activity",
             Section::ScheduledTasks => "Prompts that run on a schedule",
-            Section::Projects => "Defaults, setup, private files, secrets and machines",
+            Section::Projects => "Defaults, setup, workflows, private files, secrets and machines",
             Section::SourceControl => "Connect Linear for the group",
             Section::Environments => "Form, join or manage a group",
             Section::Archive => "Archived threads",
@@ -286,7 +287,7 @@ impl Section {
                 "keep awake while agents work",
                 "sleep",
             ],
-            Section::ScheduledTasks => &["schedule", "scheduled", "tasks", "workflows"],
+            Section::ScheduledTasks => &["schedule", "scheduled", "tasks"],
             Section::Projects => &[
                 "defaults",
                 "project settings",
@@ -296,6 +297,9 @@ impl Section {
                 "script",
                 "worktree",
                 "command",
+                "workflows",
+                "import",
+                "export",
                 "environment",
                 "secrets",
                 ".env",

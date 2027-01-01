@@ -19,10 +19,9 @@ use crate::daemon::Daemon;
 use crate::machines::Machines;
 use crate::store::Store;
 use crate::thread::{Changes, TaskStart, Thread};
-use crate::workflows::Workflow;
 use lithium_protocol::{
     At, Attachment, Ended, Item, ItemId, ItemKind, ModelList, NewWorktree, RuntimeMode, Selection, SendId, Streamed,
-    Task, TaskOutcome, TaskStatus, Thread as Snapshot, ThreadId, ThreadOutline, ThreadState, WORKFLOW_AGENT,
+    Task, TaskOutcome, TaskStatus, Thread as Snapshot, ThreadId, ThreadOutline, ThreadState, WORKFLOW_AGENT, Workflow,
 };
 use std::future::Future;
 use std::sync::Arc;

@@ -986,6 +986,10 @@ fn unsupported(hello: &Hello, line: &ClientLine) -> Option<Replied> {
             let reason = Failure::refused("Update this machine’s daemon to see pull request images.");
             Some(ask.replier(line.id).reply(Err(reason)))
         }
+        ClientMessage::ProjectWorkflows(ask) if !hello.offers(lithium_protocol::WORKFLOWS) => {
+            let reason = Failure::refused("Update Lithium on that machine to manage its workflows from here.");
+            Some(ask.replier(line.id).reply(Err(reason)))
+        }
         ClientMessage::SetRemoveWorktreesOnArchive(ask) if !hello.offers(lithium_protocol::ARCHIVE_WORKTREE) => {
             let reason = Failure::refused("Update this machine’s daemon to remove worktrees on archive.");
             Some(ask.replier(line.id).reply((Err(reason), Default::default())))

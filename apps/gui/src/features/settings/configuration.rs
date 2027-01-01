@@ -227,13 +227,26 @@ impl Settings {
             self.scroll.scroll_to_item(0);
             return Some(true);
         }
-        if self.configuration.reading() && plain && matches!(key, "up" | "down") {
-            let by = if key == "up" { -LINE } else { LINE };
-            let (offset, most) = (self.scroll.offset(), self.scroll.max_offset());
-            self.scroll.set_offset(point(offset.x, (offset.y - by).clamp(-most.y, px(0.))));
+        if self.configuration.reading() && self.scrolled(keystroke) {
             return Some(true);
         }
         self.configuration.reading_only().then_some(true)
+    }
+
+    /// A key that scrolls what is only read. Says whether it was one.
+    pub(super) fn scrolled(&self, keystroke: &Keystroke) -> bool {
+        let page = self.scroll.bounds().size.height - LINE;
+        let by = match keystroke.key.as_str() {
+            _ if keystroke.modifiers.modified() => return false,
+            "up" => -LINE,
+            "down" => LINE,
+            "pageup" => -page,
+            "pagedown" => page,
+            _ => return false,
+        };
+        let (offset, most) = (self.scroll.offset(), self.scroll.max_offset());
+        self.scroll.set_offset(point(offset.x, (offset.y - by).clamp(-most.y, px(0.))));
+        true
     }
 }
 
