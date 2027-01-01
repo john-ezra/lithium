@@ -1,10 +1,14 @@
 //! An image drawn as its picture, with its line of text in its place until the picture has come and for good when it
 //! cannot be shown. A [`Picture`] is the widget alone, for whoever has the image in hand; [`Pictures`] are those of
 //! one view that scrolls, and those shown apart from it, whose bytes a daemon gives.
+//!
+//! A message's text can place its images, each by its number among them. The words that do are set as [`placed`] has
+//! them, in the message box and in what is read, and a picture the text names [carries that number](Picture::number).
 
 use crate::feature::{Answer, Context};
 use lithium_client::daemons::Ticket;
 use lithium_client::machine::ThreadAt;
+use lithium_client::message_box::placing;
 use lithium_client::pictures::{self, FILLING, Hung, MOST_HELD};
 pub use lithium_client::pictures::{Source, pictured};
 use lithium_client::response::Response;
@@ -22,6 +26,30 @@ use std::rc::{Rc, Weak};
 
 /// Sent once a picture that is drawn wants its bytes, so that whoever holds it asks for them.
 pub struct Wanted;
+
+/// How the words of a message that place one of its images are set: in their own color, on the ground of what is
+/// chosen.
+pub fn placed(theme: &Theme) -> Style {
+    Style::new().bg(theme.highlight_bg)
+}
+
+/// A message's `text` as pieces for a [`Text`], those of its words that place one of its `images` set as [`placed`]
+/// has them. A message that places none is the one piece it always was.
+pub fn placing(text: String, images: usize, theme: &Theme) -> Vec<Span<'static>> {
+    let (mut pieces, mut from) = (Vec::new(), 0);
+    for (marker, _) in placing::placed(&text, images) {
+        pieces.push(Span::raw(text[from..marker.start].to_owned()));
+        pieces.push(Span::styled(text[marker.clone()].to_owned(), placed(theme)));
+        from = marker.end;
+    }
+    match from {
+        0 => vec![Span::raw(text)],
+        from => {
+            pieces.push(Span::raw(text[from..].to_owned()));
+            pieces
+        }
+    }
+}
 
 /// The room a picture takes, in cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +121,10 @@ struct Parts {
     image: ImageView,
     /// Down its first column while it is marked, as nothing drawn behind a picture shows.
     bar: View,
+    /// The number its message's text names it by, where it names it.
+    number: Cell<Option<usize>>,
+    /// That number on the picture's corner, beside the bar.
+    tag: Text,
     /// The colors of the bar and of the band behind its line.
     marked: Cell<Option<(Color, Color)>>,
     shape: Cell<Shape>,
@@ -131,8 +163,9 @@ impl Picture {
         let image = ImageView::new(app).visible(false);
         let bar = View::new(app).absolute().position(Edge::Left, 0).position(Edge::Top, 0);
         let bar = bar.size(1, Length::percent(100.0)).visible(false);
+        let tag = Text::new(app, "").absolute().position(Edge::Top, 0).visible(false);
         let view = View::new(app).column().overflow(Overflow::Hidden).shrink(0.0);
-        view.add(&line).add(&image).add(&bar);
+        view.add(&line).add(&image).add(&bar).add(&tag);
         let picture = Self(Rc::new(Parts {
             view,
             in_dialog: Cell::new(false),
@@ -141,6 +174,8 @@ impl Picture {
             line,
             image,
             bar,
+            number: Cell::new(None),
+            tag,
             marked: Cell::new(None),
             shape: Cell::new(shape),
             standing: RefCell::new(Standing::Waiting),
@@ -176,6 +211,17 @@ impl Picture {
     /// Marked as the theme marks what is chosen: its line on a band, and its picture by a bar down its edge.
     pub fn mark(&self, theme: Option<&Theme>) {
         self.0.marked.set(theme.map(|theme| (theme.accent, theme.highlight_bg)));
+        self.place();
+    }
+
+    /// It carries the `number` its message's text names it by, or none where the text names it by none: on its
+    /// corner while its picture shows, and before its line's words while its line does.
+    pub fn number(&self, theme: &Theme, number: Option<usize>) {
+        self.0.number.set(number);
+        self.0.line.set_text(placing::named(number, &self.0.label));
+        // On the ground of the words that place it, which reads over any picture.
+        let tag = number.map(|number| number.to_string()).unwrap_or_default();
+        self.0.tag.set_text(Span::styled(tag, placed(theme).fg(theme.foreground)));
         self.place();
     }
 
@@ -223,7 +269,7 @@ impl Picture {
     }
 
     fn place(&self) {
-        let Parts { view, line, image, bar, marked, shape, standing, took, .. } = &*self.0;
+        let Parts { view, line, image, bar, number, tag, marked, shape, standing, took, .. } = &*self.0;
         let (held, failed) = match *standing.borrow() {
             Standing::Waiting => (false, false),
             Standing::Shown(_) => (true, false),
@@ -234,6 +280,7 @@ impl Picture {
         line.visible(!shown);
         let (edge, band) = marked.get().unzip();
         bar.bg(edge.unwrap_or(Color::TRANSPARENT)).visible(shown && edge.is_some());
+        tag.position(Edge::Left, u16::from(edge.is_some())).visible(shown && number.get().is_some());
         view.bg(band.filter(|_| !shown).unwrap_or(Color::TRANSPARENT));
         match shape.get() {
             Shape::Filling { columns, rows } => {
@@ -584,6 +631,13 @@ impl Gallery {
         }
         self.fit(app, room);
         kept..self.pictures.len()
+    }
+
+    /// Each of its pictures carries the number given for it, in the order they hang.
+    pub fn number(&self, theme: &Theme, numbers: impl IntoIterator<Item = Option<usize>>) {
+        for ((_, picture), number) in self.pictures.iter().zip(numbers) {
+            picture.number(theme, number);
+        }
     }
 
     pub fn len(&self) -> usize {

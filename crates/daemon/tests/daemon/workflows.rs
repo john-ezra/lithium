@@ -1,15 +1,16 @@
 use crate::client::{Client, Run, SocketPath, until};
 use lithium_protocol::{
-    ItemKind, Model, ModelList, ProjectId, Selection, Setting, Settings, Thread, ThreadId, TodoState, WORKFLOW_AGENT,
-    request,
+    Item, ItemKind, ItemState, Model, ModelList, ProjectId, Selection, Setting, Settings, Thread, ThreadId, TodoState,
+    WORKFLOW_AGENT, request,
 };
 use lithiumd::{Agent, Agents, Lister, Turn, TurnFuture, TurnStart};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 type Briefs = Arc<Mutex<Vec<String>>>;
 
-/// Never answers the first brief that asks it to hold. It runs on another model than the one it is asked for, which is
-/// said ahead of whatever its parent is told.
+/// Never answers a brief that asks it to hold the first time it is given it. It runs on another model than the one it
+/// is asked for, which is said ahead of whatever its parent is told.
 struct Holding(Briefs);
 
 impl Agent for Holding {
@@ -18,7 +19,7 @@ impl Agent for Holding {
         let held = {
             let mut briefs = self.0.lock().unwrap();
             briefs.push(brief.to_owned());
-            brief == "hold" && briefs.iter().filter(|given| *given == brief).count() == 1
+            brief.starts_with("hold") && briefs.iter().filter(|given| *given == brief).count() == 1
         };
         Box::pin(async move {
             turn.taken_up();
@@ -46,64 +47,166 @@ workflow("Holds", {steps = {"Agents", "Commands"}}, function(task)
 end)
 "#;
 
+const BRANCHES: &str = r#"
+workflow("Holds", {steps = {"Agents"}, agents_at_once = 2}, function()
+  local branches, ended = {}, {}
+  for at, brief in ipairs{"hold one", "quick", "hold two", "late"} do
+    branches[at] = function()
+      local reply = agent{agent = "holding", brief = brief}.reply
+      ended[#ended + 1] = brief
+      if brief == "quick" then run("echo quick >> ran") end
+      return reply
+    end
+  end
+  local replies = parallel(branches)
+  say(ended[1] .. " first: " .. table.concat(replies, "; "))
+end)
+"#;
+
 async fn thread(path: &SocketPath, id: ThreadId) -> Thread {
     Client::join(&path.0).await.open(id).await
 }
 
-#[test]
-fn a_run_the_daemon_stops_in_goes_on_and_does_nothing_again_that_it_had_finished() {
-    let (path, briefs) = (SocketPath::new(), Briefs::default());
-    let agents = || {
-        let given = briefs.clone();
-        let model =
-            Model { id: "asked".to_owned(), name: "Asked".to_owned(), description: String::new(), project: None };
-        let listed = ModelList::Listed {
-            models: vec![model],
-            options: Default::default(),
-            default: None,
-            resolved: Default::default(),
-        };
-        let lister: Lister = Arc::new(move || Box::pin(std::future::ready(listed.clone())));
-        Agents::new().register_choosing("holding", move |_, _| Box::new(Holding(given.clone())), lister)
+fn agents(briefs: &Briefs) -> Agents {
+    let given = briefs.clone();
+    let model = Model { id: "asked".to_owned(), name: "Asked".to_owned(), description: String::new(), project: None };
+    let listed = ModelList::Listed {
+        models: vec![model],
+        options: Default::default(),
+        default: None,
+        resolved: Default::default(),
     };
+    let lister: Lister = Arc::new(move || Box::pin(std::future::ready(listed.clone())));
+    Agents::new().register_choosing("holding", move |_, _| Box::new(Holding(given.clone())), lister)
+}
+
+/// A daemon with the workflow in a project of its own, at the folder returned.
+fn holds(path: &SocketPath, briefs: &Briefs, steps: &[&str], script: &str) -> (Run, PathBuf) {
     let folder = path.folder().join("project");
     std::fs::create_dir_all(&folder).unwrap();
-    let run = Run::start(&path, agents());
+    let run = Run::start(path, agents(briefs));
     let ProjectId(project) = run.block_on(async {
         let asked = request::AddProject { folder: folder.to_str().unwrap().to_owned() };
         Client::join(&path.0).await.call(asked).await.unwrap_or_else(|failure| panic!("{}", failure.message))
     });
     assert!(run.stop());
-    let steps = ["Agents", "Commands"];
     let kept = serde_json::json!({"version": 1, "workflows": [
-        {"id": ID, "project": project, "name": "Holds", "steps": steps, "script": SCRIPT},
+        {"id": ID, "project": project, "name": "Holds", "steps": steps, "script": script},
     ]});
     std::fs::write(path.state().join("workflows.json"), kept.to_string()).unwrap();
+    (Run::start(path, agents(briefs)), folder)
+}
 
-    let run = Run::start(&path, agents());
+async fn begin(path: &SocketPath, folder: &Path, task: &str) -> ThreadId {
+    let mut client = Client::join(&path.0).await;
+    let id = client.start(WORKFLOW_AGENT, folder.to_str().unwrap()).await.id;
+    let chosen = Selection { model: Some(ID.to_owned()), ..Selection::default() };
+    client.say_on(id, task, Some(chosen)).await;
+    id
+}
+
+async fn ended(path: &SocketPath, id: ThreadId) -> Thread {
+    until("the run's end", async || {
+        Some(thread(path, id).await).filter(|thread| !thread.turns.is_empty() && thread.running_turn.is_none())
+    })
+    .await
+}
+
+/// Two that work at once begin in either order.
+fn sorted(briefs: &Briefs) -> Vec<String> {
+    let mut briefs = briefs.lock().unwrap().clone();
+    briefs.sort();
+    briefs
+}
+
+fn last_said(thread: &Thread) -> Option<&str> {
+    thread.items.iter().rev().find(|item| item.kind == ItemKind::AssistantText).map(|item| &*item.text)
+}
+
+#[test]
+fn a_run_the_daemon_stops_in_goes_on_and_does_nothing_again_that_it_had_finished() {
+    let (path, briefs) = (SocketPath::new(), Briefs::default());
+    let (run, folder) = holds(&path, &briefs, &["Agents", "Commands"], SCRIPT);
     let id = run.block_on(async {
-        let mut client = Client::join(&path.0).await;
-        let id = client.start(WORKFLOW_AGENT, folder.to_str().unwrap()).await.id;
-        let chosen = Selection { model: Some(ID.to_owned()), ..Selection::default() };
-        client.say_on(id, "first", Some(chosen)).await;
+        let id = begin(&path, &folder, "first").await;
         until("the brief it holds", async || (briefs.lock().unwrap().len() == 2).then_some(())).await;
         id
     });
     run.kill();
-    let run = Run::start(&path, agents());
+    let run = Run::start(&path, agents(&briefs));
     run.block_on(until("the command it holds", async || folder.join("held").exists().then_some(())));
     assert!(run.stop());
-    let run = Run::start(&path, agents());
-    let ended = run.block_on(until("the run's end", async || {
-        Some(thread(&path, id).await).filter(|thread| thread.running_turn.is_none())
-    }));
+    let run = Run::start(&path, agents(&briefs));
+    let ended = run.block_on(ended(&path, id));
     assert!(run.stop());
 
     assert_eq!(*briefs.lock().unwrap(), ["first", "hold", "hold", "last"]);
     assert_eq!(std::fs::read_to_string(folder.join("ran")).unwrap(), "first, answered\nheld\nheld\n");
-    let said = ended.items.iter().rev().find(|item| item.kind == ItemKind::AssistantText).map(|item| &*item.text);
-    assert_eq!(said, Some("last, answered"));
+    assert_eq!(last_said(&ended), Some("last, answered"));
     assert!(ended.items.iter().all(|item| item.kind != ItemKind::Failure), "{:?}", ended.items);
     let todos: Vec<_> = ended.items.iter().flat_map(|item| &item.todos).map(|todo| todo.state).collect();
     assert_eq!(todos, [TodoState::Done; 2]);
+}
+
+/// The daemon dies with one branch finished, two at work and the last waiting for a place.
+#[test]
+fn branches_go_on_after_a_restart_from_where_each_was_and_give_their_results_in_the_order_written() {
+    let (path, briefs) = (SocketPath::new(), Briefs::default());
+    let (run, folder) = holds(&path, &briefs, &["Agents"], BRANCHES);
+    let id = run.block_on(async {
+        let id = begin(&path, &folder, "go").await;
+        until("both briefs it holds", async || (briefs.lock().unwrap().len() == 3).then_some(())).await;
+        until("the quick branch's end", async || {
+            let thread = thread(&path, id).await;
+            let ran = |item: &Item| item.text.starts_with("Run ") && item.state == ItemState::Complete;
+            thread.items.iter().any(ran).then_some(())
+        })
+        .await;
+        id
+    });
+    run.kill();
+    assert_eq!(sorted(&briefs), ["hold one", "hold two", "quick"]);
+    let run = Run::start(&path, agents(&briefs));
+    let ended = run.block_on(ended(&path, id));
+    assert!(run.stop());
+
+    assert_eq!(sorted(&briefs), ["hold one", "hold one", "hold two", "hold two", "late", "quick"]);
+    assert_eq!(std::fs::read_to_string(folder.join("ran")).unwrap(), "quick\n");
+    let said = "quick first: hold one, answered; quick, answered; hold two, answered; late, answered";
+    assert_eq!(last_said(&ended), Some(said));
+}
+
+fn ran_through(script: &str) -> (Thread, Vec<String>) {
+    let (path, briefs) = (SocketPath::new(), Briefs::default());
+    let (run, folder) = holds(&path, &briefs, &["Agents"], script);
+    let ended = run.block_on(async { ended(&path, begin(&path, &folder, "go").await).await });
+    assert!(run.stop());
+    (ended, sorted(&briefs))
+}
+
+#[test]
+fn a_run_that_a_branch_stops_starts_no_agent_another_branch_has_just_asked_for() {
+    let (ended, _) = ran_through(
+        r#"workflow("Holds", {steps = {"Agents"}}, function()
+          parallel{
+            function() say("Nothing to do") stop("done") end,
+            function() agent{agent = "holding", brief = "work"} end,
+          }
+        end)"#,
+    );
+    assert_eq!(last_said(&ended), Some("The workflow stopped: done"));
+    assert_eq!(ended.tasks, []);
+}
+
+#[test]
+fn branches_that_send_to_one_agent_are_each_given_the_reply_to_their_own_brief() {
+    let (ended, briefs) = ran_through(
+        r#"workflow("Holds", {steps = {"Agents"}}, function()
+          local one = agent{agent = "holding", brief = "first"}.thread
+          local function sends(brief) return function() return agent{thread = one, brief = brief}.reply end end
+          say(table.concat(parallel{sends("this"), sends("that")}, "; "))
+        end)"#,
+    );
+    assert_eq!(last_said(&ended), Some("this, answered; that, answered"));
+    assert_eq!(briefs, ["first", "that", "this"]);
 }

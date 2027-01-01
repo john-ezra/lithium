@@ -91,6 +91,7 @@ pub(crate) struct Machines {
     updates: release::Updates,
     environments: projects::environment::Environments,
     project_view: std::sync::OnceLock<std::sync::Weak<crate::projects::Projects>>,
+    workflows: std::sync::OnceLock<Arc<crate::workflows::Workflows>>,
     list: ListSender,
     lifetime: Duration,
     /// Each is good until its time by the wall clock, which goes on while the machine sleeps.
@@ -210,6 +211,7 @@ impl Machines {
             updates: release::Updates::new(),
             environments: projects::environment::Environments::default(),
             project_view: std::sync::OnceLock::new(),
+            workflows: std::sync::OnceLock::new(),
             list,
             lifetime: CODE_LIFETIME,
             codes: Mutex::default(),

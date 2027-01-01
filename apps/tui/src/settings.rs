@@ -10,10 +10,12 @@ mod navigation;
 mod scope;
 pub(crate) use scope::MachinePicker;
 mod updates;
+mod workflows;
 use adding::Add;
 use configuration::AgentSettings;
 use environment::{Edit, Environment};
 use lithium_client::settings::configuration::Action as ConfigAction;
+use workflows::Workflows;
 
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::confirm::Confirm;
@@ -43,6 +45,7 @@ use lithium_client::response::agent::AgentResponse;
 use lithium_client::response::project::ProjectResponse;
 pub use lithium_client::settings::projects::ProjectHeld;
 use lithium_client::settings::projects::{self, ProjectRow};
+use lithium_client::settings::workflows::WorkflowRow;
 use lithium_client::settings::{self, Choice, Fit, General, Scope, Stop};
 pub use lithium_client::settings::{Apart, Host, Section, in_force};
 use opentui::input::{KeyEvent, KeyEventKind};
@@ -65,6 +68,7 @@ pub enum Act {
     Project(ProjectAt),
     Setup(ProjectAt),
     Environment(Edit),
+    Workflow(WorkflowRow),
     Adding(Add),
     /// Choose the preferred checkout for new threads.
     Home(ProjectAt),
@@ -102,6 +106,7 @@ impl From<ProjectRow> for Act {
             ProjectRow::Defaults(at) => Act::Project(at),
             ProjectRow::Setup(at) => Act::Setup(at),
             ProjectRow::Environment(at) => Act::Environment(Edit::Open(at)),
+            ProjectRow::Workflows(at) => Act::Workflow(WorkflowRow::Open(at)),
             ProjectRow::Home(at) => Act::Home(at),
             ProjectRow::Add(at) => Act::Adding(Add::Open(at)),
             ProjectRow::Remove(at) => Act::Remove(at),
@@ -113,6 +118,12 @@ impl From<ProjectRow> for Act {
 impl From<Edit> for Act {
     fn from(edit: Edit) -> Self {
         Act::Environment(edit)
+    }
+}
+
+impl From<WorkflowRow> for Act {
+    fn from(row: WorkflowRow) -> Self {
+        Act::Workflow(row)
     }
 }
 
@@ -129,6 +140,7 @@ impl Act {
             Self::MakeHome { of, to } => ProjectRow::MakeHome { of, to }.confirmation(),
             Self::Manage(Manage::Install(_)) => Some("Update"),
             Self::Configure(action) => action.confirmation(),
+            Self::Workflow(row) => row.confirmation(),
             _ => None,
         }
     }
@@ -148,6 +160,7 @@ impl Act {
             Act::Configure(action) if action.turns_page() => "open",
             Act::Notify(_) | Act::StartupCheck(_) | Act::Configure(_) | Act::MakeHome { .. } => "choose",
             Act::Environment(_) | Act::Adding(_) | Act::Project(_) | Act::Setup(_) | Act::Home(_) => "open",
+            Act::Workflow(row) => row.does(),
             Act::Remove(_) => "remove",
         }
     }
@@ -212,6 +225,7 @@ pub struct Settings {
     pub updates: Updates,
     pub configuration: AgentSettings,
     environment: Option<Environment>,
+    workflows: Option<Workflows>,
     adding: adding::Kept,
     page: Option<Section>,
     /// The row marked while no page shows, the first row where none is.
@@ -281,6 +295,7 @@ impl Settings {
             updates: Updates::default(),
             configuration: AgentSettings::default(),
             environment: None,
+            workflows: None,
             adding: Default::default(),
             page: None,
             at: None,
@@ -325,6 +340,7 @@ impl Settings {
         self.pending_project = None;
         self.configuration = AgentSettings::default();
         self.environment = None;
+        self.workflows = None;
         self.remote = None;
         self.from_accounts = None;
         self.searched = None;
@@ -464,6 +480,24 @@ impl Settings {
                 if key.matches("up") || key.matches("down") {
                     self.window.scroll(if key.matches("up") { -1 } else { 1 });
                 }
+                return None;
+            }
+        }
+        if self.asking.is_none()
+            && let Some(page) = &mut self.workflows
+        {
+            if let Some(row) = page.key(&press(key), back) {
+                return Some(SettingsChoice::Act(Act::Workflow(row)));
+            }
+            if page.reading().is_some() {
+                let whole = self.window.count().max(1) as isize;
+                let scrolled = [("up", -1), ("down", 1), ("pageup", -whole), ("pagedown", whole)];
+                if let Some((_, by)) = scrolled.into_iter().find(|(name, _)| key.matches(*name)) {
+                    self.window.scroll(by);
+                }
+                return None;
+            }
+            if page.typing() {
                 return None;
             }
         }
@@ -746,6 +780,7 @@ impl Dialog for Settings {
         self.logins.showing()
             || self.configuration.input.is_some()
             || self.environment.as_ref().is_some_and(Environment::editing)
+            || self.workflows.as_ref().is_some_and(Workflows::typing)
             || self.adding.page().is_some_and(|page| page.typing())
     }
 
@@ -754,6 +789,7 @@ impl Dialog for Settings {
         self.logins.close(&mut SigningIn(around));
         self.rows.clear();
         self.close_environment(around);
+        self.close_workflows(around);
         self.close_adding(around);
     }
 
@@ -846,6 +882,10 @@ impl Dialog for Settings {
                 self.edit_environment(edit, around);
                 DialogOutcome::Took
             }
+            Some(SettingsChoice::Act(Act::Workflow(row))) => {
+                self.workflow(row, around);
+                DialogOutcome::Took
+            }
             Some(SettingsChoice::Act(Act::Adding(add))) => {
                 self.add(app, add, around);
                 DialogOutcome::Took
@@ -878,6 +918,8 @@ impl Dialog for Settings {
             self.logins.input(text.as_bytes().to_vec(), &mut SigningIn(around));
         } else if let Some(editor) = &mut self.environment {
             editor.paste(text);
+        } else if let Some(page) = &mut self.workflows {
+            page.paste(text);
         } else if let Some(page) = self.adding.page_mut() {
             page.paste(text);
         } else if let Some(input) = &mut self.configuration.input {
@@ -889,6 +931,7 @@ impl Dialog for Settings {
     fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
         if self.asking.is_some()
             || self.environment.as_ref().is_some_and(Environment::typing)
+            || self.workflows.as_ref().is_some_and(Workflows::typing)
             || self.adding.page().is_some_and(|page| page.typing())
         {
             return None;
@@ -1157,6 +1200,9 @@ impl Feature for Settings {
             && editor.waiting_for(ticket)
         {
             self.said = environment::heard(editor, app, answer);
+            return;
+        }
+        if self.heard_workflows(app, ticket, &answer) {
             return;
         }
         if self.heard_adding(app, ticket, machine, &answer, cx) {

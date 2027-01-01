@@ -1,10 +1,11 @@
 -- Runs ahead of every workflow, as one function of what Lithium gives it. Whatever could differ between two readings of
 -- one record is taken away or put in order here: Lithium reruns a script from its top after a restart, and the script has
 -- to ask for the same things in the same order.
-local call, stop, declare = ...
+local declare = ...
 
 local error, getmetatable, next, pcall, rawget, setmetatable, tostring, type =
   error, getmetatable, next, pcall, rawget, setmetatable, tostring, type
+local yield = coroutine.yield
 local find, format, gsub, pack, sort, unpack =
   string.find, string.format, string.gsub, table.pack, table.sort, table.unpack
 
@@ -98,12 +99,13 @@ function _G.xpcall(run, handler, ...)
   return false, handler(ran[2])
 end
 
--- What fails is a plain string that names the script's line.
+-- Each branch of a script is a coroutine, which hands Lithium what it asks for and goes on with the answer. What fails is
+-- a plain string that names the script's line.
 local function asking(name, one)
   return function(...)
     local given = pack(...)
     if one and given.n ~= 1 then error(name .. " takes one argument", 2) end
-    local done, answer = call(name, given[1], given[2])
+    local done, answer = yield(name, given[1], given[2])
     if not done then error(answer, 2) end
     return answer
   end
@@ -115,11 +117,8 @@ _G.run = asking("run")
 _G.read = asking("read", true)
 _G.ask = asking("ask", true)
 _G.say = asking("say", true)
-
-function _G.stop(reason)
-  local why = stop(reason)
-  error(why, 2)
-end
+_G.stop = asking("stop", true)
+_G.parallel = asking("parallel", true)
 
 function _G.workflow(name, declared, body)
   local why = declare(name, declared, body)

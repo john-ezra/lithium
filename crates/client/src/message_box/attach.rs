@@ -113,7 +113,7 @@ fn pasted_name(attached: &[Upload]) -> String {
 }
 
 /// Each path is absolute or from `~`, or a `file:` URL, quoted or with its spaces escaped as a shell would take it.
-fn paths(text: &str, home: Option<&str>) -> Option<Vec<PathBuf>> {
+pub(crate) fn paths(text: &str, home: Option<&str>) -> Option<Vec<PathBuf>> {
     let words = words(text.trim())?;
     if words.is_empty() {
         return None;

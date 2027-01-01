@@ -259,7 +259,7 @@ impl Conversation {
     /// hold.
     pub(super) fn find(&mut self, app: &App, query: &str, from: Option<ItemId>) -> Option<(usize, usize)> {
         let theme = self.theme(app);
-        self.stop_find();
+        self.stop_find(app);
         let sought = find::sought(query);
         if sought.is_empty() {
             self.lay_out_for_find(app);
@@ -310,7 +310,7 @@ impl Conversation {
         self.replies.finding = Some(finding);
         self.lay_out_for_find(app);
         for id in dedup(plain) {
-            self.mark_found(id, None);
+            self.mark_found(app, id, None);
         }
         if total == 0 {
             return Some((0, 0));
@@ -334,11 +334,11 @@ impl Conversation {
     }
 
     fn end_find(&mut self, app: &App) {
-        self.stop_find();
+        self.stop_find(app);
         self.lay_out_for_find(app);
     }
 
-    fn stop_find(&mut self) {
+    fn stop_find(&mut self, app: &App) {
         let Some(finding) = self.replies.finding.take() else { return };
         for id in &finding.hooked {
             if let Some(Message::Reply(markdown)) = self.items.message(*id) {
@@ -349,7 +349,7 @@ impl Conversation {
             if let (Some(Message::Plain(text)), Some(item)) =
                 (self.items.message(found), self.items.item(&self.thread.read(), found))
             {
-                text.set_text(shown_text(item).into_owned());
+                text.set_text(placing_words(shown_text(item).into_owned(), &item.attachments, &self.theme(app)));
             }
         }
     }
@@ -364,16 +364,16 @@ impl Conversation {
         finding.at = Some(at);
         let was = finding.marking.borrow_mut().active.replace(finding.matches[at].clone());
         if let Some(was) = &was {
-            self.mark_found(was.item, was.paragraph.as_ref());
+            self.mark_found(app, was.item, was.paragraph.as_ref());
         }
         if was.is_none_or(|was| was.item != now) {
-            self.mark_found(now, None);
+            self.mark_found(app, now, None);
         }
         self.once_laid_out(app, Self::scroll_to_found);
     }
 
     /// Marks the match stepped to where the message holds it, and no longer in `left`, the paragraph stepped away from.
-    fn mark_found(&self, id: ItemId, left: Option<&Paragraph>) {
+    fn mark_found(&self, app: &App, id: ItemId, left: Option<&Paragraph>) {
         let thread = self.thread.read();
         let (Some(finding), Some(item)) = (&self.replies.finding, self.items.item(&thread, id)) else { return };
         match self.items.message(id) {
@@ -382,7 +382,7 @@ impl Conversation {
                 let ranges = find::occurrences(&shown_text(item), &marking.sought);
                 let active = marking.active.as_ref().filter(|active| active.item == id).map(|active| active.nth);
                 let pieces = find::marked(
-                    vec![Span::raw(shown_text(item).into_owned())],
+                    placing_words(shown_text(item).into_owned(), &item.attachments, &self.theme(app)),
                     |piece| piece,
                     &ranges,
                     active,

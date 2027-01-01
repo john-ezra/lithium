@@ -42,7 +42,7 @@ fn a_pasted_path_and_a_long_paste_are_attached_to_the_message_sent() {
     let ClientMessage::Send(request::Send { text: typed, attachments, .. }) = &unnamed(&sent.borrow())[0] else {
         panic!()
     };
-    assert_eq!((typed.as_str(), &attachments[..]), ("Look", &[image.into(), text.into()][..]));
+    assert_eq!((typed.as_str(), &attachments[..]), ("[Image 1] Look", &[image.into(), text.into()][..]));
 }
 
 #[test]
@@ -63,7 +63,8 @@ fn removing_a_draft_image_sends_only_the_other_files_with_the_text() {
     let sent = sent.borrow();
     let [ClientMessage::Send(send)] = sent.as_slice() else { panic!("{sent:?}") };
     let files: Vec<_> = send.attachments.iter().map(|file| whole(file).bytes.0.as_slice()).collect();
-    assert_eq!((send.text.as_str(), files), ("Look", vec![b"notes".as_slice(), b"share".as_slice()]));
+    // The text placed both images as they were attached, and what is left of it names the one that stays.
+    assert_eq!((send.text.as_str(), files), ("[Image 1] Look", vec![b"notes".as_slice(), b"share".as_slice()]));
 }
 
 #[test]

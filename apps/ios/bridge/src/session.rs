@@ -14,7 +14,7 @@ use lithium_client::family::Family;
 use lithium_client::home::LastProject;
 use lithium_client::link::{Disconnected, Outage};
 use lithium_client::listing::{
-    self, Beside, By, Listing, NEW_THREAD, NO_THREADS, PROJECTS, REMOVING, Row, SETTLED, UNTITLED,
+    self, Beside, By, Listing, NEW_THREAD, NO_THREADS, PROJECTS, REMOVING, ReadHere, Row, SETTLED, UNTITLED,
 };
 use lithium_client::machine::{Machine, Roster, ThreadAt};
 use lithium_client::new_thread::Carried;
@@ -253,7 +253,7 @@ impl Session {
         let (list, family) = (snapshot.list(), snapshot.family());
         let asking = listing::asking_said(listing::asking_besides(&list, &family, None));
         page.asking = asking.map(|text| Said { text, ink: ink(Tone::Warning) });
-        let listed = Listing::Projects { here: None, open: settled, by: By::Project };
+        let listed = Listing::Projects { here: None, read: ReadHere::default(), open: settled, by: By::Project };
         let rows = listing::ordered(&list, &family, snapshot.groups(&list), listed, Beside::default());
         page.empty = match () {
             () if list.projects.is_empty() => listing::empty_projects(snapshot.machines_listed().as_ref())
@@ -707,7 +707,8 @@ impl ListRow {
             },
             Row::Thread { machine, thread, project } => {
                 let activity = family.activity(list, ThreadAt::new(*machine, thread.id));
-                let stands = ThreadStanding::listed(thread, &activity, unsaid.current(list, *machine), false);
+                let current = unsaid.current(list, *machine);
+                let stands = ThreadStanding::listed(thread.state, thread.unseen, &activity, current, false);
                 let mark = stands.marked(thread.unseen);
                 let titled = !thread.title.trim().is_empty();
                 let word = stands.said(true).then(|| Said { text: stands.word().to_owned(), ink: ink(stands.tone()) });

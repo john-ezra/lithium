@@ -12,7 +12,7 @@ use crate::machine::{Machine, ProjectAt, ThreadAt};
 use crate::revision::Revision;
 use crate::thread_list::ThreadList;
 use lithium_protocol::request::AddCheckout;
-use lithium_protocol::{Defaults, ProjectAction};
+use lithium_protocol::{Defaults, ProjectAction, WorkflowAsk};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
@@ -48,6 +48,10 @@ impl Client {
 
     pub fn stop_checkout(&self, machine: Machine, folder: String) {
         self.change(move |daemons| _ = daemons.stop_checkout(machine, folder));
+    }
+
+    pub fn project_workflows(&self, at: ProjectAt, ask: WorkflowAsk) -> Ticket {
+        self.ask(move |daemons| daemons.project_workflows(at, ask))
     }
 
     pub fn set_project_defaults(&self, at: ProjectAt, defaults: Defaults) -> Ticket {

@@ -6,6 +6,7 @@ use crate::daemons::Daemons;
 use gpui::{App, Global};
 use lithium_client::daemons::{Page, Shown};
 use lithium_client::data::ItemId;
+use lithium_client::listing::ReadHere;
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::panes::{Arrangement, Companion, Pane, Panes, kept};
 use std::collections::HashMap;
@@ -31,6 +32,8 @@ pub struct Showing {
     /// Whether the user asked for the page's new thread, whose row then shows and which is put aside as the page leaves
     /// it, even holding nothing.
     asked: bool,
+    /// What was read on the page, which the projects list keeps in its place by status.
+    read: ReadHere,
 }
 
 impl Global for Showing {}
@@ -44,6 +47,7 @@ impl Default for Showing {
             find: None,
             kept: HashMap::new(),
             asked: false,
+            read: ReadHere::default(),
         }
     }
 }
@@ -107,6 +111,15 @@ impl Showing {
 
     pub fn find(&self) -> Option<&(String, ItemId)> {
         self.find.as_ref()
+    }
+
+    pub fn read_here(&self) -> ReadHere {
+        self.read
+    }
+
+    /// What was read on the page moved: the page shows another row, or a visit found something of its thread.
+    pub(crate) fn read(&mut self, change: impl FnOnce(&mut ReadHere)) {
+        change(&mut self.read);
     }
 
     /// What the client library is to follow: the page's thread, the threads of the panes beside it, and `answering`,

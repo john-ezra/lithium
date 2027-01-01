@@ -127,7 +127,7 @@ fn what_is_typed_and_attached_while_a_new_thread_starts_is_that_threads_and_no_l
         panic!("{sent_then:?}")
     };
     let names: Vec<_> = attachments.iter().map(|file| whole(file).name.as_str()).collect();
-    assert_eq!((thread, text.as_str(), &names[..]), (ThreadId(7), "And then", &["shot.png"][..]));
+    assert_eq!((thread, text.as_str(), &names[..]), (ThreadId(7), "And then [Image 1] ", &["shot.png"][..]));
     assert!(!new.contains("And then") && !new.contains("shot.png"), "{new}");
 }
 
