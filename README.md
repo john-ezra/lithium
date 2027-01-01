@@ -87,13 +87,15 @@ Run `lithium doctor`, or `lithiumd doctor` without the terminal app, to check yo
 
 ## Getting started
 
+Open the desktop app or run `lithium` in your project folder. Choose **Start working on this machine**, enable a signed-in agent, and add your folder. The local daemon starts on its own.
+
 ![Lithium offers local work, forming a group with another machine, and joining an existing group](docs/FIRST-LAUNCH.png)
 
-Run `lithium` or open the desktop app. The local daemon starts on its own.
+Follow [Your first project](docs/GETTING-STARTED.md#your-first-project) to ask how your project runs, check the answer against your files, and review a small change. You can follow along without Git.
 
 Press and release **`Ctrl+Space`**, or **`Ctrl+X`** on macOS, to open the shortcut menu. This first key is the *leader*. Follow it with a category letter and an action letter, like `Leader t n` for a new thread or `Leader s h` for in-app **Help**. Use `Ctrl+P` to search everything, `Ctrl+K` for commands, and `Leader k` for **Keyboard shortcuts**.
 
-Read the [getting started guide](docs/GETTING-STARTED.md) for a short walkthrough, or the [technical manual](docs/TECHNICAL.md) for CLI commands, configuration, keybindings, and building from source.
+See the [technical manual](docs/TECHNICAL.md) for CLI commands, configuration, keybindings, and building from source.
 
 ## Connect your machines
 
