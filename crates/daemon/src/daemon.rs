@@ -4,6 +4,7 @@ use crate::adding::Adding;
 use crate::agent::{Conversation, ListFuture};
 use crate::agents::Agents;
 use crate::checkpoint::Checkpoints;
+use crate::connection::RecentListings;
 use crate::delegation::remote::Archives;
 use crate::git::{CreatedWorktree, Git, WorkTree};
 use crate::git_actions::ActionContext;
@@ -26,8 +27,8 @@ use crate::usage::Reporting;
 use crate::writer::Writers;
 use lithium_protocol::runs::ListedThread;
 use lithium_protocol::{
-    At, DelegatedFrom, GitStanding, ItemId, ItemKind, NewWorktree, NotLoadedReason, OrganizeAction, Project,
-    ProjectAction, ProjectId, RemovableWorktree, Selection, SendId, Source, Task, ThreadEvent, ThreadId,
+    ArchiveWorktree, At, DelegatedFrom, GitStanding, ItemId, ItemKind, NewWorktree, NotLoadedReason, OrganizeAction,
+    Project, ProjectAction, ProjectId, RemovableWorktree, Selection, SendId, Source, Task, ThreadEvent, ThreadId,
     ThreadNotLoaded, ThreadSummary, UsageReport, request,
 };
 use std::collections::{HashMap, HashSet};
@@ -54,6 +55,7 @@ pub(crate) struct Daemon {
     /// outcome. Taken before `threads`, never after.
     starting: Mutex<HashMap<SendId, Arc<PendingStart>>>,
     list: ListSender,
+    pub(crate) recent_listings: RecentListings,
     /// Never taken while `threads` is held, but by [`Self::list`].
     projects: Arc<Projects>,
     pub(crate) adding: Adding,
@@ -201,6 +203,8 @@ pub(crate) struct ServedThread {
     /// Which account of its proxy's the thread is on.
     pooled_account: Rereads,
     pub(crate) origin: Origin,
+    /// A start or unarchive can claim the folder before it shows in the list. Cleanup needs it exclusively.
+    worktree_use: Arc<tokio::sync::RwLock<()>>,
     pub(crate) checkpoints: Checkpoints,
 }
 
@@ -245,7 +249,7 @@ impl ServedThread {
         crate::sync::follow(&thread, syncing);
         let head = crate::head::follow(&thread, git.clone(), Arc::downgrade(threads));
         let pooled_account = affinity::follow(&thread, proxies);
-        Self { head, pooled_account, thread, origin, checkpoints }
+        Self { head, pooled_account, thread, origin, checkpoints, worktree_use: Arc::default() }
     }
 }
 
@@ -376,6 +380,7 @@ impl Daemon {
             threads: table,
             starting: Mutex::default(),
             list,
+            recent_listings: RecentListings::default(),
             projects,
             adding: Adding::default(),
             accounts,
@@ -491,6 +496,7 @@ impl Daemon {
             true => folder.to_owned(),
             false => resolve_folder(folder)?,
         };
+        let _using = self.using_worktree(&folder)?;
         let alone = scratch.is_some_and(|scratch| scratch == folder);
         let (project, folder, worktree) = match alone {
             true => {
@@ -563,6 +569,7 @@ impl Daemon {
         let source = self.thread(thread).ok_or_else(|| no_such_thread(thread))?;
         let mut point = source.fork().point(at)?;
         self.agents.require(&point.agent)?;
+        let _using = self.using_worktree(&point.folder)?;
         let (folder, mut origin, _) = self.place(point.folder.clone(), None, point.project, AskedBy::User).await?;
         origin.project = Some(point.project);
         let seating = seating(&self.agents, &self.accounts);
@@ -668,7 +675,9 @@ impl Daemon {
         let ids = SendId::new().and_then(|start| Ok((start, task.child_message.map_or_else(SendId::new, Ok)?)));
         let (start, message) = ids.map_err(|error| format!("the daemon cannot name the child's start: {error}"))?;
         let asked_by = AskedBy::agent(&parent.selection().unwrap_or_default());
-        let (folder, mut origin, made) = self.place(parent.folder(), worktree, parent.project(), asked_by).await?;
+        let folder = parent.folder();
+        let _using = self.using_worktree(&folder)?;
+        let (folder, mut origin, made) = self.place(folder, worktree, parent.project(), asked_by).await?;
         origin.project = Some(parent.project());
         let setup = self.setup_of(parent.project(), made.is_some(), asked_by);
         if parent.tasks().disposed(task.id) {
@@ -731,7 +740,9 @@ impl Daemon {
             return Ok((folder, Origin { started_at, ..Origin::default() }, None));
         };
         let (worktrees, folder) = (self.store.home().worktrees(), Path::new(&folder));
-        let made = self.git.make_worktree(folder, branch.as_deref(), base.as_deref(), &worktrees).await?;
+        // Renaming a branch frees its original name. A new worktree must never reopen an old conversation in it.
+        let reserved: Vec<_> = self.lock().values().map(|served| PathBuf::from(served.thread.folder())).collect();
+        let made = self.git.make_worktree(folder, branch.as_deref(), base.as_deref(), &worktrees, &reserved).await?;
         if asked_by.runs_setup()
             && let Err(why) = self.machines.prepare_worktree(project, Path::new(&made.folder)).await
         {
@@ -993,7 +1004,14 @@ impl Daemon {
                 Some(served) => Ok(served.thread.clone()),
             }
         };
-        async move { thread?.rewind(message, files).await }
+        let using = thread.and_then(|thread| {
+            let guard = if files { self.using_worktree(&thread.folder())? } else { None };
+            Ok((thread, guard))
+        });
+        async move {
+            let (thread, _using) = using?;
+            thread.rewind(message, files).await
+        }
     }
 
     /// Also runs the user's own programs for a thread, such as `gh`.
@@ -1083,6 +1101,7 @@ impl Daemon {
     /// archived before it.
     pub(crate) fn organize(&self, id: ThreadId, change: OrganizeAction) -> Result<At, String> {
         let thread = self.thread(id).ok_or_else(|| no_such_thread(id))?;
+        let _using = if change == OrganizeAction::Unarchive { self.using_worktree(&thread.folder())? } else { None };
         self.organize_with_chats(&thread, self.side_chats_of(id), change)
     }
 
@@ -1129,6 +1148,43 @@ impl Daemon {
         crate::head::refresh_all(&self.threads, self.git.clone());
     }
 
+    pub(crate) fn using_worktree(&self, folder: &str) -> Result<Option<tokio::sync::OwnedRwLockReadGuard<()>>, String> {
+        let owner = self.lock().values().find_map(|served| {
+            let worktree = served.origin.worktree.as_ref()?;
+            Path::new(folder).starts_with(&worktree.path).then(|| served.worktree_use.clone())
+        });
+        owner
+            .map(|lock| {
+                lock.try_read_owned().map_err(|_| "The worktree is being archived. Try again shortly.".to_owned())
+            })
+            .transpose()
+    }
+
+    /// Unlike deletion, archiving leaves children and forks in place. Even a side chat can stay open if it is busy.
+    pub(crate) async fn archive_worktree(&self, id: ThreadId) -> Option<ArchiveWorktree> {
+        let served = self.served(id)?;
+        let worktree = served.origin.worktree?;
+        if std::fs::symlink_metadata(&worktree.path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+            return None;
+        }
+        let Ok(_exclusive) = served.worktree_use.try_write() else { return Some(ArchiveWorktree::InUse) };
+        let users: Vec<_> = self
+            .lock()
+            .values()
+            .filter(|other| Path::new(&other.thread.folder()).starts_with(&worktree.path))
+            .map(|other| other.thread.clone())
+            .collect();
+        if users.iter().any(|thread| !thread.idle_in_archive()) {
+            return Some(ArchiveWorktree::InUse);
+        }
+        for thread in users {
+            if !self.terminals.end_all_of(thread.id()).await {
+                return Some(ArchiveWorktree::InUse);
+            }
+        }
+        Some(self.git.remove_on_archive(&worktree, served.thread.activity().made).await)
+    }
+
     pub(crate) fn removable(&self, id: ThreadId) -> impl Future<Output = Option<RemovableWorktree>> + Send + 'static {
         let (worktree, git) = (self.unshared_worktree(id), self.git.clone());
         async move {
@@ -1140,13 +1196,16 @@ impl Daemon {
 
     fn unshared_worktree(&self, id: ThreadId) -> Option<Worktree> {
         let threads = self.lock();
-        let worktree = threads.get(&id)?.origin.worktree.clone()?;
+        let owner = threads.get(&id)?;
+        let worktree = owner.origin.worktree.clone()?;
+        let made = owner.thread.activity().made;
         // Those within it work in it too, and are deleted with it.
         let deleted: HashSet<ThreadId> = within(&threads, id).into_iter().chain([id]).collect();
         // Every folder is named with its links resolved, as the daemon made the worktree's.
         let works_in = |served: &ServedThread| Path::new(&served.thread.folder()).starts_with(&worktree.path);
         let shared = threads.iter().any(|(other, served)| !deleted.contains(other) && works_in(served));
-        (!shared).then_some(worktree)
+        drop(threads);
+        (!shared && worktree.original_checkout(made)).then_some(worktree)
     }
 
     fn side_chats_of(&self, id: ThreadId) -> Vec<Arc<Thread>> {
@@ -1176,7 +1235,8 @@ impl Daemon {
         let (worktree, inside) = {
             let threads = self.lock();
             let served = threads.get(&id).ok_or_else(|| no_such_thread(id))?;
-            (served.origin.worktree.clone().filter(|_| remove_worktree), within(&threads, id))
+            let worktree = served.origin.worktree.clone().filter(|_| remove_worktree);
+            (worktree.map(|worktree| (worktree, served.thread.activity().made)), within(&threads, id))
         };
         let (ended, mut at) = self.delete_one(id, archives).await?;
         let mut ending = vec![ended];
@@ -1189,12 +1249,12 @@ impl Daemon {
                 Err(why) => eprintln!("lithiumd: thread {} of deleted thread {} not deleted: {why}", inside.0, id.0),
             }
         }
-        let Some(worktree) = worktree else { return Ok((None, at)) };
+        let Some((worktree, made)) = worktree else { return Ok((None, at)) };
         // Those within it may work in its folder: nothing any of them started still writes there.
         for ended in ending {
             let _ = ended.await;
         }
-        Ok((self.git.remove_worktree(&worktree).await.err(), at))
+        Ok((self.git.remove_worktree(&worktree, made).await.err(), at))
     }
 
     /// Returns once the thread is gone from disk, with where it left the list. What it returns ends once nothing the

@@ -181,7 +181,7 @@ Two threads in the same folder edit the same working tree and can overwrite each
 | **Same folder (branch)** (`Leader g b`) | Checks out the branch in your project folder for every thread using that folder. | Quick tasks or one active edit at a time. |
 | **New worktree** (`Leader g w`) | Creates a separate checkout on a new branch from your chosen base branch, without uncommitted local edits. | Running two or more coding tasks in the same repo at once. |
 
-See [Git, worktrees, and pull requests](GUIDE.md#git-worktrees-and-pull-requests) for project setup commands, syncing Git-ignored files, committing, and reviewing GitHub pull requests.
+See [Git, worktrees, and pull requests](GUIDE.md#git-worktrees-and-pull-requests) for cleaning up worktrees when archiving, project setup commands, syncing Git-ignored files, committing, and reviewing GitHub pull requests.
 
 ### Organizing threads
 

@@ -7,7 +7,7 @@ use super::super::projects;
 use super::prompts::Asking;
 use super::{Threads, current_draft};
 use crate::daemons::Daemons;
-use crate::feature::{Ask, Confirmation, Opening, Question, SaidIn, Word};
+use crate::feature::{Ask, Confirmation, Opening, Question, Remark, SaidIn, Word};
 use crate::keys::Command;
 use crate::listing::Listed;
 use crate::look::one_line;
@@ -15,7 +15,7 @@ use crate::shown::Showing;
 use gpui::{App, Context, Window};
 use lithium_client::client::{Outcome, Ticket};
 use lithium_client::daemons::Page;
-use lithium_client::data::{OrganizeAction, RemovableWorktree};
+use lithium_client::data::{ArchiveWorktree, OrganizeAction, RemovableWorktree};
 use lithium_client::group::GroupKey;
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::listing::{self, Chosen, DraftId, Shelving, Spot};
@@ -570,17 +570,17 @@ impl Threads {
         match (awaited, outcome) {
             (
                 Awaiting::Organize { thread, change, leaving },
-                Outcome::Response(Response::Thread(ThreadResponse::Organized)),
+                Outcome::Response(Response::Thread(ThreadResponse::Organized(worktree))),
             ) => {
-                self.organized(thread, &change, None, cx);
                 if let Some(then) = leaving {
                     let to = listing::first_open(Listed::of(cx).list(), &then);
                     cx.emit(Ask::Leave { thread, to });
                 }
+                self.organized(thread, &change, Ok(*worktree), cx);
             }
             (Awaiting::Organize { thread, change, .. }, outcome) => {
                 if let Some(reason) = refused(outcome) {
-                    self.organized(thread, &change, Some(&reason), cx);
+                    self.organized(thread, &change, Err(&reason), cx);
                 }
             }
             (Awaiting::TurnIntoProject(title), Outcome::Response(Response::Project(ProjectResponse::Changed))) => {
@@ -675,26 +675,32 @@ impl Threads {
     }
 
     /// Says what came of a change asked of a thread: of one archived with the shelf, with the rest of the shelf.
-    fn organized(&mut self, thread: ThreadAt, change: &OrganizeAction, refused: Option<&str>, cx: &mut Context<Self>) {
+    fn organized(
+        &mut self,
+        thread: ThreadAt,
+        change: &OrganizeAction,
+        result: Result<Option<ArchiveWorktree>, &str>,
+        cx: &mut Context<Self>,
+    ) {
         let read = Listed::of(cx);
         if *change == OrganizeAction::Archive
             && let Some(shelving) = self.shelving.as_mut()
-            && shelving.answered(thread, refused)
+            && shelving.answered(thread, result)
         {
             if let Some((said, refusing)) = shelving.said() {
                 self.shelving = None;
-                self.say(said, refusing);
+                cx.emit(Ask::Remark(if refusing { said.into() } else { Remark::done(said) }));
             }
             return;
         }
         let (verb, _) = listing::organized_words(change);
         let archived = *change == OrganizeAction::Unarchive;
-        match refused {
-            Some(reason) => self.report(archived, format!("Cannot {verb} it: {reason}"), true, cx),
-            None => {
+        match result {
+            Err(reason) => self.report(archived, format!("Cannot {verb} it: {reason}"), true, cx),
+            Ok(worktree) => {
                 let title = read.list().threads.get(&thread).map(|thread| one_line(&thread.title)).unwrap_or_default();
-                if let Some(said) = listing::organized_said(change, &title) {
-                    self.report(archived, said, false, cx);
+                if !archived && let Some(said) = listing::organized_said(change, &title, worktree) {
+                    cx.emit(Ask::Remark(Remark::done(said)));
                 }
             }
         }

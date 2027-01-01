@@ -5,14 +5,14 @@
 
 use crate::environment::CheckoutId;
 use crate::{
-    AccountChange, Bytes, ContentHash, Defaults, Held, ItemId, LinearAsk, NewWorktree, OrganizeAction, ProjectAction,
-    ProjectId, RequestId, RuntimeMode, ScheduleAct, Selection, SendId, SentFile, TerminalId, TerminalNumber,
-    TerminalSize, ThreadId, Writer,
+    AccountChange, Bytes, ContentHash, Defaults, Held, HeldListing, ItemId, LinearAsk, NewWorktree, OrganizeAction,
+    ProjectAction, ProjectId, RequestId, RuntimeMode, ScheduleAct, Selection, SendId, SentFile, TerminalId,
+    TerminalNumber, TerminalSize, ThreadId, Writer,
 };
 #[cfg(doc)]
 use crate::{ClientMessage, ItemKind, Retitled, Thread, ThreadEvent, ThreadNotLoaded, ThreadUpdate, WorkspaceUpdate};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// `agent` names one of the daemon's agents, its first when absent; `folder` is absolute on the daemon's machine.
 /// Replied to once the thread is made, and then the thread's stream, as [`Open`]'s. A `send_id` whose thread the daemon
@@ -114,6 +114,9 @@ pub struct Workspace {
     /// connections: a daemon or an agent that reads the workspace is told none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub proxy_addresses: bool,
+    /// Of this workspace alone, even where the group also lists this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<HeldListing>,
 }
 
 /// Opens the group's stream: the machines of this machine's group, then how the daemon may be reached, then each change
@@ -124,6 +127,9 @@ pub struct Group {
     /// a copy can read. A daemon from before that sends [`crate::GroupUpdate::Catalogue`] whatever is asked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub changes: bool,
+    /// The group's last listings by machine name, when asking for changes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub held: BTreeMap<String, HeldListing>,
 }
 
 /// Answered once the thread's file holds the message. A `send_id` the thread already holds changes nothing, whatever
@@ -689,6 +695,12 @@ pub struct SetKeepAwake {
     pub enabled: bool,
 }
 
+/// Applies when the user archives a thread on this machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetRemoveWorktreesOnArchive {
+    pub enabled: bool,
+}
+
 /// Sent once the client shows the thread to the user. Takes effect only if `turn` opened the thread's last
 /// [ended](Thread::ended) turn, told as [`ThreadEvent::Seen`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -703,7 +715,8 @@ pub struct MarkUnread {
     pub thread: ThreadId,
 }
 
-/// Answered once the thread's file holds the change; refused when nothing changes.
+/// Answered once the thread's file holds the change. Only clients offering [`crate::ARCHIVE_WORKTREE`] can
+/// trigger cleanup and receive a worktree outcome. Otherwise the reply is null as before.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Organize {
     pub thread: ThreadId,

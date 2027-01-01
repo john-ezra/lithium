@@ -98,7 +98,13 @@ impl Daemons {
 
     pub fn set_keep_awake(&self, machine: Machine, enabled: bool) -> Result<Ticket, NotSent> {
         self.call(machine, request::SetKeepAwake { enabled }, |_, _, changed| {
-            Some(response::read(changed, |_| Response::Agent(AgentResponse::KeepAwakeSet)))
+            Some(response::read(changed, |_| Response::Agent(AgentResponse::ThreadSettingChanged)))
+        })
+    }
+
+    pub fn set_remove_worktrees_on_archive(&self, machine: Machine, enabled: bool) -> Result<Ticket, NotSent> {
+        self.call(machine, request::SetRemoveWorktreesOnArchive { enabled }, |_, _, changed| {
+            Some(response::read(changed, |_| Response::Agent(AgentResponse::ThreadSettingChanged)))
         })
     }
 

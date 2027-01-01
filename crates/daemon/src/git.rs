@@ -13,7 +13,7 @@ mod upstream;
 
 use crate::child::group::{CapturedOutput, Groups, OutputLimits};
 use crate::store::Worktree;
-use lithium_protocol::{Head, UncommittedCounts};
+use lithium_protocol::{ArchiveWorktree, Head, UncommittedCounts};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -157,6 +157,37 @@ impl Default for Git {
 }
 
 pub(crate) struct InFlightStart(Arc<watch::Sender<usize>>);
+
+impl Worktree {
+    /// Git wrote the link before the daemon created the thread. Moving an older checkout here rewrites the
+    /// link, but can preserve its creation time. A branch name alone cannot identify it after a rename.
+    pub(crate) fn original_checkout(&self, made: Option<u64>) -> bool {
+        let Some(made) = made else { return false };
+        let Ok(link) = Path::new(&self.path).join(".git").symlink_metadata() else { return false };
+        let Ok(written) = link.modified() else { return false };
+        link.is_file()
+            && written.duration_since(std::time::UNIX_EPOCH).is_ok_and(|age| age.as_millis() <= u128::from(made))
+    }
+}
+
+/// Git can remove an entire ignored directory, even a second checkout with uncommitted work.
+/// Look only at directory entries, without following symlinks or opening the files.
+fn nested_checkout(root: &Path) -> io::Result<bool> {
+    let mut folders = vec![root.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder)? {
+            let entry = entry?;
+            if entry.file_name() == ".git" {
+                if folder != root {
+                    return Ok(true);
+                }
+            } else if entry.file_type()?.is_dir() {
+                folders.push(entry.path());
+            }
+        }
+    }
+    Ok(false)
+}
 
 impl CreatedWorktree {
     pub(crate) fn commit(&self) -> &str {
@@ -321,6 +352,7 @@ impl Git {
         branch: Option<&str>,
         base: Option<&str>,
         worktrees: &Path,
+        reserved: &[PathBuf],
     ) -> Result<CreatedWorktree, String> {
         let starting = InFlightStart::new(&self.starts);
         // Else read as an option; Git refuses every other name it would not give a branch.
@@ -347,6 +379,7 @@ impl Git {
             worktrees,
             &folder_name(&repository_name(&repository), "repository"),
             &folder_name(&branch, "worktree"),
+            reserved,
         )?;
         let Some(path) = directory.to_str().map(str::to_owned) else {
             return Err("the folder the daemon makes worktrees in has a name that is not UTF-8".to_owned());
@@ -396,8 +429,10 @@ impl Git {
 
     pub(crate) async fn uncommitted(&self, worktree: &Path) -> Option<UncommittedCounts> {
         let _reading = self.reading.acquire().await.expect("the reads are never closed");
-        let status = self.run(worktree, Purpose::Read, STATUS_PRINTED, ["status", "--porcelain"]).await.ok()?;
-        if status.code != Some(0) {
+        let args = ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"];
+        let status = self.run(worktree, Purpose::Read, STATUS_PRINTED, args).await.ok()?;
+        // Git can warn about an unreadable folder and still exit successfully.
+        if status.code != Some(0) || (!status.stderr.is_empty() && status.stdout.is_empty()) {
             return None;
         }
         // A path per line, quoted where its name holds a line break, and one Git does not track marked `??`.
@@ -411,6 +446,57 @@ impl Git {
         let status = ["status", "--porcelain", "--untracked-files=all"];
         let status = self.run(folder, Purpose::Read, STATUS_PRINTED, status).await.ok()?;
         (status.code == Some(0)).then(|| status.stdout.lines().count())
+    }
+
+    pub(crate) async fn remove_on_archive(&self, worktree: &Worktree, made: Option<u64>) -> ArchiveWorktree {
+        let path = Path::new(&worktree.path);
+        if !worktree.original_checkout(made) {
+            return ArchiveWorktree::Unverified;
+        }
+        let repository = self.repository_of(worktree).await;
+        let Some(registration) = self.worktree_registration(path).await else { return ArchiveWorktree::Unverified };
+        if registration.parent() != Some(&repository.join("worktrees")) {
+            return ArchiveWorktree::Unverified;
+        }
+        match self.head(path).await {
+            Some(Head::Detached(_)) => return ArchiveWorktree::NoBranch,
+            Some(Head::Branch(_)) if self.commit(path).await.is_some() => {}
+            _ => return ArchiveWorktree::Unverified,
+        }
+        match self.uncommitted(path).await {
+            None => return ArchiveWorktree::Unverified,
+            Some(counts) if counts != UncommittedCounts::default() => return ArchiveWorktree::Uncommitted,
+            Some(_) => {}
+        }
+        if let Err(why) = self.check_archive_files(path).await {
+            return why;
+        }
+        // Git checks again at removal. Even without --force it otherwise honors status.showUntrackedFiles=no.
+        let args = ["-c", "status.showUntrackedFiles=normal", "worktree", "remove", "--", &worktree.path];
+        match self.run(&repository, Purpose::Remove, PRINTED, args).await {
+            Ok(removed) if removed.code == Some(0) => ArchiveWorktree::Removed,
+            _ => ArchiveWorktree::GitRefused,
+        }
+    }
+
+    async fn check_archive_files(&self, path: &Path) -> Result<(), ArchiveWorktree> {
+        let _reading = self.reading.acquire().await.expect("the reads are never closed");
+        // Both status and an unforced removal trust assume-unchanged and skip-worktree. Only H denotes
+        // an ordinary tracked file with neither flag. A nul keeps a name with a newline in one entry.
+        let index = self.run(path, Purpose::Read, STATUS_PRINTED, ["ls-files", "-v", "-z"]).await;
+        let index = index.map_err(|_| ArchiveWorktree::Unverified)?;
+        if index.code != Some(0) || !index.stderr.is_empty() {
+            return Err(ArchiveWorktree::Unverified);
+        }
+        if index.stdout.split_terminator('\0').any(|entry| !entry.starts_with("H ")) {
+            return Err(ArchiveWorktree::UncheckedFiles);
+        }
+        let root = path.to_owned();
+        match tokio::task::spawn_blocking(move || nested_checkout(&root)).await {
+            Ok(Ok(false)) => Ok(()),
+            Ok(Ok(true)) => Err(ArchiveWorktree::NestedCheckout),
+            _ => Err(ArchiveWorktree::Unverified),
+        }
     }
 
     async fn remove_checkout(&self, repository: &Path, path: &str) -> Result<CommandOutput, String> {
@@ -447,7 +533,12 @@ impl Git {
         }
     }
 
-    pub(crate) async fn remove_worktree(&self, worktree: &Worktree) -> Result<(), String> {
+    pub(crate) async fn remove_worktree(&self, worktree: &Worktree, made: Option<u64>) -> Result<(), String> {
+        if !worktree.original_checkout(made)
+            && !std::fs::symlink_metadata(&worktree.path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            return Err("Lithium could not verify that it made this worktree.".to_owned());
+        }
         let repository = &self.repository_of(worktree).await;
         let removed = self.remove_checkout(repository, &worktree.path).await?;
         if removed.code == Some(0) {
@@ -840,7 +931,7 @@ fn folder_name(name: &str, otherwise: &str) -> String {
     }
 }
 
-fn unused_folder(worktrees: &Path, repository: &str, name: &str) -> Result<PathBuf, String> {
+fn unused_folder(worktrees: &Path, repository: &str, name: &str, reserved: &[PathBuf]) -> Result<PathBuf, String> {
     let cannot = |error: io::Error| format!("the daemon cannot make a folder for the worktree: {error}");
     std::fs::create_dir_all(worktrees).map_err(cannot)?;
     let parent = lithium_protocol::canonical(worktrees).map_err(cannot)?.join(repository);
@@ -848,7 +939,10 @@ fn unused_folder(worktrees: &Path, repository: &str, name: &str) -> Result<PathB
         1 => parent.join(name),
         number => parent.join(format!("{name}-{number}")),
     };
-    Ok((1..).map(named).find(|path| std::fs::symlink_metadata(path).is_err()).expect("there is a number nothing has"))
+    let free = |path: &PathBuf| {
+        std::fs::symlink_metadata(path).is_err() && !reserved.iter().any(|folder| folder.starts_with(path))
+    };
+    Ok((1..).map(named).find(free).expect("there is a number nothing has"))
 }
 
 #[cfg(test)]
@@ -1006,7 +1100,7 @@ pub(crate) mod tests {
 
         let making = tokio::spawn({
             let (git_runs, partial, worktrees) = (git_runs.clone(), partial.clone(), worktrees.clone());
-            async move { git_runs.make_worktree(&partial, None, None, &worktrees).await.err() }
+            async move { git_runs.make_worktree(&partial, None, None, &worktrees, &[]).await.err() }
         });
         until("the remote's being asked", || answering.exists()).await;
         time_passes(MAKING_LIMIT).await;
@@ -1066,7 +1160,7 @@ pub(crate) mod tests {
         let git_runs = Git::with_settings("/dev/null").with_variables(&given);
         let worktrees = beside.join("worktrees");
 
-        let made = tokio::time::timeout(HUNG, git_runs.make_worktree(&partial, None, None, &worktrees)).await;
+        let made = tokio::time::timeout(HUNG, git_runs.make_worktree(&partial, None, None, &worktrees, &[])).await;
 
         answers.abort();
         let reason = made.expect("the making waited for an answer").err().expect("the worktree was made");

@@ -4,7 +4,7 @@ use crate::family::Family;
 use crate::machine::{Machine, Machines, ProjectAt, ThreadAt};
 use crate::revision::Revision;
 use lithium_protocol::{
-    Head, ListingChange, Project, ProjectId, ProjectRepository, ThreadId, ThreadNotLoaded, ThreadSummary,
+    Head, HeldListing, ListingChange, Project, ProjectId, ProjectRepository, ThreadId, ThreadNotLoaded, ThreadSummary,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -38,6 +38,7 @@ pub(crate) struct Listings(BTreeMap<String, Listing>);
 
 #[derive(Default)]
 pub(crate) struct Listing {
+    held: Option<HeldListing>,
     confirmed: u64,
     current: bool,
     contents: Contents,
@@ -58,13 +59,32 @@ pub(crate) struct Places {
 }
 
 impl Listings {
+    pub(crate) fn held(&self) -> BTreeMap<String, HeldListing> {
+        self.iter().filter_map(|(name, listing)| Some((name.clone(), listing.held.clone()?))).collect()
+    }
+
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&String, &Listing)> {
         self.0.iter()
     }
 
-    pub(crate) fn change(&mut self, changed: impl IntoIterator<Item = ListingChange>, gone: &[String]) {
-        for ListingChange { machine, confirmed, current, scratch, projects, repositories, threads } in changed {
+    pub(crate) fn change(&mut self, changed: impl IntoIterator<Item = ListingChange>, gone: &[String], first: bool) {
+        let mut before = if first { std::mem::take(&mut self.0) } else { BTreeMap::new() };
+        for ListingChange { machine, start, confirmed, current, scratch, projects, repositories, threads } in changed {
+            let previous = start.filter(|s| s.resumed).and_then(|_| before.remove(&machine));
             let listing = self.0.entry(machine).or_default();
+            if let Some(start) = start {
+                if let Some(previous) = previous {
+                    listing.contents.threads = previous.contents.threads;
+                }
+                listing.held = Some(HeldListing::new(start));
+            } else if let Some(held) = &mut listing.held {
+                for thread in &threads.put {
+                    held.listed(thread);
+                }
+                for &id in &threads.gone {
+                    held.unlisted(id);
+                }
+            }
             (listing.confirmed, listing.current) = (confirmed, current);
             projects.make(&mut listing.contents.projects);
             threads.make(&mut listing.contents.threads);
@@ -115,9 +135,9 @@ impl ThreadList {
         chats
     }
 
-    pub(crate) fn replace(&mut self, machine: Machine, projects: &[Project], threads: &[ThreadSummary]) {
+    pub(crate) fn replace(&mut self, machine: Machine, projects: &[Project], threads: Vec<Arc<ThreadSummary>>) {
         self.pending.remove(&machine);
-        self.contents(machine, shared(projects), shared(threads));
+        self.contents(machine, shared(projects), threads);
         self.listed.insert(machine);
     }
 
@@ -267,7 +287,7 @@ impl ListCopy {
         change(Arc::make_mut(&mut held.list))
     }
 
-    pub(crate) fn relist(&self, machine: Machine, projects: &[Project], threads: &[ThreadSummary]) {
+    pub(crate) fn relist(&self, machine: Machine, projects: &[Project], threads: Vec<Arc<ThreadSummary>>) {
         self.change(|list| list.replace(machine, projects, threads));
         self.0.borrow_mut().relisted.entry(machine).or_default().bump();
     }

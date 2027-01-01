@@ -360,8 +360,8 @@ impl Git {
     }
 
     /// Where Git keeps a linked checkout's index and HEAD. A copied `.git` file alone does not count.
-    #[cfg(unix)]
     pub(crate) async fn worktree_registration(&self, folder: &Path) -> Option<PathBuf> {
+        let _reading = self.reading.acquire().await.expect("the reads are never closed");
         let directories = ["rev-parse", "--path-format=absolute", "--git-common-dir", "--absolute-git-dir"];
         let read = self.run(folder, Purpose::Read, PRINTED, directories).await.ok()?;
         let (common, directory) = read.value().split_once('\n')?;

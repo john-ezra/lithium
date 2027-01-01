@@ -148,6 +148,11 @@ Before sending the first message in a new thread, decide whether it should share
 
 To work in a fresh worktree, start a new thread with `Leader t n` and press `Leader g w` before your first message. Lithium creates a second checkout under `~/.lithium/worktrees` on a new branch named after your first message. Because the worktree branches off the branch you choose, or the repository's default branch, uncommitted edits in your main checkout stay untouched and out of the new worktree. When you delete the thread later, Lithium offers to remove the worktree directory while leaving the Git branch intact.
 
+Archiving keeps the worktree by default. To reclaim disk space automatically when archiving a thread or running **Archive settled threads**, open **Settings**, pick the machine that runs the thread, and turn on **Thread defaults > Remove clean worktrees on archive**. Lithium removes only worktrees it created and leaves any worktree with uncommitted changes, untracked files, another unarchived thread, or active work intact, explaining why in the confirmation.
+
+> [!NOTE]
+> Your local Git branch and commits stay intact when a worktree is removed on archive, even if you never pushed them. Git-ignored files inside that worktree, such as local `.env` files and installed dependencies, are removed with it. Unarchiving from **Settings > Archive** restores the conversation; to keep working in code, check out the branch again and restore any private files or dependencies you need.
+
 ### Setup commands and private files
 
 Fresh worktrees and newly cloned checkouts often need dependencies installed and local config files in place before an agent can run tests. Configure both per project under **Settings > Projects**, or press `Leader p s`.

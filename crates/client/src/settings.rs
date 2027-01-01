@@ -507,6 +507,7 @@ pub enum Choice {
     Mode(RuntimeMode),
     AgentsStartFast(bool),
     KeepAwake(bool),
+    RemoveWorktreesOnArchive(bool),
     /// The machine's daemon is asked for its providers, which nothing has asked for yet.
     Connect(Machine),
     /// The provider of the machine's first accounts, by its place among them, is switched on or off.
@@ -560,7 +561,10 @@ impl Choice {
             | Choice::Readable(_)
             | Choice::EveryProject(_)
             | Choice::Mode(_) => "choose",
-            Choice::AgentsStartFast(_) | Choice::KeepAwake(_) | Choice::LoadedSkills(_) => "toggle",
+            Choice::AgentsStartFast(_)
+            | Choice::KeepAwake(_)
+            | Choice::RemoveWorktreesOnArchive(_)
+            | Choice::LoadedSkills(_) => "toggle",
             Choice::Open(_) | Choice::On(..) | Choice::Remote(_) => "open",
             Choice::Archived(..) => "choose",
             Choice::ResetPreference(_) => "reset",

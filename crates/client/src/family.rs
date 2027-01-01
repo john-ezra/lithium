@@ -183,9 +183,9 @@ mod tests {
             started: None,
         });
         let mut list = ThreadList::default();
-        list.replace(on, &[], &[parent.summary()]);
+        list.replace(on, &[], vec![parent.summary().into()]);
         for owner in [Machine::HERE, other] {
-            list.replace(owner, &[], &[Thread::new(id, "test", "/").summary()]);
+            list.replace(owner, &[], vec![Thread::new(id, "test", "/").summary().into()]);
         }
         let child = ThreadAt::new(Machine::HERE, id);
         let family = Family::of(&list.threads, &machines.read());
@@ -204,10 +204,10 @@ mod tests {
         let mut parent = Thread::new(id, "test", "/").summary();
         parent.unseen = true;
         parent.remote_children.push(RemoteChild { machine: "build".into(), member: None, thread: id });
-        list.replace(top.machine, &[], &[parent]);
+        list.replace(top.machine, &[], vec![parent.into()]);
         let mut job = Thread::new(id, "test", "/").summary();
         job.commands_running = 1;
-        list.replace(far, &[], &[job.clone()]);
+        list.replace(far, &[], vec![job.clone().into()]);
         let activity = |list: &ThreadList| Family::of(&list.threads, &machines.read()).activity(list, top);
         assert_eq!(activity(&list).source, Some((child, ActivityKind::Running)));
         job.state = ThreadState::Asking;
@@ -215,7 +215,7 @@ mod tests {
         assert_eq!(activity(&list).kind(), Some(ActivityKind::Asking));
         list.dropped(far);
         assert_eq!(activity(&list).kind(), Some(ActivityKind::Unconfirmed));
-        list.replace(far, &[], &[Thread::new(id, "test", "/").summary()]);
+        list.replace(far, &[], vec![Thread::new(id, "test", "/").summary().into()]);
         assert_eq!(activity(&list), Activity::default());
     }
 }

@@ -75,7 +75,7 @@ pub use linear::{
     Binding, IssueLink, IssueLinkSource, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, Team,
     TeamIssues,
 };
-pub use listing::{CachedListing, Edits, Keyed, ListingChange};
+pub use listing::{CachedListing, Edits, HeldListing, Keyed, ListingChange, ListingStart};
 pub use local::{
     Home, LONGEST_SOCKET_PATH, LoginService, ON_OPEN, RESTART_PENDING, edit_interface, lock_userdata,
     refuse_unread_settings, started_as, temporary_path_for_sockets,
@@ -144,6 +144,7 @@ pub const ADD_CHECKOUT: &str = "add_checkout";
 pub const ASSIGN_CHECKOUT: &str = "assign_checkout";
 
 pub const ARCHIVE_SUBAGENTS: &str = "archive_subagents";
+pub const ARCHIVE_WORKTREE: &str = "archive_worktree";
 pub const KEEP_AWAKE: &str = "keep_awake";
 
 pub const PROXIES: &str = "proxies";
@@ -158,6 +159,9 @@ pub const FILES_FOLLOW: &str = "files_follow";
 /// Offered by a reader, not a daemon: the whole of what a stream follows may come compressed, as may any item of the
 /// group's stream.
 pub const PACKED_WHOLES: &str = "packed_wholes";
+
+/// Offered by a reader that can bring its thread listings to the next connection.
+pub const RESUME_LISTINGS: &str = "resume_listings";
 
 /// The version field never changes shape. An older peer offers no optional features.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +183,7 @@ impl Hello {
                 ADD_CHECKOUT.into(),
                 ASSIGN_CHECKOUT.into(),
                 ARCHIVE_SUBAGENTS.into(),
+                ARCHIVE_WORKTREE.into(),
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 KEEP_AWAKE.into(),
                 PROXIES.into(),
@@ -312,7 +317,7 @@ requests! {
         Reply => (),
         Seen => (),
         MarkUnread => (),
-        Organize => (),
+        Organize => Option<ArchiveWorktree>,
         ArchiveSubagents => (),
         RegenerateTitle => Retitled,
         PullRequestAct => PullRequestActOutcome,
@@ -329,6 +334,7 @@ requests! {
         SetDefaultMode => (),
         LetAgentsStartFast => (),
         SetKeepAwake => (),
+        SetRemoveWorktreesOnArchive => (),
         SetWriter => (),
         MergeFavorites => (),
         ChangeAccount => (),
@@ -432,6 +438,20 @@ pub struct Deleted {
     /// deleted either way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_removed: Option<String>,
+}
+
+/// What happened to the thread's worktree. The archive succeeded in every case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveWorktree {
+    Removed,
+    Uncommitted,
+    UncheckedFiles,
+    NestedCheckout,
+    InUse,
+    NoBranch,
+    Unverified,
+    GitRefused,
 }
 
 /// Files whose paths match, best first. `truncated` says more matched than these. A folder that cannot be read has
@@ -543,6 +563,9 @@ pub struct Workspace {
     /// Ask to postpone idle sleep while agents work here. Absent on daemons without this choice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_awake: Option<bool>,
+    /// Absent on daemons without this choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove_worktrees_on_archive: Option<bool>,
     /// The agent the user last sent a message on, if the daemon remembers one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_agent: Option<String>,
@@ -580,6 +603,13 @@ pub enum WorkspaceUpdate {
     Snapshot {
         workspace: Box<Workspace>,
     },
+    /// As [`Self::Snapshot`], for a reader offering [`RESUME_LISTINGS`]. When resumed, `workspace.threads`
+    /// holds only additions and replacements, and `gone` names the threads to remove from the copy it offered.
+    Resumable {
+        workspace: Box<Workspace>,
+        start: ListingStart,
+        gone: Vec<ThreadId>,
+    },
     /// Replaces what the client holds of the agent's choices remembered; the agent is the one the user last sent a
     /// message on.
     Remembered {
@@ -608,6 +638,8 @@ pub enum WorkspaceUpdate {
         agents_start_fast: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         keep_awake: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remove_worktrees_on_archive: Option<bool>,
     },
     Writer {
         writer: Option<Writer>,
@@ -639,7 +671,7 @@ pub enum WorkspaceUpdate {
 
 impl Sourced for WorkspaceUpdate {
     fn whole(&self) -> bool {
-        matches!(self, Self::Snapshot { .. })
+        matches!(self, Self::Snapshot { .. } | Self::Resumable { .. })
     }
 }
 
@@ -697,7 +729,8 @@ pub enum GroupUpdate {
     /// What every other member lists, whenever any of it changes.
     Catalogue { listings: Vec<CachedListing> },
     /// In place of [`GroupUpdate::Catalogue`], to a client that asked for [`request::Group::changes`]: what changed of
-    /// the listings the stream has told of so far, which are none as it opens, and the machines no longer listed.
+    /// the listings the stream has told of so far, and the machines no longer listed. On opening, only entries
+    /// explicitly resumed by [`ListingChange::start`] build on a previous stream.
     Listings {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         changed: Vec<ListingChange>,

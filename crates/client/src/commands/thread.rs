@@ -100,7 +100,7 @@ impl Daemons {
     /// Answered once the thread shows the change, or refused when nothing changes.
     pub fn organize_thread(&self, at: ThreadAt, change: OrganizeAction) -> Result<Ticket, NotSent> {
         self.call(at.machine, request::Organize { thread: at.id, change }, |_, _, organized| {
-            Some(response::read(organized, |()| Response::Thread(ThreadResponse::Organized)))
+            Some(response::read(organized, |worktree| Response::Thread(ThreadResponse::Organized(worktree))))
         })
     }
 

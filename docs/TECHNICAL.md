@@ -381,6 +381,14 @@ From a new thread's machine picker or **Settings > Projects**, pick another mach
 
 When a project's folder is renamed or moved outside Lithium, it shows `folder not found` and stops accepting messages until you run **Locate project folder** (`Leader p l`). Relocation stops any background commands left running by an agent, refuses while a thread in that project is running, and rejects selecting an ancestor directory that contained the old folder. See [Moving or renaming a project folder](GUIDE.md#moving-or-renaming-a-project-folder).
 
+#### Removing clean worktrees on archive
+
+Off by default under **Thread defaults** on each machine (**Remove clean worktrees on archive**). Applies to both **Archive thread** and **Archive settled threads**:
+
+- Removes only the worktree Lithium created for that thread, including Git-ignored files inside it. The Git branch stays intact.
+- Skips worktrees with uncommitted changes, untracked files, another checkout nested inside, no checked-out branch, another unarchived thread, work still running, or files Git can't inspect.
+- Unarchiving restores the thread record without recreating the worktree or rerunning the setup command.
+
 #### Worktree setup command
 
 Configure a setup command under **Settings > Projects**. The daemon runs it in your login shell with stdin closed whenever it creates a new worktree or clones a checkout on another machine.
