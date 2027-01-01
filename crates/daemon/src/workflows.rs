@@ -364,10 +364,9 @@ fn listed(held: &WorkflowsFile) -> ModelList {
     let projects: BTreeSet<ProjectId> =
         held.projects.keys().copied().chain(held.workflows.iter().filter_map(|kept| kept.project)).collect();
     let model = |project: ProjectId, workflow: Workflow| {
-        let steps = workflow.steps.join(", ");
         let description = match workflow.copy_of {
-            Some(_) => format!("Kept because two machines changed this workflow while apart. {steps}"),
-            None => steps,
+            Some(_) => "The earlier of two changes made apart".to_owned(),
+            None => workflow.steps.join(", "),
         };
         Model { id: workflow.id.to_string(), name: workflow.name, description, project: Some(project) }
     };
