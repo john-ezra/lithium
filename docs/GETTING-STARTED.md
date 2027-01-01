@@ -172,19 +172,8 @@ To add extra Claude Code or Codex logins on a machine, open **Settings > This ma
 
 ### Changes and terminals
 
-- **Diffs and inline comments.** Click **Changes** under **Panes** in the right panel or press `Leader g c`. Press `←` and `→` to move between individual turns and the whole thread. Press `c` in the diff to mark lines and leave a comment that attaches to your next message.
+- **Diffs and inline comments.** In a Git repository, click **Changes** under **Panes** in the right panel or press `Leader g c`. Press `←` and `→` to move between individual turns and the whole thread. Press `c` in the diff to mark lines and leave a comment that attaches to your next message.
 - **Persistent terminals.** Click **Terminal** in the right panel or press `Leader v t` to open a shell in the thread's folder. Press `Leader v t` again or `Leader w h` to hide it while keeping your processes running, even after you quit Lithium. Press `Leader w x` to close a pane; closing a terminal asks before ending its shell.
-
-### Parallel work with Git worktrees
-
-Two threads in the same folder edit the same working tree and can overwrite each other's changes. Starting a thread in a Git worktree gives it a separate checkout on its own branch under `~/.lithium/worktrees`, so parallel work stays isolated.
-
-| Before your first message | Where the thread runs | When to use it |
-| --- | --- | --- |
-| **Same folder (branch)** (`Leader g b`) | Checks out the branch in your project folder for every thread using that folder. | Quick tasks or one active edit at a time. |
-| **New worktree** (`Leader g w`) | Creates a separate checkout on a new branch from your chosen base branch, without uncommitted local edits. | Running two or more coding tasks in the same repo at once. |
-
-See [Git, worktrees, and pull requests](GUIDE.md#git-worktrees-and-pull-requests) for cleaning up worktrees when archiving, project setup commands, syncing Git-ignored files, committing, and reviewing GitHub pull requests.
 
 ### Organizing threads
 
@@ -197,6 +186,43 @@ To tidy up finished threads, open thread actions under `Leader t` or right-click
 - **Pin** keeps a thread at the top of the list.
 - **Settle** moves it to the **Settled** shelf at the bottom until a new message brings it back.
 - **Archive** hides it from **Projects** and search and ends its terminals. Restore archived threads anytime from **Settings > Archive**.
+
+## Optional setup
+
+Lithium works in any folder without version control or an issue tracker. If you want diffs, isolated branches, GitHub pull requests, or Linear issues inside your threads, configure Git, GitHub, or Linear on the machine that holds your code.
+
+### Git and GitHub
+
+Lithium runs your system `git` binary with your existing Git config, SSH keys, or credential helper. You don't need to configure Git inside Lithium. Once a project folder is a Git repository with at least one commit, you get single-turn and whole-thread diffs under **Changes**, isolated branches through worktrees, and **Git actions** (`Leader g g`) for staging, committing, and pushing.
+
+If you host code on GitHub and want to open, review, watch, and merge pull requests inside Lithium, install the [GitHub CLI](https://cli.github.com/) (`gh`) on the machine that holds your repos and sign in:
+
+```sh
+gh auth login
+```
+
+If you push over HTTPS instead of SSH, run `gh auth setup-git` as well so Git reuses that login when Lithium pushes or clones a repository.
+
+### Parallel work with Git worktrees
+
+Two threads in the same folder edit the same working tree and can overwrite each other's changes. Starting a thread in a Git worktree gives it a separate checkout on its own branch under `~/.lithium/worktrees`, so parallel work stays isolated.
+
+| Before your first message | Where the thread runs | When to use it |
+| --- | --- | --- |
+| **Same folder (branch)** (`Leader g b`) | Checks out the branch in your project folder for every thread using that folder. | Quick tasks or one active edit at a time. |
+| **New worktree** (`Leader g w`) | Creates a separate checkout on a new branch from your chosen base branch, without uncommitted local edits. | Running two or more coding tasks in the same repo at once. |
+
+See [Git, worktrees, and pull requests](GUIDE.md#git-worktrees-and-pull-requests) for cleaning up worktrees on archive, project setup commands, syncing Git-ignored files, committing, and reviewing pull requests.
+
+### Linear
+
+Connect Linear if you want to link issues to threads or let agents read, file, edit, and comment on them.
+
+1. Create a personal API key in Linear at [linear.app/settings/account/security](https://linear.app/settings/account/security).
+2. In Lithium, open **Settings > Group > Linear** (`Leader s s`) and paste the key. If you link more computers later, full members share this connection while Worker machines never receive the key.
+3. Open **Issues** in a project with `Leader p i` and press `t` to choose which Linear teams belong to that project.
+
+Once a project has teams assigned, press `l` in **Issues** to link an issue to your current thread, or press `n` to start a new thread from an issue. See [Linear issues](GUIDE.md#linear-issues) for more.
 
 ## Where to go next
 
