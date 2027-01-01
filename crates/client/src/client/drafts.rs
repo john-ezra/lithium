@@ -40,6 +40,14 @@ impl Client {
         self.change(move |daemons| daemons.attach_files(of, files));
     }
 
+    /// Of a box whose field may be ahead of what the library tells it, as [`crate::message_box::typing::Typing`] says.
+    /// The attachment's number among the field's edits.
+    pub(crate) fn attach_ahead(&self, of: DraftOf, files: Vec<Upload>) -> u64 {
+        let number = self.typed.fetch_add(1, Ordering::Relaxed) + 1;
+        self.change(move |daemons| daemons.attach_ahead(of, files, number));
+        number
+    }
+
     pub fn remove_file(&self, of: DraftOf, index: usize) {
         self.change(move |daemons| daemons.remove_file(of, index));
     }

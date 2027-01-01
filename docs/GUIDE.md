@@ -61,6 +61,8 @@ Toggle **Plan** mode in the permissions picker (`Leader a p` or `/permissions`) 
 
 Press `Enter` to send a message, and `Shift+Enter` on desktop or `Ctrl+J` in the terminal app for a new line. Inside the message box, `/` lists commands, `$` inserts a skill, and `@` mentions a file from the thread's folder. Drop files onto the conversation to attach them, use `Leader m a` on desktop to open the system file chooser, or paste an image from your clipboard with your normal paste shortcut on desktop or `Ctrl+V` in the terminal app.
 
+On desktop, each image you attach also appears in your text as a numbered chip, such as **Image 1**, at the cursor, so you can say which image you mean where. The thumbnails above the text carry the same numbers. Click a chip to preview its image, or type `[Image 1]` to mention that image again. Deleting a chip leaves the image attached. Removing an image removes its chips and renumbers the rest.
+
 While an agent is mid-turn, you have three choices:
 
 - Press `Enter` to **steer** the active turn with a new instruction.

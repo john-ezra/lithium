@@ -3,6 +3,7 @@
 use crate::comments::{self, Comment, MessageContext, ThreadReference};
 use crate::listing::DraftId;
 use crate::machine::{Machine, ThreadAt};
+use crate::message_box::placing;
 use crate::new_thread::NewThread;
 use lithium_protocol::request;
 use lithium_protocol::{Defaults, ItemId, NewWorktree, RuntimeMode, Selection, SendId, ThreadId, Upload};
@@ -48,13 +49,32 @@ impl Draft {
         !self.files.is_empty() || !self.contexts.is_empty()
     }
 
-    /// What was in the box stays, after what is put in.
-    fn put(&mut self, texts: Vec<String>, mut files: Vec<Upload>, mut contexts: Vec<MessageContext>) {
-        self.text = above(texts, &self.text);
+    /// How many of its files the markers of its text number.
+    fn images(&self) -> usize {
+        placing::images(self.files.iter().map(|file| file.media_type.as_str()))
+    }
+
+    /// What was in the box stays, after what is put in. `text` is one message's, whose markers name the images among
+    /// `files`; those of the box's own text follow its images to the numbers they have behind them.
+    fn put(&mut self, text: String, mut files: Vec<Upload>, mut contexts: Vec<MessageContext>) {
+        let put = placing::images(files.iter().map(|file| file.media_type.as_str()));
+        self.text = above(vec![text], &placing::behind(&self.text, put, self.images()));
         files.append(&mut self.files);
         self.files = files;
         contexts.append(&mut self.contexts);
         self.contexts = contexts;
+    }
+
+    /// The file goes, and with an image the markers that place it in the text, as [`placing::without`] says.
+    fn take_off(&mut self, index: usize) {
+        if index >= self.files.len() {
+            return;
+        }
+        let images = self.images();
+        if self.files.remove(index).is_image() {
+            let gone = placing::images(self.files[..index].iter().map(|file| file.media_type.as_str())) + 1;
+            self.text = placing::without(&self.text, gone, images);
+        }
     }
 }
 
@@ -157,7 +177,7 @@ pub struct Unsent {
 /// keeps the two in step.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Reached {
-    /// The number of the last edit the library took from a field.
+    /// The number of the last thing the library took from a field: an edit of its text, or files it attached.
     pub(crate) typed: u64,
     /// The number of the last words the library put above those of a box.
     pub(crate) put: u64,
@@ -253,19 +273,22 @@ impl Unsent {
         self.change(of, |draft| draft.files.extend(files));
     }
 
+    /// As [`Self::attach`], from a box whose field may be ahead of what the library tells it, numbered among that
+    /// field's edits: once it is reached, the field is shown a draft that holds the files.
+    pub(crate) fn attach_ahead(&mut self, of: DraftOf, files: Vec<Upload>, number: u64) {
+        self.reached.typed = self.reached.typed.max(number);
+        self.attach(of, files);
+    }
+
     pub(crate) fn remove_file(&mut self, of: DraftOf, index: usize) {
-        self.change(of, |draft| {
-            if index < draft.files.len() {
-                draft.files.remove(index);
-            }
-        });
+        self.change(of, |draft| draft.take_off(index));
     }
 
     /// The last chip shown goes, and the contexts show after the files.
     pub(crate) fn unattach(&mut self, of: DraftOf) {
         self.change(of, |draft| {
             if draft.contexts.pop().is_none() {
-                draft.files.pop();
+                draft.take_off(draft.files.len().saturating_sub(1));
             }
         });
     }
@@ -293,12 +316,11 @@ impl Unsent {
         });
     }
 
-    /// What was in the box stays, after what is put in.
-    pub(crate) fn put(&mut self, of: DraftOf, texts: Vec<String>, files: Vec<Upload>, contexts: Vec<MessageContext>) {
+    /// What was in the box stays, after what is put in: one message's text, with the files and contexts it went with.
+    pub(crate) fn put(&mut self, of: DraftOf, text: String, files: Vec<Upload>, contexts: Vec<MessageContext>) {
         self.reached.put += 1;
-        let words = above(texts.clone(), "");
-        self.put.entry(of).or_default().push((self.reached.put, words));
-        self.change(of, |draft| draft.put(texts, files, contexts));
+        self.put.entry(of).or_default().push((self.reached.put, text.clone()));
+        self.change(of, |draft| draft.put(text, files, contexts));
     }
 
     /// Empties the box of its words, files, and contexts; an edit under way stays.
@@ -381,7 +403,7 @@ impl Unsent {
     pub(crate) fn carry_new(&mut self, id: ThreadAt) {
         let Draft { text, files, contexts, .. } = Arc::unwrap_or_clone(self.replace_new(Arc::default()));
         if !text.is_empty() || !files.is_empty() || !contexts.is_empty() {
-            self.put(DraftOf::Thread(id), vec![text], files, contexts);
+            self.put(DraftOf::Thread(id), text, files, contexts);
         }
     }
 

@@ -31,6 +31,7 @@ use lithium_client::conversation::waiting::Waiting;
 use lithium_client::conversation::{input, todos, words};
 use lithium_client::data::{Attachment, Item, ItemId, ItemKind, ItemState, Thread, ThreadState, TodoState};
 use lithium_client::machine::ThreadAt;
+use lithium_client::message_box::placing;
 use lithium_client::review::{self, RowSaid, question};
 use lithium_client::standing::ThreadStanding;
 use std::collections::HashMap;
@@ -195,7 +196,7 @@ pub(super) fn foot(waiting: &[Waiting], drawing: &Drawing, cx: &mut Context<Conv
         message(Lit::No, waiting.edited, cx)
             .text_color(muted)
             .children(waiting.sent_by.clone().map(|sender| sent_by(sender, Lit::No, cx)))
-            .children(prompt(waiting.message.id, waiting.said.clone(), drawing, cx))
+            .children(prompt(waiting.message.id, waiting.said.clone(), &waiting.message.attachments, drawing, cx))
             .children(carried)
             .children(word)
     });
@@ -232,7 +233,7 @@ fn body(
             let sender = words::sent_by(thread, item, one_line).map(|sender| sent_by(sender, lit, cx));
             message(lit, false, cx)
                 .children(sender)
-                .children(prompt(item.id, comments::shown(&item.text), drawing, cx))
+                .children(prompt(item.id, comments::shown(&item.text), &item.attachments, drawing, cx))
                 .children(attached(item, drawing, cx))
                 .into_any_element()
         }
@@ -348,13 +349,23 @@ fn language(block: &CodeBlock) -> Option<SharedString> {
     block.lang().filter(|language| !language.is_empty())
 }
 
-/// Replies register for selection during paint. Prompts must join them then to keep a drag in reading order.
-fn prompt(id: ItemId, text: String, drawing: &Drawing, cx: &App) -> Option<Div> {
+/// A message's words, those that place one of the images among its `attachments` set as the chip that placed it, which
+/// gives way to what Find found on it. Replies register for selection during paint. Prompts must join them then to
+/// keep a drag in reading order.
+fn prompt(id: ItemId, text: String, attachments: &[Attachment], drawing: &Drawing, cx: &App) -> Option<Div> {
     if text.is_empty() {
         return None;
     }
     let found = drawing.find.in_message(id);
-    let marks = found.into_iter().map(|(range, stepped)| (range, marked(stepped, cx)));
+    let images = placing::images(attachments.iter().map(Attachment::media_type));
+    let clear = |placed: &std::ops::Range<usize>| {
+        !found.iter().any(|(found, _)| found.start < placed.end && placed.start < found.end)
+    };
+    let placed = placing::placed(&text, images).into_iter().map(|(placed, _)| placed).filter(clear);
+    let placed: Vec<_> = placed.map(|placed| (placed, crate::pictures::placed(cx))).collect();
+    let mut marks: Vec<_> = found.into_iter().map(|(range, stepped)| (range, marked(stepped, cx))).collect();
+    marks.extend(placed);
+    marks.sort_by_key(|(range, _)| range.start);
     let text = SelectableText::new(("prompt", id.0), text).in_paint_order().highlights(marks);
     Some(div().cursor_text().child(text))
 }
@@ -433,7 +444,8 @@ fn attached(item: &Item, drawing: &Drawing, cx: &mut Context<Conversation>) -> V
     carried(&item.attachments, gallery::Hangs::Under(item.id), drawing, cx)
 }
 
-/// The attachments, each picture in a row of them hung there where the first is, and the rest each a line.
+/// The attachments, each picture in a row of them hung there where the first is, and the rest each a line, after the
+/// number its message's text names it by where it is an image that text places.
 fn carried(
     attachments: &[Attachment],
     hangs: gallery::Hangs,
@@ -444,13 +456,13 @@ fn carried(
     let hanging = gallery::of(hangs, drawing.thread, drawing.folding);
     let mut pictures = hanging.map(|hanging| gallery::draw(&hanging, drawing, cx));
     let mut attached = Vec::new();
-    for attachment in attachments {
+    for (attachment, number) in attachments.iter().zip(gallery::numbers(hangs, drawing.thread, attachments)) {
         match lithium_client::pictures::pictured(attachment) {
             Some(_) => {
                 attached.extend(pictures.take().map(|pictures| div().py(UNIT).child(pictures).into_any_element()))
             }
             None => {
-                let said = held(attachment).unwrap_or_else(|e| e);
+                let said = crate::pictures::named(number, &held(attachment).unwrap_or_else(|e| e));
                 attached.push(div().text_color(colors.muted).child(said).into_any_element());
             }
         }

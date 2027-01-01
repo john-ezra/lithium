@@ -9,12 +9,12 @@
 //! than [`MOST_HELD`]; one let go of is asked for again when next drawn.
 
 use crate::daemons::Daemons;
-use crate::look::{HAIRLINE, LINE, Look, UNIT, round};
+use crate::look::{HAIRLINE, ICON, KEY, LINE, Look, UNIT, round, tabular};
 use crate::parts;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Div, Image, ImageFormat, IntoElement, ObjectFit, ParentElement, Pixels, Size, Styled,
-    StyledImage as _, Window, div, img, px, size,
+    AnyElement, App, Div, HighlightStyle, Image, ImageFormat, IntoElement, ObjectFit, ParentElement, Pixels, Size,
+    Styled, StyledImage as _, Window, div, img, px, size,
 };
 use lithium_client::client::{Outcome, Ticket};
 use lithium_client::machine::ThreadAt;
@@ -195,15 +195,48 @@ impl Pictures {
     }
 }
 
+/// How the words of a message that place one of its images are set in what is read: on the ground of what is set in
+/// a line of text, as the chip that places it is in the message box.
+pub fn placed(cx: &App) -> HighlightStyle {
+    HighlightStyle { background_color: Some(Look::global(cx).tones.chosen), ..HighlightStyle::default() }
+}
+
+/// What says which file an attachment is, where it stands as words: its `label`, after the `number` its message's
+/// text names it by, where it names it.
+pub fn named(number: Option<usize>, label: &str) -> String {
+    match number {
+        Some(number) => format!("{number} · {label}"),
+        None => label.to_owned(),
+    }
+}
+
+/// The number a message's text names a picture by, on the picture's corner, on a ground that reads over any picture.
+fn numbered(number: usize, cx: &App) -> Div {
+    let look = Look::global(cx);
+    let mark = div().absolute().top(UNIT).left(UNIT).h(ICON).min_w(ICON).px(UNIT).flex().items_center();
+    let mark = mark.justify_center().rounded(round::CHIP).border(HAIRLINE).border_color(look.tones.edge);
+    let mark = mark.bg(look.tones.float).text_size(KEY).line_height(ICON).font_features(tabular());
+    mark.text_color(look.tones.rest).child(number.to_string())
+}
+
 /// The picture as `standing` has it, in the room `shape` gives it no wider than `room`, with `label` in its place
 /// until it has come, and for good where it cannot be shown. It stands in a hairline with a row's corners; marked, in
-/// the edge of what has the keys with the ring about it, which whatever the picture stands in leaves room for.
-pub fn drawn(standing: Standing, shape: Shape, room: Pixels, label: &str, marked: bool, cx: &App) -> AnyElement {
+/// the edge of what has the keys with the ring about it, which whatever the picture stands in leaves room for. Where
+/// its message's text names it by a `number`, it carries that number: on its corner, or before its label.
+pub fn drawn(
+    standing: Standing,
+    shape: Shape,
+    room: Pixels,
+    label: &str,
+    marked: bool,
+    number: Option<usize>,
+    cx: &App,
+) -> AnyElement {
     let look = Look::global(cx);
     let (colors, tones) = (look.colors, look.tones);
     let line = || {
         let line = div().size_full().overflow_hidden().px(UNIT * 2.).line_height(LINE);
-        line.text_color(colors.muted).child(label.to_owned())
+        line.text_color(colors.muted).child(named(number, label))
     };
     let (high, fits) = match shape {
         Shape::Within(rows) => (LINE * f32::from(rows), ObjectFit::Contain),
@@ -224,7 +257,8 @@ pub fn drawn(standing: Standing, shape: Shape, room: Pixels, label: &str, marked
     let held = |frame: Div, image: Arc<Image>, wide: Pixels, high: Pixels| {
         let (across, down) = ((wide - HAIRLINE * 2.).max(HAIRLINE), (high - HAIRLINE * 2.).max(HAIRLINE));
         let picture = img(image).w(across).h(down).aspect_ratio(across / down);
-        frame.w(wide).h(high).child(picture.object_fit(fits).rounded(round::ROW - HAIRLINE))
+        let frame = frame.w(wide).h(high).child(picture.object_fit(fits).rounded(round::ROW - HAIRLINE));
+        frame.children(number.map(|number| numbered(number, cx)))
     };
     let element = match (standing, wide) {
         // Its line for good, in a line's room, unless it has a box of its own to keep among the others.
