@@ -450,22 +450,7 @@ impl Service {
             Ok(Err(why)) => return Err(unasked(why)),
             Err(_) => return Err(unasked(format!("no answer in {} seconds", ANSWERED_WITHIN.as_secs()))),
         };
-        let counted = |count: usize, one: &str, many: &str| match count {
-            0 => None,
-            1 => Some(format!("1 {one}")),
-            count => Some(format!("{count} {many}")),
-        };
-        let work = [
-            counted(offer.turns, "active turn", "active turns"),
-            counted(offer.terminals, "terminal's processes", "terminals' processes"),
-            counted(offer.browsers, "browser session", "browser sessions"),
-        ];
-        let work: Vec<String> = work.into_iter().flatten().collect();
-        Ok(match work.as_slice() {
-            [] => None,
-            [only] => Some(only.clone()),
-            [others @ .., last] => Some(format!("{} and {last}", others.join(", "))),
-        })
+        Ok(lithium_update::interrupted_work(offer.turns, offer.terminals, offer.browsers))
     }
 
     /// No service's settings are read back on Windows yet, so nothing there comes to ask.

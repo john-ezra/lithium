@@ -137,7 +137,7 @@ Stable uses `version_prefix = "stable-"` and `prerelease = false`. To replicate 
 
 ### From the older combined package
 
-Finish active turns and close terminals and browsers, close all Lithium apps, and run the install command from your channel's [dated release](https://github.com/john-ezra/lithium/releases). Pass `--migrate` when unattended.
+Finish active turns and close terminals, browser sessions, and all Lithium apps. Run the install command from your channel's [dated release](https://github.com/john-ezra/lithium/releases). Pass `--migrate` when unattended.
 
 - **Old script install.** Installs the split packages and keeps your login service. Run `lithium service restart` once idle, or rerun with `--mise` to switch owners.
 - **Old mise tool, staying on mise.** Installs the split tools, runs `mise unuse github:john-ezra/lithium`, and updates the service with `lithium service install --keep-settings`. Once no old daemon is running, clean up with `mise uninstall --all github:john-ezra/lithium`.
