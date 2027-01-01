@@ -1,7 +1,7 @@
 //! An agent writes the project's workflows with this. The user starts them.
 
 use super::Caller;
-use super::arguments::{invalid, needed, number, one_of, text};
+use super::arguments::{invalid, needed, one_of, text};
 use super::mcp::{Access, CallFuture, Failure, Tool};
 use crate::workflows::{SCRIPT_LIMIT, Workflow, no_such};
 use serde_json::{Map, Value, json};
@@ -21,7 +21,7 @@ pub(super) const TOOL: Tool = Tool {
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ACTIONS},
-                "workflowId": {"type": "integer", "minimum": 1,
+                "workflowId": {"type": "string", "minLength": 1,
                     "description": "For `read` and `delete`, and for `save` to replace that workflow."},
                 "script": {"type": "string", "maxLength": SCRIPT_LIMIT, "description": "For `save`, the whole script."},
             },
@@ -39,7 +39,8 @@ pub(super) const TOOL: Tool = Tool {
 fn call(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let action = needed(one_of(&arguments, "action", &ACTIONS)?, "action")?;
-        let id = number(&arguments, "workflowId", 1)?.and_then(|id| u64::try_from(id).ok());
+        let id = text(&arguments, "workflowId", usize::MAX)?;
+        let id = id.map(|id| id.parse().map_err(|_| not_found(no_such(id)))).transpose()?;
         let project = caller.thread(caller.thread)?.project();
         let workflows = caller.daemon.workflows();
         Ok(match action {
@@ -60,14 +61,14 @@ fn call(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
             _ => {
                 let id = needed(id, "workflowId")?;
                 workflows.delete(project, id).map_err(not_found)?;
-                json!({"deleted": id})
+                json!({"deleted": id.to_string()})
             }
         })
     })
 }
 
 fn summary(workflow: &Workflow) -> Value {
-    json!({"workflowId": workflow.id, "name": workflow.name, "steps": workflow.steps})
+    json!({"workflowId": workflow.id.to_string(), "name": workflow.name, "steps": workflow.steps})
 }
 
 fn not_found(message: String) -> Failure {

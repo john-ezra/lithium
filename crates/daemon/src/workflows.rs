@@ -14,7 +14,7 @@ use crate::agents::Agents;
 use crate::daemon::Daemon;
 use crate::store::replace;
 use crate::thread::{ListChange, ListSender};
-use lithium_protocol::{Model, ModelList, ProjectId, WORKFLOW_AGENT};
+use lithium_protocol::{Model, ModelList, ProjectId, SendId, WORKFLOW_AGENT};
 use runner::Runner;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -40,15 +40,14 @@ pub(crate) struct Workflows {
 #[derive(Clone, Serialize, Deserialize)]
 struct WorkflowsFile {
     version: u32,
-    /// Above every workflow's there has been, so that a thread never runs another than the one it was started on.
-    next: u64,
-    /// In increasing order of id.
+    /// Oldest first.
     workflows: Vec<Workflow>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Workflow {
-    pub(crate) id: u64,
+    /// Unlike any other machine's, so that one chosen elsewhere, or deleted since, is never taken for another.
+    pub(crate) id: SendId,
     pub(crate) project: ProjectId,
     /// As the script declares both, read as it was saved.
     pub(crate) name: String,
@@ -64,7 +63,7 @@ impl Workflows {
                 io::Error::new(io::ErrorKind::InvalidData, format!("workflows.json cannot be read: {why}"))
             })?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                WorkflowsFile { version: VERSION, next: 1, workflows: Vec::new() }
+                WorkflowsFile { version: VERSION, workflows: Vec::new() }
             }
             Err(error) => return Err(error),
         };
@@ -85,14 +84,20 @@ impl Workflows {
         self.lock().workflows.iter().filter(|workflow| workflow.project == project).cloned().collect()
     }
 
-    pub(crate) fn get(&self, project: ProjectId, id: u64) -> Option<Workflow> {
+    pub(crate) fn get(&self, project: ProjectId, id: SendId) -> Option<Workflow> {
         self.lock().workflows.iter().find(|workflow| workflow.id == id && workflow.project == project).cloned()
     }
 
     /// In place of `id` where it is given, and otherwise a new one. The error is in words for the one who wrote the
     /// script.
-    pub(crate) async fn save(&self, project: ProjectId, id: Option<u64>, script: String) -> Result<Workflow, String> {
+    pub(crate) async fn save(
+        &self,
+        project: ProjectId,
+        id: Option<SendId>,
+        script: String,
+    ) -> Result<Workflow, String> {
         let Declared { name, steps } = script::declared(&script).await?;
+        let new = SendId::new().map_err(|error| format!("the daemon cannot name it: {error}"))?;
         self.change(|held| {
             let taken = |other: &&Workflow| other.project == project && other.name == name && Some(other.id) != id;
             if let Some(other) = held.workflows.iter().find(taken) {
@@ -101,22 +106,19 @@ impl Workflows {
                     other.id
                 ));
             }
-            let saved = Workflow { id: id.unwrap_or(held.next), project, name, steps, script };
+            let saved = Workflow { id: id.unwrap_or(new), project, name, steps, script };
             match id {
                 Some(id) => {
                     let kept = held.workflows.iter_mut().find(|kept| kept.id == id && kept.project == project);
                     *kept.ok_or_else(|| no_such(id))? = saved.clone();
                 }
-                None => {
-                    held.next += 1;
-                    held.workflows.push(saved.clone());
-                }
+                None => held.workflows.push(saved.clone()),
             }
             Ok(saved)
         })
     }
 
-    pub(crate) fn delete(&self, project: ProjectId, id: u64) -> Result<(), String> {
+    pub(crate) fn delete(&self, project: ProjectId, id: SendId) -> Result<(), String> {
         self.change(|held| {
             let at = held.workflows.iter().position(|kept| kept.id == id && kept.project == project);
             held.workflows.remove(at.ok_or_else(|| no_such(id))?);
@@ -163,7 +165,7 @@ fn read(bytes: &[u8]) -> Result<WorkflowsFile, String> {
     }
 }
 
-pub(crate) fn no_such(id: u64) -> String {
+pub(crate) fn no_such(id: impl std::fmt::Display) -> String {
     format!("this project has no workflow {id}")
 }
 
