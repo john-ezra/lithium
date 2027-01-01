@@ -368,7 +368,7 @@ impl Settings {
             Act::Workflow(row) => {
                 let focus = self.focus.clone();
                 self.said = self.projects.workflow(row, &mut self.cursor, &focus, window, cx);
-                self.scroll.scroll_to_item(0);
+                self.show_from_top(cx);
             }
             Act::Adding(add) => {
                 let focus = self.focus.clone();
@@ -576,6 +576,14 @@ impl View for Settings {
                 cx.notify();
                 return true;
             }
+            if let Some((taken, row)) = self.projects.workflow_key(keystroke, cx) {
+                self.said = None;
+                if let Some(row) = row {
+                    self.act(Act::Workflow(row), window, cx);
+                }
+                cx.notify();
+                return taken;
+            }
             let focus = self.focus.clone();
             if let Some((taken, said)) = self.projects.key(keystroke, &mut self.cursor, &focus, window, cx) {
                 self.said = said;
@@ -780,7 +788,7 @@ impl View for Settings {
                     self.projects.heard_workflows(*ticket, outcome, &mut self.cursor, &focus, window, cx)
                 {
                     self.said = said;
-                    self.scroll.scroll_to_item(0);
+                    self.show_from_top(cx);
                 } else if self.projects.heard_adding(*ticket, outcome, &mut self.cursor, cx) {
                 } else if let Some(said) = self.projects.answered(*ticket, outcome, cx) {
                     self.said = Some(said);

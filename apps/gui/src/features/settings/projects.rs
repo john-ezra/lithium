@@ -1,8 +1,8 @@
 //! The projects page, whose rows and rules are the client library's ([`lithium_client::settings::projects`]): each
 //! project with what its new threads start on, its setup command, its environment, its preferred machine and its
 //! checkouts. Its defaults are chosen in the chooser, which comes back here; its setup command, its environment, its
-//! workflows and its preferred machine each show in the page's place until Escape; a removal or a new preferred machine is confirmed
-//! first.
+//! workflows and its preferred machine each show in the page's place until Escape; a removal or a new preferred machine
+//! is confirmed first.
 
 use super::adding::Page as AddingPage;
 use super::environment::Page as EnvironmentPage;
@@ -243,15 +243,6 @@ impl Projects {
             }
             return Some((taken, said));
         }
-        if let Some(workflows) = &mut self.workflows {
-            return match workflows.key(keystroke, cx) {
-                Some(Some(row)) => Some((true, self.workflow(row, cursor, focus, window, cx))),
-                Some(None) => Some((true, None)),
-                // The field types it.
-                None if workflows.typing() => Some((false, None)),
-                None => None,
-            };
-        }
         if self.adding.shows() {
             return self.adding.key(keystroke, cursor, focus, window, cx);
         }
@@ -290,7 +281,17 @@ impl Projects {
         said
     }
 
-    /// A row of the workflows, or a key on them.
+    /// A key while the workflows show. Says whether it took it, with the row it does; `None` leaves it to Settings.
+    pub fn workflow_key(&mut self, keystroke: &Keystroke, cx: &App) -> Option<(bool, Option<WorkflowRow>)> {
+        let workflows = self.workflows.as_mut()?;
+        match workflows.key(keystroke, cx) {
+            Some(row) => Some((true, row)),
+            // The field types it.
+            None => workflows.typing().then_some((false, None)),
+        }
+    }
+
+    /// A row of the workflows, chosen or done by a key.
     pub fn workflow(
         &mut self,
         row: WorkflowRow,

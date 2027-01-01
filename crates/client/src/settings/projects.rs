@@ -1,7 +1,8 @@
 //! The projects page as every app shows it: each project of the group under its name, with what its new threads start
-//! on, its setup command, the ways into its environment and its workflows, its preferred machine where there is a choice, and each of its
-//! checkouts with the way to remove it; and the page that chooses the preferred machine. What the projects are is read
-//! from the list as [`held`] gathers it; an app draws the rows and does what a chosen row says.
+//! on, its setup command, the ways into its environment and its workflows, its preferred machine where there is a
+//! choice, and each of its checkouts with the way to remove it; and the page that chooses the preferred machine. What
+//! the projects are is read from the list as [`held`] gathers it; an app draws the rows and does what a chosen row
+//! says.
 
 use super::adding::{self, Offer};
 use super::{Fit, Line, Mark};

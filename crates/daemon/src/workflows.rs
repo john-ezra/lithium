@@ -166,8 +166,8 @@ impl Workflows {
         self.of(project).into_iter().find(|workflow| workflow.id == id)
     }
 
-    /// In place of `id` where it is given, and otherwise a new one. `seen` is the script it is to have until then, where
-    /// that matters. The error is in words for the one who wrote the script.
+    /// In place of `id` where it is given, and otherwise a new one. `seen` is the script it is to have until then,
+    /// where that matters. The error is in words for the one who wrote the script.
     pub(crate) async fn save(
         &self,
         project: ProjectId,

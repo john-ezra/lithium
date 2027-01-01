@@ -676,8 +676,8 @@ pub struct ProjectFromThread {
     pub thread: ThreadId,
 }
 
-/// The workflows the daemon's machine keeps of the project. A change is carried out whether or not the client stays. Only
-/// of a daemon that offers [`crate::WORKFLOWS`].
+/// The workflows the daemon's machine keeps of the project. A change is carried out whether or not the client stays.
+/// Only of a daemon that offers [`crate::WORKFLOWS`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectWorkflows {
     pub project: ProjectId,
