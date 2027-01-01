@@ -120,7 +120,9 @@ impl<'a> Branches<'a> {
                     self.tell_steps(said);
                     ready.push_front((at, true.into_lua_multi(lua)?));
                 }
-                Asked::Call(call) => said.push(Said::Called(Called { at: place, call, step: self.step(&at) })),
+                Asked::Call(call) => {
+                    said.push(Said::Called(Box::new(Called { at: place, call, step: self.step(&at) })))
+                }
                 Asked::Parallel(bodies) if bodies.is_empty() => {
                     ready.push_front((at, (true, lua.create_table()?).into_lua_multi(lua)?));
                 }

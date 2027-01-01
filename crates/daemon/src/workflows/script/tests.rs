@@ -5,9 +5,8 @@ async fn said_by(body: &str) -> Vec<String> {
     let (mut playing, mut moved) = Playing::start(&script, "").await.unwrap_or_else(|why| panic!("{why}"));
     let mut said = Vec::new();
     while moved.ended.is_none() {
-        let Some(Said::Called(Called { at, call: Call::Say(text), .. })) = moved.said.pop() else {
-            panic!("it asked for {:?}", moved.said);
-        };
+        let Some(Said::Called(called)) = moved.said.pop() else { panic!("it asked for nothing") };
+        let Called { at, call: Call::Say(text), .. } = *called else { panic!("it asked for {called:?}") };
         said.push(text);
         moved = playing.answer(at, Answer::Done).await;
     }

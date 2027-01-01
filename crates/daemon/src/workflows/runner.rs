@@ -210,7 +210,7 @@ impl<'a> Run<'a> {
             for said in moved.said {
                 match said {
                     Said::In(steps) => self.enter(&steps),
-                    Said::Called(called) => open.push(Open { called, begun: false }),
+                    Said::Called(called) => open.push(Open { called: *called, begun: false }),
                 }
             }
             if let Some(ending) = moved.ended {

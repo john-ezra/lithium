@@ -157,7 +157,7 @@ pub(crate) struct Moved {
 pub(crate) enum Said {
     /// The steps its branches are in from here on.
     In(Vec<String>),
-    Called(Called),
+    Called(Box<Called>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
