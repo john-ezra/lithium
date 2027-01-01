@@ -34,6 +34,8 @@ pub enum Action {
     ChangeProject,
     /// One of its pull requests, by a thread that is not a child's, settled, or archived.
     Watch,
+    /// The run of a workflow that failed last, as [`crate::request::ResumeRun`] says.
+    ResumeRun,
 }
 
 impl Action {
@@ -129,9 +131,23 @@ impl Thread {
             Action::Watch if settled || archived => {
                 "This thread is settled or archived, so it cannot watch pull requests."
             }
+            Action::ResumeRun if archived => "This thread is archived. Unarchive it first",
+            Action::ResumeRun if self.running_turn.is_some() || self.next_waiting().is_some() => {
+                "A run is under way here"
+            }
+            Action::ResumeRun if !self.ended_in_a_failed_run() => {
+                "Only a workflow's last run can be resumed, and only if it failed"
+            }
             _ => return None,
         };
         Some(refusal)
+    }
+
+    /// A turn that failed before its workflow began, as where the project no longer has it, shows no steps.
+    fn ended_in_a_failed_run(&self) -> bool {
+        let failed = self.items.last().is_some_and(|last| last.kind == ItemKind::Failure);
+        let turn = self.items.iter().rev().take_while(|item| Some(item.id) != self.ended);
+        self.agent == WORKFLOW_AGENT && failed && turn.into_iter().any(|item| item.kind == ItemKind::Todos)
     }
 
     /// The turn an interrupt names: the one that runs, or the one the next message is about to open.

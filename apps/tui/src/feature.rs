@@ -214,6 +214,11 @@ impl<'a> Model<'a> {
         self.daemons.unsettled(id)
     }
 
+    /// Whether the daemon of the page's machine takes up a failed run again.
+    pub fn resumes_runs(&self) -> bool {
+        self.daemons.resumes_runs(self.on)
+    }
+
     /// Read from the copy the daemons are followed by.
     pub fn thread_shown(&self) -> Option<Arc<Thread>> {
         self.thread(self.shown?)

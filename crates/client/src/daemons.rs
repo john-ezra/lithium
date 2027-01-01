@@ -748,6 +748,8 @@ pub enum Notice {
     /// The daemon did not edit or remove the message waiting, for [`Daemons::not_changed`]. An edit not made is back in
     /// the thread's box.
     NotChanged { at: ThreadAt, item: ItemId },
+    /// The daemon did not take up the thread's failed run again.
+    NotResumed { at: ThreadAt, reason: String },
     /// The daemon no longer has the thread, which was deleted or lost. Its copy is held until the app lets it go.
     Gone(ThreadAt),
     /// The machine left the group. Its link was dropped, as the [`Notice::Dropped`] before told, and is not dialed
@@ -1144,6 +1146,10 @@ impl Daemons {
     pub(crate) fn refused_stop(&mut self, at: ThreadAt, task: u32, reason: String) {
         self.daemon(at.machine).not_stopped.insert((at.id, task), reason);
         self.told.push_back(Notice::NotStopped { at, task });
+    }
+
+    pub(crate) fn refused_resume(&mut self, at: ThreadAt, reason: String) {
+        self.told.push_back(Notice::NotResumed { at, reason });
     }
 
     fn refused_change(&mut self, at: ThreadAt, item: ItemId, not_changed: NotChanged) {

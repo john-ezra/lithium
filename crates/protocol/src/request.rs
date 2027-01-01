@@ -249,6 +249,16 @@ pub struct Resume {
     pub thread: ThreadId,
 }
 
+/// Takes the failed run of a workflow up again, in a turn of its own that a [`ThreadEvent::Woke`] opens: the workflow as
+/// the project has it now is handed what the run had finished, and goes on from the call it failed at. Answered once the
+/// thread's file holds it. Only where the thread [allows](Thread::allows) it; otherwise, and where the workflow as it is
+/// now would not go on from there, it fails, saying why, and the thread is as it was. Only of a daemon that offers
+/// [`crate::RESUME_RUNS`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeRun {
+    pub thread: ThreadId,
+}
+
 /// Takes effect only while the request is open and the answer [fits](crate::Answer::fits) it, told as
 /// [`ThreadEvent::Answered`]; otherwise changes nothing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

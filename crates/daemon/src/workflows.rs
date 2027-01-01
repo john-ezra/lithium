@@ -3,13 +3,16 @@
 //! [`WORKFLOW_AGENT`](lithium_protocol::WORKFLOW_AGENT).
 
 mod answers;
+mod played;
 mod record;
+mod resuming;
 mod runner;
 mod script;
 mod shape;
 mod shared;
 
-pub(crate) use record::{HandedIn, RecordedRun, RunEnd, RunLine};
+pub(crate) use record::{HandedIn, RecordedRun, Resumed, RunEnd, RunLine};
+pub(crate) use resuming::resume;
 pub(crate) use script::Declared;
 pub(crate) use shared::Packet;
 

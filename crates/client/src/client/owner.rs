@@ -337,6 +337,7 @@ impl Owner {
                 Some(why) => Notice::NotChanged { at, item, why: why.clone() },
                 None => return,
             },
+            daemons::Notice::NotResumed { at, reason } => Notice::NotResumed { at, reason },
             daemons::Notice::Gone(at) => {
                 let last = self.daemons.thread(at);
                 self.discard(at);

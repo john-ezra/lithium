@@ -11,7 +11,7 @@ use crate::search::{self, Message};
 use crate::store::{Activity, RecordFailure, Store, StoredThread};
 use crate::subagents::Natives;
 use crate::usage::Reporting;
-use crate::workflows::RunEnd;
+use crate::workflows::{RecordedRun, Resumed, RunEnd};
 use lithium_protocol::runs::ListedThread;
 use lithium_protocol::{
     ARCHIVING_WHILE_RUNNING, Action, Answer, At, Attachment, CommandList, ContentHash, DelegatedFrom, Head, ItemId,
@@ -470,6 +470,47 @@ impl Thread {
             self.wake_answering();
         }
         at
+    }
+
+    /// The run of a workflow that failed last in the thread, read back from the thread's file, and the turn it failed
+    /// in. The error says why it cannot be resumed.
+    pub(crate) async fn failed_run(&self) -> Result<(ItemId, RecordedRun), String> {
+        const NONE: &str = "The thread's file holds no run that failed.";
+        let (turn, lines) = {
+            let state = self.record.lock();
+            state.may_resume()?;
+            (state.log.thread().ended.ok_or(NONE)?, state.log.file())
+        };
+        let id = self.id;
+        let reading = tokio::task::spawn_blocking(move || Store::failed_run(id, &lines));
+        let run = reading.await.map_err(|error| error.to_string())??;
+        Ok((turn, run.ok_or(NONE)?))
+    }
+
+    /// Takes up `run`, which failed in `turn`, as `resumed` says, where nothing has run in the thread since.
+    pub(crate) fn resume_run(&self, turn: ItemId, resumed: Resumed, run: RecordedRun) -> Result<At, String> {
+        self.standing.borrow().require_work()?;
+        self.attendance.lock().state.require()?;
+        let folder = self.folder();
+        if !Path::new(&folder).is_dir() {
+            return Err(format!(
+                "The folder this thread works in, {folder}, is not there, so the run cannot go on. Resume it once the \
+                 folder is back."
+            ));
+        }
+        let at = {
+            let state = &mut *self.record.lock();
+            state.may_resume()?;
+            if state.log.thread().ended != Some(turn) {
+                return Err("The thread has run again since, so its earlier run can't be resumed.".to_owned());
+            }
+            state.turn.resume(&mut state.log, resumed, run)?;
+            state.log.goes_on_now(false);
+            turn::unsettle(&mut state.log);
+            state.log.at()
+        };
+        self.wake_answering();
+        Ok(at)
     }
 
     /// Where every change made so far took effect.
@@ -1246,6 +1287,15 @@ impl State {
                         summary.state != ThreadState::Asking || !self.turn.awaiting_input(&self.log, native)
                     })
             })
+    }
+
+    /// A message on its way to the workflow starts it again.
+    fn may_resume(&self) -> Result<(), String> {
+        match self.log.thread().refuses(Action::ResumeRun) {
+            Some(refused) => Err(refused.to_owned()),
+            None if self.turn.running() => Err("A run is under way here".to_owned()),
+            None => Ok(()),
+        }
     }
 
     fn working(&self) -> bool {

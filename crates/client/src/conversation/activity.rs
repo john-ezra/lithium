@@ -1,12 +1,16 @@
 //! The fixed line under a conversation, which says what the agent is doing, as the outline's "Live activity in the
 //! conversation" asks: thinking while a turn runs and nothing of it shows yet, compacting context while that runs, and
-//! between turns what the thread waits on, with how long the turn has run.
+//! between turns what the thread waits on or how a failed run goes on, with how long the turn has run.
 
 use super::words::{elapsed, left_running};
 use super::{Visibility, steps};
 use crate::data::{Item, ItemId, ItemKind, ItemState, Thread, ThreadState, WaitingMessage};
 use crate::standing::{ThreadStanding, waiting, watch_holds_for};
+use lithium_protocol::Action;
 use std::collections::HashSet;
+
+/// Said under the failure of a run that can be taken up again.
+const RESUME: &str = "Fix what stopped it, then send /resume to go on from there";
 
 /// What the line shows; none where the thread does nothing the line tells of.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +41,8 @@ pub fn until_next_second(since: Option<u64>, now: u64) -> u64 {
 pub struct Seen<'a> {
     pub reachable: bool,
     pub submitting_compaction: bool,
+    /// Whether its daemon takes up a failed run again.
+    pub resumes: bool,
     pub visibility: Visibility,
     pub left_out: &'a HashSet<ItemId>,
 }
@@ -70,6 +76,9 @@ pub fn now(thread: &Thread, seen: &Seen) -> Option<Activity> {
     }
     if seen.reachable && seen.submitting_compaction {
         return Some(shown(working, Some("Requesting compaction")));
+    }
+    if seen.reachable && seen.resumes && thread.allows(Action::ResumeRun) {
+        return Some(shown(ThreadStanding::In(ThreadState::Failed), Some(RESUME)));
     }
     between_turns(thread, seen.reachable).map(|(stands, said)| shown(stands, Some(&said)))
 }

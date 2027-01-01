@@ -390,6 +390,7 @@ pub enum TodoState {
     Pending,
     InProgress,
     Done,
+    Failed,
 }
 
 #[uniffi::remote(Enum)]

@@ -45,6 +45,17 @@ impl Daemons {
         self.tell(at.machine, request::Resume { thread: at.id })
     }
 
+    /// Takes up the thread's failed run again, where the thread allows it. A refusal is told as
+    /// [`crate::daemons::Notice::NotResumed`].
+    pub fn resume_run(&self, at: ThreadAt) -> Result<Ticket, NotSent> {
+        let resumed = move |daemons: &mut Daemons, _, resumed: Result<(), Failure>| {
+            if let Err(refused) = resumed {
+                daemons.refused_resume(at, refused.message);
+            }
+        };
+        self.call_quietly(at.machine, request::ResumeRun { thread: at.id }, resumed)
+    }
+
     /// Takes effect only while the permission request `item` is open and the answer fits it.
     pub fn answer_request(&self, at: ThreadAt, item: ItemId, answer: Answer) -> Result<(), NotSent> {
         self.tell(at.machine, request::Answer { thread: at.id, item, answer })

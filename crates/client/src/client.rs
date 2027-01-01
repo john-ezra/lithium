@@ -129,6 +129,11 @@ pub enum Notice {
         item: ItemId,
         why: NotChanged,
     },
+    /// The daemon did not take up the thread's failed run again.
+    NotResumed {
+        at: ThreadAt,
+        reason: String,
+    },
     /// The daemon no longer has the thread, which was deleted or lost. The library let go of it, and of what was typed
     /// or sent on it, which nothing could reach, as [`crate::gone`] says; `last` is its copy as the library last held
     /// it.

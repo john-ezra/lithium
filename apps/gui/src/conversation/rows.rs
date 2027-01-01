@@ -667,6 +667,7 @@ fn todo_icon(state: TodoState) -> Icon {
         TodoState::Done => Icon::Check,
         TodoState::InProgress => Icon::Doing,
         TodoState::Pending => Icon::Ring,
+        TodoState::Failed => Icon::Failed,
     }
 }
 

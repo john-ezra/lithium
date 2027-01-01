@@ -57,7 +57,9 @@ pub struct MessageBox {
     pub queue: Option<String>,
     /// What the button that stops the thread says, where anything of it can be stopped.
     pub stop: Option<String>,
-    /// Why the last message was not sent or not taken, until the next is or its user closes it.
+    /// What the button that takes up the thread's failed run of a workflow again says, where it can be.
+    pub resume: Option<String>,
+    /// Why the last message was not sent or not taken, or the run not taken up again, until the next is or its user closes it.
     pub untaken: Option<String>,
 }
 
@@ -126,6 +128,7 @@ impl Writer {
                 *self.drawn() = Some(snapshot.clone());
             }
         }
+        let resumes = snapshot.here(page, &stands, |here| slash::unavailable(Command::ResumeRun, here).is_none());
         Some(MessageBox {
             text,
             placeholder: PLACEHOLDER.to_owned(),
@@ -136,6 +139,7 @@ impl Writer {
             send: primary.word(),
             queue: (primary == Primary::Steer).then(|| Primary::Queue.word()),
             stop: snapshot.stopping(page, &stands).map(|_| Primary::Halt(Command::Stop).word()),
+            resume: resumes.then(|| Primary::Resume.word()),
             untaken: self.shared.untaken(self.draft()),
         })
     }
@@ -149,7 +153,8 @@ impl Writer {
 
     /// Sends what the field holds, `text`, or lets the messages held go on where it holds nothing: joining the turn
     /// that runs, or `queued` for one of its own. On the new thread's page the thread starts with it, as and where the
-    /// page last said. Whether the box is now empty, as what it held is on its way.
+    /// page last said. `/resume` takes up the failed run again, as [`Self::resume_run`] does. Whether the box is now
+    /// empty, as what it held is on its way.
     pub fn send(&self, text: String, queued: bool) -> bool {
         let Some(client) = self.shared.client() else { return false };
         let drawn = match self.writes {
@@ -159,6 +164,11 @@ impl Writer {
         let Some(snapshot) = drawn else { return false };
         let stands = self.stands(&snapshot, &text);
         let sending = stands.sending(if queued { SendMode::Queued } else { SendMode::Steering });
+        if matches!(sending, Sending::Send { .. }) && self.asks_to_resume(&snapshot, &stands, &text) {
+            self.typing().typed(&client, self.draft(), String::new());
+            self.resume_run();
+            return true;
+        }
         if matches!(sending, Sending::Send { .. } | Sending::Start { .. })
             && let Some(why) = self.refuses(&snapshot, &stands, &text)
         {
@@ -192,7 +202,15 @@ impl Writer {
         }
     }
 
-    /// Its user has read why the last message was not sent.
+    /// Takes up the thread's failed run again, going on from where it failed. Why it could not be is then `untaken`.
+    pub fn resume_run(&self) {
+        if let (Writes::To(at), Some(client)) = (&self.writes, self.shared.client()) {
+            self.shared.tell_untaken(self.draft(), None);
+            _ = client.resume_run(*at);
+        }
+    }
+
+    /// Its user has read why the last message was not sent, or the run not taken up again.
     pub fn close_untaken(&self) {
         self.shared.tell_untaken(self.draft(), None);
     }
@@ -229,16 +247,25 @@ impl Writer {
         snapshot.stands(self.page(snapshot), &snapshot.draft(self.draft()), text)
     }
 
-    /// Why the text cannot go, though the thread takes messages: it is one of Lithium's own commands, which a phone does
-    /// not carry out yet, or one Lithium never sends, or nothing would run it.
+    /// Whether the text is `/resume` with nothing after it, where the thread's run can be taken up again.
+    fn asks_to_resume(&self, snapshot: &Snapshot, stands: &Stands, text: &str) -> bool {
+        snapshot.here(self.page(snapshot), stands, |here| {
+            matches!(slash::typed(text, here), slash::Typed::Carried(Command::ResumeRun, ""))
+        })
+    }
+
+    /// Why the text cannot go, though the thread takes messages: it is one of Lithium's own commands, of which a phone
+    /// carries out `/resume` alone and with nothing after it, or one Lithium never sends, or nothing would run it.
     fn refuses(&self, snapshot: &Snapshot, stands: &Stands, text: &str) -> Option<String> {
         let page = self.page(snapshot);
+        let command = text.split_whitespace().next().unwrap_or_default();
+        let resumes = command.eq_ignore_ascii_case("/resume");
         let typed = snapshot.here(page, stands, |here| match slash::typed(text, here) {
             slash::Typed::Sent => None,
             slash::Typed::Refused(name) => Some(slash::refused(name)),
-            slash::Typed::Carried(..) | slash::Typed::Unavailable(_) => {
-                Some(said::command_elsewhere(text.split_whitespace().next().unwrap_or_default()))
-            }
+            slash::Typed::Carried(Command::ResumeRun, _) => Some(sentence(&slash::alone(Command::ResumeRun))),
+            slash::Typed::Unavailable(why) if resumes => Some(sentence(why)),
+            slash::Typed::Carried(..) | slash::Typed::Unavailable(_) => Some(said::command_elsewhere(command)),
         });
         let facts = snapshot.facts(page);
         let no_agent = || chooser::needs_provider(&facts).then(|| said::no_agent(&facts.machine_name(page.machine())));
@@ -246,13 +273,16 @@ impl Writer {
     }
 }
 
-/// Of the boxes whose message the notice says was not taken, what to say of each. The library has put the words back.
+/// Of the boxes whose message, or whose thread's run, the notice says was not taken, what to say of each. The library has put the words back.
 pub(crate) fn untaken(notice: &Notice, client: &Arc<Client>) -> Vec<(DraftOf, String)> {
     let refused = |of: DraftOf| client.snapshot().refused_action(of);
     match notice {
         Notice::NotKept { at, reason, .. } => {
             let (of, reason) = (DraftOf::Thread(*at), not_taken::reason(one_line(reason)));
             vec![(of, sentence(&not_taken::not_kept(&reason, refused(of).as_deref())))]
+        }
+        Notice::NotResumed { at, reason } => {
+            vec![(DraftOf::Thread(*at), sentence(&not_taken::reason(one_line(reason))))]
         }
         Notice::NotStarted { reason } => {
             let reason = not_taken::reason(one_line(reason));

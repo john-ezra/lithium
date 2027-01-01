@@ -4,29 +4,32 @@ use lithium_protocol::{
     Item, ItemKind, ItemState, Model, ModelList, ProjectId, Selection, Setting, Settings, Thread, ThreadId, TodoState,
     WORKFLOW_AGENT, request,
 };
-use lithiumd::{Agent, Agents, Lister, Turn, TurnFuture, TurnStart};
+use lithiumd::{Agent, Agents, Lister, Turn, TurnFailed, TurnFuture, TurnStart};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 type Briefs = Arc<Mutex<Vec<String>>>;
 
-/// Never answers a brief that asks it to hold the first time it is given it. It runs on another model than the one it
+/// Never answers a brief that asks it to hold the first time it is given it, and fails one that asks it to fail then. It runs on another model than the one it
 /// is asked for, which is said ahead of whatever its parent is told.
 struct Holding(Briefs);
 
 impl Agent for Holding {
     fn run_turn<'a>(&'a mut self, start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         let TurnStart::Message(brief) = start else { unreachable!("it is never woken") };
-        let held = {
+        let first = {
             let mut briefs = self.0.lock().unwrap();
             briefs.push(brief.to_owned());
-            brief.starts_with("hold") && briefs.iter().filter(|given| *given == brief).count() == 1
+            briefs.iter().filter(|given| *given == brief).count() == 1
         };
         Box::pin(async move {
             turn.taken_up();
             turn.settings(Settings { model: Setting::new("reported"), ..Settings::default() });
-            if held {
+            if first && brief.starts_with("fail") {
+                return Err(TurnFailed("It could not.".to_owned()));
+            }
+            if first && brief.starts_with("hold") {
                 std::future::pending::<()>().await;
             }
             turn.say(ItemKind::AssistantText, &format!("{brief}, answered"));
@@ -69,6 +72,7 @@ const OTHER: &str = r#"
 workflow("Other", {steps = {"Agents"}}, function(task)
   say("Checking...")
   if task == "find nothing" then return end
+  if task == "check" then return run("test -e mended").ok and "clean" or "broken" end
   agent{agent = "holding", brief = "quick"}
   run("echo quick >> ran")
   return agent{agent = "holding", brief = "hold " .. task}.reply
@@ -88,6 +92,23 @@ const STARTS_ITSELF: &str = r#"
 workflow("Holds", {steps = {"Agents"}}, function(task)
   agent{agent = "holding", brief = task}
   run_workflow{name = "Holds", task = task}
+end)
+"#;
+
+const FAILS: &str = r#"
+workflow("Holds", {steps = {"Agents", "Commands"}}, function(task)
+  step("Agents")
+  agent{agent = "holding", brief = task}
+  parallel{
+    function() agent{agent = "holding", brief = "beside"} end,
+    function()
+      agent{agent = "holding", brief = "under"}
+      agent{agent = "holding", brief = "fail"}
+    end,
+  }
+  step("Commands")
+  agent{agent = "holding", brief = "hold"}
+  say("It went through")
 end)
 "#;
 
@@ -308,4 +329,128 @@ fn an_answer_an_agent_handed_in_outlives_the_daemon_and_the_agent_is_not_asked_a
 
     assert_eq!(last_said(&ended), Some("revise 1 7"), "{:?}", ended.items);
     assert_eq!(ended.tasks.len(), 1);
+}
+
+async fn resume(path: &SocketPath, thread: ThreadId) -> Result<(), String> {
+    let mut client = Client::join(&path.0).await;
+    client.call(request::ResumeRun { thread }).await.map_err(|failure| failure.message)
+}
+
+fn steps(thread: &Thread) -> Vec<TodoState> {
+    let list = thread.items.iter().rfind(|item| item.kind == ItemKind::Todos).unwrap();
+    list.todos.iter().map(|todo| todo.state).collect()
+}
+
+#[test]
+fn a_failed_run_resumed_gives_only_the_agent_that_failed_its_brief_again_even_where_the_daemon_dies_meanwhile() {
+    let (path, briefs) = (SocketPath::new(), Briefs::default());
+    let (run, folder) = holds(&path, || agents(&briefs), &["Agents", "Commands"], FAILS);
+    let id = run.block_on(async {
+        let id = begin(&path, &folder, "first").await;
+        assert_eq!(steps(&ended(&path, id).await), [TodoState::Failed, TodoState::Pending]);
+        resume(&path, id).await.unwrap();
+        until("the brief it holds", async || briefs.lock().unwrap().contains(&"hold".to_owned()).then_some(())).await;
+        id
+    });
+    run.kill();
+    let run = Run::start(&path, agents(&briefs));
+    let ended = run.block_on(ended(&path, id));
+    assert!(run.stop());
+
+    assert_eq!(sorted(&briefs), ["beside", "fail", "fail", "first", "hold", "hold", "under"]);
+    assert_eq!(steps(&ended), [TodoState::Done; 2]);
+    assert_eq!(last_said(&ended), Some("It went through"));
+}
+
+#[test]
+fn a_run_that_failed_on_its_script_goes_on_with_the_script_mended_and_not_with_one_that_does_something_else() {
+    let script = |brief: &str, then: &str| {
+        format!(
+            r#"workflow("Holds", {{steps = {{"Agents"}}}}, function()
+              agent{{agent = "holding", brief = "{brief}"}}
+              local last = agent{{agent = "holding", brief = "last"}}
+              {then}
+            end)"#
+        )
+    };
+    let (path, briefs) = (SocketPath::new(), Briefs::default());
+    let (run, folder) = holds(&path, || agents(&briefs), &["Agents"], &script("first", "say(last.answer.verdict)"));
+    let id = run.block_on(async {
+        let id = begin(&path, &folder, "go").await;
+        ended(&path, id).await;
+        id
+    });
+    assert!(run.stop());
+    let keep = |script: &str| {
+        let kept = path.state().join("workflows.json");
+        let mut held: serde_json::Value = serde_json::from_slice(&std::fs::read(&kept).unwrap()).unwrap();
+        held["workflows"][0]["script"] = script.into();
+        std::fs::write(kept, held.to_string()).unwrap();
+    };
+
+    keep(&script("another", "say(last.reply)"));
+    let run = Run::start(&path, agents(&briefs));
+    run.block_on(resume(&path, id)).unwrap_err();
+    assert!(run.stop());
+
+    keep(&script("first", "say(last.reply)"));
+    let run = Run::start(&path, agents(&briefs));
+    let ended = run.block_on(async {
+        resume(&path, id).await.unwrap();
+        ended(&path, id).await
+    });
+    assert!(run.stop());
+    assert_eq!(last_said(&ended), Some("last, answered"));
+    assert_eq!(*briefs.lock().unwrap(), ["first", "last"]);
+}
+
+/// Without its folder it is not resumed, and is left to be once the folder is back.
+#[test]
+fn a_run_that_failed_on_what_another_workflow_gave_it_has_that_workflow_run_again_as_it_is_resumed() {
+    let (path, briefs) = (SocketPath::new(), Briefs::default());
+    let script = r#"workflow("Holds", {steps = {"Agents"}}, function()
+      local found = run_workflow{name = "Other", task = "check"}.result
+      if found ~= "clean" then error("It is " .. found) end
+      say("It is clean")
+    end)"#;
+    let (run, folder) = holds(&path, || agents(&briefs), &["Agents"], script);
+    let away = folder.with_extension("away");
+    let ended = run.block_on(async {
+        let id = begin(&path, &folder, "go").await;
+        ended(&path, id).await;
+        std::fs::write(folder.join("mended"), "").unwrap();
+        std::fs::rename(&folder, &away).unwrap();
+        resume(&path, id).await.unwrap_err();
+        std::fs::rename(&away, &folder).unwrap();
+        resume(&path, id).await.unwrap();
+        ended(&path, id).await
+    });
+    assert!(run.stop());
+    assert_eq!(last_said(&ended), Some("It is clean"));
+}
+
+#[test]
+fn a_run_that_could_not_go_on_after_a_restart_is_not_taken_up_by_the_next_message() {
+    let (path, briefs) = (SocketPath::new(), Briefs::default());
+    let script = r#"workflow("Holds", {steps = {"Agents"}}, function(task)
+      say(agent{agent = "holding", brief = task}.reply)
+    end)"#;
+    let (run, folder) = holds(&path, || agents(&briefs), &["Agents"], script);
+    let id = run.block_on(async {
+        let id = begin(&path, &folder, "hold").await;
+        until("the brief it holds", async || (briefs.lock().unwrap().len() == 1).then_some(())).await;
+        id
+    });
+    run.kill();
+    let away = folder.with_extension("away");
+    std::fs::rename(&folder, &away).unwrap();
+    let run = Run::start(&path, agents(&briefs));
+    run.block_on(async {
+        ended(&path, id).await;
+        std::fs::rename(&away, &folder).unwrap();
+        Client::join(&path.0).await.say_on(id, "next", None).await;
+        let said = async || last_said(&thread(&path, id).await).map(str::to_owned);
+        assert_eq!(until("what it says", said).await, "next, answered");
+    });
+    assert!(run.stop());
 }

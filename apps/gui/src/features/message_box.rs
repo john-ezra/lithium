@@ -441,8 +441,10 @@ impl MessageBox {
                 self.hold(String::new(), 0, window, cx);
             }
             Typed::Carried(Command::SideChat, rest) if !rest.is_empty() => self.side_chat(Some(rest), cx),
-            Typed::Carried(command @ (Command::Compact | Command::Handoff), rest) if !rest.is_empty() => {
-                cx.emit(Ask::Remark(format!("Use /{} on its own", slash::name(command).unwrap_or("")).into()));
+            Typed::Carried(command @ (Command::Compact | Command::Handoff | Command::ResumeRun), rest)
+                if !rest.is_empty() =>
+            {
+                cx.emit(Ask::Remark(slash::alone(command).into()));
             }
             Typed::Carried(command @ (Command::Compact | Command::Handoff), _) => {
                 if self.direct(command, cx) {
@@ -1030,6 +1032,13 @@ impl View for MessageBox {
             Command::Rename => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Rename))),
             Command::Goal if self.ready(cx) => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Goal))),
             Command::SideChat => self.side_chat(None, cx),
+            Command::ResumeRun => {
+                let page = self.page(cx);
+                cx.emit(Ask::ClearNotes(page));
+                if let (Some(at), Some(client)) = (at, Daemons::global(cx).client()) {
+                    _ = client.resume_run(at);
+                }
+            }
             Command::Compact | Command::Handoff => _ = self.direct(command, cx),
             _ => {}
         }

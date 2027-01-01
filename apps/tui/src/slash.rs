@@ -4,7 +4,7 @@ use crate::feature::Model;
 use lithium_client::keys::Command;
 use lithium_client::machine::FolderAt;
 use lithium_client::message_box::slash::{self, Here};
-pub use lithium_client::message_box::slash::{CHECKING, Typed, name, refused};
+pub use lithium_client::message_box::slash::{CHECKING, Typed, alone, name, refused};
 
 /// How the page stands for Lithium's commands, given to `with`.
 fn here<R>(model: &Model, with: impl FnOnce(&Here) -> R) -> R {
@@ -21,6 +21,7 @@ fn here<R>(model: &Model, with: impl FnOnce(&Here) -> R) -> R {
         placed: !new.folder.is_empty(),
         needs_provider: model.needs_provider(),
         rewinding: shown.is_some_and(|id| model.rewinding(id)),
+        resumes: model.resumes_runs(),
         unsettled: shown.is_some_and(|id| model.unsettled(id)),
         agent: agent.as_deref(),
         listed,

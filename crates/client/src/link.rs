@@ -1004,6 +1004,10 @@ fn unsupported(hello: &Hello, line: &ClientLine) -> Option<Replied> {
             let reason = Failure::refused("Update Lithium on that machine to schedule a workflow there.");
             Some(ask.replier(line.id).reply((Err(reason), Default::default())))
         }
+        ClientMessage::ResumeRun(ask) if !hello.offers(lithium_protocol::RESUME_RUNS) => {
+            let reason = Failure::refused("Update Lithium on that machine to resume a run there.");
+            Some(ask.replier(line.id).reply((Err(reason), Default::default())))
+        }
         ClientMessage::SetKeepAwake(ask) if !hello.offers(lithium_protocol::KEEP_AWAKE) => {
             let reason = Failure::refused("Keeping this machine awake is unavailable.");
             Some(ask.replier(line.id).reply((Err(reason), Default::default())))

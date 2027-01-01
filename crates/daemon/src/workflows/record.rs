@@ -1,12 +1,13 @@
-//! What a run goes on from after a restart: the script it started with and every answer that script was given, each in
-//! the thread's file before the script sees it. The script runs again from its top, is given the answers on record, and
-//! asks for what it had not been answered. Only the daemon reads these lines.
+//! What a run goes on from after a restart, or once the user resumes one that failed: its script and every answer that
+//! script was given, each in the thread's file before the script sees it. The script runs again from its top, is given
+//! the answers on record, and asks for what it had not been answered. Only the daemon reads these lines.
 
 use super::script::{Answer, Call};
+use lithium_protocol::ItemId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -19,6 +20,8 @@ pub(crate) enum RunLine {
     HandedIn(HandedIn),
     #[serde(rename = "workflow_ended")]
     Ended(RunEnd),
+    #[serde(rename = "workflow_resumed")]
+    Resumed(Resumed),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,22 +77,70 @@ impl RunEnd {
     }
 }
 
-/// A run the daemon stopped in the middle of.
-#[derive(Debug)]
+/// That the run that failed last in the thread goes on, in the turn about to open. What is recorded after it is of that
+/// run still.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Resumed {
+    /// As the run goes on: the message it began with, and the workflow as it is by now.
+    pub(crate) begun: Begun,
+    /// The calls made again, by their places. What these were answered, and what came after them on the same path, no
+    /// longer stands.
+    pub(crate) again: Vec<Vec<u32>>,
+}
+
+/// A run as far as it got.
+#[derive(Clone, Debug)]
 pub(crate) struct RecordedRun {
     pub(crate) begun: Begun,
-    pub(crate) answers: VecDeque<Answered>,
+    /// In the order the script was given them.
+    pub(crate) answers: Vec<Answered>,
     /// By the call and the attempt.
     pub(crate) handed_in: HashMap<(Vec<u32>, u32), Value>,
+    /// The items that opened the turns it failed in, oldest first.
+    pub(crate) failed_in: Vec<ItemId>,
+    /// The calls made again since, oldest first.
+    pub(crate) earlier: Vec<Earlier>,
+}
+
+/// A call of a run that failed, whose answer no longer stands.
+#[derive(Clone, Debug)]
+pub(crate) struct Earlier {
+    /// The items that opened the turns the run had failed in by then, oldest first. It was made in one of them.
+    pub(crate) turns: Vec<ItemId>,
+    pub(crate) at: Vec<u32>,
+    pub(crate) asked: String,
 }
 
 impl RecordedRun {
     pub(crate) fn new(begun: Begun) -> Self {
-        Self { begun, answers: VecDeque::new(), handed_in: HashMap::new() }
+        Self { begun, answers: Vec::new(), handed_in: HashMap::new(), failed_in: Vec::new(), earlier: Vec::new() }
+    }
+
+    /// `turn` names the turn it failed in.
+    pub(crate) fn resume(&mut self, Resumed { begun, again }: Resumed, turn: ItemId) {
+        self.begun = begun;
+        self.failed_in.push(turn);
+        // An answer that stands holds what was handed in for it, and the others are asked for anew.
+        self.handed_in.clear();
+        let fell = self.answers.extract_if(.., |answered| again.iter().any(|call| is_from(&answered.at, call)));
+        self.earlier.extend(fell.map(|Answered { at, asked, .. }| Earlier {
+            turns: self.failed_in.clone(),
+            at,
+            asked,
+        }));
     }
 }
 
 pub(super) fn digest(call: &Call) -> String {
     let asked = serde_json::to_vec(call).expect("a call is plain data");
     Sha256::digest(asked).iter().take(16).map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Whether the call at `at` is the one at `call` or came after it on its path. A place names a call and a branch of it
+/// by turns, and what another branch of the same call did is on a path of its own.
+fn is_from(at: &[u32], call: &[u32]) -> bool {
+    match at.iter().zip(call).position(|(at, call)| at != call) {
+        Some(apart) => apart % 2 == 0 && at[apart] > call[apart],
+        None => at.len() >= call.len(),
+    }
 }

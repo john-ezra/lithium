@@ -376,6 +376,7 @@ fn item_text(item: &Item) -> String {
             TodoState::Pending => "pending",
             TodoState::InProgress => "running",
             TodoState::Done => "completed",
+            TodoState::Failed => "failed",
         };
         return item.todos.iter().map(|todo| format!("[{}] {}", state(todo), todo.text)).collect::<Vec<_>>().join("\n");
     }

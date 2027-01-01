@@ -29,6 +29,10 @@ impl Shell {
                 let said = not_taken::not_changed(why, shown_reason);
                 self.showing(|showing| showing.tell(*at, said), window, cx);
             }
+            Notice::NotResumed { at, reason } => {
+                let said = shown_reason(reason);
+                self.showing(|showing| showing.tell(*at, said), window, cx);
+            }
             Notice::NotStarted { reason } => {
                 let said = not_taken::not_started(&shown_reason(reason), refused(DraftOf::New, cx).as_deref());
                 self.showing(|showing| showing.note(said), window, cx);

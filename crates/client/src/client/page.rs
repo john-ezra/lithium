@@ -102,6 +102,7 @@ impl Snapshot {
             placed: !stands.unplaced,
             needs_provider: chooser::needs_provider(&facts),
             rewinding: stands.rewinding,
+            resumes: of.as_ref().is_some_and(|of| of.resumes()),
             unsettled: of.as_ref().is_some_and(|of| of.unsettled()),
             agent: agent.as_deref(),
             listed: listed.as_ref(),

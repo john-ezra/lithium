@@ -542,6 +542,7 @@ In the message box, press `Enter` to send, and `Shift+Enter` on desktop or `Ctrl
 | `/goal <text>` | Set the agent goal; edit or clear it with **Manage agent goal** in search |
 | `/compact` | Compact an idle conversation |
 | `/handoff` | Draft an editable briefing for a fresh thread |
+| `/resume` | Resume a [failed workflow run](GUIDE.md#resuming-a-failed-run) from where it failed |
 | `/side <text>`, `/btw <text>` | Open a side chat with the question and current attachments |
 | `/rename <title>` | Rename the current thread |
 | `/usage` | Open usage and limits |
@@ -633,6 +634,7 @@ In the message box, press `Enter` to send, and `Shift+Enter` on desktop or `Ctrl
 | Manage agent goal | `Leader a g` | Page, side chat | `thread.goal` |
 | Compact context | `Leader a c` | Idle started thread | `thread.compact` |
 | Request handoff | `Leader a h` | Idle conversation | `thread.handoff` |
+| Resume workflow | `Leader a w` | Failed workflow run | `thread.resumeRun` |
 
 ### View and panes
 
@@ -857,8 +859,8 @@ end)
 - A script that works for 10 seconds without calling one of these functions, or uses more than 64 MB, is stopped.
 - In a group, the project's other full machines receive each workflow saved here. Do not write in a folder or program that only this machine has. Where two machines changed one while apart, both are kept, and the earlier is listed with `copyOf`. Combine the two with the user, then delete it.
 - Saving checks the script and refuses one that does not load, saying why. It runs only what stands outside the function given to `workflow`, where plain Lua such as tables and helper functions may stand.
-- A run that ended is not resumed. A new message in its thread starts the workflow again from the top.
-- A run keeps the script it started with. Saving a change takes effect from the next run.
+- The user can resume a thread's last run where it failed, with `/resume`. No tool does this. The script saved by then runs from the top with every answer the failed run had, except that the last call before the failure is made again, and in `parallel` the last call of each function that failed. So to mend a run that failed, change only what comes after the calls that went well: where the script no longer makes those calls with the same arguments and in the same order, the run cannot be resumed. An error in the script itself can be mended without any call made again. A new message in the thread starts the workflow again from the top.
+- A run keeps the script it started with. Saving a change takes effect from the next run, or when a failed run is resumed.
 
 <!-- End of bin/workflow-reference. -->
 

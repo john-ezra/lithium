@@ -331,13 +331,23 @@ When the run asks you something, press `Tab` to answer. You can pick a choice or
 
 `Leader t x` stops the run and every agent it has working. Files they already changed stay changed.
 
-A failed run says why at the end of the conversation. It cannot be picked up from where it failed. Send another message in the thread to start the workflow again from the first step, with that message as its task. The new run starts new agents, and finds the files as the last one left them.
+A failed run says why at the end of the conversation, and **Tasks** marks the step it failed in. Fix what stopped it, in the folder or in the workflow itself, then type `/resume` in the thread or press `Leader a w`. On an iPhone, tap **Resume** above the message box. See [Resuming a failed run](#resuming-a-failed-run).
+
+Sending a message in the thread instead starts the workflow again from the first step, with that message as its task. The new run starts new agents, and finds the files as the last one left them.
 
 There are three more ways to start a workflow:
 
 - **On a schedule.** Make a [scheduled task](#scheduled-tasks) and choose the workflow under **Runs**, or ask an agent to schedule it. A question waits until you answer it, and so does a request for permission. A workflow that runs while you are away should ask no questions and needs **Full access**, which a task made in Settings always has.
 - **From another workflow.** Ask for something like "Make a release workflow that runs Check first and stops if it finds anything." The first workflow gets only what the second one returns, not the messages it shows along the way. So say what the second should return, such as "return the problems found, or nothing if there are none." It works in the same folder with the same permissions, and shows as a subagent of the first. Stopping the first stops both. If the second fails, so does the first, unless its script says otherwise. A workflow cannot run itself, directly or through another.
 - **From an agent.** Ask the agent in a thread to run the workflow. When the run ends, the agent hears what it returned, or that it stopped and why, and carries on. If it returned nothing, the agent gets the last message the run showed.
+
+#### Resuming a failed run
+
+A resumed run goes on from where it failed. Every agent, command, and answer that had finished is kept, and the last thing the run did before it failed is done again. So a test command that failed runs again, and an agent that failed gets its brief again in the same conversation. Where several worked at once, only those that failed do so. If a workflow that this one runs failed, it is resumed in the same way. If it ended without failing, but what it gave made this run fail, it runs again from the top.
+
+The run uses the workflow as the project has it now. If the script itself was at fault and you had it corrected, the run goes on past the mistake and does nothing twice. If the new script no longer does what the run had already done, Lithium says so and leaves the run as it was. Send a message to start from the top.
+
+You can resume a thread's last run only, and only if it failed. One you stopped, or one that ended itself with `stop`, starts again from the top with a message. If a resumed run fails, fix the cause and resume it again.
 
 #### If the daemon restarts
 
@@ -347,7 +357,7 @@ The run goes on by itself. Lithium keeps the result of every agent, command, and
 
 Up to four agents work at once unless you ask for another number, such as "two at a time". **Tasks** names the ones waiting for a place. If one of several fails, the others finish first, and then the run fails unless the script says otherwise.
 
-A run fails after 500 calls to Lithium. Every call the script makes counts: each agent, command, file read, question, message, and step. That catches a script that loops by mistake. A workflow that needs more can raise the limit.
+A run fails after 500 calls to Lithium. Every call the script makes counts: each agent, command, file read, question, message, and step. That catches a script that loops by mistake. If a workflow needs more, have its limit raised, then resume the run.
 
 ### What a workflow may do
 

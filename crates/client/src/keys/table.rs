@@ -69,6 +69,8 @@ pub enum Command {
     Usage,
     SignIn,
     Compact,
+    /// Takes up the thread's failed run of a workflow again.
+    ResumeRun,
     Handoff,
     Goal,
     AddToChat,
@@ -357,6 +359,7 @@ pub const COMMANDS: &[CommandEntry] = &[
     reaching(Reach::APP_PANES, first(entry(Command::Usage, Owner::MessageBox, "usage.show", CommandPlace::PageOrList, "usage", "Show usage and limits", &["usage", "cost", "tokens", "quota", "rate limits"]))),
     reaching(Reach::SIDE_CHAT, first(entry(Command::Goal, Owner::MessageBox, "thread.goal", CommandPlace::Page, "goal", "Manage agent goal", &["goal", "objective", "set", "edit", "pause", "resume", "clear"]))),
     reaching(Reach::SIDE_CHAT, first(entry(Command::Compact, Owner::MessageBox, "thread.compact", CommandPlace::Page, "compact", "Ask agent to compact context", &["compact", "summarize", "context", "tokens"]))),
+    reaching(Reach::SIDE_CHAT, first(entry(Command::ResumeRun, Owner::MessageBox, "thread.resumeRun", CommandPlace::Page, "resume", "Resume workflow from where it failed", &["resume", "workflow", "run", "failed", "retry", "continue"]))),
     reaching(Reach::SIDE_CHAT, first(entry(Command::Handoff, Owner::MessageBox, "thread.handoff", CommandPlace::Page, "handoff", "Ask agent for a handoff", &["handoff", "briefing", "new thread", "summary"]))),
     first(entry(Command::SideChat, Owner::MessageBox, "thread.sideChat", CommandPlace::Page, "side chat", "Start a side chat", &["side chat", "btw", "aside", "question"])),
     reaching(Reach::SIDE_CHAT, entry(Command::AddToChat, Owner::Pane, "sideChat.addToChat", CommandPlace::Page, "add to chat", "Add side chat to the thread's message", &["side chat", "add to chat", "context", "reference"])),
