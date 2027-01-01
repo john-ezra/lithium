@@ -71,7 +71,9 @@ struct Projects: View {
                 .font(.sans(Size.small, relativeTo: .footnote))
                 .foregroundStyle(Color(look.tones.note))
             if !page.down.isEmpty {
-                FlowingTags(tags: page.down)
+                Flowing(spacing: Size.unit * 2, rowSpacing: Size.unit) {
+                    ForEach(page.down, id: \.text) { Tag(said: $0, wraps: true) }
+                }
             }
         }
         .padding(.leading, Size.margin)
@@ -96,7 +98,7 @@ struct Projects: View {
     /// Where the pairing still works, its user is asked first; where it does not, the phone forgets at once and goes
     /// back to pairing.
     private func forget() {
-        if case .down(_, _, let over, _) = page.connection, over {
+        if page.connection.over {
             phone.forget()
         } else {
             forgetting = true
@@ -154,11 +156,7 @@ struct LinkStanding: View {
         VStack(alignment: .leading, spacing: Size.unit * 2, content: says)
             .padding(Size.unit * 4)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(look.tones.pane), in: .rect(cornerRadius: Round.block))
-            .overlay {
-                RoundedRectangle(cornerRadius: Round.block)
-                    .strokeBorder(Color(look.tones.line), lineWidth: Size.hairline)
-            }
+            .modifier(InBlock(ground: look.tones.pane))
             .padding(.horizontal, Size.margin - Size.unit * 2)
             .padding(.bottom, Size.unit * 3)
     }
@@ -170,6 +168,14 @@ extension Connection {
         switch self {
         case .linking, .up: false
         case .dropped, .down: true
+        }
+    }
+
+    /// Whether nothing but pairing again brings the machine back.
+    var over: Bool {
+        switch self {
+        case .down(_, _, let over, _): over
+        case .linking, .up, .dropped: false
         }
     }
 }
@@ -195,18 +201,6 @@ struct Note: View {
         }
         .padding(.horizontal, Size.margin)
         .padding(.top, Size.unit * 2)
-    }
-}
-
-/// The other machines of the group whose links are down, each a tag, as many to a line as fit.
-private struct FlowingTags: View {
-    let tags: [Said]
-
-    var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: Size.unit * 2) { ForEach(tags, id: \.text) { Tag(said: $0) } }
-            VStack(alignment: .leading, spacing: Size.unit) { ForEach(tags, id: \.text) { Tag(said: $0) } }
-        }
     }
 }
 
