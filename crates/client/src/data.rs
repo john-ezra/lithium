@@ -33,10 +33,10 @@ pub use lithium_protocol::{
     PullRequestAccess, PullRequestAct, PullRequestActOutcome, PullRequestAddress, PullRequestBadge, PullRequestCheck,
     PullRequestDetail, PullRequestLink, PullRequestSnapshot, PullRequestStanding, PullRequestState, Question, Remark,
     RememberedChoice, RemovableWorktree, Reply, Reviewer, RunStatus, RuntimeMode, Schedule, ScheduleAct, ScheduleId,
-    ScheduledTask, Selection, SendId, Since, Skill, Switch, Task, TaskStatus, TeamIssues, TerminalEvent, TerminalId,
-    TerminalNumber, TerminalSize, Thread, ThreadId, ThreadNotLoaded, ThreadOutline, ThreadPlace, ThreadState,
-    ThreadSummary, Todo, TodoState, Tokens, UncommittedCounts, Upload, UsageReport, Verdict, WaitingMessage, Writer,
-    checks_standing, folded,
+    ScheduledTask, SeenWorkflow, Selection, SendId, Since, Skill, Switch, Task, TaskStatus, TeamIssues, TerminalEvent,
+    TerminalId, TerminalNumber, TerminalSize, Thread, ThreadId, ThreadNotLoaded, ThreadOutline, ThreadPlace,
+    ThreadState, ThreadSummary, Todo, TodoState, Tokens, UncommittedCounts, Upload, UsageReport, Verdict,
+    WORKFLOW_SCRIPT_MOST, WaitingMessage, Workflow, WorkflowAnswer, WorkflowAsk, Writer, checks_standing, folded,
 };
 pub use lithium_protocol::{Foreground, ProgramKind, ProgramReport, ProgramState, TerminalActivity, TerminalHint};
 pub use lithium_protocol::{LoginScreen, LoginStatus, SignIn};

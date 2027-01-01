@@ -104,7 +104,7 @@ impl Snapshot {
 
     /// The model's name as the agent lists it, or its id where it does not, or has not yet.
     pub fn model_name(&self, machine: Machine, agent: String, id: String) -> String {
-        models::name_in(self.models.lists.get(&(machine, agent)), &id)
+        models::name_in(self.models.lists.get(&(machine, agent.clone())), &agent, &id)
     }
 
     pub fn favorite(&self, machine: Machine, agent: String, id: String) -> bool {
