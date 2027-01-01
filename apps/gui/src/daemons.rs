@@ -8,19 +8,30 @@ use futures::StreamExt;
 use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use futures::channel::oneshot;
 use gpui::{App, AppContext, AsyncApp, Entity, EventEmitter, Global};
-use lithium_client::client::{Client, Notice, Observer, Snapshot, StartFailed};
+use lithium_client::client::{Client, Notice, Observer, Outcome, Snapshot, StartFailed};
 use lithium_client::down;
 use lithium_client::link::{Disconnected, Outage};
 use lithium_client::local::local_socket_path;
 use lithium_client::machine::Machine;
 use lithium_client::palette::Tone;
 use lithium_client::reopen::Typed;
+use lithium_client::response::Response;
 use std::sync::Arc;
 use std::time::Duration;
 
 /// How long the app waits after this machine's daemon could not be used before it tries again, as it does until one it
 /// can use is there, unless trying again cannot help.
 const AGAIN: Duration = Duration::from_secs(2);
+
+/// What came back once a command finished: `Some(Some(response))` for the daemon's reply, `Some(None)` where it ended
+/// without one, and `None` while the outcome is only an intermediate step.
+pub fn finished(outcome: &Outcome) -> Option<Option<&Response>> {
+    match outcome {
+        Outcome::Response(response) => Some(Some(response)),
+        Outcome::Dropped | Outcome::NotSent(_) | Outcome::Ended => Some(None),
+        Outcome::Taken | Outcome::Sent(_) | Outcome::Draft(_) => None,
+    }
+}
 
 /// How the link to this machine's daemon stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,10 +84,14 @@ impl Daemons {
         &self.snapshot
     }
 
-    /// Whether that machine's daemon can be reached now.
+    /// Remote workspace links reconnect independently of the link to this machine's daemon.
+    pub fn target_up(&self, machine: Machine) -> bool {
+        self.snapshot.machines().iter().any(|state| state.machine == machine && state.down.is_none())
+    }
+
+    /// Whether both this machine's daemon and the chosen one can be reached now.
     pub fn reaches(&self, machine: Machine) -> bool {
-        let up = self.snapshot.machines().into_iter().find(|state| state.machine == machine);
-        self.link() == Link::Linked && up.is_some_and(|state| state.down.is_none())
+        self.link() == Link::Linked && self.target_up(machine)
     }
 
     pub fn link(&self) -> Link {

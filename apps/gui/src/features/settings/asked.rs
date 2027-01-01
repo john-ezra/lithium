@@ -3,7 +3,7 @@
 //! the group does not list is kept on this machine instead, at once.
 
 use super::{Act, Settings};
-use crate::daemons::Daemons;
+use crate::daemons::{self, Daemons};
 use crate::feature::{Ask, Word};
 use crate::preferences;
 use gpui::{App, Context};
@@ -47,9 +47,10 @@ impl Asked {
         group_defaults: bool,
         cx: &mut Context<Settings>,
     ) -> Option<String> {
-        let snapshot = Daemons::global(cx).snapshot();
+        let daemons = Daemons::global(cx);
+        let snapshot = daemons.snapshot();
         let listed = snapshot.machines_listed().filter(|group| group.preferences.is_some());
-        let Some(client) = Daemons::global(cx).client() else { return Some(UNREACHED.to_owned()) };
+        let Some(client) = daemons.client() else { return Some(UNREACHED.to_owned()) };
         if let Some(group) = &listed
             && let Some(action) = choice.preference(group_defaults, &group.presets)
         {
@@ -79,11 +80,10 @@ impl Asked {
                 return None;
             }
             Choice::Provider(machine, index) if !self.waits_on(Act::Chose(choice)) => {
-                let up = snapshot.machines().iter().any(|state| state.machine == machine && state.down.is_none());
                 let account = snapshot
                     .offer(machine)
                     .and_then(|offer| offer.accounts.into_iter().filter(Account::is_first).nth(index))
-                    .filter(|_| up);
+                    .filter(|_| daemons.target_up(machine));
                 let Some(account) = account else { return Some("Cannot reach this machine.".to_owned()) };
                 let change =
                     AccountChange::SetProviderEnabled { provider: account.provider, enabled: !account.enabled };
@@ -109,10 +109,8 @@ impl Asked {
         cx: &App,
     ) -> Option<String> {
         let ask = |machine, asked| Some(reveal_asked(Daemons::global(cx).client()?, machine, asked));
-        match outcome {
-            Outcome::Response(reply) => self.sign_ins.heard(ticket, Some(reply), ask),
-            Outcome::Dropped | Outcome::NotSent(_) | Outcome::Ended => self.sign_ins.heard(ticket, None, ask),
-            _ => {}
+        if let Some(reply) = daemons::finished(outcome) {
+            self.sign_ins.heard(ticket, reply, ask);
         }
         let at = self.waiting.iter().position(|(asked, _)| *asked == ticket)?;
         let (_, choice) = self.waiting.remove(at);

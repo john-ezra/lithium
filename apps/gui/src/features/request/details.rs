@@ -53,9 +53,8 @@ impl Details {
         if on && self.held.is_cut_short(item) {
             return self.held.read(Daemons::global(cx).client(), machine, item);
         }
-        let (offset, most) = (self.scroll.offset(), self.scroll.max_offset());
         let by = if on { room() - SMALL_LINE } else { SMALL_LINE - room() };
-        self.scroll.set_offset(point(offset.x, (offset.y - by).clamp(-most.y, px(0.))));
+        parts::scroll_by(&self.scroll, by);
         true
     }
 

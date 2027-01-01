@@ -7,9 +7,9 @@
 //! how it went, the one that runs turning; and each discussion is a block, whose edge is lit while it is the one
 //! marked.
 
-use super::{PullRequest, line};
+use super::PullRequest;
 use crate::look::{
-    EMPHASIS, HAIRLINE, Look, MARGIN, READING, READING_LINE, SMALL, SMALL_CODE, UNIT, heading, round, tone,
+    EMPHASIS, HAIRLINE, Look, MARGIN, READING, READING_LINE, SMALL, SMALL_CODE, UNIT, heading, one_line, round, tone,
 };
 use crate::parts::{self, Icon};
 use crate::pictures;
@@ -58,7 +58,7 @@ pub(super) fn draw(pane: &PullRequest, cx: &mut Context<PullRequest>) -> impl In
         None if state.failed().is_none() => children.push(instead(words::READING, false, cx).into_any_element()),
         None => {}
         Some(read) => {
-            let now = super::now();
+            let now = crate::now_secs();
             children.push(head(read, pane.synced_lines(cx), now, cx).into_any_element());
             children.push(facts(read, cx).into_any_element());
             children.push(
@@ -140,7 +140,7 @@ fn head(read: &PullRequestDetail, synced: Option<(u64, u64)>, now: u64, cx: &mut
         PullRequestStanding::Closed => Icon::PullRequestClosed,
     };
     // The library says its standing first, then the rest after a dot, which the pill's outline stands in for.
-    let mut said = words::head(read, now, &line).into_iter();
+    let mut said = words::head(read, now, &one_line).into_iter();
     let standing = said.next().map(|standing| {
         let color = tone(standing.tone, cx);
         let word = div().text_color(color).font_weight(EMPHASIS).child(standing.text);
@@ -174,7 +174,7 @@ fn head(read: &PullRequestDetail, synced: Option<(u64, u64)>, now: u64, cx: &mut
                 .items_center()
                 .gap(UNIT * 1.5)
                 .child(parts::small_icon(Icon::Branch, tones.note))
-                .child(branches.child(words::branches(read, &line))),
+                .child(branches.child(words::branches(read, &one_line))),
         )
         .child(div().flex().child(size))
 }
@@ -182,7 +182,7 @@ fn head(read: &PullRequestDetail, synced: Option<(u64, u64)>, now: u64, cx: &mut
 /// The checks as one, the reviewers, and the labels, each by its name.
 fn facts(read: &PullRequestDetail, cx: &App) -> Div {
     let note = Look::global(cx).tones.note;
-    let rows = words::facts(read, &line).into_iter().map(|(name, said)| {
+    let rows = words::facts(read, &one_line).into_iter().map(|(name, said)| {
         div()
             .flex()
             .child(div().w(FACT).flex_none().text_color(note).child(name))
@@ -236,7 +236,7 @@ fn prose(pane: &PullRequest, blocks: &[Block], room: Pixels, cx: &mut Context<Pu
 fn embedded(pane: &PullRequest, at: usize, room: Pixels, cx: &mut Context<PullRequest>) -> AnyElement {
     let (source, label) = &pane.state.prose.images[at];
     let standing = pane.pictures.read(cx).peek(source);
-    let drawing = pictures::drawn(standing, Hung::Said.shape(1), room, &line(label), false, None, cx);
+    let drawing = pictures::drawn(standing, Hung::Said.shape(1), room, &one_line(label), false, None, cx);
     let (cache, source) = (pane.pictures.clone(), source.clone());
     div()
         .flex()
@@ -287,7 +287,7 @@ fn checks(read: &PullRequestDetail, cx: &App) -> Div {
             .items_center()
             .gap(UNIT * 2.)
             .child(mark)
-            .child(div().flex_1().min_w_0().truncate().text_color(tones.rest).child(line(&check.name)))
+            .child(div().flex_1().min_w_0().truncate().text_color(tones.rest).child(one_line(&check.name)))
             .child(div().flex_none().text_size(SMALL).text_color(color).child(said))
     });
     div().flex().flex_col().children(rows.collect::<Vec<_>>())
@@ -309,7 +309,7 @@ fn discussion(
         // The block gathers a remark's words under who said them, so only a reply steps in.
         div()
             .when(at > 0, |remark| remark.pl(UNIT * 4.))
-            .child(runs(words::remark_head(discussion, at, now, &line), cx))
+            .child(runs(words::remark_head(discussion, at, now, &one_line), cx))
             .child(prose(
                 pane,
                 &pane.state.prose.remarks[&(held_at, at)],

@@ -58,12 +58,6 @@ impl Private {
         cx.emit(Ask::Close);
     }
 
-    /// `by` lines down, or up where negative, within what there is.
-    fn scroll_by(&self, by: gpui::Pixels) {
-        let (offset, most) = (self.scroll.offset(), self.scroll.max_offset());
-        self.scroll.set_offset(point(offset.x, (offset.y - by).clamp(-most.y, px(0.))));
-    }
-
     /// Text on the clipboard goes into the field as though typed, as Ctrl+V pastes in any field.
     fn paste(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|clipboard| clipboard.text()) {
@@ -97,8 +91,8 @@ impl View for Private {
             self.paste(cx);
         } else {
             match press.code {
-                KeyCode::Up => self.scroll_by(-LINE),
-                KeyCode::Down => self.scroll_by(LINE),
+                KeyCode::Up => parts::scroll_by(&self.scroll, -LINE),
+                KeyCode::Down => parts::scroll_by(&self.scroll, LINE),
                 _ => self.input.key(&press),
             }
         }

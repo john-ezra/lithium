@@ -18,7 +18,6 @@ use gpui_component::input::InputState;
 use lithium_client::asking::{self, ADD_FROM};
 use lithium_client::browse::{Browser, Key, Line, Sought, Step};
 use lithium_client::client::{Outcome, Ticket};
-use lithium_client::daemons::Page;
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::project_picker::{ADD, LOCATE};
@@ -36,16 +35,8 @@ pub(super) struct Folder {
 /// A relative path starts at the open project only if it is on the machine being browsed.
 fn start_from(machine: Machine, cx: &App) -> Option<String> {
     let snapshot = Daemons::global(cx).snapshot();
-    let list = snapshot.list();
-    let project = match Showing::global(cx).page() {
-        Page::Thread(at) if at.machine == machine => {
-            let thread = list.threads.get(&at)?;
-            list.projects.get(&ProjectAt::new(machine, thread.project)).map(|project| &**project)
-        }
-        Page::New(on) if on == machine => list.project_in(machine, &snapshot.new_thread().choices.folder),
-        _ => None,
-    };
-    project.map(|project| project.folder.clone())
+    let project = snapshot.page_project(Showing::global(cx).page()).filter(|at| at.machine == machine)?;
+    snapshot.list().projects.get(&project).map(|project| project.folder.clone())
 }
 
 impl Folder {

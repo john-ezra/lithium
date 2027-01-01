@@ -212,7 +212,7 @@ impl Projects {
         cx: &mut Context<Settings>,
     ) -> Option<(bool, Option<String>)> {
         if let Some(setup) = &mut self.setup {
-            return match setup.key(keystroke, focus, window, cx)? {
+            return match setup.key(keystroke, focus, window, cx) {
                 SetupKey::Took => Some((true, None)),
                 SetupKey::Passed => Some((false, None)),
                 SetupKey::Back => {
