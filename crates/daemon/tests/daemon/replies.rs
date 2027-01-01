@@ -1,9 +1,10 @@
 use crate::client::{Client, SocketPath, start_daemon, temp_folder};
 use lithium_protocol::environment::CheckoutId;
 use lithium_protocol::{
-    AccountChange, Answer, Bytes, ClientMessage, ContentHash, DaemonLine, GitAct, Incoming, ItemId, LinearAsk,
-    MemberId, MergeMethod, OrganizeAction, ProjectId, ProxyChange, PullRequestAct, Reply, RequestId, RuntimeMode,
-    ScheduleAct, ScheduleId, SendId, TerminalId, TerminalNumber, TerminalSize, ThreadId, WorkflowAsk, decode, request,
+    AccountChange, Answer, BrowserAction, BrowserSize, Bytes, ClientMessage, ContentHash, DaemonLine, GitAct, Incoming,
+    ItemId, LinearAsk, MemberId, MergeMethod, OrganizeAction, ProjectId, ProxyChange, PullRequestAct, Reply, RequestId,
+    RuntimeMode, ScheduleAct, ScheduleId, SendId, TerminalId, TerminalNumber, TerminalSize, ThreadId, WorkflowAsk,
+    decode, request,
 };
 use lithium_testing::TestFolder;
 use lithiumd::{Agents, TestAgent};
@@ -103,10 +104,12 @@ fn kind(asked: &ClientMessage) -> usize {
         M::FollowTask(_) => 81,
         M::Piece(_) => 83,
         M::ProjectWorkflows(_) => 87,
+        M::OpenBrowser(_) => 88,
+        M::BrowserInput(_) => 89,
     }
 }
 
-const KINDS: usize = 88;
+const KINDS: usize = 90;
 
 /// Each asks of a thread, a project, or a task the daemon does not have, or of what is harmless to ask here, so that
 /// none reaches beyond the test's folder.
@@ -271,6 +274,8 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::Switch { folder: folder(), branch: "elsewhere".to_owned(), create: false }.into(),
         request::GitStatus { thread }.into(),
         request::GitAct { thread, act: GitAct::Pull }.into(),
+        request::OpenBrowser { thread, size: BrowserSize { width: 800, height: 600, scale_percent: 100 } }.into(),
+        request::BrowserInput { thread, session: 1, action: BrowserAction::Ack }.into(),
         request::OpenTerminal { thread, number, size }.into(),
         request::FollowTerminal { thread, number, terminal: TerminalId(4242), size }.into(),
         request::Workspace::default().into(),

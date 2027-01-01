@@ -56,6 +56,7 @@ pub enum BrowserAction {
         x: i32,
         y: i32,
     },
+    PickFocused,
     AllowAgent(bool),
     /// This viewer can take another frame.
     Ack,

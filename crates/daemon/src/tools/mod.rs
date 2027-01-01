@@ -7,6 +7,7 @@ mod answer;
 mod arguments;
 mod background;
 mod bridge;
+mod browser;
 mod capabilities;
 mod delegate;
 mod environments;

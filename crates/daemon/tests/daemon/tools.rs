@@ -312,6 +312,34 @@ impl Bridged {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Chromium or Google Chrome on the thread's machine"]
+async fn the_agent_can_inspect_the_live_tab_only_while_the_user_shares_it() {
+    use lithium_protocol::{BrowserAction, BrowserEvent, BrowserSize, Streamed};
+
+    let path = SocketPath::new();
+    let _claude = start_daemon(&path);
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let mut viewer = Client::join(&path.0).await;
+    let size = BrowserSize { width: 800, height: 600, scale_percent: 100 };
+    let stream = viewer.subscribe(request::OpenBrowser { thread: thread.id, size }).await.unwrap();
+    let Streamed::Item(BrowserEvent::State { session, .. }) = viewer.streamed::<request::OpenBrowser>(stream).await
+    else {
+        panic!("could not start the browser");
+    };
+    let input = |action| request::BrowserInput { thread: thread.id, session, action };
+    let inspect = || json!({"name":"thread_browser", "arguments":{"action":"inspect"}});
+    assert_eq!(bridge.ask("tools/call", inspect()).await["result"]["isError"], true);
+    viewer.call(input(BrowserAction::AllowAgent(true))).await.unwrap();
+    assert_eq!(bridge.ask("tools/call", inspect()).await["result"]["structuredContent"]["width"], size.width);
+    viewer.call(input(BrowserAction::AllowAgent(false))).await.unwrap();
+    assert_eq!(bridge.ask("tools/call", inspect()).await["result"]["isError"], true);
+    viewer.call(input(BrowserAction::Close)).await.unwrap();
+    interrupt(&mut client, &mut thread).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_program_reaches_the_daemons_tools_through_the_bridge_and_is_told_what_it_can_delegate_to() {
     let path = SocketPath::new();
     let _claude = start_daemon(&path);

@@ -172,6 +172,35 @@ impl<W> Connection<'_, W> {
                 let source = Ok(ScheduleFeed::of(daemon.clone()));
                 self.open_numbered(asked.replier(request), asked.streamer(request), source)
             }
+            ClientMessage::OpenBrowser(asked) => {
+                let id = asked.thread;
+                if let Some(&(_, earlier)) = self.browsers.get(&id) {
+                    self.leave_stream(earlier);
+                }
+                let source = self.thread(id).and_then(|thread| {
+                    daemon.machines.standing().require_work().map_err(Failure::refused)?;
+                    let (viewer, feed) = thread
+                        .glance(|snapshot| {
+                            if snapshot.place.archived.is_some() {
+                                return Err(Failure::refused("Unarchive this thread to use its browser."));
+                            }
+                            thread.browser.open(asked.size)
+                        })
+                        .ok_or_else(|| Failure::not_found(no_such_thread(id)))??;
+                    self.browsers.insert(id, (viewer, request));
+                    Ok(feed)
+                });
+                self.open_stream(asked.replier(request), asked.streamer(request), source)
+            }
+            ClientMessage::BrowserInput(asked) => {
+                let reply = asked.replier(request);
+                let result = self
+                    .browsers
+                    .get(&asked.thread)
+                    .ok_or_else(|| Failure::not_found("This connection is not viewing that browser."))
+                    .and_then(|(viewer, _)| viewer.input(asked.session, asked.action));
+                Replying::Now(reply.reply(result))
+            }
             ClientMessage::OpenTerminal(asked) => {
                 let request::OpenTerminal { thread: id, number, size } = asked;
                 let opened = match daemon.machines.standing().require_work() {

@@ -238,6 +238,7 @@ struct Rewind {
 /// of it directly is here; each other role that changes it has a view of its own, as [`Self::tasks`], and the agent
 /// has [`TurnRecord`].
 pub(crate) struct Thread {
+    pub(crate) browser: crate::browser::Browser,
     standing: watch::Receiver<Standing>,
     id: ThreadId,
     /// `None` for a thread kept before starts were named.
@@ -366,7 +367,7 @@ impl Thread {
         let (seats, attendance) = Seats::new(turn_record.clone(), seated, seating);
         let answering = Answering { standing: standing.clone(), record: turn_record, store, checkpoints };
         let answering = Mutex::new(Some(tokio::spawn(answer(answering, seats, waits, rewound))));
-        Self { id, started_by, standing, record, waiting, rewinds, answering, attendance }
+        Self { id, started_by, standing, record, waiting, rewinds, answering, attendance, browser: Default::default() }
     }
 
     pub fn id(&self) -> ThreadId {
@@ -482,6 +483,7 @@ impl Thread {
         let record = self.record.clone();
         let deleting = tokio::task::spawn_blocking(move || record.peek().delete(&store));
         let at = deleting.await.map_err(io::Error::other)??;
+        self.browser.end();
         self.attendance.leave();
         Ok(at)
     }
@@ -686,7 +688,11 @@ impl Thread {
 
     pub fn organize(&self, change: OrganizeAction) -> Result<At, String> {
         let mut state = self.record.peek();
+        let archiving = change == OrganizeAction::Archive;
         state.organize(change, crate::projects::now())?;
+        if archiving {
+            self.browser.end();
+        }
         Ok(state.log.at())
     }
 

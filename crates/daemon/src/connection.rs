@@ -115,6 +115,7 @@ struct Connection<'d, W> {
     streaming: JoinSet<RequestId>,
     /// Each terminal followed, by the stream that follows it.
     terminals: HashMap<(ThreadId, TerminalNumber), (TerminalFollower, RequestId)>,
+    browsers: HashMap<ThreadId, (crate::browser::Viewer, RequestId)>,
     /// A login terminal has only this connection for its lifetime.
     logins: HashMap<SendId, (PrivateInput, RequestId)>,
     /// Dropping one ends every `git` still reading for it.
@@ -175,6 +176,7 @@ impl<'d, W> Connection<'d, W> {
             streaming: JoinSet::new(),
             terminals: HashMap::new(),
             logins: HashMap::new(),
+            browsers: HashMap::new(),
             reading: JoinSet::new(),
             diffing: None,
             searching: None,
