@@ -14,7 +14,7 @@ use lithium_client::reopen::Typed;
 use lithium_client::response::Response;
 use lithium_client::response::machines::MachinesResponse;
 use lithium_client::unsent::DraftOf;
-use lithium_protocol::{Bytes, ItemKind, Upload};
+use lithium_protocol::{Bytes, ItemKind, ThreadState, Upload, request};
 use lithiumd::{Agent, Agents, ListenAddress, Turn, TurnFuture, TurnStart};
 use served::{Daemon, Places, WAIT, test_agent};
 use std::io::{Read, Write};
@@ -229,6 +229,43 @@ impl Relay {
     fn hold(&self) {
         self.held.store(true, Ordering::Relaxed);
     }
+
+    fn release(&self) {
+        self.held.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Both opening snapshots are empty. Ignoring the thread the phone saw appear in between would leave it
+/// in the list permanently after it was deleted elsewhere.
+#[test]
+fn a_phone_reconnecting_loses_a_thread_added_live_and_deleted_while_away() {
+    let places = Places::new("phone-list");
+    let daemon = listening(&places);
+    let mut paired = paired(&places);
+    let relay = Relay::to(paired.addresses[0].parse().unwrap());
+    paired.addresses = vec![relay.address.to_string()];
+    let phone = Phone::start(&paired).unwrap();
+    phone.until(|_, snapshot| snapshot.list().listed.contains(&Machine::HERE).then_some(()));
+    phone.client.open_new_thread(NewThread::named(Some("test".to_owned()), places.work("alpha")));
+    phone.client.type_into(DraftOf::New, "first".to_owned());
+    phone.client.start_new(Machine::HERE, false);
+    let at = phone.until(|notice, _| if let Notice::Started(at) = notice { Some(*at) } else { None });
+    phone.until(|_, snapshot| (snapshot.list().threads.get(&at)?.state == ThreadState::Idle).then_some(()));
+
+    relay.hold();
+    phone.client.woke();
+    phone.until(|notice, _| matches!(notice, Notice::Dropped { .. }).then_some(()));
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let mut link = Link::connect(&places.socket()).await.unwrap();
+        link.call(request::Delete { thread: at.id, remove_worktree: false }).await.unwrap();
+    });
+    relay.release();
+    let resumed = phone.until(|_, snapshot| {
+        let list = snapshot.list();
+        list.listed.contains(&Machine::HERE).then_some(list)
+    });
+    assert!(!resumed.threads.contains_key(&at));
+    daemon.stop();
 }
 
 #[test]

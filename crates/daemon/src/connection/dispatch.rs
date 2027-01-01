@@ -11,8 +11,8 @@ use crate::setup::AskedBy;
 use crate::thread::{ForkAt, SentMessage, Thread};
 use lithium_protocol::request;
 use lithium_protocol::{
-    At, Call, ClientMessage, Deleted, Delivered, Ended, Failure, FileMatches, Found, Replies, RequestId, SentFile,
-    Source, Streamed, Subscription, ThreadId,
+    At, Call, ClientMessage, Deleted, Delivered, Ended, Failure, FileMatches, Found, RESUME_LISTINGS, Replies,
+    RequestId, SentFile, Source, Streamed, Subscription, ThreadId,
 };
 use std::io;
 use std::path::Path;
@@ -145,18 +145,28 @@ impl<W> Connection<'_, W> {
                 self.open_numbered(asked.replier(request), asked.streamer(request), source)
             }
             ClientMessage::Workspace(asked) => {
-                let source = Ok(WorkspaceFeed::of(daemon.clone(), self.caller.is_linked(), asked.proxy_addresses));
-                self.open_numbered(asked.replier(request), asked.streamer(request), source)
+                let (reply, streamer) = (asked.replier(request), asked.streamer(request));
+                let source = WorkspaceFeed::of(
+                    daemon.clone(),
+                    self.caller.is_linked(),
+                    self.hello.offers(RESUME_LISTINGS),
+                    asked,
+                );
+                self.open_numbered(reply, streamer, Ok(source))
             }
             // Another machine's client has no say in this machine's group.
             ClientMessage::Group(asked) => {
+                let (reply, streamer) = (asked.replier(request), asked.streamer(request).packing_for(&self.hello));
                 let source = match self.caller.is_linked() {
                     true => Err(Failure::refused("a client of another machine does not follow this machine's group")),
-                    false => Ok(GroupFeed::of(daemon.clone(), asked.changes, self.caller == Caller::Local)),
+                    false => Ok(GroupFeed::of(
+                        daemon.clone(),
+                        self.caller == Caller::Local,
+                        self.hello.offers(RESUME_LISTINGS),
+                        asked,
+                    )),
                 };
-                // Which opens on everything the other machines list.
-                let streamer = asked.streamer(request).packing_for(&self.hello);
-                self.open_stream(asked.replier(request), streamer, source)
+                self.open_stream(reply, streamer, source)
             }
             ClientMessage::Schedules(asked) => {
                 let source = Ok(ScheduleFeed::of(daemon.clone()));

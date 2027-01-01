@@ -96,12 +96,12 @@ impl Route {
         }
     }
 
-    /// What a link to the daemon itself says first.
-    fn hello(&self) -> Hello {
-        match &self.0 {
-            Through::Local(..) => Hello::current(),
-            Through::Paired(_) => Hello::over_network(),
+    fn hello(&self, linked: bool) -> Hello {
+        let mut hello = if linked || self.paired_with().is_some() { Hello::over_network() } else { Hello::current() };
+        if self.paired_with().is_some() {
+            hello.capabilities.push(lithium_protocol::RESUME_LISTINGS.into());
         }
+        hello
     }
 
     /// Who answers there, as an error names it.
@@ -689,7 +689,7 @@ impl Link {
             _ => return Err(ConnectFailure::refused(io::Error::other("the daemon answered with what was not asked"))),
         }
         let exchange = async {
-            link.writer.write_all(&encode(&Hello::over_network())).await?;
+            link.writer.write_all(&encode(&route.hello(true))).await?;
             next_line(&mut link.lines).await
         };
         let line = tokio::time::timeout(HELLO_WITHIN, exchange)
@@ -768,7 +768,7 @@ impl Link {
     }
 
     async fn connect_within(route: &Route, hello_within: Duration) -> Result<Self, ConnectFailure> {
-        let link = Self::meet(route, hello_within, &encode(&route.hello())).await?;
+        let link = Self::meet(route, hello_within, &encode(&route.hello(false))).await?;
         if !link.threads.is_compatible() {
             return Err(unmatched(route.paired_with(), None, link.threads.protocol, PROTOCOL_VERSION));
         }
@@ -851,7 +851,9 @@ impl Link {
         };
         self.writer.write_all(&encode(&asking(request::LeaveStream { stream: asked.id }))).await?;
         match first {
-            Ok(Streamed::Item(WorkspaceUpdate::Snapshot { workspace })) => {
+            Ok(Streamed::Item(
+                WorkspaceUpdate::Snapshot { workspace } | WorkspaceUpdate::Resumable { workspace, .. },
+            )) => {
                 let Workspace { projects, threads, .. } = *workspace;
                 Ok((projects, threads))
             }

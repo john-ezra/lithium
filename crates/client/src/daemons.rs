@@ -23,7 +23,7 @@ use crate::response::{self, Response};
 use crate::revision::Revision;
 use crate::schedules::Schedules;
 use crate::settings::adding;
-use crate::thread_list::{ListCopy, Places};
+use crate::thread_list::{ListCopy, Listings, Places};
 use crate::unsent::{self, Draft, DraftOf, Edit, EditEnd, EditTakenUp, Parked, Start, StartChoice, Unsent, above};
 use lithium_protocol::machines::{MachineKind, MachinesRequest, ReachableBy};
 use lithium_protocol::{
@@ -77,6 +77,8 @@ pub struct Daemons {
     refused_actions: HashMap<DraftOf, String>,
     grouping: Grouping,
     list: ListCopy,
+    /// The group's own copy, distinct from the direct workspaces that can take precedence on screen.
+    listings: Listings,
     pub(crate) schedules: Schedules,
     /// What happened as the messages taken were folded in that the copy cannot say, told before anything more is
     /// taken.
@@ -112,6 +114,7 @@ struct Daemon {
     outlines: HashMap<ThreadId, Outlined>,
     /// The current connection's stream of the workspace.
     workspace: Cell<Option<RequestId>>,
+    resume: Option<workspace::Resume>,
     /// The current connection's stream of the scheduled tasks, where they are followed.
     schedules: Option<RequestId>,
     /// Until a side chat opens, its first message has no thread to hold it under in `submitted`.
@@ -754,6 +757,7 @@ impl Daemons {
             unsent: Unsent::default(),
             refused_actions: HashMap::new(),
             list: ListCopy::default(),
+            listings: Listings::default(),
             schedules: Schedules::default(),
             told: VecDeque::new(),
             start_refused: None,
@@ -1170,6 +1174,7 @@ impl Daemons {
         let models = self.models.clone();
         let asked = self.asked.get_mut().remove(&machine).unwrap_or_default();
         let streams = self.streams.get_mut().remove(&machine).unwrap_or_default();
+        self.hold_workspace(machine);
         if let Some(places) = self.list.change(|list| list.dropped(machine)) {
             self.remember_projects(machine, &places);
         }
@@ -2144,6 +2149,9 @@ impl Daemons {
     }
 
     fn forget_workspace(&mut self, machine: Machine) {
+        if let Some(daemon) = self.each.get_mut(&machine) {
+            daemon.resume = None;
+        }
         self.grouping.forget(machine);
         self.git_revision.bump();
         self.offers.forget(machine);
