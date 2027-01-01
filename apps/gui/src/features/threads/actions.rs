@@ -17,12 +17,11 @@ use lithium_client::client::{Outcome, Ticket};
 use lithium_client::daemons::Page;
 use lithium_client::data::{ArchiveWorktree, OrganizeAction, RemovableWorktree};
 use lithium_client::group::GroupKey;
-use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::listing::{self, Chosen, DraftId, Shelving, Spot};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::project::ProjectResponse;
-use lithium_client::response::thread::{RetitleOutcome, ThreadResponse};
+use lithium_client::response::thread::ThreadResponse;
 use lithium_client::settings::{self, adding};
 
 /// What the list asked of a daemon, kept by the ticket its answer comes back under.
@@ -418,8 +417,7 @@ impl Threads {
         let Some(thread) = read.list().threads.get(&at) else { return };
         let target = DeleteTarget { at, archived: thread.place.archived.is_some() };
         if self.deleting.contains(&at) {
-            let said = "It is being deleted already: the daemon has yet to answer.".to_owned();
-            return self.report(target.archived, said, true, cx);
+            return self.report(target.archived, listing::BEING_DELETED.to_owned(), true, cx);
         }
         if matches!(self.confirming, Some(Removal::Checking(asking)) if asking == target) {
             return;
@@ -459,10 +457,7 @@ impl Threads {
             return;
         }
         let title = one_line(&thread.title);
-        let question = match title.as_str() {
-            "" => "Delete this new thread?".to_owned(),
-            title => format!("Delete “{title}”?"),
-        };
+        let question = listing::deletion_question(&title);
         let mut says = listing::deletion_says(read.list(), read.family(), at);
         let (offer, losing) = removable.map(listing::worktree_offer).unzip();
         says.extend(offer);
@@ -561,12 +556,6 @@ impl Threads {
             return false;
         }
         let Some(awaited) = self.awaiting.remove(&ticket) else { return false };
-        let refused = |outcome: &Outcome| match outcome {
-            Outcome::Response(Response::Refused(reason)) => Some(reason.clone()),
-            Outcome::Dropped => Some(DROPPED.to_owned()),
-            Outcome::NotSent(_) => Some(UNREACHED.to_owned()),
-            _ => None,
-        };
         match (awaited, outcome) {
             (
                 Awaiting::Organize { thread, change, leaving },
@@ -579,16 +568,16 @@ impl Threads {
                 self.organized(thread, &change, Ok(*worktree), cx);
             }
             (Awaiting::Organize { thread, change, .. }, outcome) => {
-                if let Some(reason) = refused(outcome) {
-                    self.organized(thread, &change, Err(&reason), cx);
+                if let Some(reason) = outcome.refused() {
+                    self.organized(thread, &change, Err(reason), cx);
                 }
             }
             (Awaiting::TurnIntoProject(title), Outcome::Response(Response::Project(ProjectResponse::Changed))) => {
-                self.say(format!("Project created: {}", one_line(&title)), false);
+                self.say(listing::turned_said(&one_line(&title)), false);
             }
             (Awaiting::TurnIntoProject(_), outcome) => {
-                if let Some(reason) = refused(outcome) {
-                    self.say(format!("Could not turn thread into a project: {reason}"), true);
+                if let Some(reason) = outcome.refused() {
+                    self.say(listing::not_turned(reason), true);
                 }
             }
             (Awaiting::NoProject(machine), Outcome::Response(Response::Project(ProjectResponse::Made(project)))) => {
@@ -603,29 +592,23 @@ impl Threads {
                 cx.emit(Ask::New { machine, folder, text: None });
             }
             (Awaiting::NoProject(_), outcome) => {
-                if let Some(reason) = refused(outcome) {
+                if let Some(reason) = outcome.refused() {
                     self.say(format!("Could not start without a project: {reason}"), true);
                 }
             }
             (Awaiting::Retitle, Outcome::Response(Response::Thread(ThreadResponse::Retitled(retitled)))) => {
-                match retitled {
-                    RetitleOutcome::Renamed => {}
-                    RetitleOutcome::Kept => {
-                        self.say("Title kept: the current title already fits this thread.".to_owned(), false);
-                    }
-                    RetitleOutcome::Failed { reason } => {
-                        self.say(format!("Failed to regenerate the thread's title: {reason}"), true);
-                    }
+                if let Some((said, refusing)) = listing::retitled_said(retitled, str::to_owned) {
+                    self.say(said, refusing);
                 }
             }
             (Awaiting::Retitle, outcome) => {
-                if refused(outcome).is_some() {
-                    self.say("Not regenerated, as the daemon could not be reached.".to_owned(), true);
+                if outcome.refused().is_some() {
+                    self.say(listing::NOT_RETITLED.to_owned(), true);
                 }
             }
             (Awaiting::Unread, outcome) => {
-                if refused(outcome).is_some() {
-                    self.say("Not marked unread, as the daemon could not be reached.".to_owned(), true);
+                if outcome.refused().is_some() {
+                    self.say(listing::NOT_MARKED_UNREAD.to_owned(), true);
                 }
             }
             (Awaiting::Remove(named), Outcome::Response(Response::Project(ProjectResponse::Removed))) => {
@@ -633,12 +616,12 @@ impl Threads {
             }
             (Awaiting::Remove(_), Outcome::Dropped) => self.say(listing::REMOVE_DROPPED.to_owned(), true),
             (Awaiting::Remove(_), outcome) => {
-                if let Some(reason) = refused(outcome) {
+                if let Some(reason) = outcome.refused() {
                     self.say(format!("Cannot remove it: {reason}"), true);
                 }
             }
             (Awaiting::RenameProject, outcome) => {
-                if let Some(reason) = refused(outcome) {
+                if let Some(reason) = outcome.refused() {
                     self.say(format!("Cannot rename it: {reason}"), true);
                 }
             }
@@ -652,21 +635,21 @@ impl Threads {
                     }
                     outcome => {
                         self.confirming = None;
-                        if let Some(reason) = refused(outcome) {
-                            self.report(target.archived, format!("Cannot delete it: {}", one_line(&reason)), true, cx);
+                        if let Some(reason) = outcome.refused() {
+                            self.report(target.archived, listing::not_deleted(&one_line(reason)), true, cx);
                         }
                     }
                 }
             }
             (Awaiting::Delete(target, named, remove_worktree), outcome) => {
                 self.deleting.remove(&target.at);
-                match (outcome, refused(outcome)) {
+                match (outcome, outcome.refused()) {
                     (Outcome::Response(Response::Thread(ThreadResponse::Deleted(not_removed))), _) => {
                         let not_removed = not_removed.as_deref().map(one_line);
                         let said = listing::deleted_said(&named, remove_worktree, not_removed.as_deref());
                         self.report(target.archived, said, not_removed.is_some(), cx);
                     }
-                    (_, Some(reason)) => self.report(target.archived, format!("Cannot delete it: {reason}"), true, cx),
+                    (_, Some(reason)) => self.report(target.archived, listing::not_deleted(reason), true, cx),
                     _ => {}
                 }
             }
@@ -693,10 +676,9 @@ impl Threads {
             }
             return;
         }
-        let (verb, _) = listing::organized_words(change);
         let archived = *change == OrganizeAction::Unarchive;
         match result {
-            Err(reason) => self.report(archived, format!("Cannot {verb} it: {reason}"), true, cx),
+            Err(reason) => self.report(archived, listing::not_organized(change, reason), true, cx),
             Ok(worktree) => {
                 let title = read.list().threads.get(&thread).map(|thread| one_line(&thread.title)).unwrap_or_default();
                 if !archived && let Some(said) = listing::organized_said(change, &title, worktree) {

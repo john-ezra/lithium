@@ -38,6 +38,8 @@ pub mod said {
     pub const CANCEL: &str = "Cancel";
     /// Closes what was said, where there is nothing to choose.
     pub const OK: &str = "OK";
+    /// The button that gives a thread the title typed.
+    pub const RENAME: &str = "Rename";
     /// The button that pairs with the machine a link opened while paired came from.
     pub const REPLACE_CONFIRM: &str = "Pair";
 

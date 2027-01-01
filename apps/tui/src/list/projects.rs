@@ -251,7 +251,7 @@ impl List {
     }
 
     pub(super) fn turned(&mut self, app: &App, title: &str) {
-        self.say(format!("Project created: {}", one_line(app, title)));
+        self.say(lithium_client::listing::turned_said(&one_line(app, title)));
     }
 
     /// Use the chosen row to identify the project. Resolve its preferred checkout when the draft opens.

@@ -35,6 +35,32 @@ struct Tag: View {
     }
 }
 
+/// Something said over the list until its user closes it.
+struct Closing: View {
+    @Environment(\.look) private var look
+    let words: String
+    let color: Color
+    let close: () -> Void
+
+    var body: some View {
+        VStack(spacing: Size.unit * 2) {
+            Text(words).foregroundStyle(color)
+            Button(said.ok, action: close)
+                .font(.sans(Size.small, relativeTo: .footnote, face: .emphasis))
+                .tint(Color(look.palette.accent))
+        }
+        .font(.sans(Size.small, relativeTo: .footnote))
+        .multilineTextAlignment(.center)
+        .padding(Size.unit * 4)
+        .background(Color(look.tones.float), in: .rect(cornerRadius: Round.float))
+        .overlay {
+            RoundedRectangle(cornerRadius: Round.float).strokeBorder(Color(look.tones.line), lineWidth: Size.hairline)
+        }
+        .padding(.horizontal, Size.margin)
+        .padding(.bottom, Size.unit * 4)
+    }
+}
+
 /// The head of a page over the list: the way back, whose page it is and where that is, and what stands at its end.
 struct Head<Ends: View>: View {
     @Environment(\.look) private var look
