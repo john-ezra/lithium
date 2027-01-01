@@ -181,6 +181,35 @@ final class Phone {
         session?.showSettled(open: open)
     }
 
+    /// The menu of a thread's row, as the thread stands. It is worked out from the page, as far as SwiftUI can tell: it
+    /// makes a menu anew only as something the menu read changes, and it cannot see what the library reads.
+    func actions(_ thread: ThreadAt) -> [ThreadAction] {
+        guard page != nil else { return [] }
+        return session?.actions(thread: thread) ?? []
+    }
+
+    func act(_ thread: ThreadAt, _ act: Act) {
+        session?.act(thread: thread, act: act)
+    }
+
+    func rename(_ thread: ThreadAt, _ typed: String) {
+        session?.rename(thread: thread, typed: typed)
+    }
+
+    func delete(_ thread: ThreadAt, worktree: Bool) {
+        session?.delete(thread: thread, worktree: worktree)
+    }
+
+    /// What the list asked is answered or put away.
+    func closeAsked() {
+        session?.closeAsked()
+    }
+
+    /// What the list said has been read.
+    func closeSaid() {
+        session?.closeSaid()
+    }
+
     /// Whether the machine the phone is paired with still has it, as far as the phone knows.
     private func paired() -> Bool {
         page?.connection.over == false

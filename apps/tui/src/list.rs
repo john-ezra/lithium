@@ -391,8 +391,7 @@ impl List {
         if self.answered_on_shelf(thread, change, Err(&shown_reason(app, reason))) {
             return None;
         }
-        let (verb, _) = organizing(change);
-        Some(format!("Cannot {verb} it: {}", shown_reason(app, reason)))
+        Some(listing::not_organized(change, &shown_reason(app, reason)))
     }
 
     /// Whether the answer was for a thread archived with the shelf, which is told of with the rest.
@@ -420,17 +419,9 @@ impl List {
     }
 
     fn retitled(&mut self, app: &App, retitled: &RetitleOutcome) {
-        self.said = match retitled {
-            RetitleOutcome::Renamed => return,
-            RetitleOutcome::Kept => Some(StatusLine {
-                text: "Title kept: the current title already fits this thread.".to_owned(),
-                refusing: false,
-            }),
-            RetitleOutcome::Failed { reason } => Some(StatusLine {
-                text: format!("Failed to regenerate the thread's title: {}", shown_reason(app, reason)),
-                refusing: true,
-            }),
-        };
+        if let Some((text, refusing)) = listing::retitled_said(retitled, |reason| shown_reason(app, reason)) {
+            self.said = Some(StatusLine { text, refusing });
+        }
     }
 
     /// `reason` comes from outside, so it goes through [`shown_reason`] and nothing in it reaches past it.
@@ -744,11 +735,11 @@ impl List {
                     cx.hear(ticket);
                     self.awaiting.insert(ticket, Awaiting::Retitle);
                 }
-                return self.sent(asked.is_ok(), "Not regenerated");
+                return self.sent(asked.is_ok(), listing::NOT_RETITLED);
             }
             Command::ToggleRead => {
                 let sent = cx.daemons().mark_unread(id).is_ok();
-                return self.sent(sent, "Not marked unread");
+                return self.sent(sent, listing::NOT_MARKED_UNREAD);
             }
             _ => return,
         };
@@ -757,7 +748,7 @@ impl List {
 
     fn sent(&mut self, sent: bool, unsent: &str) {
         if !sent {
-            self.tell(format!("{unsent}, as the daemon could not be reached."));
+            self.tell(unsent.to_owned());
         }
     }
 
@@ -888,10 +879,10 @@ impl Feature for List {
                 self.turned(app, &title);
             }
             (Awaiting::TurnIntoProject(_), Answer::Response(Response::Refused(reason))) => {
-                self.tell(format!("Could not turn thread into a project: {}", shown_reason(app, &reason)));
+                self.tell(listing::not_turned(&shown_reason(app, &reason)));
             }
             (Awaiting::TurnIntoProject(_), Answer::Dropped) => {
-                self.tell(format!("Could not turn thread into a project: {}", shown_reason(app, DROPPED)));
+                self.tell(listing::not_turned(&shown_reason(app, DROPPED)));
             }
             (Awaiting::NoProject, Answer::Response(Response::Project(ProjectResponse::Made(project)))) => {
                 let project = ProjectAt::new(machine, project);

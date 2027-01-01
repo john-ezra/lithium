@@ -150,7 +150,7 @@ impl List {
 
     pub fn not_deleted(&mut self, app: &App, thread: ThreadAt, reason: &str) {
         self.removal.deleting.remove(&thread);
-        self.tell(format!("Cannot delete it: {}", shown_reason(app, reason)));
+        self.tell(listing::not_deleted(&shown_reason(app, reason)));
     }
 
     /// As a removal is said.
@@ -204,8 +204,11 @@ impl List {
             Target::Project(id) => cx.model().removing(id),
         };
         if pending {
-            let being = if confirmation.is_removal() { "removed" } else { "deleted" };
-            self.tell(format!("It is being {being} already: the daemon has yet to answer."));
+            let being = match confirmation.is_removal() {
+                true => "It is being removed already: the daemon has yet to answer.",
+                false => listing::BEING_DELETED,
+            };
+            self.tell(being.to_owned());
         } else if self.whole(app, &confirmation).is_none() {
             self.tell(too_small(&confirmation));
         } else {
@@ -287,11 +290,10 @@ impl List {
         let room = self.popup.room();
         let controls = confirming.choices().rows(app, usize::from(room.width()))?;
         let rows = usize::from(room.height()).saturating_sub(says.len() + controls);
-        let question = if title.is_empty() {
-            wrapped(app, "Delete this new thread?", inside)
-        } else {
-            let full = wrapped(app, &format!("Delete “{title}”?"), inside);
-            if full.len() <= rows { full } else { question(app, "Delete “", &title, "”?", inside)? }
+        let full = wrapped(app, &listing::deletion_question(&title), inside);
+        let question = match title.is_empty() || full.len() <= rows {
+            true => full,
+            false => question(app, "Delete “", &title, "”?", inside)?,
         };
         Some(Warning { question, says })
     }

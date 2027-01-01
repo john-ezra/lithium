@@ -82,7 +82,7 @@ private struct Replacing: View {
         switch pairing {
         case .waiting:
             if let untold {
-                Closing(words: untold, ink: look.palette.muted) { phone.closeUntold() }
+                Closing(words: untold, color: Color(look.palette.muted)) { phone.closeUntold() }
             }
         case .working:
             HStack(spacing: Size.unit * 2) {
@@ -94,34 +94,8 @@ private struct Replacing: View {
             .background(Color(look.tones.float), in: .rect(cornerRadius: Round.float))
             .padding(.bottom, Size.unit * 4)
         case .refused(let reason):
-            Closing(words: reason, ink: look.palette.error) { phone.closeRefusal() }
+            Closing(words: reason, color: Color(look.palette.error)) { phone.closeRefusal() }
         }
-    }
-}
-
-/// Something said over the list until its user closes it.
-private struct Closing: View {
-    @Environment(\.look) private var look
-    let words: String
-    let ink: Rgb
-    let close: () -> Void
-
-    var body: some View {
-        VStack(spacing: Size.unit * 2) {
-            Text(words).foregroundStyle(Color(ink))
-            Button(said.ok, action: close)
-                .font(.sans(Size.small, relativeTo: .footnote, face: .emphasis))
-                .tint(Color(look.palette.accent))
-        }
-        .font(.sans(Size.small, relativeTo: .footnote))
-        .multilineTextAlignment(.center)
-        .padding(Size.unit * 4)
-        .background(Color(look.tones.float), in: .rect(cornerRadius: Round.float))
-        .overlay {
-            RoundedRectangle(cornerRadius: Round.float).strokeBorder(Color(look.tones.line), lineWidth: Size.hairline)
-        }
-        .padding(.horizontal, Size.margin)
-        .padding(.bottom, Size.unit * 4)
     }
 }
 
