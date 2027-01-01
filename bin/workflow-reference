@@ -1,0 +1,26 @@
+#!/usr/bin/env node
+// Writes the script reference in docs/TECHNICAL.md from crates/daemon/src/tools/workflow.md, which an agent is shown when
+// it writes a workflow, so that both readers have one text. The guide is the source because it is built into the daemon,
+// and a release counts a change to the daemon only under crates/. With --check it writes nothing and exits 1 where the
+// manual has fallen behind.
+const { readFileSync, writeFileSync } = require("node:fs");
+const { join } = require("node:path");
+
+const manual = join(__dirname, "../docs/TECHNICAL.md");
+const guide = readFileSync(join(__dirname, "../crates/daemon/src/tools/workflow.md"), "utf8");
+// The user guide says how a person starts one.
+const sections = guide.split(/^(?=## )/m).slice(1).filter(section => !section.startsWith("## Starting a workflow\n"));
+const reference = sections.join("").trimEnd().replace(/^## /gm, "### ");
+
+const text = readFileSync(manual, "utf8");
+const parts = text.split(/(<!-- From bin\/workflow-reference\. -->\n|<!-- End of bin\/workflow-reference\. -->)/);
+if (parts.length !== 5) throw Error("docs/TECHNICAL.md does not mark where the script reference goes");
+parts[2] = `\n${reference}\n\n`;
+const written = parts.join("");
+if (written !== text) {
+  if (process.argv[2] === "--check") {
+    console.error("The script reference in docs/TECHNICAL.md is not what workflow.md says. Run bin/workflow-reference.");
+    process.exit(1);
+  }
+  writeFileSync(manual, written);
+}

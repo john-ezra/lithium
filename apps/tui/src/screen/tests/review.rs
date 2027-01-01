@@ -148,7 +148,8 @@ fn on_a_terminal_too_short_for_the_keys_they_do_nothing_and_nothing_names_them()
 /// A reply is acted on by the agent and cannot be taken back.
 #[test]
 fn a_click_opens_review_and_a_drag_cannot_answer() {
-    let (app, sent) = waiting_question(80, 30, vec![library()]);
+    let (app, sent) = questioned(80, 30, vec![library()]);
+    app.press("escape");
     let frame = settled(&app);
     let review = frame.lines().position(|line| line.contains("review")).unwrap() as u16;
     app.click(10, review);
@@ -218,7 +219,7 @@ fn a_childs_partial_answer_survives_a_parent_approval() {
     settled(&app);
     app.proxy().send(OutlineSaid(child)).unwrap();
     settled(&app);
-    for key in ["tab", "up", "enter"] {
+    for key in ["up", "enter"] {
         app.press(key);
     }
     app.type_text("Try another library");
@@ -234,7 +235,7 @@ fn a_childs_partial_answer_survives_a_parent_approval() {
     assert!(!sent.borrow().iter().any(|msg| matches!(msg, ClientMessage::Answer(_) | ClientMessage::Reply(_))));
     app.proxy().send(event(ThreadEvent::Answered { item: ItemId(3), answer: Answer::Allow, at: None })).unwrap();
     settled(&app);
-    for key in ["tab", "up", "enter", "enter"] {
+    for key in ["up", "enter", "enter"] {
         app.press(key);
     }
     let replies = vec![Reply::Wrote("Try another library".to_owned())];

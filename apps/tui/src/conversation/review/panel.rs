@@ -81,6 +81,7 @@ impl Review {
         app: &App,
         requests: &Requests,
         contents: &HashMap<ContentHash, FetchState>,
+        drafting: bool,
     ) -> Option<page::RequestRows> {
         if !self.core.reviewing() {
             let pending = self.core.asking().is_some() || self.core.private(&requests.thread).is_some();
@@ -111,6 +112,7 @@ impl Review {
                     glance: rows(glanced),
                     minimum_glance: if glance.more() { rows(glanced.min(2)) } else { rows(glanced) },
                     keys: rows(keys),
+                    ..Default::default()
                 }
             }
             Answering::Question(call) => {
@@ -126,7 +128,12 @@ impl Review {
                 } else {
                     0
                 };
-                page::RequestRows { line: rows(line), lead, keys: rows(keys), ..Default::default() }
+                let draft = match drafting {
+                    false => page::DraftRows::None,
+                    true if self.core.offered() => page::DraftRows::Typing,
+                    true => page::DraftRows::IfRoom,
+                };
+                page::RequestRows { line: rows(line), lead, keys: rows(keys), draft, ..Default::default() }
             }
         };
         Some(request)
@@ -151,7 +158,7 @@ impl Review {
         panel.own_label.clear();
         panel.rows.afresh();
         let current = self.core.current(&requests.thread);
-        let Some((asking, item)) = current.filter(|(asking, _)| asking.reviewing && rows.keys > 0) else {
+        let Some((asking, item)) = current.filter(|(asking, _)| asking.expanded() && rows.keys > 0) else {
             panel.named.show(Vec::new());
             panel.answers.visible(false);
             panel.lines.under.visible(false);
@@ -199,7 +206,12 @@ impl Review {
                     Some(question) => self.draw_own(app, room, question, asking, call),
                     None => _ = panel.own.visible(false),
                 }
-                (line, Vec::new(), question::hints(call, questions), QUESTION_PADDING)
+                let hints = if self.drafting() {
+                    vec![Hint::control("tab", "answer")]
+                } else {
+                    question::hints(call, questions)
+                };
+                (line, Vec::new(), hints, QUESTION_PADDING)
             }
         };
         let buttons = buttons.into_iter().map(|row| row.line(|at| panel.rows.click((asking.thread, asking.item, at))));

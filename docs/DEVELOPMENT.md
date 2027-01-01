@@ -84,7 +84,7 @@ Run the workspace check suite before opening a pull request:
 bin/check
 ```
 
-`bin/check` fetches OpenTUI if missing, checks formatting with `cargo fmt`, runs Clippy with warnings denied, and runs workspace tests, doctests, `bin/crate-notices`, and an advisory `bin/codex-schema --check`.
+`bin/check` fetches OpenTUI if missing, checks formatting with `cargo fmt`, runs Clippy with warnings denied, and runs workspace tests, doctests, `bin/crate-notices`, `bin/workflow-reference --check`, and an advisory `bin/codex-schema --check`.
 
 > [!NOTE]
 > File and network reach checks run on Linux only. On Linux, `bin/check` runs `lithium-reach` with the allowlist in [`crates/reach/src/allowed.rs`](../crates/reach/src/allowed.rs) against the `test` agent and a fake `claude` binary. On macOS, `bin/check` runs every other check and prints that file and network reach was not observed.
@@ -203,10 +203,11 @@ xcrun simctl delete "$device"
 
 `xcrun simctl create` picks the newest installed iOS runtime, and `appearance` accepts `dark` or `light`.
 
-## Measuring, Codex schema, and prices
+## Measuring, generated files, and prices
 
 | Command | Purpose |
 | --- | --- |
 | `bin/measure` | Benchmark daemon write amplification, disk overhead, and 5,000-line diff rendering using temporary files under `target/`. |
 | `bin/codex-schema` | Regenerate `crates/daemon/src/codex/schema/schema.json` from `codex` on `PATH`; pass `--check` to detect drift. Update `SCHEMA_OF` in `crates/daemon/src/codex/protocol.rs` and record scrubbed fixtures with `cargo run -p lithiumd --example codex-record`. |
+| `bin/workflow-reference` | Rewrite the script reference in `docs/TECHNICAL.md` from `crates/daemon/src/tools/workflow.md`, the guide an agent reads before it writes a workflow. Run it after editing that guide; `--check` fails when the manual is behind. |
 | `bin/prices` | Refresh `crates/daemon/src/usage/prices.json` from LiteLLM's price list using `curl` and `jq`. Inspect the diff before committing. |

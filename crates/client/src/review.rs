@@ -3,9 +3,9 @@
 //! answered together, in [`question`], a project secret as it is typed into a private request, in [`secret`], the
 //! answers begun and kept while the user looks elsewhere, and the words of all of them.
 //!
-//! A review belongs to one request. Each request needs its own review, which opens with nothing selected, and leaving
-//! it keeps only the user's work, never a highlighted action: a response selected for one request can never answer
-//! another, and nothing is answered against a request that changed under the user.
+//! Questions open as soon as they can be answered. Approvals wait for Review. Each opens with nothing selected, and
+//! leaving keeps only the user's work, never a highlighted action. A response selected for one request can never
+//! answer another, and nothing is answered against a request that changed under the user.
 
 pub mod details;
 pub mod question;
@@ -290,10 +290,30 @@ pub struct Open {
     pub shown: Item,
     /// Told apart by it from every request this review followed before, the same one as it read otherwise among them.
     pub number: u64,
-    pub reviewing: bool,
-    /// Answered by [`Review::tap`], and the thread has yet to show it.
-    pub sent: bool,
+    state: State,
     pub answering: Answering,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    New,
+    /// The choices are on screen. An existing draft can still take the user's typing.
+    Offered,
+    Reviewing,
+    /// The user returned to the message box. Updates must not reopen the same question.
+    Closed,
+    /// Answered by [`Review::tap`], and the thread has yet to show it.
+    Sent,
+}
+
+impl Open {
+    pub fn expanded(&self) -> bool {
+        matches!(self.state, State::Offered | State::Reviewing)
+    }
+
+    pub fn sent(&self) -> bool {
+        self.state == State::Sent
+    }
 }
 
 /// What the user had begun of the answer to a request, kept while they look elsewhere and given back while the request
@@ -487,7 +507,7 @@ impl Review {
                     Some((_, questions)) => Answering::Question(Call::new(questions.len())),
                     None => Answering::Approval(Approval::new(&item)),
                 };
-                Open { thread, item: item.id, shown: item, number, reviewing: false, sent: false, answering }
+                Open { thread, item: item.id, shown: item, number, state: State::New, answering }
             });
         }
         let rows = match before == after {
@@ -533,10 +553,22 @@ impl Review {
         Some(ReviewTarget::Private(ThreadAt::new(self.machine, owner), id))
     }
 
+    /// Show a new question once, with any unfinished answers restored. The view can leave the keyboard with
+    /// a draft until the user moves into the question.
+    pub fn open_question(&mut self) {
+        if matches!(self.asking(), Some(Open { state: State::New, answering: Answering::Question(_), .. })) {
+            self.open(State::Offered);
+        }
+    }
+
     /// The review opens on the request that asks, with nothing selected and with what the user had begun of its answer
     /// while it is unchanged. The words the line the user writes in starts with, or `None` where nothing asks.
     pub fn start(&mut self) -> Option<String> {
-        let request = self.asking.as_mut().filter(|request| !request.sent)?;
+        self.open(State::Reviewing)
+    }
+
+    fn open(&mut self, state: State) -> Option<String> {
+        let request = self.asking.as_mut().filter(|request| !request.sent())?;
         let key = (ThreadAt::new(self.machine, request.thread), request.item);
         let saved = self.answers.held().remove(&key);
         let mut line = String::new();
@@ -546,18 +578,32 @@ impl Review {
                 Partial::Feedback(words) => line = words,
             }
         }
-        request.reviewing = true;
+        request.state = state;
         Some(line)
     }
 
     pub fn reviewing(&self) -> bool {
-        self.asking.as_ref().is_some_and(|asking| asking.reviewing)
+        self.asking().is_some_and(Open::expanded)
+    }
+
+    /// Whether the user has yet to interact with a question that opened by itself.
+    pub fn offered(&self) -> bool {
+        self.asking().is_some_and(|asking| asking.state == State::Offered)
+    }
+
+    /// Losing the connection or the room to answer is temporary. Only a question reopens when it returns.
+    pub fn suspend(&mut self, line: &str) {
+        self.close(line, State::New);
     }
 
     /// The review closes without answering, keeping what the user wrote or picked, and nothing selected.
     pub fn leave(&mut self, line: &str) {
-        let Some(request) = self.asking.as_mut().filter(|request| request.reviewing) else { return };
-        request.reviewing = false;
+        self.close(line, State::Closed);
+    }
+
+    fn close(&mut self, line: &str, state: State) {
+        let Some(request) = self.asking.as_mut().filter(|request| request.expanded()) else { return };
+        request.state = state;
         let answer = match &mut request.answering {
             Answering::Question(call) => {
                 call.pause(line);
@@ -657,6 +703,9 @@ impl Review {
             self.leave(line);
             return Reviewed::Taken;
         }
+        if let Some(asking) = self.asking.as_mut().filter(|asking| asking.state == State::Offered) {
+            asking.state = State::Reviewing;
+        }
         let Some(request) = self.validated(thread) else { return Reviewed::Taken };
         if let Answering::Approval(_) = request.answering
             && let Some(on) = [("ctrl+pageup", false), ("ctrl+pagedown", true)]
@@ -746,7 +795,7 @@ impl Review {
     /// that reads otherwise now or for one answered already, nor of one on another question than the call shows. What
     /// it sends, the request then stands as sent.
     pub fn tap(&mut self, thread: &Thread, number: u64, tap: Tap, line: &str) -> Reviewed {
-        if !self.validated(thread).is_some_and(|asking| asking.reviewing && asking.number == number) {
+        if !self.validated(thread).is_some_and(|asking| asking.expanded() && asking.number == number) {
             return Reviewed::Taken;
         }
         let Some(asking) = self.asking.as_mut() else { return Reviewed::Taken };
@@ -779,10 +828,7 @@ impl Review {
             _ => Reviewed::Taken,
         };
         if reviewed.sends() {
-            self.leave(line);
-            if let Some(asking) = &mut self.asking {
-                asking.sent = true;
-            }
+            self.close(line, State::Sent);
         }
         reviewed
     }
@@ -814,8 +860,8 @@ impl Review {
             _ => false,
         };
         match &mut self.asking {
-            Some(asking) if lost && asking.sent => {
-                asking.sent = false;
+            Some(asking) if lost && asking.sent() => {
+                asking.state = State::New;
                 true
             }
             _ => false,
@@ -825,10 +871,11 @@ impl Review {
     /// A click on the button or row at `at`: on an approval's button it selects it, or, already selected, chooses it;
     /// on a question's row it marks it, or, already marked, picks it.
     pub fn point(&mut self, thread: &Thread, at: usize, line: &str) -> Reviewed {
-        if self.validated(thread).is_none() {
+        if !self.validated(thread).is_some_and(Open::expanded) {
             return Reviewed::Taken;
         }
         let Some(asking) = self.asking.as_mut() else { return Reviewed::Taken };
+        asking.state = State::Reviewing;
         let reviewed = match &mut asking.answering {
             Answering::Approval(approval) => {
                 if approval.selected != Some(at) {

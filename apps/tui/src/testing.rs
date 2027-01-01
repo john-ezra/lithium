@@ -944,12 +944,22 @@ pub(crate) fn features() -> Question {
     )
 }
 
-pub(crate) fn waiting_question(
+pub(crate) fn questioned(
     width: u16,
     height: u16,
     questions: Vec<Question>,
 ) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+    questioned_over_draft(width, height, questions, "")
+}
+
+pub(crate) fn questioned_over_draft(
+    width: u16,
+    height: u16,
+    questions: Vec<Question>,
+    draft: &str,
+) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
     let (app, sent) = showing(width, height, earlier());
+    app.type_text(draft);
     for message in [
         waiting(2, "Pick a date library"),
         event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
@@ -957,17 +967,6 @@ pub(crate) fn waiting_question(
     ] {
         app.proxy().send(message).unwrap();
     }
-    settled(&app);
-    (app, sent)
-}
-
-pub(crate) fn questioned(
-    width: u16,
-    height: u16,
-    questions: Vec<Question>,
-) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
-    let (app, sent) = waiting_question(width, height, questions);
-    app.press("tab");
     settled(&app);
     (app, sent)
 }

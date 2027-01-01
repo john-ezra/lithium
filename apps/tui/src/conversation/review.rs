@@ -40,7 +40,7 @@ impl Conversation {
     }
 
     pub(super) fn can_review(&self) -> bool {
-        self.reachable && self.pending().is_some() && !self.review.core.reviewing()
+        self.reachable && self.pending().is_some() && !self.holds_keys()
     }
 
     pub(super) fn start_review(&mut self, app: &App, cx: &mut dyn Context) {
@@ -63,7 +63,7 @@ impl Conversation {
 
     /// Composer hints are drawn before this frame gives Review its rows.
     pub fn reviewing_approval(&self) -> bool {
-        matches!(self.review.core.asking(), Some(Open { reviewing: true, answering: Answering::Approval(_), .. }))
+        self.review.core.reviewing() && self.review.approval().is_some()
     }
 
     pub fn holds_keys(&self) -> bool {
@@ -78,8 +78,16 @@ impl Conversation {
         }
     }
 
-    pub fn wants(&mut self, app: &App) -> Option<page::RequestRows> {
-        self.review.wants(app, &self.requests(), &self.contents)
+    pub fn wants(&mut self, app: &App, drafting: bool) -> Option<page::RequestRows> {
+        if self.review.showing
+            && self.reachable
+            && !self.finding()
+            && self.ending().is_none()
+            && self.review.too_small != Some(self.review.room.size())
+        {
+            self.review.core.open_question();
+        }
+        self.review.wants(app, &self.requests(), &self.contents, drafting)
     }
 
     pub fn answer_hints(&self) -> Vec<Hint> {
@@ -127,7 +135,7 @@ impl Conversation {
     /// Showing is being on screen with the keyboard; not while something covers it or has the keyboard beside it.
     pub fn set_showing(&mut self, app: &App, showing: bool) {
         if !showing {
-            self.leave_review();
+            self.review.suspend();
         }
         self.review.showing = showing;
         self.draw_panel(app);
@@ -190,13 +198,14 @@ impl Review {
     }
 
     pub(super) fn disconnected(&mut self, app: &App, contents: &HashMap<ContentHash, FetchState>) {
-        self.leave();
+        self.suspend();
         self.wrap_approval(app, contents);
     }
 
     fn fit(&mut self, rows: page::Rows) {
-        if rows.keys == 0 && self.core.reviewing() {
-            self.leave();
+        // A menu or a draft can temporarily take the space an unmarked question needs.
+        if rows.keys == 0 && self.core.reviewing() && !self.core.offered() {
+            self.suspend();
             if self.core.asking().is_some() {
                 self.too_small = Some(self.room.size());
             }
@@ -237,8 +246,16 @@ impl Review {
         self.core.leave(&self.panel.own_line.value());
     }
 
+    fn suspend(&mut self) {
+        self.core.suspend(&self.panel.own_line.value());
+    }
+
     fn holds_keys(&self, reachable: bool) -> bool {
-        reachable && self.core.reviewing() && self.given.keys > 0
+        reachable && self.core.reviewing() && self.given.keys > 0 && !self.drafting()
+    }
+
+    fn drafting(&self) -> bool {
+        self.given.message > 0 && self.core.offered()
     }
 
     fn keep_keyboard(&self, reachable: bool) {
@@ -307,8 +324,11 @@ impl Review {
 
     fn point(&mut self, app: &App, requests: &Requests, row: RowClick) -> Option<Did> {
         let (_, _, at) = self.panel.rows.pointed(row)?;
-        if !self.holds_keys(requests.reachable) {
+        if !requests.reachable || self.given.keys == 0 {
             return Some(Did::Taken);
+        }
+        if self.drafting() {
+            app.blur();
         }
         let reviewed = self.core.point(&requests.thread, at, &self.panel.own_line.value());
         Some(self.carry(app, requests, reviewed))
