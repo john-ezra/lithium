@@ -201,6 +201,7 @@ mod tests {
             offer,
             turns: 1,
             terminals: 0,
+            browsers: 0,
             threads: vec![],
         };
         ReleaseStatus { update: Some(update), ..running("1.0.0") }

@@ -49,8 +49,8 @@ from where it runs, and drops any not set there. --keep-settings keeps the
 ones the installed service has, for an installation that takes it over. A
 service turned off at login stays off, and is not started.
 
-Installing again restarts the service. A restart ends running turns and
-processes in thread terminals."
+Installing again restarts the service. A restart ends running turns,
+processes in thread terminals and browser sessions."
     )
 }
 
@@ -458,9 +458,14 @@ impl Service {
         let work = [
             counted(offer.turns, "active turn", "active turns"),
             counted(offer.terminals, "terminal's processes", "terminals' processes"),
+            counted(offer.browsers, "browser session", "browser sessions"),
         ];
         let work: Vec<String> = work.into_iter().flatten().collect();
-        Ok((!work.is_empty()).then(|| work.join(" and ")))
+        Ok(match work.as_slice() {
+            [] => None,
+            [only] => Some(only.clone()),
+            [others @ .., last] => Some(format!("{} and {last}", others.join(", "))),
+        })
     }
 
     /// No service's settings are read back on Windows yet, so nothing there comes to ask.

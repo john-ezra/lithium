@@ -147,21 +147,8 @@ fn common_build<'a>(mut versions: impl Iterator<Item = &'a str>) -> Option<&'a s
 }
 
 fn interruption(name: &str, update: &UpdateOffer) -> Option<String> {
-    let mut ends = Vec::new();
-    match update.turns {
-        0 => {}
-        1 => ends.push("1 active turn".to_owned()),
-        n => ends.push(format!("{n} active turns")),
-    }
-    match update.terminals {
-        0 => {}
-        1 => ends.push("all processes in 1 terminal".to_owned()),
-        n => ends.push(format!("all processes in {n} terminals")),
-    }
-    if ends.is_empty() {
-        return None;
-    }
-    let mut warning = format!("Restarting on {name} will end {}.", ends.join(" and "));
+    let work = lithium_update::interrupted_work(update.turns, update.terminals, update.browsers)?;
+    let mut warning = format!("Restarting on {name} will end {work}.");
     if !update.threads.is_empty() {
         warning.push_str(&format!(" Affected threads include “{}”.", update.threads.join("”, “")));
     }

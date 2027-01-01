@@ -1,4 +1,4 @@
-//! A restart ends every turn under way and every process in the threads' terminals, so it waits on the user's consent.
+//! A restart ends running turns, terminal processes and browser sessions, so it waits on the user's consent.
 //! A restart not made is noted in [`RESTART_PENDING`], so that a later update asks again though nothing newer is
 //! installed.
 
@@ -20,7 +20,7 @@ Usage: lithium update [--yes]
 
 Upgrade Lithium from the channel chosen in Settings > Updates (default Stable).
 Ask before updating multiple packages or restarting the daemon.
-A restart ends running turns and every process in thread terminals.
+A restart ends running turns, processes in thread terminals and browser sessions.
 
   --yes  Install and restart if needed without asking";
 
@@ -152,6 +152,7 @@ impl Update {
                 "Restarting ends {} active {turn} and all processes in {} {terminal}.",
                 offer.turns, offer.terminals
             );
+            warn_browsers(offer.browsers);
             for thread in &offer.threads {
                 println!("  {}", printable_line(thread));
             }
@@ -216,6 +217,7 @@ impl Update {
                 return false;
             };
             println!("{} active turns, {} open terminals.", plan.turns, plan.terminals);
+            warn_browsers(plan.browsers);
             for thread in &plan.threads {
                 println!("  {}", printable_line(thread));
             }
@@ -286,6 +288,14 @@ async fn running_older(socket: &Path, installed: &str) -> bool {
         (Version::parse(&status.running), Version::parse(installed)),
         (Ok(running), Ok(installed)) if running < installed
     )
+}
+
+fn warn_browsers(count: usize) {
+    match count {
+        0 => {}
+        1 => println!("Restarting closes 1 browser session."),
+        n => println!("Restarting closes {n} browser sessions."),
+    }
 }
 
 fn at_work(threads: &[ThreadSummary]) -> String {
