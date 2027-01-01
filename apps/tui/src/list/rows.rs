@@ -6,7 +6,7 @@ use lithium_client::group::{Group, GroupKey};
 use lithium_client::history::Found;
 use lithium_client::keys::Hint;
 use lithium_client::listing::{
-    self, Beside, By, DraftId, Listing, NEW_THREAD, ReadHere, Row, SETTLED, Spot, first, row_shown,
+    self, Beside, By, DraftId, Listing, NEW_THREAD, ReadHere, Row, Shelves, Spot, first, row_shown,
 };
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::revision::Revision;
@@ -21,7 +21,7 @@ pub(crate) fn choice(spot: Spot) -> Option<ListChoice> {
         Spot::Thread(id) => Some(ListChoice::Open(id)),
         Spot::Draft(id) => Some(ListChoice::Draft(id)),
         Spot::Project(key) => Some(ListChoice::Resume(key)),
-        Spot::Settled => None,
+        Spot::Shelf(_) => None,
     }
 }
 
@@ -33,7 +33,7 @@ pub(super) struct Rows {
     /// Otherwise a folder shows only when it has active threads or a new thread is being started in it.
     every_project: bool,
     cursor: Option<Spot>,
-    settled_open: bool,
+    shelves: Shelves,
     /// What the threads are listed under.
     by: By,
     here: Option<ThreadAt>,
@@ -85,7 +85,7 @@ impl Rows {
 
     fn jumps(&self, list: &ThreadList, family: &Family, here: Option<ThreadAt>) -> Listing {
         let here = row_shown(list, family, here);
-        Listing::Projects { here, read: self.read, open: self.settled_open, by: self.by }
+        Listing::Projects { here, read: self.read, shelves: self.shelves, by: self.by }
     }
 
     pub(super) fn listing(&self, list: &ThreadList, family: &Family) -> Listing {
@@ -95,7 +95,7 @@ impl Rows {
     /// The rows by project with the shelf open, whatever the list shows: every settled thread, and every project that
     /// has a row of its own there.
     fn every_row() -> Listing {
-        Listing::Projects { here: None, read: ReadHere::default(), open: true, by: By::Project }
+        Listing::by_project(true)
     }
 
     fn remember(&mut self, list: &ThreadList, rows: &[Row]) {
@@ -107,7 +107,7 @@ impl Rows {
             Some(Spot::Thread(at)) => {
                 list.threads.get(&at).map_or(Chosen::Nothing, |thread| Chosen::Thread(at, thread.place))
             }
-            Some(Spot::Project(_) | Spot::Draft(_) | Spot::Settled) | None => Chosen::Nothing,
+            Some(Spot::Project(_) | Spot::Draft(_) | Spot::Shelf(_)) | None => Chosen::Nothing,
         }
     }
 }
@@ -129,7 +129,7 @@ impl List {
         let Some(nth) = usize::from(row).checked_sub(1) else { return false };
         let (list, family) = (self.copy.read(), self.family());
         let jumps = self.rows.jumps(&list, &family, here);
-        let threads = jumps.members(&list, &family).filter(|(at, thread)| jumps.visible(*at, thread));
+        let threads = jumps.visible(&list, &family);
         self.rows.drafts(&list).into_iter().map(|_| ()).chain(threads.map(|_| ())).nth(nth).is_some()
     }
 
@@ -223,8 +223,9 @@ impl List {
 
     pub(super) fn enter(&mut self, app: &App) -> Option<ListChoice> {
         let chosen = self.chosen(app);
-        if chosen == Some(Spot::Settled) {
-            self.rows.settled_open = !self.rows.settled_open;
+        if let Some(Spot::Shelf(shelf)) = chosen {
+            self.rows.shelves.toggle(shelf);
+            self.window.follow();
         }
         chosen.and_then(choice)
     }
@@ -314,7 +315,7 @@ impl List {
                     self.copy.read().threads.get(&id).map(|thread| ProjectAt::new(id.machine, thread.project));
                 self.key_of(project?).filter(|&key| key != GroupKey::NoProject)
             }
-            Spot::Draft(_) | Spot::Settled => None,
+            Spot::Draft(_) | Spot::Shelf(_) => None,
         }
     }
 
@@ -423,7 +424,7 @@ impl List {
             Spot::Project(key) => self.group(&list, key)?.title().to_owned(),
             Spot::Thread(id) => list.threads.get(&id)?.title.clone(),
             Spot::Draft(_) => NEW_THREAD.to_owned(),
-            Spot::Settled => SETTLED.to_owned(),
+            Spot::Shelf(shelf) => shelf.title().to_owned(),
         })
     }
 

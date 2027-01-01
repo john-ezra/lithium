@@ -81,39 +81,30 @@ fn the_list_updates_a_threads_state_and_includes_new_requests_for_attention() {
     assert!(after.iter().any(|row| row.contains("2 asking")), "{after:?}");
 }
 
-/// A thread listed under the wrong status reads as true: one that waits on its user, listed with the idle, is the
-/// thread the list by status is there to find.
+/// A closed Working shelf must never hide a request for input or a reply behind ongoing work.
 #[test]
-fn by_status_each_thread_stands_under_what_its_mark_says_and_moves_as_its_state_changes() {
-    let mut threads = threads();
-    let kept = |id, folder, title, place| ThreadSummary { place, ..summary(id, folder, title, ThreadState::Working) };
-    threads.push(kept(5, PROJECT, "Pinned work", ThreadPlace { pinned: Some(1), ..ThreadPlace::default() }));
-    threads.push(kept(6, "/srv/site", "Settled work", ThreadPlace { settled: Some(1), ..ThreadPlace::default() }));
-    let (app, _) = listing(100, 30, threads);
-    crate::testing::shortcut(&app, "v l");
-    let by_project = rows(&settled(&app));
-    crate::testing::shortcut(&app, "v g");
-    let by_status = rows(&settled(&app));
-    app.proxy().send(listed(summary(2, PROJECT, "Fix the flaky test", ThreadState::Idle))).unwrap();
-    let ended = rows(&settled(&app));
-    crate::testing::shortcut(&app, "v g");
-    let back = rows(&settled(&app));
+fn by_status_a_subagents_question_takes_precedence_over_an_unread_reply_and_background_work() {
+    use lithium_client::standing::Status;
 
-    let listed_in_order = |frame: &[String], named: &[&str]| {
-        let names = |row: &String, name: &str| {
-            row == name || row.contains(&format!(" {name} ")) || row.ends_with(&format!(" {name}"))
-        };
-        let at = |name: &&str| frame.iter().position(|row| names(row, name));
-        let found: Vec<Option<usize>> = named.iter().map(at).collect();
-        found.iter().all(Option::is_some) && found.is_sorted()
+    let mut parent = summary(2, PROJECT, "Prepare release", ThreadState::Idle);
+    parent.commands_running = 1;
+    let mut child = summary(3, PROJECT, "Check build", ThreadState::Working);
+    child.parent = Some(parent.id);
+    let (app, _) = listing(100, 30, vec![parent.clone(), child.clone()]);
+    crate::testing::shortcut(&app, "v l");
+    crate::testing::shortcut(&app, "v g");
+    let group = || {
+        let frame = rows(&settled(&app));
+        let at = frame.iter().position(|line| line.contains("Prepare release"))?;
+        frame[..at].iter().rev().find_map(|line| Status::HEADINGS.into_iter().find(|status| status.title() == line))
     };
-    let waiting = ["Pinned work", "Needs you", "Write the notes", "Deploy the site"];
-    let rest = ["Working", "Fix the flaky test", "Idle", "Earlier question", "Settled 1"];
-    assert!(listed_in_order(&by_status, &[&waiting[..], &rest[..]].concat()), "{by_status:?}");
-    assert!(by_status.iter().any(|row| row.contains("Write the notes") && row.ends_with("project")), "{by_status:?}");
-    let after = ["Write the notes", "Idle", "Fix the flaky test", "Earlier question", "Settled 1"];
-    assert!(listed_in_order(&ended, &after) && !ended.contains(&"Working".to_owned()), "{ended:?}");
-    assert_eq!(back, by_project.iter().map(|row| row.replace("working Fix", "idle Fix")).collect::<Vec<_>>());
+    assert!(!settled(&app).contains("Prepare release"));
+    parent.unseen = true;
+    app.proxy().send(listed(parent)).unwrap();
+    assert_eq!(group(), Some(Status::Unread));
+    child.state = ThreadState::Asking;
+    app.proxy().send(listed(child)).unwrap();
+    assert_eq!(group(), Some(Status::NeedsYou));
 }
 
 #[test]

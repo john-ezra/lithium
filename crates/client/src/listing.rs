@@ -1,7 +1,7 @@
 //! The rows of the projects list and their order, as every app lists them: pinned threads first, then each project
 //! the most lately active first with its new threads and its active threads under it, then the Settled shelf; or, in
 //! the archive, each project with its archived threads. Where its user has the list by status, the threads between the
-//! pinned and the shelf stand under how they stand instead, whatever their project. Which row a key steps to, jumps
+//! pinned and the shelf appear by status instead, with Working on a shelf above Settled. Which row a key steps to, jumps
 //! to, or goes on to after a thread leaves its row is worked out here too, so that an app keeps only which row is
 //! chosen and draws.
 
@@ -45,8 +45,44 @@ pub fn project_says(group: &Group, removing: impl Fn(ProjectAt) -> bool) -> Opti
     }
 }
 
-/// The shelf of settled threads.
-pub const SETTLED: &str = "Settled";
+/// A counted group that can be opened and closed. Working appears only in a list by status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shelf {
+    Working,
+    Settled,
+}
+
+impl Shelf {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Working => Status::Working.title(),
+            Self::Settled => "Settled",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shelves {
+    working: bool,
+    settled: bool,
+}
+
+impl Shelves {
+    fn open(self, shelf: Shelf) -> bool {
+        match shelf {
+            Shelf::Working => self.working,
+            Shelf::Settled => self.settled,
+        }
+    }
+
+    pub fn toggle(&mut self, shelf: Shelf) {
+        let open = match shelf {
+            Shelf::Working => &mut self.working,
+            Shelf::Settled => &mut self.settled,
+        };
+        *open = !*open;
+    }
+}
 
 /// Beside a new thread not yet started.
 pub const DRAFT: &str = "draft";
@@ -91,7 +127,7 @@ pub enum Spot {
     Draft(DraftId),
     Project(GroupKey),
     Thread(ThreadAt),
-    Settled,
+    Shelf(Shelf),
 }
 
 impl Spot {
@@ -121,8 +157,8 @@ pub enum Row<'a> {
         thread: &'a ThreadSummary,
         project: Option<&'a str>,
     },
-    /// The shelf of settled threads, which counts every one of them whether it is open or shut.
-    Settled {
+    Shelf {
+        shelf: Shelf,
         count: usize,
         open: bool,
     },
@@ -136,7 +172,7 @@ impl Row<'_> {
             Row::Project(group) => Some(Spot::Project(group.key)),
             Row::Status(_) => None,
             Row::Thread { machine, thread, .. } => Some(Spot::Thread(ThreadAt::new(*machine, thread.id))),
-            Row::Settled { .. } => Some(Spot::Settled),
+            Row::Shelf { shelf, .. } => Some(Spot::Shelf(*shelf)),
         }
     }
 }
@@ -204,29 +240,64 @@ impl ReadHere {
     }
 }
 
-/// Which threads the list shows. A shut shelf still counts every settled thread, and the page's thread keeps its row.
+/// Which threads the list shows. A closed shelf still counts all its threads, and the page's thread keeps its row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Listing {
     Archive,
-    /// `here` is the row of the thread the page shows, as [`row_shown`] gives it, `read` what was read there, `open`
-    /// whether the shelf is, and `by` what the threads are under.
+    /// `here` is the row of the thread the page shows, as [`row_shown`] gives it, and `read` what was read there.
     Projects {
         here: Option<ThreadAt>,
         read: ReadHere,
-        open: bool,
+        shelves: Shelves,
         by: By,
     },
 }
 
+#[derive(Clone, Copy)]
+enum Section {
+    Project,
+    Pinned,
+    Heading(Status),
+    Shelf(Shelf),
+}
+
+struct Member<'a> {
+    at: ThreadAt,
+    thread: &'a ThreadSummary,
+    section: Section,
+    visible: bool,
+}
+
 impl Listing {
+    pub fn by_project(settled: bool) -> Self {
+        let shelves = Shelves { settled, ..Shelves::default() };
+        Self::Projects { here: None, read: ReadHere::default(), shelves, by: By::Project }
+    }
+
+    /// Reserve up to half the status list for whole shelves, so opening a short one keeps the reader's place.
+    /// A larger shelf scrolls with the list, leaving any shelf that still fits below it in place.
+    pub fn footer(self, rows: &[Row], room: usize) -> usize {
+        if !matches!(self, Self::Projects { by: By::Status, .. }) {
+            return rows.len();
+        }
+        let from = rows.len().saturating_sub(room / 2);
+        rows.iter()
+            .enumerate()
+            .skip(from)
+            .find_map(|(at, row)| matches!(row, Row::Shelf { .. }).then_some(at))
+            .unwrap_or(rows.len())
+    }
+
     /// The Keys view lists navigation for the marked row. Commands have their own entries there.
     pub fn navigation_keys(self, cursor: Option<Spot>) -> Vec<Hint> {
         let mut keys = Vec::new();
-        if let (Self::Projects { open, .. }, Some(row)) = (self, cursor) {
+        if let (Self::Projects { shelves, .. }, Some(row)) = (self, cursor) {
             let action = match row {
                 Spot::Project(_) => "open project",
-                Spot::Settled if open => "hide settled",
-                Spot::Settled => "show settled",
+                Spot::Shelf(Shelf::Working) if shelves.working => "hide working",
+                Spot::Shelf(Shelf::Working) => "show working",
+                Spot::Shelf(Shelf::Settled) if shelves.settled => "hide settled",
+                Spot::Shelf(Shelf::Settled) => "show settled",
                 Spot::Thread(_) | Spot::Draft(_) => "open",
             };
             keys.push(Hint::own("enter", action));
@@ -238,22 +309,6 @@ impl Listing {
         keys
     }
 
-    /// Every thread it lists or counts, whether or not it has a row of its own.
-    pub fn members<'a>(
-        self,
-        list: &'a ThreadList,
-        family: &Family,
-    ) -> impl Iterator<Item = (ThreadAt, &'a ThreadSummary)> {
-        list.threads.iter().filter_map(move |(&at, thread)| {
-            let member = match self {
-                Self::Archive => thread.place.archived.is_some() && family.parent(at).is_none(),
-                Self::Projects { .. } => family.lists(at, thread),
-            };
-            (member && list.projects.contains_key(&ProjectAt::new(at.machine, thread.project)))
-                .then_some((at, &**thread))
-        })
-    }
-
     /// Whether the list takes the thread to hold a reply not yet read, which its row is marked by and, by status,
     /// listed under. By status a reply read on the page stays unread to the list while the page shows its row, for as
     /// long as the thread is settled, as one with a reply unread is: work it takes up again shows at once.
@@ -262,12 +317,45 @@ impl Listing {
         thread.unseen || (read_here && matches!(thread.state, ThreadState::Idle | ThreadState::Failed))
     }
 
-    /// Whether a member has a row: a settled thread only while the shelf is open, or while the page shows it.
-    pub fn visible(self, at: ThreadAt, thread: &ThreadSummary) -> bool {
-        match self {
-            Self::Projects { here, open: false, .. } => thread.place.settled.is_none() || Some(at) == here,
-            _ => true,
-        }
+    /// Classification and visibility are the same for the full list and the shortcut count, which can stop
+    /// after a few rows without sorting the list.
+    fn members<'a>(self, list: &'a ThreadList, family: &Family) -> impl Iterator<Item = Member<'a>> {
+        list.threads.iter().filter_map(move |(&at, thread)| {
+            let member = match self {
+                Self::Archive => thread.place.archived.is_some() && family.parent(at).is_none(),
+                Self::Projects { .. } => family.lists(at, thread),
+            };
+            if !member || !list.projects.contains_key(&ProjectAt::new(at.machine, thread.project)) {
+                return None;
+            }
+            let section = match self {
+                Self::Archive => Section::Project,
+                _ if thread.place.settled.is_some() => Section::Shelf(Shelf::Settled),
+                _ if thread.place.pinned.is_some() => Section::Pinned,
+                Self::Projects { by: By::Project, .. } => Section::Project,
+                Self::Projects { by: By::Status, .. } => {
+                    let unseen = self.unseen(at, thread);
+                    let activity = family.activity(list, at);
+                    let current = list.activity_current(at.machine);
+                    let stands = ThreadStanding::listed(thread.state, unseen, &activity, current, false);
+                    match stands.marked(unseen).status() {
+                        Status::Working => Section::Shelf(Shelf::Working),
+                        status => Section::Heading(status),
+                    }
+                }
+            };
+            let visible = match (self, section) {
+                (Self::Projects { shelves, here, .. }, Section::Shelf(shelf)) => {
+                    here == Some(at) || shelves.open(shelf)
+                }
+                _ => true,
+            };
+            Some(Member { at, thread, section, visible })
+        })
+    }
+
+    pub fn visible<'a>(self, list: &'a ThreadList, family: &'a Family) -> impl Iterator<Item = ThreadAt> + 'a {
+        self.members(list, family).filter_map(|member| member.visible.then_some(member.at))
     }
 }
 
@@ -308,14 +396,17 @@ pub fn ordered<'a>(
     beside: Beside,
 ) -> Vec<Row<'a>> {
     let archive = matches!(listing, Listing::Archive);
-    let mut under: HashMap<ProjectAt, Vec<(Machine, &ThreadSummary)>> = HashMap::new();
-    let mut count = 0;
-    for (at, thread) in listing.members(list, family) {
-        if !archive && thread.place.settled.is_some() {
-            count += 1;
+    let mut under: HashMap<ProjectAt, Vec<Member>> = HashMap::new();
+    let (mut working_count, mut settled_count) = (0, 0);
+    for member in listing.members(list, family) {
+        match member.section {
+            Section::Shelf(Shelf::Working) => working_count += 1,
+            Section::Shelf(Shelf::Settled) => settled_count += 1,
+            _ => {}
         }
-        if listing.visible(at, thread) {
-            under.entry(ProjectAt::new(at.machine, thread.project)).or_default().push((at.machine, thread));
+        if member.visible {
+            let project = ProjectAt::new(member.at.machine, member.thread.project);
+            under.entry(project).or_default().push(member);
         }
     }
     let by = match listing {
@@ -323,7 +414,7 @@ pub fn ordered<'a>(
         Listing::Archive => By::Project,
     };
     let mut folders = Vec::with_capacity(list.projects.len() + list.threads.len());
-    let (mut pinned, mut settled) = (Vec::new(), Vec::new());
+    let (mut pinned, mut working, mut settled) = (Vec::new(), Vec::new(), Vec::new());
     // By status: each thread neither pinned nor settled with the status its mark says, and the new threads not yet
     // started.
     let (mut standing, mut unstarted) = (Vec::new(), Vec::new());
@@ -332,37 +423,31 @@ pub fn ordered<'a>(
         let title = group.title();
         let in_folder = |(machine, thread)| Row::Thread { machine, thread, project: None };
         let own = group.members().filter_map(|(at, _)| under.remove(&at));
-        let mut threads: Vec<(Machine, &ThreadSummary)> = own.flatten().collect();
+        let mut active = Vec::new();
+        for Member { at, thread, section, .. } in own.flatten() {
+            let apart = (at.machine, thread, title);
+            match section {
+                Section::Project => active.push((at.machine, thread)),
+                Section::Pinned => pinned.push(apart),
+                Section::Heading(status) => standing.push((status, at.machine, thread, title)),
+                Section::Shelf(Shelf::Working) => working.push(apart),
+                Section::Shelf(Shelf::Settled) => settled.push(apart),
+            }
+        }
         if archive {
-            if !threads.is_empty() {
+            if !active.is_empty() {
                 folders.push(Row::Project(group));
-                threads.sort_unstable_by_key(|(machine, thread)| {
+                active.sort_unstable_by_key(|(machine, thread)| {
                     (std::cmp::Reverse((thread.place.archived, thread.id.0)), *machine)
                 });
-                folders.extend(threads.into_iter().map(in_folder));
+                folders.extend(active.into_iter().map(in_folder));
             }
             continue;
-        }
-        let mut active = Vec::new();
-        for (machine, thread) in threads {
-            let apart = (machine, thread, title);
-            match thread.place {
-                place if place.settled.is_some() => settled.push(apart),
-                place if place.pinned.is_some() => pinned.push(apart),
-                _ => active.push((machine, thread)),
-            }
         }
         let in_group = drafts.iter().filter(|(project, _)| group.members().any(|(at, _)| at == *project));
         let mut in_group = in_group.map(|(_, id)| *id).peekable();
         if by == By::Status {
             unstarted.extend(in_group.map(|id| Row::Draft { id, project: Some(title) }));
-            standing.extend(active.into_iter().map(|(machine, thread)| {
-                let at = ThreadAt::new(machine, thread.id);
-                let (activity, unseen) = (family.activity(list, at), listing.unseen(at, thread));
-                let current = list.activity_current(machine);
-                let stands = ThreadStanding::listed(thread.state, unseen, &activity, current, false);
-                (stands.marked(unseen).status(), machine, thread, title)
-            }));
             continue;
         }
         let drafted = group.members().any(|(at, _)| Some(at) == beside.drafting);
@@ -385,7 +470,7 @@ pub fn ordered<'a>(
     });
     let mut rows: Vec<Row> = pinned.into_iter().map(apart).chain(folders).collect();
     standing.sort_unstable_by_key(|(_, machine, thread, _)| newest_first(*machine, thread));
-    for status in Status::ALL {
+    for status in Status::HEADINGS {
         let stood = standing.iter().filter(|(stands, ..)| *stands == status);
         let stood = stood.map(|&(_, machine, thread, title)| apart((machine, thread, title)));
         // A new thread waits on nobody and nothing is at work in it, so those lead the idle.
@@ -396,14 +481,19 @@ pub fn ordered<'a>(
             rows.extend(stood);
         }
     }
-    if let Listing::Projects { open, .. } = listing
-        && count > 0
-    {
-        rows.push(Row::Settled { count, open });
-        settled.sort_unstable_by_key(|(machine, thread, ..)| {
+    if let Listing::Projects { shelves, .. } = listing {
+        working.sort_unstable_by_key(|(machine, thread, _)| newest_first(*machine, thread));
+        settled.sort_unstable_by_key(|(machine, thread, _)| {
             (std::cmp::Reverse((thread.place.settled, thread.id.0)), *machine)
         });
-        rows.extend(settled.into_iter().map(apart));
+        for (shelf, count, threads) in
+            [(Shelf::Working, working_count, working), (Shelf::Settled, settled_count, settled)]
+        {
+            if count > 0 {
+                rows.push(Row::Shelf { shelf, count, open: shelves.open(shelf) });
+                rows.extend(threads.into_iter().map(apart));
+            }
+        }
     }
     rows
 }
@@ -415,7 +505,7 @@ pub fn jump_rows(rows: &[Row]) -> Vec<Spot> {
 
 /// Every thread the Settled shelf counts, of rows ordered with the shelf open.
 pub fn on_shelf(rows: &[Row]) -> Vec<ThreadAt> {
-    let shelf = rows.iter().skip_while(|row| !matches!(row, Row::Settled { .. }));
+    let shelf = rows.iter().skip_while(|row| !matches!(row, Row::Shelf { shelf: Shelf::Settled, .. }));
     shelf
         .filter_map(|row| match row.spot() {
             Some(Spot::Thread(at)) => Some(at),

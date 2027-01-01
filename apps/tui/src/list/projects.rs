@@ -280,7 +280,7 @@ impl List {
                     None
                 }
             },
-            Some(Spot::Settled) => None,
+            Some(Spot::Shelf(_)) => None,
             None => Some((self.page.machine, self.page.folder.clone())),
         }
     }

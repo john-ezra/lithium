@@ -14,9 +14,7 @@ use lithium_client::down;
 use lithium_client::family::Family;
 use lithium_client::home::LastProject;
 use lithium_client::link::{Disconnected, Outage};
-use lithium_client::listing::{
-    self, Beside, By, Listing, NEW_THREAD, NO_THREADS, PROJECTS, REMOVING, ReadHere, Row, SETTLED, UNTITLED,
-};
+use lithium_client::listing::{self, Beside, Listing, NEW_THREAD, NO_THREADS, PROJECTS, REMOVING, Row, UNTITLED};
 use lithium_client::machine::{Machine, Roster, ThreadAt};
 use lithium_client::new_thread::Carried;
 use lithium_client::palette::Tone;
@@ -261,7 +259,7 @@ impl Session {
         let (list, family) = (snapshot.list(), snapshot.family());
         let asking = listing::asking_said(listing::asking_besides(&list, &family, None));
         page.asking = asking.map(|text| Said { text, ink: ink(Tone::Warning) });
-        let listed = Listing::Projects { here: None, read: ReadHere::default(), open: settled, by: By::Project };
+        let listed = Listing::by_project(settled);
         let rows = listing::ordered(&list, &family, snapshot.groups(&list), listed, Beside::default());
         page.empty = match () {
             () if list.projects.is_empty() => listing::empty_projects(snapshot.machines_listed().as_ref())
@@ -716,9 +714,9 @@ impl ListRow {
                     removing: removing.then(|| REMOVING.to_owned()),
                 }
             }
-            Row::Settled { count, open } => Self::Settled {
+            Row::Shelf { shelf, count, open } => Self::Settled {
                 id,
-                title: SETTLED.to_owned(),
+                title: shelf.title().to_owned(),
                 count: u32::try_from(*count).unwrap_or(u32::MAX),
                 open: *open,
             },

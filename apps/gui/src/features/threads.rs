@@ -1,6 +1,6 @@
 //! The projects and their threads, in the column on the left, as the terminal interface lists them: the rows, their
 //! order and what each says are the client library's ([`lithium_client::listing`] and
-//! [`lithium_client::standing`]); this keeps which row is chosen, whether the Settled shelf shows, and
+//! [`lithium_client::standing`]); this keeps which row is chosen, which shelves are open, and
 //! what it asked of the daemons, and draws. Its commands act on the row chosen, or on the page's own row where they are
 //! run from the page; the row actions and their answers are in [`actions`].
 
@@ -20,14 +20,14 @@ use crate::shown::Showing;
 use actions::Awaiting;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, Keystroke,
-    MouseButton, ParentElement, Pixels, Render, ScrollHandle, Styled, Subscription, Window, canvas, div, px,
+    MouseButton, ParentElement, Pixels, Render, ScrollHandle, Size, Styled, Subscription, Window, div, px,
 };
 use gpui_component::input::InputState;
 use lithium_client::client::{Notice, Part, Ticket};
 use lithium_client::daemons::Page;
 use lithium_client::data::ThreadPlace;
 use lithium_client::down;
-use lithium_client::listing::{self, Beside, By, DraftId, Listing, ReadHere, Row, Spot};
+use lithium_client::listing::{self, Beside, DraftId, Listing, Row, Shelves, Spot};
 use lithium_client::machine::{ProjectAt, ThreadAt};
 use lithium_client::unsent::{DraftOf, has_draft};
 use prompts::Asking;
@@ -42,7 +42,7 @@ pub struct Threads {
     /// now from one that already was.
     seen: Vec<Spot>,
     chosen_place: Option<(ThreadAt, ThreadPlace)>,
-    settled_open: bool,
+    shelves: Shelves,
     said: Option<Remark>,
     awaiting: HashMap<Ticket, Awaiting>,
     /// The threads asked to be deleted, until their daemon answers.
@@ -52,8 +52,8 @@ pub struct Threads {
     scroll: ScrollHandle,
     /// Whether the row chosen is to be brought into view as the rows are next drawn.
     follow: bool,
-    /// The column's width as last laid out, which says whether a row's state is told in a word beside its mark.
-    wide: Pixels,
+    /// Room for rows at the last layout, excluding the column's title, prompts and buttons.
+    size: Size<Pixels>,
     /// Whether it has the keys.
     keyed: bool,
     /// What it asked to confirm deleting or removing.
@@ -98,14 +98,13 @@ impl Threads {
     fn listing(&self, read: &Listed, cx: &App) -> Listing {
         let showing = Showing::global(cx);
         let here = listing::row_shown(read.list(), read.family(), showing.page().thread());
-        Listing::Projects { here, read: showing.read_here(), open: self.settled_open, by: preferences::threads_by(cx) }
+        Listing::Projects { here, read: showing.read_here(), shelves: self.shelves, by: preferences::threads_by(cx) }
     }
 
     /// The rows by project with the shelf open, whatever the list shows: every settled thread, and every project that
     /// has a row of its own there.
     fn every_row<'a>(&self, read: &'a Listed, cx: &App) -> Vec<Row<'a>> {
-        let every = Listing::Projects { here: None, read: ReadHere::default(), open: true, by: By::Project };
-        self.ordered(read, every, cx)
+        self.ordered(read, Listing::by_project(true), cx)
     }
 
     fn ordered<'a>(&self, read: &'a Listed, listing: Listing, cx: &App) -> Vec<Row<'a>> {
@@ -144,6 +143,12 @@ impl Threads {
         if self.cursor.is_none_or(|cursor| !order.contains(&cursor)) {
             let rows = self.ordered(&read, self.listing(&read, cx), cx);
             self.cursor = listing::first(&rows);
+        }
+        // An open menu belongs to its thread, even when that thread moves onto a closed shelf.
+        if let Some(Asking::Actions(row, _)) = self.asking
+            && self.cursor != Some(row)
+        {
+            self.asking = None;
         }
         self.remember(&read, order);
     }
@@ -186,8 +191,9 @@ impl Threads {
     fn enter(&mut self, cx: &mut Context<Self>) {
         let Some(spot) = self.cursor else { return };
         match spot {
-            Spot::Settled => {
-                self.settled_open = !self.settled_open;
+            Spot::Shelf(shelf) => {
+                self.shelves.toggle(shelf);
+                self.follow_cursor();
                 self.rows_moved(cx);
                 cx.notify();
             }
@@ -375,11 +381,11 @@ impl Feature for Threads {
         let focus = cx.focus_handle();
         // GPUI tells of focus while it draws, when a notice to draw again goes unheard, so it is sent once it is done.
         let taken = cx.on_focus_in(&focus, window, |threads, window, cx| {
-            threads.keyed = true;
+            let chosen = std::mem::replace(&mut threads.keyed, true);
             // A menu opened as the list took the keys stays on the row it is for, as the row a question was put of does
             // once it is answered.
             let questioned = std::mem::take(&mut threads.questioned);
-            if threads.asking.is_none() && !questioned {
+            if !chosen && threads.asking.is_none() && !questioned {
                 threads.choose_on_showing(cx);
             }
             threads.follow_cursor();
@@ -404,14 +410,14 @@ impl Feature for Threads {
             cursor: None,
             seen: Vec::new(),
             chosen_place: None,
-            settled_open: false,
+            shelves: Shelves::default(),
             said: None,
             awaiting: HashMap::new(),
             deleting: HashSet::new(),
             shelving: None,
             scroll: ScrollHandle::new(),
             follow: false,
-            wide: px(0.),
+            size: Size::default(),
             keyed: false,
             confirming: None,
             questioned: false,
@@ -435,21 +441,6 @@ impl Render for Threads {
             Link::Starting => look::note(down::linking(None), cx).px(UNIT * 2.).into_any_element(),
             Link::Down(_) | Link::Linked => div().into_any_element(),
         };
-        let measured = cx.entity().downgrade();
-        // GPUI does not hear a notice to draw again while it draws, so the rows are drawn again once it is done.
-        let measure = canvas(
-            move |bounds, window, cx| {
-                _ = measured.update(cx, |threads, cx| {
-                    if threads.wide != bounds.size.width {
-                        threads.wide = bounds.size.width;
-                        cx.defer_in(window, |_, _, cx| cx.notify());
-                    }
-                });
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .size_full();
         // The shell keeps the window's margin about the column, so what it holds runs from edge to edge of its room:
         // a row's fill as wide as the buttons under the list, and its words in line with theirs.
         div()
@@ -459,7 +450,6 @@ impl Render for Threads {
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, cx.listener(|threads, _, window, cx| window.focus(&threads.focus, cx)))
-            .child(measure)
             .child(self.head(&read, cx))
             .children(self.question(&read, cx))
             .child(body)

@@ -60,7 +60,9 @@ The mark beside a thread tells you if the agent is working, has replied, needs a
 
 Under **Settings > This machine > Interface > Sidebar**, set **Thread grouping** to **By project** (the default) or **By status**. Press `Leader v g` to switch between the two. The terminal and desktop apps share this choice on each machine. If both are open, the other app picks up the change the next time you open Settings.
 
-When grouped by status, threads appear under **Needs you**, **Working**, and **Idle**, with each thread naming its project. A thread whose reply you read stays under **Needs you**, with its unread mark, while you have it open. It moves once you open another thread or it goes back to work. Pinned threads stay at the top and the Settled shelf stays at the bottom either way.
+When you group threads by status, each row names its project. Pinned threads stay at the top. Below them, **Needs you** shows questions, approval requests and terminals waiting for input. **Unread** shows new replies and failures you haven't seen yet. A failed turn keeps its red cross. A reply stays under **Unread** while you read it, until you switch threads or work resumes. **Idle** holds your drafts and quiet conversations.
+
+At the bottom, **Working** counts threads still running or waiting on other work. It starts collapsed, just above **Settled**. Click either shelf or select it and press `Enter` to open or close it. Your current thread stays visible even on a closed shelf. Thread shortcuts skip hidden rows. If a running thread needs an answer or has a new reply, it moves up automatically.
 
 ### Pin, settle, or archive
 

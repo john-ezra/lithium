@@ -69,7 +69,7 @@ pub fn archive<'a, A: From<Choice>>(
                 let name = if name.is_empty() { "New thread".to_owned() } else { name };
                 Line::Select { name, options, in_force: None, placeholder: "Actions", source: None }
             }
-            Row::Draft { .. } | Row::Status(_) | Row::Settled { .. } => {
+            Row::Draft { .. } | Row::Status(_) | Row::Shelf { .. } => {
                 unreachable!("the archive only lists projects and threads")
             }
         })

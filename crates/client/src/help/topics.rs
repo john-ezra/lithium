@@ -76,7 +76,7 @@ pub(super) const TOPICS: &[Page] = &[
             ),
             Row::new(
                 "See what needs you",
-                "In Settings > This machine > Interface > Sidebar, set Thread grouping to By status to see Needs you, Working and Idle. The shortcut switches between status and project.",
+                "In Settings > This machine > Interface > Sidebar, choose By status to separate requests for input from unread replies. Open Working above Settled to see what’s still running.",
                 Some(Command::GroupByStatus),
             ),
             Row::new(

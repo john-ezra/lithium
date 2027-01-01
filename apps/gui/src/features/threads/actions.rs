@@ -115,7 +115,7 @@ impl Threads {
                 Some(read.group_of(ProjectAt::new(at.machine, thread.project)))
                     .filter(|key| *key != GroupKey::NoProject)
             }
-            Spot::Draft(_) | Spot::Settled => None,
+            Spot::Draft(_) | Spot::Shelf(_) => None,
         }
     }
 
@@ -155,7 +155,7 @@ impl Threads {
             Spot::Project(key) => read.group(key)?.title().to_owned(),
             Spot::Thread(at) => read.list().threads.get(&at)?.title.clone(),
             Spot::Draft(_) => "New thread".to_owned(),
-            Spot::Settled => "Settled".to_owned(),
+            Spot::Shelf(shelf) => shelf.title().to_owned(),
         })
     }
 
@@ -361,7 +361,7 @@ impl Threads {
                     None => return self.say(listing::NO_START_ON_MACHINE.to_owned(), true),
                 }
             }
-            Some(Spot::Settled) => return,
+            Some(Spot::Shelf(_)) => return,
             Some(Spot::Draft(id)) if id != current_draft(read) => {
                 let Some(parked) = read.snapshot().new_thread().aside.get(id).cloned() else { return };
                 (parked.machine, parked.new.folder.clone())
