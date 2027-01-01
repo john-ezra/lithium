@@ -9,4 +9,4 @@ license.workspace = true
 [dependencies]
 lithium-client = { path = "../../../crates/client" }
 # Runs the requests the machine itself answers, as `lithium pair` does.
-tokio = { version = "1.54", features = ["rt", "time"] }
+tokio = { version = "1.54", features = ["rt"] }

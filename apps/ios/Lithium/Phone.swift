@@ -183,11 +183,7 @@ final class Phone {
 
     /// Whether the machine the phone is paired with still has it, as far as the phone knows.
     private func paired() -> Bool {
-        guard let page else { return false }
-        if case .down(_, _, let over, _) = page.connection, over {
-            return false
-        }
-        return true
+        page?.connection.over == false
     }
 
     /// The pairing the phone is letting go of, where the machine is still to be told to remove the phone.

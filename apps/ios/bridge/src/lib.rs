@@ -122,12 +122,6 @@ pub fn ink(tone: Tone) -> Ink {
     Ink { light: Palette::own(Mode::Light).tone(tone), dark: Palette::own(Mode::Dark).tone(tone) }
 }
 
-/// The client library's version, which is the app's own: a release builds the library for each package it ships in.
-#[uniffi::export]
-pub fn version() -> String {
-    lithium_client::VERSION.to_owned()
-}
-
 /// Lithium's own palette in light or dark, and the Panel look's tones stepped from it. A phone follows the system's
 /// appearance, and has no theme to choose from.
 #[uniffi::export]

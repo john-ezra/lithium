@@ -11,7 +11,6 @@ import SwiftUI
 /// and move its reader by as much.
 struct Talk: View {
     @Environment(\.look) private var look
-    @Environment(Phone.self) private var phone
     @Bindable var showing: Showing
     /// Where the conversation's room ends on the screen, and where what stands over its foot begins.
     @State private var ends: CGFloat = 0
@@ -25,11 +24,7 @@ struct Talk: View {
     var body: some View {
         VStack(spacing: 0) {
             head
-            if let page = phone.page, page.connection.said {
-                LinkStanding(connection: page.connection).padding(.top, Size.unit * 3)
-            } else if let away = showing.around?.away {
-                AwayStanding(away: away).padding(.top, Size.unit * 3)
-            }
+            PageStanding(away: showing.around?.away)
             ZStack(alignment: .bottom) {
                 Group {
                     if let said = showing.around?.said {
@@ -224,8 +219,23 @@ private struct Activity: View {
     }
 }
 
-/// How the link to the thread's own machine stands, where that is another than the phone is paired with and it is down.
-struct AwayStanding: View {
+/// How the links a page relies on stand, where either is down: the phone's own link to its paired machine first, and
+/// otherwise the link to the page's machine where that is another.
+struct PageStanding: View {
+    @Environment(Phone.self) private var phone
+    let away: Away?
+
+    var body: some View {
+        if let page = phone.page, page.connection.said {
+            LinkStanding(connection: page.connection).padding(.top, Size.unit * 3)
+        } else if let away {
+            AwayStanding(away: away).padding(.top, Size.unit * 3)
+        }
+    }
+}
+
+/// How the link to a page's own machine stands, where that is another than the phone is paired with and it is down.
+private struct AwayStanding: View {
     @Environment(\.look) private var look
     let away: Away
 

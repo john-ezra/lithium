@@ -58,27 +58,27 @@ impl Conversation {
     pub fn update(&self) -> Update {
         let (at, now) = (self.held.at, now());
         let mut state = self.held.state();
-        let Some(client) = self.shared.client() else { return Update::of(state.rows.clear(), Around::default(), None) };
+        let Some(client) = self.shared.client() else { return Update::cleared(&mut state.rows, Around::default()) };
         let snapshot = client.snapshot();
         let removed = snapshot.machines().iter().any(|state| {
             state.machine == Machine::HERE && state.down.as_ref().is_some_and(|down| down.outage == Outage::Removed)
         });
         // The machine took the phone's access away: nothing it said stays on the phone's screen.
         if removed {
-            return Update::of(state.rows.clear(), Around::default(), None);
+            return Update::cleared(&mut state.rows, Around::default());
         }
         let unsaid = self.shared.unsaid(&snapshot);
         let mut around = Around::of(&snapshot, at, &self.shared.name, &unsaid);
         around.writes = state.closed.is_none();
         if let Some(why) = &state.closed {
             around.said = Some(why.clone());
-            return Update::of(state.rows.clear(), around, None);
+            return Update::cleared(&mut state.rows, around);
         }
         let Some(of) = snapshot.thread(at) else {
             // Out of reach, the page says that alone, and the thread opens as the link comes back.
             around.opening = unsaid.up(&snapshot, Machine::HERE) && unsaid.up(&snapshot, at.machine);
             around.said = around.opening.then(|| said::OPENING.to_owned());
-            return Update::of(state.rows.clear(), around, None);
+            return Update::cleared(&mut state.rows, around);
         };
         let visibility = tool_calls(&snapshot);
         state.rows.set_visibility(visibility);
@@ -230,8 +230,8 @@ pub struct Update {
 }
 
 impl Update {
-    fn of(edits: Vec<Edit>, around: Around, again: Option<u32>) -> Self {
-        Self { edits, toggled: None, around, again }
+    fn cleared(rows: &mut Rows, around: Around) -> Self {
+        Self { edits: rows.clear(), toggled: None, around, again: None }
     }
 }
 

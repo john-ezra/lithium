@@ -5,9 +5,7 @@ extension Look {
     func color(_ ink: Ink) -> Color {
         Color(palette.mode == .dark ? ink.dark : ink.light)
     }
-}
 
-extension Look {
     /// The color the library tells something in by its tone.
     func color(_ tone: Tone) -> Color {
         color(ink(tone: tone))

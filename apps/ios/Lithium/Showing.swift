@@ -7,7 +7,7 @@ import SwiftUI
 /// at a time, so that what comes in the meantime comes with the next. Each row is an object of its own, so a word added
 /// to a reply draws again the one block it is in, and the list and every other row stay as they are.
 @MainActor @Observable
-final class Showing: Identifiable {
+final class Showing {
     /// A row, which stays the same object for as long as it shows.
     @MainActor @Observable
     final class Line: Identifiable {

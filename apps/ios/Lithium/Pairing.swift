@@ -46,11 +46,7 @@ struct Pairing: View {
                 .textSelection(.enabled)
                 .padding(.horizontal, Size.unit * 4)
                 .padding(.vertical, Size.unit * 3)
-                .background(Color(look.tones.field), in: .rect(cornerRadius: Round.block))
-                .overlay {
-                    RoundedRectangle(cornerRadius: Round.block)
-                        .strokeBorder(Color(look.tones.line), lineWidth: Size.hairline)
-                }
+                .modifier(InBlock(ground: look.tones.field))
                 .padding(.top, Size.unit * 6)
             PasteButton(payloadType: String.self) { pasted in
                 guard let link = pasted.first else { return }
