@@ -17,8 +17,14 @@ workflow("Fix and review", {steps = {"Fix", "Test", "Review"}}, function(task)
   if not tests.ok then error("The tests still fail after three attempts.") end
 
   step("Review")
-  local review = agent{title = "Reviewer", brief = "Review the uncommitted changes. They should do this:\n\n" .. task}
-  say(review.reply)
+  local asked = {verdict = {"ship", "revise"}, findings = {"string"}}
+  local review = agent{title = "Reviewer", brief = "Review the uncommitted changes. They should do this:\n\n" .. task, answer = asked}
+  for attempt = 1, 3 do
+    if review.answer.verdict == "ship" then break end
+    agent{thread = fixer.thread, brief = "A reviewer found this. Fix it:\n\n" .. table.concat(review.answer.findings, "\n")}
+    review = agent{thread = review.thread, brief = "The findings were worked on. Review the changes again.", answer = asked}
+  end
+  if review.answer.verdict ~= "ship" then error("The reviewer still asks for changes after three rounds.") end
   if ask{title = "Commit it?", choices = {"Yes", "No"}}.choice ~= "Yes" then
     stop("You chose not to commit.")
   end
@@ -32,8 +38,9 @@ end)
   - `agents_at_once = 2`, how many agents and workflows started by a run may work at the same time, which is 4 where it is left out.
   - `max_calls = 2000`, how many calls of these functions a run may make before Lithium ends it as failed, so that a loop by mistake does not spend without limit. It is 500 where it is left out. Every call counts, `step` and `say` too.
 - `step(name)` begins one of the declared steps and marks the one before it done. A loop may begin a step again.
-- `agent{brief = ...}` gives an agent a brief and waits for its reply. It returns `{reply, thread}`. The agent works in the run's folder, which is the project's own or the worktree the user chose, and knows nothing of the workflow or of other agents. It has the permission mode the user chose for the run. Also:
-  - `thread = earlier.thread` sends the brief to an agent this workflow started before, which remembers the conversation. Give only `brief` with it.
+- `agent{brief = ...}` gives an agent a brief and waits for its reply. It returns `{reply, thread}`, and `answer` too where you ask for one. The agent works in the run's folder, which is the project's own or the worktree the user chose, and knows nothing of the workflow or of other agents. It has the permission mode the user chose for the run. Also:
+  - `thread = earlier.thread` sends the brief to an agent this workflow started before, which remembers the conversation. Give only `brief` and `answer` with it.
+  - `answer = {verdict = {"ship", "revise"}, findings = {"string"}}` has the agent answer in that shape, so that the script can branch on it, as [below](#an-answer-in-a-shape).
   - `title` names it for the user.
   - `agent`, `model` and `options` (such as `{effort = "high"}`) choose what it runs on, by the ids the `orchestrator_capabilities` tool lists. Leave them out to use the project's own choice.
 - `run_workflow{name = ..., task = ...}` runs another workflow of this project and waits for it, as [below](#running-another-workflow). It returns `{result, stopped}`.
@@ -75,6 +82,29 @@ if (checked.result or "") ~= "" then error("The check found problems:\n\n" .. ch
 - On a schedule: `schedule_task` with `workflowId`, and the task as its `prompt`. Each run is a new thread. Nobody may be there to answer `ask`, so leave it out of a workflow meant for a schedule.
 - From an agent: `delegate_task` with `agent` set to `workflow` and `model` to the workflow's id under `target`. `task` is its task, and the run's [result](#the-result), or that it stopped and why, comes back as any subagent's reply does.
 
+## An answer in a shape
+
+`reply` is prose, and a script that looks for a word in it will misread it sooner or later. Where the script decides by what an agent says, name the shape of the answer in `answer`, and read it from `answer` in what `agent` returns. Write the shape as the answer itself would look, a table of named fields, with one of these in place of each value:
+
+- `"string"`, `"number"` or `"boolean"`.
+- A list of two or more texts, such as `{"ship", "revise"}`, for exactly one of them.
+- A list of one thing, for a list of any length of those: `{"string"}`, or `{{file = "string", line = "number"}}` for a list of tables.
+- A table of named fields.
+
+```lua
+local review = agent{
+  brief = "Review the uncommitted changes. Say \"revise\" only for a fault a user would meet.",
+  answer = {verdict = {"ship", "revise"}, findings = {{file = "string", problem = "string"}}},
+}
+for _, finding in ipairs(review.answer.findings) do say(finding.file .. ": " .. finding.problem) end
+```
+
+- Lithium tells the agent the shape and how to hand the answer in. Your brief says what the fields mean and when to choose what.
+- Every field is always there. For one that may have nothing to say, tell the agent to give `""` or an empty list.
+- An answer in another shape is refused, and the agent told why. One that ends its turn with no answer accepted is asked for it twice more, without doing the work again. Then the call fails, as for any agent that fails, and `pcall` can catch it.
+- The shape is checked, and what the answer claims is not. Check work with `read` or `run`.
+- `answer` is for one message. Give it again with `thread` to have another.
+
 ## Several at once
 
 `parallel` takes a list of functions, its branches, and returns a list of what each returned, in the order you wrote them, whichever ended first. A branch is ordinary script: it can start an agent, check its work and send it a fix. Build the list with a loop where the number of pieces is not fixed:
@@ -115,7 +145,7 @@ end)
 - A file can be there from an earlier run. Where that matters, have `run` remove it before the agent starts.
 - Put text into a command only through a quoting function, since a brief or a file name may hold anything: `local function quoted(text) return "'" .. text:gsub("'", "'\\''") .. "'" end`.
 - The script has `string`, `table`, `math` and `utf8`, and the basics such as `pairs`, `pcall` and `tostring`. It has no `os`, `io`, `require`, `load`, `print`, `coroutine` or random numbers: whatever it needs from outside comes from `read`, `run`, `agent`, `run_workflow` or `ask`. `pairs` goes over keys in order.
-- Lithium can restart in the middle. It runs the script again from the top and gives it every answer it had, so nothing that finished is done twice. A workflow this one runs goes on in the same way, and its result is waited for. An agent or a command that was at work is given its brief or started again, so write commands that can be run twice.
+- Lithium can restart in the middle. It runs the script again from the top and gives it every answer it had, so nothing that finished is done twice. A workflow this one runs goes on in the same way, and its result is waited for. An agent or a command that was at work is given its brief or started again, except an agent whose `answer` was accepted, so write commands that can be run twice.
 - A script that works for 10 seconds without calling one of these functions, or uses more than 64 MB, is stopped.
 - In a group, the project's other full machines receive each workflow saved here. Do not write in a folder or program that only this machine has. Where two machines changed one while apart, both are kept, and the earlier is listed with `copyOf`. Combine the two with the user, then delete it.
 - Saving checks the script and refuses one that does not load, saying why. It runs only what stands outside the function given to `workflow`, where plain Lua such as tables and helper functions may stand.

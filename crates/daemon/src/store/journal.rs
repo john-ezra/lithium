@@ -441,6 +441,7 @@ pub(super) mod tests {
                 usage: Usage::default(),
                 cut: None,
                 stopped: Default::default(),
+                ended_run: None,
                 rested: None,
                 file,
             }),

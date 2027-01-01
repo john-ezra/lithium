@@ -6,6 +6,7 @@
 mod branches;
 
 use super::record::RunEnd;
+use super::shape::{Part, Shape};
 use crate::agent;
 use branches::{Asked, Branches, bodies};
 use lithium_protocol::{ThreadId, WORKFLOW_AGENT};
@@ -90,6 +91,10 @@ pub(crate) struct AgentCall {
     pub(crate) model: Option<String>,
     pub(crate) options: Option<BTreeMap<String, String>>,
     pub(crate) title: Option<String>,
+    /// That of the answer the agent is to hand in, where the script asks for one. Left out of the digest where it does
+    /// not, as in the records of runs from before it could.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) answer: Option<Shape>,
 }
 
 impl AgentCall {
@@ -106,6 +111,9 @@ pub(crate) enum Answer {
     Agent {
         reply: String,
         thread: ThreadId,
+        /// In the shape the script asked for, where it asked for one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer: Option<serde_json::Value>,
     },
     Workflow(RunEnd),
     Ran {
@@ -431,7 +439,7 @@ fn read_call(name: &str, first: Value, second: Value) -> Result<Asked, String> {
             })
         }
         _ => {
-            const TAKES: [&str; 6] = ["brief", "thread", "agent", "model", "options", "title"];
+            const TAKES: [&str; 7] = ["brief", "answer", "thread", "agent", "model", "options", "title"];
             let asked = Fields::new("agent", table(first)?, &TAKES)?;
             let brief = asked.text("brief")?.filter(|brief| !brief.trim().is_empty());
             let brief = brief.ok_or("agent needs a brief, which is the message the agent is given")?;
@@ -450,6 +458,7 @@ fn read_call(name: &str, first: Value, second: Value) -> Result<Asked, String> {
                 model: asked.text("model")?,
                 options,
                 title: asked.text("title")?,
+                answer: asked.shape("answer")?,
             };
             let chosen = call.agent.is_some() || call.model.is_some() || call.options.is_some() || call.title.is_some();
             if call.runs_a_workflow() {
@@ -459,7 +468,7 @@ fn read_call(name: &str, first: Value, second: Value) -> Result<Asked, String> {
             }
             if call.thread.is_some() && chosen {
                 return Err(
-                    "agent takes only brief with thread: a thread keeps the agent, model and title it started \
+                    "agent takes only brief and answer with thread: a thread keeps the agent, model and title it started \
                             with"
                         .to_owned(),
                 );
@@ -526,6 +535,71 @@ impl Fields {
         let wrong = format!("{}: {key} is the thread of an earlier agent's answer, as first.thread", self.of);
         let Some(thread) = self.text(key).map_err(|_| wrong.clone())? else { return Ok(None) };
         thread.parse().map(|id| Some(ThreadId(id))).map_err(|_| wrong)
+    }
+
+    fn shape(&self, key: &str) -> Result<Option<Shape>, String> {
+        let value = self.value(key)?;
+        if value.is_nil() {
+            return Ok(None);
+        }
+        match read_part(value, key, 0).map_err(|why| format!("{}: {why}", self.of))? {
+            Part::Table(fields) => Ok(Some(Shape(fields))),
+            _ => Err(format!("{}: {key} {SHAPED}", self.of)),
+        }
+    }
+}
+
+const SHAPED: &str = "must be a table that names each field of the answer, as {verdict = {\"ship\", \"revise\"}, findings = \
+                      {\"string\"}}";
+
+/// A table that holds itself would otherwise never end.
+const DEEPEST: usize = 16;
+
+/// `at` names the place in the shape, for the error.
+fn read_part(value: Value, at: &str, depth: usize) -> Result<Part, String> {
+    let kind = |text: &str| match text {
+        "string" => Some(Part::String),
+        "number" => Some(Part::Number),
+        "boolean" => Some(Part::Boolean),
+        _ => None,
+    };
+    let what = || match depth {
+        0 => format!("{at} {SHAPED}"),
+        _ => format!(
+            "{at} must be \"string\", \"number\", \"boolean\", a list of two or more texts to choose one from, a list \
+             of one thing for a list of those, or a table of named fields"
+        ),
+    };
+    let table = match value {
+        Value::String(text) => return kind(&text.to_string_lossy()).ok_or_else(what),
+        Value::Table(table) => table,
+        _ => return Err(what()),
+    };
+    if depth == DEEPEST {
+        return Err(format!("{at} is more than {DEEPEST} tables deep"));
+    }
+    let pairs: Vec<(Value, Value)> = table.pairs().collect::<mlua::Result<_>>().map_err(|error| said(&error))?;
+    let named = pairs.iter().map(|(key, value)| Some((key.as_string()?.to_string_lossy(), value.clone())));
+    // In the order of their names, so that a shape with two mistakes is refused for the same one each time.
+    if let Some(named) = named.collect::<Option<BTreeMap<String, Value>>>().filter(|named| !named.is_empty()) {
+        let fields = named.into_iter().map(|(name, value)| {
+            let part = read_part(value, &format!("{at}.{name}"), depth + 1)?;
+            Ok((name, part))
+        });
+        return fields.collect::<Result<_, String>>().map(Part::Table);
+    }
+    let listed: Vec<Value> = table.sequence_values().collect::<mlua::Result<_>>().map_err(|error| said(&error))?;
+    if listed.is_empty() || listed.len() != pairs.len() {
+        return Err(what());
+    }
+    if let [each] = &listed[..] {
+        return read_part(each.clone(), &format!("{at}[1]"), depth + 1).map(|each| Part::List(Box::new(each)));
+    }
+    let choices = listed.iter().map(|choice| choice.as_string().map(|choice| choice.to_string_lossy()));
+    let choices = choices.collect::<Option<Vec<String>>>().ok_or_else(what)?;
+    match choices.iter().find(|choice| kind(choice).is_some()) {
+        Some(named) => Err(format!("{at} offers \"{named}\" as a choice, which names a kind of value: give one kind")),
+        None => Ok(Part::OneOf(choices)),
     }
 }
 

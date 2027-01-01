@@ -4,8 +4,9 @@
 
 use super::script::{Answer, Call};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -14,6 +15,8 @@ pub(crate) enum RunLine {
     Begun(Begun),
     #[serde(rename = "workflow_answered")]
     Answered(Answered),
+    #[serde(rename = "workflow_handed_in")]
+    HandedIn(HandedIn),
     #[serde(rename = "workflow_ended")]
     Ended(RunEnd),
 }
@@ -36,6 +39,17 @@ pub(crate) struct Answered {
     /// Tells whether the script asks for the same thing again.
     pub(crate) asked: String,
     pub(crate) answer: Answer,
+}
+
+/// An answer Lithium took from an agent, in the shape the call asked for, before the agent's turn ended. The last of an
+/// attempt stands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HandedIn {
+    /// As in [`Answered`], of the call that asked.
+    pub(crate) at: Vec<u32>,
+    /// Which message to the agent it answers, as the run numbers those of one call.
+    pub(crate) attempt: u32,
+    pub(crate) answer: Value,
 }
 
 /// How a run that did not fail ended, written before its turn ends. Whoever started the run goes by this, and never by
@@ -65,11 +79,13 @@ impl RunEnd {
 pub(crate) struct RecordedRun {
     pub(crate) begun: Begun,
     pub(crate) answers: VecDeque<Answered>,
+    /// By the call and the attempt.
+    pub(crate) handed_in: HashMap<(Vec<u32>, u32), Value>,
 }
 
 impl RecordedRun {
     pub(crate) fn new(begun: Begun) -> Self {
-        Self { begun, answers: VecDeque::new() }
+        Self { begun, answers: VecDeque::new(), handed_in: HashMap::new() }
     }
 }
 

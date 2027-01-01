@@ -26,7 +26,7 @@ use tokio::sync::Notify;
 
 const BRIDGE: &str = env!("CARGO_BIN_EXE_lithiumd");
 
-const HOLD: &str = "Hold the turn.";
+pub const HOLD: &str = "Hold the turn.";
 const TAKE_IN: &str = "Take in what is sent.";
 const EXIT: &str = "Exit after the turn.";
 const STOP: &str = "Stop in the middle of the turn.";
@@ -144,7 +144,7 @@ fn effort(id: &str) -> OptionValue {
     OptionValue { id: id.to_owned(), label: id.to_owned(), description: String::new(), default: false }
 }
 
-fn agents(path: &SocketPath, piece: Duration) -> (Agents, Claude) {
+pub fn agents(path: &SocketPath, piece: Duration) -> (Agents, Claude) {
     let agents = Agents::new();
     let bridge = Bridge::new(agents.tools(), BRIDGE.into(), path.0.clone()).unwrap();
     let command = stand_in(STAND_IN, path);
@@ -192,7 +192,7 @@ async fn options(path: &SocketPath) -> Value {
     request
 }
 
-async fn server(path: &SocketPath) -> Value {
+pub async fn server(path: &SocketPath) -> Value {
     options(path).await["mcpServers"]["lithium"].clone()
 }
 
@@ -236,7 +236,7 @@ async fn interrupt(client: &mut Client, thread: &mut Thread) {
     client.follow_until(thread, |thread| thread.running_turn.is_none()).await;
 }
 
-struct Bridged {
+pub struct Bridged {
     child: Child,
     input: ChildStdin,
     output: Lines<BufReader<ChildStdout>>,
@@ -244,7 +244,7 @@ struct Bridged {
 }
 
 impl Bridged {
-    fn start(server: &Value) -> Self {
+    pub fn start(server: &Value) -> Self {
         let mut command = Command::new(server["command"].as_str().unwrap());
         command.args(server["args"].as_array().unwrap().iter().map(|argument| argument.as_str().unwrap()));
         command.env_clear();
@@ -276,7 +276,7 @@ impl Bridged {
         tokio::time::timeout(HUNG, self.output.next_line()).await.expect("the bridge said nothing").unwrap()
     }
 
-    async fn ask(&mut self, method: &str, params: Value) -> Value {
+    pub async fn ask(&mut self, method: &str, params: Value) -> Value {
         self.next += 1;
         let id = self.next;
         self.write(&encode(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))).await;
@@ -285,7 +285,7 @@ impl Bridged {
         answer
     }
 
-    async fn initialize(&mut self) -> Value {
+    pub async fn initialize(&mut self) -> Value {
         let params = json!({
             "protocolVersion": "2025-06-18",
             "capabilities": {},

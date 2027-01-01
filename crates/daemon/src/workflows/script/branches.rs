@@ -237,15 +237,43 @@ pub(super) fn bodies(given: Value) -> Result<Vec<Function>, String> {
     bodies.into_iter().map(body).collect()
 }
 
+fn plain(lua: &Lua, value: serde_json::Value) -> mlua::Result<Value> {
+    use serde_json::Value as Json;
+    Ok(match value {
+        Json::Null => Value::Nil,
+        Json::Bool(value) => Value::Boolean(value),
+        Json::Number(number) => match number.as_i64() {
+            Some(whole) => Value::Integer(whole),
+            None => Value::Number(number.as_f64().unwrap_or(f64::NAN)),
+        },
+        Json::String(text) => Value::String(lua.create_string(text)?),
+        Json::Array(values) => {
+            let list = lua.create_table()?;
+            for value in values {
+                list.raw_push(plain(lua, value)?)?;
+            }
+            Value::Table(list)
+        }
+        Json::Object(fields) => {
+            let table = lua.create_table()?;
+            for (name, value) in fields {
+                table.raw_set(name, plain(lua, value)?)?;
+            }
+            Value::Table(table)
+        }
+    })
+}
+
 fn answered(lua: &Lua, answer: Answer) -> mlua::Result<MultiValue> {
     let told = lua.create_table()?;
     match answer {
         Answer::Done => return true.into_lua_multi(lua),
         Answer::Refused(why) => return (false, why).into_lua_multi(lua),
         Answer::Read { text } => return (true, text).into_lua_multi(lua),
-        Answer::Agent { reply, thread } => {
+        Answer::Agent { reply, thread, answer } => {
             told.set("reply", reply)?;
             told.set("thread", thread.0.to_string())?;
+            told.set("answer", answer.map(|answer| plain(lua, answer)).transpose()?)?;
         }
         Answer::Workflow(RunEnd { result, stopped }) => {
             told.set("result", result)?;

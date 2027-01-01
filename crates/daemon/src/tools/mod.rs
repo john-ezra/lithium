@@ -3,6 +3,7 @@
 //! is checked only as every connection to the socket is, for being of the user's own account. Nothing here knows which
 //! provider's program calls.
 
+mod answer;
 mod arguments;
 mod background;
 mod bridge;
@@ -31,8 +32,8 @@ use crate::daemon::Daemon;
 use crate::delegation::{self, mode_name};
 use crate::thread::Thread;
 use lithium_protocol::tools::{TOOLS_VERSION, ToolsAnswer, ToolsHello, ToolsToken};
-use lithium_protocol::{Selection, SendId, ThreadId};
-use mcp::{Failure, NOT_ACTIVE};
+use lithium_protocol::{Selection, SendId, ThreadId, WORKFLOW_AGENT};
+use mcp::{Failure, NOT_ACTIVE, StartedBy};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -160,7 +161,13 @@ where
     };
     writer.send(&ToolsAnswer::current(true)).await?;
     let caller = Caller { daemon: daemon.clone(), thread };
-    let child = daemon.thread(thread).is_some_and(|thread| thread.delegated_from().is_some());
+    let started = match daemon.thread(thread).and_then(|thread| thread.delegated_from()) {
+        None => StartedBy::User,
+        Some(from) => match daemon.thread(from.thread) {
+            Some(parent) if parent.runs_on().0 == WORKFLOW_AGENT => StartedBy::Workflow,
+            _ => StartedBy::Agent,
+        },
+    };
     // Each call answered once it is done, so that one that waits holds up no other.
     let mut calls: JoinSet<Value> = JoinSet::new();
     // Whether the program was last told of Linear's tools, once it has asked for the list. One that asks again when
@@ -189,12 +196,12 @@ where
                 if daemon.agents().tools().thread(&key).is_none() {
                     return Ok(());
                 }
-                match mcp::read(&line, child) {
+                match mcp::read(&line, started) {
                     mcp::Incoming::Answer(answer) => writer.send(&answer).await?,
                     mcp::Incoming::List(id) => {
                         let linear = issues::tracked(&caller).await;
                         told = Some(linear);
-                        writer.send(&mcp::list(&id, child, linear)).await?;
+                        writer.send(&mcp::list(&id, started, linear)).await?;
                     }
                     mcp::Incoming::Call { id, tool, arguments } => {
                         calls.spawn(mcp::call(caller.clone(), id, tool, arguments));

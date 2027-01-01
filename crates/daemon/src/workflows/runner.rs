@@ -2,8 +2,10 @@
 //! of it in the conversation, and keeps each answer in the thread's file before the script sees it.
 
 use super::Workflows;
-use super::record::{Answered, Begun, RecordedRun, RunEnd, RunLine, digest};
+use super::answers::{self, Awaiting};
+use super::record::{Answered, Begun, HandedIn, RecordedRun, RunEnd, RunLine, digest};
 use super::script::{AgentCall, Answer, Call, Called, Ending, Playing, Said};
+use super::shape::Shape;
 use crate::agent::{
     Agent, FromUser, ItemInput, OpenItem, Turn, TurnFailed, TurnFuture, TurnStart, first_line, unsaved,
 };
@@ -19,11 +21,11 @@ use lithium_protocol::{
     AcceptedAnswers, Answer as Allowed, Choice, ItemKind, Question, Reply, RuntimeMode, SendId, Task, TaskEnd,
     TaskStatus, ThreadEvent, ThreadId, Todo, TodoState,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::poll_fn;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Poll;
 use tokio::sync::broadcast::error::RecvError;
@@ -31,6 +33,9 @@ use tokio::sync::{mpsc, watch};
 
 /// In bytes, of what a command printed last. The thread keeps more of it for the user.
 const OUTPUT_GIVEN: usize = 64 << 10;
+
+/// How often an agent that ended its turn with no answer taken is asked for it again.
+const REMINDERS: u32 = 2;
 
 const WAITING_NAMED: usize = 3;
 
@@ -99,15 +104,22 @@ async fn on_file(recorded: Result<(), RecordFailure>) -> Result<(), TurnFailed> 
 async fn play(
     daemon: Arc<Daemon>,
     turn: &mut Turn,
-    RecordedRun { begun, answers }: RecordedRun,
+    RecordedRun { begun, answers, handed_in }: RecordedRun,
 ) -> Result<(), TurnFailed> {
     let from_user = turn.hears_user();
     let (to_asking, asking) = mpsc::unbounded_channel();
     let (stop, stopping) = Stopping::new();
     let turn = &*turn;
     let workflow = begun.workflow.clone();
-    let hands =
-        Hands { daemon, turn, workflow, allowed: Mutex::default(), user: tokio::sync::Mutex::new(asking), stopping };
+    let hands = Hands {
+        daemon,
+        turn,
+        workflow,
+        allowed: Mutex::default(),
+        handed_in: Mutex::new(handed_in),
+        user: tokio::sync::Mutex::new(asking),
+        stopping,
+    };
     let steps = begun.steps.iter().map(|step| Todo { text: step.clone(), state: TodoState::Pending }).collect();
     let mut run = Run { hands: &hands, user: User { from_user, to_asking }, past: answers, steps, waiting: Vec::new() };
     let ended = run.follow(&begun, &stop).await;
@@ -329,6 +341,12 @@ impl User {
 /// The run ended, by the user's interrupt or the script's own word, before the call did.
 struct Stopped;
 
+struct Replied {
+    reply: String,
+    thread: ThreadId,
+    answer: Option<Value>,
+}
+
 /// What carries out the calls of a run, several at once where its branches make them.
 struct Hands<'a> {
     daemon: Arc<Daemon>,
@@ -336,6 +354,8 @@ struct Hands<'a> {
     workflow: String,
     /// The commands the user allowed for the rest of the run.
     allowed: Mutex<HashSet<String>>,
+    /// On record, by the call and the attempt.
+    handed_in: Mutex<HashMap<(Vec<u32>, u32), Value>>,
     /// What the user answers, held by the one call that asks them: another that has something to ask waits for it, and
     /// then need not ask where the answer before settled it.
     user: tokio::sync::Mutex<mpsc::UnboundedReceiver<FromUser>>,
@@ -539,15 +559,21 @@ impl Hands<'_> {
                 return Err(Stopped);
             }
         };
-        let said = match &replied {
-            Ok((reply, _)) => reply,
-            Err(why) => why,
+        let (said, answer) = match &replied {
+            Ok(Replied { reply, answer, .. }) => (reply, answer.as_ref()),
+            Err(why) => (why, None),
         };
-        let _ = self.turn.attach(&item, "text/markdown", said.clone().into_bytes()).await;
+        // First, since it is what the script goes by.
+        if let Some(answer) = answer {
+            let _ = self.turn.attach(&item, "application/json", format!("{answer:#}").into_bytes()).await;
+        }
+        if !said.is_empty() {
+            let _ = self.turn.attach(&item, "text/markdown", said.clone().into_bytes()).await;
+        }
         Ok(match replied {
-            Ok((reply, thread)) => {
+            Ok(Replied { reply, thread, answer }) => {
                 self.turn.complete(item);
-                Answer::Agent { reply, thread }
+                Answer::Agent { reply, thread, answer }
             }
             Err(why) => {
                 self.turn.fail(item);
@@ -565,16 +591,29 @@ impl Hands<'_> {
         }
     }
 
-    /// What the agent replied, and its thread, or why there is no reply. An agent cut off by the daemon's stopping is
-    /// given the brief again in the same thread, where it finds what it had done, until one of them ends by itself.
-    async fn agent_reply(&self, call: &AgentCall, at: &[u32]) -> Result<Result<(String, ThreadId), String>, Stopped> {
+    /// What came of the agent, or why nothing did. An agent cut off by the daemon's stopping is given its message again
+    /// in the same thread, where it finds what it had done, until one of them ends by itself. One that had handed in its
+    /// answer, which it does last, is not. An agent that ends without an answer it was asked for is asked again, and its
+    /// reply stays the one it gave to the brief.
+    async fn agent_reply(&self, call: &AgentCall, at: &[u32]) -> Result<Result<Replied, String>, Stopped> {
+        let own = self.turn.thread();
         let mut child = call.thread;
+        let mut message = match &call.answer {
+            Some(shape) => format!("{}\n\n{}", call.brief, hand_in(shape)),
+            None => call.brief.clone(),
+        };
+        let (mut reply, mut reminders) = (None, 0);
         for attempt in 0_u32.. {
             self.begins()?;
             let key = self.key(at, attempt);
+            // From before the agent has the message, which it may be quick to answer.
+            let awaiting = call.answer.as_ref().map(|shape| {
+                let agent = child.map_or_else(|| answers::Agent::Starting(key.clone()), answers::Agent::Started);
+                (shape, self.daemon.workflows().awaited.wait_for(own, agent))
+            });
             let task = match child {
-                None => self.delegate(call, key).await.map(Some),
-                Some(child) => self.send_on(child, &call.brief, &key),
+                None => self.delegate(call, message.clone(), key).await.map(Some),
+                Some(child) => self.send_on(child, &message, &key),
             };
             let task = match task {
                 Ok(Some(task)) => task,
@@ -582,8 +621,15 @@ impl Hands<'_> {
                 Ok(None) => continue,
                 Err(why) => return Ok(Err(why)),
             };
-            let own = self.turn.thread();
-            let Ok((end, told)) = self.unless_stopped(ended(&self.daemon, own, task.id)).await else {
+            let place = (at.to_vec(), attempt);
+            let ended = ended(&self.daemon, own, task.id);
+            let ended = async {
+                match awaiting {
+                    Some((shape, awaiting)) => self.taking(shape, awaiting, &place, ended).await,
+                    None => ended.await,
+                }
+            };
+            let Ok((end, told)) = self.unless_stopped(ended).await else {
                 if let Some(own) = self.daemon.thread(own) {
                     delegation::cancel(&self.daemon, &own, &task);
                 }
@@ -598,21 +644,74 @@ impl Hands<'_> {
             if let Some(own) = self.daemon.thread(own) {
                 own.tasks().deliver(task.id);
             }
-            let said = delegation::result_text(self.daemon.store(), &end.result).await;
-            if end.status == TaskStatus::Failed && self.cut_by_the_stop(&task, &end) {
-                child = self.daemon.thread(task.child).map(|child| child.id()).or(child);
-                continue;
-            }
-            return Ok(match end.status {
-                TaskStatus::Completed => Ok((said, task.child)),
+            let answer = self.handed_in().get(&place).cloned();
+            let said = match end.status {
+                TaskStatus::Failed if self.cut_by_the_stop(&task, &end) => {
+                    let cut = self.daemon.thread(task.child);
+                    if answer.is_none() {
+                        child = cut.map(|child| child.id()).or(child);
+                        continue;
+                    }
+                    cut.and_then(|child| delegation::last_reply(&child, task.child_message)).unwrap_or_default()
+                }
+                TaskStatus::Completed => delegation::result_text(self.daemon.store(), &end.result).await,
                 status => {
+                    let said = delegation::result_text(self.daemon.store(), &end.result).await;
                     let named = call.model.as_deref().filter(|_| call.runs_a_workflow());
                     let who = named.map_or("agent".to_owned(), |name| format!("workflow \"{name}\""));
-                    Err(format!("The {who} {}: {said}", delegation::status_name(status)))
+                    return Ok(Err(format!("The {who} {}: {said}", delegation::status_name(status))));
                 }
-            });
+            };
+            let said = reply.take().unwrap_or(said);
+            let Some(shape) = call.answer.as_ref().filter(|_| answer.is_none()) else {
+                return Ok(Ok(Replied { reply: said, thread: task.child, answer }));
+            };
+            if reminders == REMINDERS {
+                return Ok(Err(format!(
+                    "The agent handed in no answer in the shape it was asked for, though it was asked \
+                     {REMINDERS} more times. It replied:\n\n{said}"
+                )));
+            }
+            reminders += 1;
+            message = format!("{NOT_HANDED_IN}\n\n{}", hand_in(shape));
+            (child, reply) = (Some(task.child), Some(said));
         }
         unreachable!("the attempts end only by returning")
+    }
+
+    fn handed_in(&self) -> MutexGuard<'_, HashMap<(Vec<u32>, u32), Value>> {
+        self.handed_in.lock().expect("an answer is only ever added")
+    }
+
+    /// As `ended`, taking what the agent hands in until then. An agent hears that its answer was taken only once the
+    /// record has it, so a restart never loses one.
+    async fn taking<T>(
+        &self,
+        shape: &Shape,
+        mut awaiting: Awaiting,
+        place: &(Vec<u32>, u32),
+        ended: impl Future<Output = T>,
+    ) -> T {
+        let mut ended = pin!(ended);
+        loop {
+            let handed = tokio::select! {
+                biased;
+                Some(handed) = awaiting.answers.recv() => handed,
+                ended = &mut ended => return ended,
+            };
+            let taken = shape.check(&handed.answer).and_then(|()| {
+                let (at, attempt) = place.clone();
+                let answer = Value::Object(handed.answer);
+                let line = RunLine::HandedIn(HandedIn { at, attempt, answer: answer.clone() });
+                self.turn.record_run(line).map_err(|failure| match failure {
+                    RecordFailure::Closed => "Lithium is stopping, and did not take the answer.".to_owned(),
+                    RecordFailure::Failed(why) => format!("Lithium could not keep the answer: {why}"),
+                })?;
+                self.handed_in().insert(place.clone(), answer);
+                Ok(())
+            });
+            let _ = handed.told.send(taken);
+        }
     }
 
     /// Whether the daemon recorded that its own stopping ended the task. Any other failure is the script's to hear of, so
@@ -628,7 +727,7 @@ impl Hands<'_> {
         format!("workflow:{}:{}:{attempt}", self.turn.opening().0, at.join("."))
     }
 
-    async fn delegate(&self, call: &AgentCall, request: String) -> Result<Task, String> {
+    async fn delegate(&self, call: &AgentCall, message: String, request: String) -> Result<Task, String> {
         let own = self.daemon.thread(self.turn.thread()).ok_or("The run's thread is gone.")?;
         // Whatever was renamed or removed since a restart, what was started before it is what the call stands for.
         if let Some(task) = own.tasks().asked_as(&request) {
@@ -662,7 +761,7 @@ impl Hands<'_> {
             }
         };
         let asked = DelegationRequest {
-            task: call.brief.clone(),
+            task: message,
             title: call.title.clone(),
             worktree: false,
             role: None,
@@ -706,6 +805,19 @@ impl Hands<'_> {
         let ours = child.delegated_from().is_some_and(|from| from.thread == self.turn.thread());
         ours.then_some(child).ok_or_else(|| "That thread is not one this workflow started.".to_owned())
     }
+}
+
+const NOT_HANDED_IN: &str = "You ended your turn and handed in no answer that was accepted, so the workflow that gave \
+                             you this task cannot go on. Do not do the work again: answer from what you found.";
+
+/// What an agent is told of how to answer.
+fn hand_in(shape: &Shape) -> String {
+    format!(
+        "Hand in your answer with Lithium's tool `submit_answer`, as the last thing you do, even if you could not finish \
+         the work. The workflow goes by that and not by your reply. Give `answer` every field of this shape and no \
+         other:\n\n```json\n{}\n```",
+        shape.told()
+    )
 }
 
 async fn heard(user: &mut mpsc::UnboundedReceiver<FromUser>) -> FromUser {

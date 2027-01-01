@@ -10,7 +10,7 @@ pub(crate) use journal::{Journal, RecordFailure, WholeLines};
 
 use crate::search::{self, KeptMessages};
 use crate::usage::{self, Reporting, Usage, Used};
-use crate::workflows::{RecordedRun, RunEnd, RunLine};
+use crate::workflows::{HandedIn, RecordedRun, RunEnd, RunLine};
 use content::{Content, sync_directory};
 use journal::{OnDisk, ThreadFile};
 use lithium_protocol::runs::ListedItems;
@@ -1071,6 +1071,11 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
             Change::Run(RunLine::Answered(answered)) => {
                 if let Some(run) = &mut run {
                     run.answers.push_back(answered);
+                }
+            }
+            Change::Run(RunLine::HandedIn(HandedIn { at, attempt, answer })) => {
+                if let Some(run) = &mut run {
+                    run.handed_in.insert((at, attempt), answer);
                 }
             }
             Change::Run(RunLine::Ended(ended)) => ended_run = thread.running_turn.map(|turn| (turn, ended)),

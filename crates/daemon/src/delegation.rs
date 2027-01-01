@@ -355,6 +355,16 @@ fn part(thread: &Snapshot, message: Option<SendId>) -> Option<&[Item]> {
     Some(&thread.items[begins..])
 }
 
+fn replied(items: &[Item]) -> Option<String> {
+    let reply = |item: &&Item| item.kind == ItemKind::AssistantText && !item.text.trim().is_empty();
+    items.iter().rev().find(reply).map(|item| item.text.clone())
+}
+
+/// What `child` last said in the task that began with `message`, however the task ended.
+pub(crate) fn last_reply(child: &Thread, message: Option<SendId>) -> Option<String> {
+    child.read(|thread| replied(part(thread, message)?)).flatten()
+}
+
 /// Read from the task's [`part`] of `thread` alone, which has settled. A program's stderr is told only to the child's
 /// user, so a failure holding it is told as the program having stopped. `ended` is how a workflow's run last ended in
 /// the thread, and the item that opened that run's turn.
@@ -362,10 +372,6 @@ fn outcome(thread: &Snapshot, message: Option<SendId>, ended: Option<(ItemId, wo
     let interrupted = || "Child task ended with status interrupted.".to_owned();
     let Some(items) = part(thread, message) else {
         return TaskOutcome { status: TaskStatus::Interrupted, text: interrupted(), ran: None };
-    };
-    let replied = |items: &[Item]| {
-        let reply = |item: &&Item| item.kind == ItemKind::AssistantText && !item.text.trim().is_empty();
-        items.iter().rev().find(reply).map(|item| item.text.clone())
     };
     let opens = |item: &Item| matches!(item.kind, ItemKind::UserMessage | ItemKind::Wake);
     let last_turn = &items[items.iter().rposition(opens).unwrap_or(0)..];
