@@ -255,7 +255,7 @@ Create recurring prompts under **Settings > Scheduled tasks**. Choose **New task
 In a project that has [workflows](#workflows), **Runs** chooses between an agent and one of them. A workflow takes the prompt as its task. If you remove the workflow later, the scheduled task stays, and each run fails and says why until you delete it or ask an agent to give it another workflow. A scheduled task runs only on the machine it was made on.
 
 > [!WARNING]
-> Every scheduled task run starts a new thread with **Full access** permissions so it can finish unattended. Write prompts and pick projects with that access level in mind.
+> Every run of a task made here starts a new thread with **Full access** permissions so it can finish unattended. Write prompts and pick projects with that access level in mind. A task you ask an agent to schedule runs with the permissions of the thread you asked in, and no more. If that is not **Full access**, its runs wait for your approval.
 
 ## Workflows
 
@@ -321,7 +321,7 @@ A failed run says why at the end of the conversation. It cannot be picked up fro
 
 There are three more ways to start a workflow:
 
-- **On a schedule.** Make a [scheduled task](#scheduled-tasks) and choose the workflow under **Runs**, or ask an agent to schedule it. A question waits until you answer it, so a workflow that runs while you are away should ask none.
+- **On a schedule.** Make a [scheduled task](#scheduled-tasks) and choose the workflow under **Runs**, or ask an agent to schedule it. A question waits until you answer it, and so does a request for permission. A workflow that runs while you are away should ask no questions and needs **Full access**, which a task made in Settings always has.
 - **From another workflow.** Ask for something like "Make a release workflow that runs Check first and stops if it finds anything." The first workflow gets only what the second one returns, not the messages it shows along the way. So say what the second should return, such as "return the problems found, or nothing if there are none." It works in the same folder with the same permissions, and shows as a subagent of the first. Stopping the first stops both. If the second fails, so does the first, unless its script says otherwise. A workflow cannot run itself, directly or through another.
 - **From an agent.** Ask the agent in a thread to run the workflow. When the run ends, the agent hears what it returned, or that it stopped and why, and carries on. If it returned nothing, the agent gets the last message the run showed.
 
@@ -333,11 +333,11 @@ The run goes on by itself. Lithium keeps the result of every agent, command, and
 
 Up to four agents work at once unless you ask for another number, such as "two at a time". **Tasks** names the ones waiting for a place. If one of several fails, the others finish first, and then the run fails unless the script says otherwise.
 
-A run fails after 500 calls to Lithium, counting every agent, command, question, and message. That catches a script that loops by mistake. A workflow that needs more can raise the limit.
+A run fails after 500 calls to Lithium. Every call the script makes counts: each agent, command, file read, question, message, and step. That catches a script that loops by mistake. A workflow that needs more can raise the limit.
 
 ### What a workflow may do
 
-Agents in a workflow get the permissions you gave its thread. Unless that is **Full access**, you are also asked before each command the script runs. **Allow for session** covers that same command for the rest of the run, and denying one fails the run unless the script says otherwise. Scheduled runs always have **Full access**.
+Agents in a workflow get the permissions you gave its thread. Unless that is **Full access**, you are also asked before each command the script runs. **Allow for session** covers that same command for the rest of the run, and denying one fails the run unless the script says otherwise. A scheduled run has the permissions of its [task](#scheduled-tasks).
 
 A script can read files in the thread's folder without asking, and none outside it. If you are asked too often, have the agent use `read` in place of commands that only look at a file.
 
@@ -533,7 +533,7 @@ This suits work already laid out in folders, one per stage, with a file in each 
 
 > I keep my work in numbered folders: stages/01-research, stages/02-draft and stages/03-edit. Each one has a CONTRACT.md that says what the stage reads, what it has to do and what it must leave in its output folder. Make a workflow that runs the stages in order, with a new agent for each stage that works from that stage's contract. After each stage, check that it left something in its output folder, then ask me whether to go on to the next one. If I write back with changes, send them to the same agent and ask me again. Don't change the folders or the contracts.
 
-The run fails if a contract is missing, or if an agent changes one. Its `find` command looks for a file made during this run, so output left from last time does not count. That check shows there is something in the folder. Whether it is any good is what the question is for. Outside **Full access**, you are also asked before each of those `find` commands.
+The run fails if a contract is missing, or if an agent changes one. Its `find` command looks for a file made during this run, so output left from last time does not count. That check shows there is something in the folder. Whether it is any good is what the question is for. Outside **Full access**, you are also asked before each command the script runs: `mktemp` at the start, each `find`, and `rm` at the end.
 
 ```lua
 local stages = {
