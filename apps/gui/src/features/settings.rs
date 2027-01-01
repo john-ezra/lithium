@@ -589,6 +589,8 @@ impl View for Settings {
             return false;
         }
         let taken = match keystroke.key.as_str() {
+            "left" if self.step_across(-1, cx) => true,
+            "right" if self.step_across(1, cx) => true,
             "up" | "down" => {
                 self.step(&self.lines(cx), if keystroke.key == "up" { -1 } else { 1 }, cx);
                 true
@@ -697,6 +699,9 @@ impl View for Settings {
         let mut own = self.within.as_ref().map(|page| page.hints(act, cx)).unwrap_or_default();
         if self.page == Some(Section::Archive) {
             own.push(Hint::own("pgup pgdn", "scroll"));
+        }
+        if layout::button_row(&lines, marked).is_some() {
+            own.push(Hint::own("←→", "move between buttons"));
         }
         let sidebar = self.page.map(|_| Hint::own("tab", "sections"));
         self.menu_hints(enter.into_iter().chain(own).chain([escape, Hint::own("↑↓", "move")]).chain(sidebar).collect())

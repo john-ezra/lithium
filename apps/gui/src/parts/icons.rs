@@ -54,8 +54,6 @@ macro_rules! icons {
 icons! {
     /// The section of Settings that signs in to providers.
     Accounts = lucide!("circle-user"),
-    /// The arc that turns while a thread works: a quarter of [`Icon::Ring`].
-    Arc = own!("arc"),
     /// The section of Settings that shows the archived threads.
     Archive = lucide!("archive"),
     /// A thread that asks, a request while it does, and a check that waits on someone.
@@ -132,6 +130,12 @@ icons! {
     Neutral = lucide!("circle"),
     /// The button that starts something new.
     New = lucide!("plus"),
+    /// A quarter of [`Icon::Ring`], centered in a square twice the icon's size so it can turn inside a clip.
+    PaddedArc = concat!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><svg x="8" y="8" width="16" height="16">"#,
+        include_str!("own/arc.svg"),
+        "</svg></svg>",
+    ).as_bytes(),
     /// A check that passed.
     Passed = lucide!("circle-check"),
     /// The choice picked, of a question that takes one.
