@@ -277,11 +277,12 @@ It does not guarantee that an agent followed its brief, or that one step handed 
 
 ### Getting a workflow
 
-Open a thread in the project and tell the agent what you want, in your own words. Three things are worth saying:
+Open a thread in the project and tell the agent what you want, in your own words. Four things are worth saying:
 
 - **The order**, and what should be checked between the steps.
 - **What happens when a check fails.** Who fixes it, and how many tries before the run gives up.
 - **Where you want to be asked.**
+- **What you want to be left with.** A summary, a table of findings, a list of the files that changed. When a run ends, its work folds into one line and this stays in view.
 
 For example: "Make a workflow that fixes the bug I describe, runs the tests, sends failures back to the same agent up to three times, and asks me before it commits." There are [three longer examples](#example-build-test-review-and-approve) below, each with its script.
 
