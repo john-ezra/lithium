@@ -5,8 +5,8 @@ use crate::machines::Standing;
 use crate::terminal::{Feed, TerminalFollower, TerminalOpening};
 use crate::thread::{ListChange, ListChanges};
 use lithium_protocol::{
-    CachedListing, Ended, Failure, GroupUpdate, RequestId, ScheduleList, Streamed, Subscription, TerminalEvent,
-    TerminalNumber, ThreadId, Workspace, WorkspaceUpdate,
+    CachedListing, Ended, Failure, GroupUpdate, HeldListing, RequestId, ScheduleList, Streamed, Subscription,
+    TerminalEvent, TerminalNumber, ThreadId, Workspace, WorkspaceUpdate, request,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -61,14 +61,16 @@ pub(super) struct WorkspaceFeed {
     /// Whether the client asked for the proxy connections' addresses, as
     /// [`lithium_protocol::request::Workspace`] says.
     addresses: bool,
+    resumable: bool,
+    held: Option<HeldListing>,
     daemon: Arc<Daemon>,
     /// `None` until the workspace is next read whole.
     changes: Option<ListChanges>,
 }
 
 impl WorkspaceFeed {
-    pub(super) fn of(daemon: Arc<Daemon>, linked: bool, addresses: bool) -> Self {
-        Self { daemon, linked, addresses, changes: None }
+    pub(super) fn of(daemon: Arc<Daemon>, linked: bool, resumable: bool, asked: request::Workspace) -> Self {
+        Self { daemon, linked, resumable, held: asked.held, addresses: asked.proxy_addresses, changes: None }
     }
 }
 
@@ -89,7 +91,14 @@ impl Source<(u64, WorkspaceUpdate), ()> for WorkspaceFeed {
                 self.daemon.accounts().subscriptions().asking().look();
                 self.daemon.proxies().look();
                 self.daemon.agents().look();
-                return Streamed::Item((at, WorkspaceUpdate::Snapshot { workspace: Box::new(workspace) }));
+                let mut workspace = Box::new(workspace);
+                let update = if self.resumable {
+                    let (start, gone) = self.daemon.recent_listings.prepare(&mut workspace.threads, self.held.take());
+                    WorkspaceUpdate::Resumable { workspace, start, gone }
+                } else {
+                    WorkspaceUpdate::Snapshot { workspace }
+                };
+                return Streamed::Item((at, update));
             };
             match changes.numbered().await {
                 Ok((number, mut change)) => {
@@ -173,19 +182,23 @@ pub(super) struct GroupFeed {
     local: bool,
     /// The other machines' listings as the client's copy has them, where it asked for their changes.
     told: Option<BTreeMap<String, CachedListing>>,
+    /// Only the first set of listings can build on an earlier connection's copy.
+    held: Option<BTreeMap<String, HeldListing>>,
     machines: watch::Receiver<()>,
     catalogue: watch::Receiver<()>,
     reachability: watch::Receiver<Standing>,
 }
 
 impl GroupFeed {
-    pub(super) fn of(daemon: Arc<Daemon>, changes: bool, local: bool) -> Self {
+    pub(super) fn of(daemon: Arc<Daemon>, local: bool, resumable: bool, asked: request::Group) -> Self {
         let mut machines = daemon.machines.follow();
         let mut reachability = daemon.machines.follow_reachability();
         machines.mark_changed();
         reachability.mark_changed();
         let catalogue = daemon.machines.follow_catalogue();
-        Self { daemon, local, told: changes.then(BTreeMap::new), machines, catalogue, reachability }
+        let told = asked.changes.then(BTreeMap::new);
+        let held = resumable.then_some(asked.held);
+        Self { daemon, local, told, held, machines, catalogue, reachability }
     }
 
     /// `None` where the client has nothing to be told of them.
@@ -196,12 +209,25 @@ impl GroupFeed {
         };
         let mut before = std::mem::take(told);
         let mut changed = Vec::new();
+        let mut held = self.held.as_mut().map(std::mem::take);
         for listing in listings {
-            changed.extend(listing.since(before.remove(&listing.machine).as_ref()));
+            let prior = before.remove(&listing.machine);
+            if let Some(mut change) = listing.since(prior.as_ref()) {
+                if prior.is_none()
+                    && let Some(held) = &mut held
+                {
+                    let (start, gone) =
+                        self.daemon.recent_listings.prepare(&mut change.threads.put, held.remove(&listing.machine));
+                    change.start = Some(start);
+                    change.threads.gone = gone;
+                }
+                changed.push(change);
+            }
             told.insert(listing.machine.clone(), listing);
         }
         let gone: Vec<_> = before.into_keys().collect();
-        (!changed.is_empty() || !gone.is_empty()).then_some(GroupUpdate::Listings { changed, gone })
+        let forgotten = held.is_some_and(|held| !held.is_empty());
+        (forgotten || !changed.is_empty() || !gone.is_empty()).then_some(GroupUpdate::Listings { changed, gone })
     }
 }
 

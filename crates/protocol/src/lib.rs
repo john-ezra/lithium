@@ -75,7 +75,7 @@ pub use linear::{
     Binding, IssueLink, IssueLinkSource, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, Team,
     TeamIssues,
 };
-pub use listing::{CachedListing, Edits, Keyed, ListingChange};
+pub use listing::{CachedListing, Edits, HeldListing, Keyed, ListingChange, ListingStart};
 pub use local::{
     Home, LONGEST_SOCKET_PATH, LoginService, ON_OPEN, RESTART_PENDING, edit_interface, lock_userdata,
     refuse_unread_settings, started_as, temporary_path_for_sockets,
@@ -158,6 +158,9 @@ pub const FILES_FOLLOW: &str = "files_follow";
 /// Offered by a reader, not a daemon: the whole of what a stream follows may come compressed, as may any item of the
 /// group's stream.
 pub const PACKED_WHOLES: &str = "packed_wholes";
+
+/// Offered by a reader that can bring its thread listings to the next connection.
+pub const RESUME_LISTINGS: &str = "resume_listings";
 
 /// The version field never changes shape. An older peer offers no optional features.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -580,6 +583,13 @@ pub enum WorkspaceUpdate {
     Snapshot {
         workspace: Box<Workspace>,
     },
+    /// As [`Self::Snapshot`], for a reader offering [`RESUME_LISTINGS`]. When resumed, `workspace.threads`
+    /// holds only additions and replacements, and `gone` names the threads to remove from the copy it offered.
+    Resumable {
+        workspace: Box<Workspace>,
+        start: ListingStart,
+        gone: Vec<ThreadId>,
+    },
     /// Replaces what the client holds of the agent's choices remembered; the agent is the one the user last sent a
     /// message on.
     Remembered {
@@ -639,7 +649,7 @@ pub enum WorkspaceUpdate {
 
 impl Sourced for WorkspaceUpdate {
     fn whole(&self) -> bool {
-        matches!(self, Self::Snapshot { .. })
+        matches!(self, Self::Snapshot { .. } | Self::Resumable { .. })
     }
 }
 
@@ -697,7 +707,8 @@ pub enum GroupUpdate {
     /// What every other member lists, whenever any of it changes.
     Catalogue { listings: Vec<CachedListing> },
     /// In place of [`GroupUpdate::Catalogue`], to a client that asked for [`request::Group::changes`]: what changed of
-    /// the listings the stream has told of so far, which are none as it opens, and the machines no longer listed.
+    /// the listings the stream has told of so far, and the machines no longer listed. On opening, only entries
+    /// explicitly resumed by [`ListingChange::start`] build on a previous stream.
     Listings {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         changed: Vec<ListingChange>,

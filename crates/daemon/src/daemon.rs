@@ -4,6 +4,7 @@ use crate::adding::Adding;
 use crate::agent::{Conversation, ListFuture};
 use crate::agents::Agents;
 use crate::checkpoint::Checkpoints;
+use crate::connection::RecentListings;
 use crate::delegation::remote::Archives;
 use crate::git::{CreatedWorktree, Git, WorkTree};
 use crate::git_actions::ActionContext;
@@ -54,6 +55,7 @@ pub(crate) struct Daemon {
     /// outcome. Taken before `threads`, never after.
     starting: Mutex<HashMap<SendId, Arc<PendingStart>>>,
     list: ListSender,
+    pub(crate) recent_listings: RecentListings,
     /// Never taken while `threads` is held, but by [`Self::list`].
     projects: Arc<Projects>,
     pub(crate) adding: Adding,
@@ -376,6 +378,7 @@ impl Daemon {
             threads: table,
             starting: Mutex::default(),
             list,
+            recent_listings: RecentListings::default(),
             projects,
             adding: Adding::default(),
             accounts,

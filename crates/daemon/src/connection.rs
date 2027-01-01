@@ -7,6 +7,7 @@ mod arriving;
 mod caller;
 mod dispatch;
 mod follows;
+mod listings;
 mod login;
 mod streams;
 mod threads;
@@ -18,6 +19,7 @@ use crate::machines::{Channel, Machines, MachinesReply, carry};
 use crate::terminal::{PrivateInput, TerminalFollower};
 use crate::thread::Thread;
 pub use caller::Caller;
+pub(crate) use listings::RecentListings;
 use lithium_protocol::machines::{ConnectionHello, MachinesAnswer, MachinesHello, PAIRING_WAIT};
 use lithium_protocol::{
     ClientLine, ClientMessage, DaemonLine, DecodeError, Failure, Held, Hello, Replied, Replies, RequestId, SendId,

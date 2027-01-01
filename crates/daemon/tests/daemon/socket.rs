@@ -130,7 +130,7 @@ fn a_rejoining_viewer_cannot_report_an_approval_answered_while_it_was_away() {
     });
     let first_current = async || {
         let mut viewer = Client::join(&viewer.0).await;
-        let group = viewer.subscribe(request::Group { changes: true }).await.unwrap();
+        let group = viewer.subscribe(request::Group { changes: true, ..Default::default() }).await.unwrap();
         let mut threads: Vec<ThreadSummary> = Vec::new();
         loop {
             if let Streamed::Item(GroupUpdate::Listings { changed, .. }) =
