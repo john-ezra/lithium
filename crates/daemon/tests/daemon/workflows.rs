@@ -1,4 +1,5 @@
 use crate::client::{Client, Run, SocketPath, until};
+use crate::tools::{self, Bridged, HOLD};
 use lithium_protocol::{
     Item, ItemKind, ItemState, Model, ModelList, ProjectId, Selection, Setting, Settings, Thread, ThreadId, TodoState,
     WORKFLOW_AGENT, request,
@@ -6,6 +7,7 @@ use lithium_protocol::{
 use lithiumd::{Agent, Agents, Lister, Turn, TurnFuture, TurnStart};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 type Briefs = Arc<Mutex<Vec<String>>>;
 
@@ -81,10 +83,10 @@ fn agents(briefs: &Briefs) -> Agents {
 }
 
 /// A daemon with the workflow in a project of its own, at the folder returned.
-fn holds(path: &SocketPath, briefs: &Briefs, steps: &[&str], script: &str) -> (Run, PathBuf) {
+fn holds(path: &SocketPath, agents: impl Fn() -> Agents, steps: &[&str], script: &str) -> (Run, PathBuf) {
     let folder = path.folder().join("project");
     std::fs::create_dir_all(&folder).unwrap();
-    let run = Run::start(path, agents(briefs));
+    let run = Run::start(path, agents());
     let ProjectId(project) = run.block_on(async {
         let asked = request::AddProject { folder: folder.to_str().unwrap().to_owned() };
         Client::join(&path.0).await.call(asked).await.unwrap_or_else(|failure| panic!("{}", failure.message))
@@ -94,7 +96,7 @@ fn holds(path: &SocketPath, briefs: &Briefs, steps: &[&str], script: &str) -> (R
         {"id": ID, "project": project, "name": "Holds", "steps": steps, "script": script},
     ]});
     std::fs::write(path.state().join("workflows.json"), kept.to_string()).unwrap();
-    (Run::start(path, agents(briefs)), folder)
+    (Run::start(path, agents()), folder)
 }
 
 async fn begin(path: &SocketPath, folder: &Path, task: &str) -> ThreadId {
@@ -126,7 +128,7 @@ fn last_said(thread: &Thread) -> Option<&str> {
 #[test]
 fn a_run_the_daemon_stops_in_goes_on_and_does_nothing_again_that_it_had_finished() {
     let (path, briefs) = (SocketPath::new(), Briefs::default());
-    let (run, folder) = holds(&path, &briefs, &["Agents", "Commands"], SCRIPT);
+    let (run, folder) = holds(&path, || agents(&briefs), &["Agents", "Commands"], SCRIPT);
     let id = run.block_on(async {
         let id = begin(&path, &folder, "first").await;
         until("the brief it holds", async || (briefs.lock().unwrap().len() == 2).then_some(())).await;
@@ -152,7 +154,7 @@ fn a_run_the_daemon_stops_in_goes_on_and_does_nothing_again_that_it_had_finished
 #[test]
 fn branches_go_on_after_a_restart_from_where_each_was_and_give_their_results_in_the_order_written() {
     let (path, briefs) = (SocketPath::new(), Briefs::default());
-    let (run, folder) = holds(&path, &briefs, &["Agents"], BRANCHES);
+    let (run, folder) = holds(&path, || agents(&briefs), &["Agents"], BRANCHES);
     let id = run.block_on(async {
         let id = begin(&path, &folder, "go").await;
         until("both briefs it holds", async || (briefs.lock().unwrap().len() == 3).then_some(())).await;
@@ -178,7 +180,7 @@ fn branches_go_on_after_a_restart_from_where_each_was_and_give_their_results_in_
 
 fn ran_through(script: &str) -> (Thread, Vec<String>) {
     let (path, briefs) = (SocketPath::new(), Briefs::default());
-    let (run, folder) = holds(&path, &briefs, &["Agents"], script);
+    let (run, folder) = holds(&path, || agents(&briefs), &["Agents"], script);
     let ended = run.block_on(async { ended(&path, begin(&path, &folder, "go").await).await });
     assert!(run.stop());
     (ended, sorted(&briefs))
@@ -209,4 +211,38 @@ fn branches_that_send_to_one_agent_are_each_given_the_reply_to_their_own_brief()
     );
     assert_eq!(last_said(&ended), Some("this, answered; that, answered"));
     assert_eq!(briefs, ["first", "that", "this"]);
+}
+
+/// The daemon dies once it has taken the answer and before the agent's turn has ended.
+#[test]
+fn an_answer_an_agent_handed_in_outlives_the_daemon_and_the_agent_is_not_asked_again() {
+    let path = SocketPath::new();
+    let agents = || tools::agents(&path, Duration::ZERO).0;
+    let script = format!(
+        r#"workflow("Holds", {{steps = {{"Agents"}}}}, function()
+          local shape = {{verdict = {{"ship", "revise"}}, findings = {{{{line = "number"}}}}}}
+          local answer = agent{{agent = "claude", brief = "{HOLD}", answer = shape}}.answer
+          say(answer.verdict .. " " .. #answer.findings .. " " .. answer.findings[1].line)
+        end)"#
+    );
+    let (run, folder) = holds(&path, agents, &["Agents"], &script);
+    let id = run.block_on(async {
+        let id = begin(&path, &folder, "go").await;
+        let mut agent = Bridged::start(&tools::server(&path).await);
+        agent.initialize().await;
+        for (verdict, refused) in [("perhaps", true), ("revise", false)] {
+            let answer = serde_json::json!({"verdict": verdict, "findings": [{"line": 7}]});
+            let call = serde_json::json!({"name": "submit_answer", "arguments": {"answer": answer}});
+            let said = agent.ask("tools/call", call).await;
+            assert_eq!(said["result"]["isError"], refused, "{said}");
+        }
+        id
+    });
+    run.kill();
+    let run = Run::start(&path, agents());
+    let ended = run.block_on(ended(&path, id));
+    assert!(run.stop());
+
+    assert_eq!(last_said(&ended), Some("revise 1 7"), "{:?}", ended.items);
+    assert_eq!(ended.tasks.len(), 1);
 }
