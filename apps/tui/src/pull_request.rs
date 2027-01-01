@@ -7,12 +7,15 @@ use crate::click::{Clicks, PointerAction, RowClick};
 use crate::companions::{self, CompanionPane, PaneDrawFacts};
 use crate::confirm::Confirm;
 use crate::conversation::said_colors;
+use crate::dialogs::DialogOpen;
 use crate::diff_view::DiffView;
-use crate::feature::{Answer, Context, Feature, Keyed, Model};
+use crate::feature::{Answer, Ask, Context, Feature, Keyed, Model};
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
 use crate::keys::{key_named, press};
 use crate::keys_line::KeysLine;
+use crate::large;
+use crate::picture::{self, Picture, Pictures, Shape};
 use crate::theme::{self, Themed, toned};
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
@@ -21,6 +24,8 @@ use lithium_client::keys::{Hint, Reach};
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::panes::PullRequestId;
+use lithium_client::pictures::Hung;
+use lithium_client::pull_request::prose::{Block, Prose};
 use lithium_client::pull_request::words::{self, Run};
 use lithium_client::pull_request::{
     self as shared, ChangesRead, Face, Prompt, PullRequestState, Readings, Request, Scrolled,
@@ -47,6 +52,9 @@ pub struct PullRequestPane {
     title: Text,
     status: Text,
     scroll: ScrollBox,
+    pictures: Pictures,
+    embedded: Vec<Picture>,
+    images: Window<usize>,
     column: View,
     changes: DiffView,
     /// What the user is asked to confirm, or writes, above the keys.
@@ -87,6 +95,7 @@ pub enum PullRequestPaneRequest {
     Read,
     /// Its changes, shown for the first time.
     Changes,
+    Images,
     Close,
     Act(PullRequestAct),
 }
@@ -154,6 +163,12 @@ impl PullRequestPane {
             bar,
             title,
             status,
+            pictures: Pictures::new({
+                let scroll = scroll.clone();
+                move || scroll.rect()
+            }),
+            embedded: Vec::new(),
+            images: Window::new(clicks),
             scroll,
             column,
             changes,
@@ -271,6 +286,7 @@ impl PullRequestPane {
             None => None,
             Some(Request::Read) => Some(PullRequestPaneRequest::Read),
             Some(Request::Changes) => Some(PullRequestPaneRequest::Changes),
+            Some(Request::Images) => Some(PullRequestPaneRequest::Images),
             Some(Request::Close) => Some(PullRequestPaneRequest::Close),
             Some(Request::Confirm) => {
                 self.confirm = self
@@ -441,7 +457,19 @@ impl PullRequestPane {
         let built = BuildInputs { read, failed, all, width, theme, minute: now / 60 };
         if self.built.as_ref() != Some(&built) {
             let inside = usize::from(width).saturating_sub(3);
-            let pen = Pen { app, theme: &theme, inside, now, size: &self.size };
+            self.images.afresh();
+            self.embedded.clear();
+            let mut pen = Pen {
+                app,
+                theme: &theme,
+                inside,
+                now,
+                size: &self.size,
+                prose: &self.state.prose,
+                pictures: &mut self.pictures,
+                embedded: &mut self.embedded,
+                images: &self.images,
+            };
             self.column.clear();
             self.threads.clear();
             self.size.afresh();
@@ -526,6 +554,10 @@ struct Pen<'a> {
     now: u64,
     /// Takes the clicks on how much it changes.
     size: &'a Window,
+    prose: &'a Prose,
+    pictures: &'a mut Pictures,
+    embedded: &'a mut Vec<Picture>,
+    images: &'a Window<usize>,
 }
 
 type Line = Vec<Span<'static>>;
@@ -549,7 +581,7 @@ impl Pen<'_> {
     }
 
     /// Each review thread drawn goes into `threads`, in the order drawn.
-    fn body(&self, built: &BuildInputs, threads: &mut Vec<(String, View)>) -> Vec<View> {
+    fn body(&mut self, built: &BuildInputs, threads: &mut Vec<(String, View)>) -> Vec<View> {
         let failed =
             built.failed.as_deref().map(|failed| self.lines(vec![vec![failed.to_owned().fg(self.theme.error)]]));
         let Some(read) = &built.read else {
@@ -559,7 +591,8 @@ impl Pen<'_> {
         let mut body: Vec<View> = failed.into_iter().collect();
         body.push(self.head(read));
         body.push(self.lines(self.facts(read)));
-        body.push(self.section(words::DESCRIPTION, None, vec![self.markdown(&read.body, words::NO_DESCRIPTION)]));
+        let description = self.markdown(&self.prose.description, self.inside);
+        body.push(self.section(words::DESCRIPTION, None, vec![description]));
         body.push(self.section(words::CHECKS, None, vec![self.lines(self.checks(read))]));
         body.push(self.comments(read, built.all, threads));
         body
@@ -606,7 +639,7 @@ impl Pen<'_> {
     }
 
     /// Newest first, leaving out bots' remarks that give no verdict and what is finished until asked for `all`.
-    fn comments(&self, read: &PullRequestDetail, all: bool, threads: &mut Vec<(String, View)>) -> View {
+    fn comments(&mut self, read: &PullRequestDetail, all: bool, threads: &mut Vec<(String, View)>) -> View {
         let theme = self.theme;
         let said = words::comments(read, all);
         let hidden = said.hidden.map(|hidden| hidden.fg(theme.muted));
@@ -617,15 +650,15 @@ impl Pen<'_> {
         if let Some(none) = said.none {
             parts.push(self.lines(vec![vec![none.fg(theme.muted)]]));
         }
-        for discussion in shared::shown(read, all) {
-            let view = self.discussion(discussion);
+        for (at, discussion) in shared::shown(read, all).enumerate() {
+            let view = self.discussion(discussion, at);
             threads.extend(discussion.id.clone().map(|id| (id, view.clone())));
             parts.push(view);
         }
         self.section(&said.heading, hidden, parts)
     }
 
-    fn discussion(&self, discussion: &lithium_client::data::Discussion) -> View {
+    fn discussion(&mut self, discussion: &lithium_client::data::Discussion, index: usize) -> View {
         let app = self.app;
         let view = View::new(app).column().border(BorderStyle::Heavy).border_sides(Sides::NONE);
         view.padding_edge(Edge::Left, MARGIN);
@@ -634,7 +667,9 @@ impl Pen<'_> {
             let head = self.spans(words::remark_head(discussion, at, self.now, &self.line()));
             remark_view.add(&self.lines(vec![head]));
             if !remark.body.trim().is_empty() {
-                remark_view.add(&View::new(app).padding_edge(Edge::Left, 2).child(&self.markdown(&remark.body, "")));
+                let room = self.inside.saturating_sub(usize::from(MARGIN) + if at == 0 { 2 } else { 4 });
+                let body = self.markdown(&self.prose.remarks[&(index, at)], room);
+                remark_view.add(&View::new(app).padding_edge(Edge::Left, 2).child(&body));
             }
             view.add(&remark_view);
         }
@@ -660,11 +695,35 @@ impl Pen<'_> {
         view
     }
 
-    fn markdown(&self, text: &str, empty: &str) -> View {
-        let markdown = Markdown::new(self.app).syntax_theme(theme::syntax());
-        markdown.colors(said_colors(self.theme));
-        markdown.set_markdown(if text.trim().is_empty() { empty } else { text });
-        View::new(self.app).child(&markdown)
+    fn markdown(&mut self, blocks: &[Block], room: usize) -> View {
+        let view = View::new(self.app).column().gap(1);
+        for block in blocks {
+            match block {
+                Block::Markdown(index) => {
+                    let markdown = Markdown::new(self.app).syntax_theme(theme::syntax());
+                    markdown.colors(said_colors(self.theme));
+                    markdown.set_markdown(&self.prose.text[*index]);
+                    view.add(&markdown);
+                }
+                Block::Image(index) => {
+                    let (source, label) = &self.prose.images[*index];
+                    let shape = picture::shape(Hung::Said, self.app, 1, room);
+                    let image = self.pictures.add(self.app, source.clone(), &one_line(self.app, label), shape);
+                    self.images.row(image.view(), *index);
+                    view.add(image.view());
+                    self.embedded.push(image);
+                }
+                Block::Row(cells) => {
+                    let row = View::new(self.app).row().column_gap(1).align_items(Align::Start);
+                    let width = (room.saturating_add(1) / cells.len().max(1)).saturating_sub(1).max(1);
+                    for cell in cells {
+                        row.add(&self.markdown(cell, width).width(width as u16));
+                    }
+                    view.add(&row);
+                }
+            }
+        }
+        view
     }
 
     fn lines(&self, lines: Vec<Line>) -> View {
@@ -711,8 +770,12 @@ impl CompanionPane for PullRequestPane {
         let watch = self.watch(&around.model());
         let (took, asked) = PullRequestPane::key(self, app, key, watch);
         match asked {
-            Some(PullRequestPaneRequest::Read) => self.read_again(app, around),
+            Some(PullRequestPaneRequest::Read) => {
+                self.pictures.retry(app);
+                self.read_again(app, around);
+            }
             Some(PullRequestPaneRequest::Changes) => self.read_changes(app, None, around),
+            Some(PullRequestPaneRequest::Images) => self.enlarge(app, 0, around),
             Some(PullRequestPaneRequest::Close) => {
                 around.close();
                 return Keyed::Took;
@@ -724,6 +787,12 @@ impl CompanionPane for PullRequestPane {
     }
 
     fn point(&mut self, app: &App, row: RowClick, around: &mut companions::PaneSurroundings) -> Option<PointerAction> {
+        if self.state.face() == Face::Summary
+            && let Some(index) = self.images.pointed(row)
+        {
+            self.enlarge(app, index, around);
+            return Some(PointerAction::Marked);
+        }
         let pointed = PullRequestPane::point(self, app, row);
         self.read_more(app, around);
         pointed
@@ -756,6 +825,11 @@ impl CompanionPane for PullRequestPane {
     fn released(&mut self, around: &mut companions::PaneSurroundings) {
         self.among = false;
         self.state.released(&self.writing.text());
+        self.built = None;
+        self.column.clear();
+        self.threads.clear();
+        self.embedded.clear();
+        self.pictures.release(around);
         if self.state.prompt().is_none() {
             self.confirm = None;
         }
@@ -766,6 +840,7 @@ impl CompanionPane for PullRequestPane {
     }
 
     fn reconnected(&mut self, app: &App, around: &mut companions::PaneSurroundings) {
+        self.pictures.clear(app);
         self.read_again(app, around);
     }
 }
@@ -775,6 +850,11 @@ impl Feature for PullRequestPane {
     /// does not; and its pane offers to start or stop the watch by how the thread holds it.
     fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
         let held = self.held(&cx.model());
+        if self.among
+            && let Some(thread) = held.thread
+        {
+            self.pictures.ask(app, thread, cx);
+        }
         if self.state.weigh(&held.readings, self.asked.is_some()) {
             self.read(app, cx);
         }
@@ -787,6 +867,9 @@ impl Feature for PullRequestPane {
 
     /// Each part takes only the answer to its own latest request.
     fn heard(&mut self, app: &App, ticket: Ticket, _machine: Machine, answer: Answer, cx: &mut dyn Context) {
+        if self.pictures.answered(app, ticket, &answer) {
+            return;
+        }
         let response = match answer {
             Answer::Response(Response::PullRequest(response)) => response,
             Answer::Response(_) => return,
@@ -808,6 +891,17 @@ impl Feature for PullRequestPane {
 }
 
 impl PullRequestPane {
+    fn enlarge(&mut self, app: &App, at: usize, cx: &mut dyn Context) {
+        let pictures = self
+            .state
+            .prose
+            .images
+            .iter()
+            .map(|(source, label)| self.pictures.apart(app, source.clone(), &one_line(app, label), Shape::whole(app)))
+            .collect();
+        cx.queue(Ask::OpenDialog(DialogOpen::Large(large::Set { pictures, at }, None)));
+    }
+
     pub fn read(&mut self, app: &App, cx: &mut dyn Context) {
         let model = cx.model();
         let Some(thread) = model.shown().filter(|thread| model.up(thread.machine)) else { return };
@@ -1108,6 +1202,33 @@ mod tests {
         app.proxy().send(self::read(request, read)).unwrap();
         settled(&app);
         app
+    }
+
+    #[test]
+    fn comparison_images_are_read_at_the_revisions_the_reviewer_was_shown() {
+        let mut pull = detail(1000);
+        pull.head_branch = "feat/checks".to_owned();
+        pull.body = "| Before | After |\n| --- | --- |\n\
+            | ![](https://github.com/someone/project/blob/1234567/ui.png?raw=true) \
+            | ![](https://github.com/someone/project/blob/feat/checks/ui.png) |"
+            .to_owned();
+        let id = super::PullRequestId::named("github.com", "someone/project", 7);
+        let mut state = super::PullRequestState::new(id);
+        state.answered(Ok(&pull), &str::to_owned);
+        let revisions: Vec<_> = state
+            .prose
+            .images
+            .iter()
+            .filter_map(|(source, _)| match source {
+                lithium_client::pictures::Source::GitHub(lithium_protocol::GitHubImage::File {
+                    revision,
+                    path,
+                    ..
+                }) if path == "ui.png" => Some(revision.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(revisions, ["1234567", "abcdef1234567890"]);
     }
 
     fn act() -> (RequestId, PullRequestAct) {

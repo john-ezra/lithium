@@ -172,8 +172,6 @@ pub struct Conversation {
     steps: Window<Mark>,
     contents: HashMap<ContentHash, FetchState>,
     pictures: Pictures,
-    /// The pictures of replies whose files the thread's daemon was asked to read, by the asking.
-    reading: HashMap<Ticket, Source>,
     /// How many times taller than wide the terminal's cells are, as the pictures were last fitted by. The terminal says
     /// it a moment after the interface starts and after each resize.
     cells: f64,
@@ -250,7 +248,6 @@ impl Conversation {
                     let scroll = scroll.clone();
                     move || scroll.rect()
                 }),
-                reading: HashMap::new(),
                 cells: app.session().cell_aspect(),
                 activity,
                 submitting_compaction: false,
@@ -346,26 +343,6 @@ impl Conversation {
             self.steps.row(picture.view(), mark);
             if self.marked == Some(mark) {
                 picture.mark(Some(&self.theme(app)));
-            }
-        }
-    }
-
-    /// Asks the thread's daemon for each picture drawn that it has yet to be asked for.
-    fn ask_for_pictures(&mut self, app: &App, cx: &mut dyn Context) {
-        let at = ThreadAt::new(cx.model().on(), self.thread.read().id);
-        for source in self.pictures.wanted() {
-            let asked = match &source {
-                Source::Kept(sha256) => cx.daemons().read_attachment(at.machine, *sha256),
-                Source::File { path, .. } => cx.daemons().read_picture(at, path.clone()),
-            };
-            match asked {
-                Ok(ticket) => {
-                    cx.hear(ticket);
-                    if let Source::File { .. } = source {
-                        self.reading.insert(ticket, source);
-                    }
-                }
-                Err(_) => _ = self.pictures.took(app, &source, Err(())),
             }
         }
     }
@@ -1174,18 +1151,12 @@ impl Feature for Conversation {
         if app.session().cell_aspect() != self.cells {
             self.fit_pictures(app);
         }
-        self.ask_for_pictures(app, cx);
+        self.pictures.ask(app, id, cx);
         moved || changed || named
     }
 
     fn heard(&mut self, app: &App, ticket: Ticket, _: Machine, answer: feature::Answer, _: &mut dyn Context) {
-        // Dropped unanswered, the file is one that cannot be shown.
-        if let Some(reading) = self.reading.remove(&ticket) {
-            let bytes = match &answer {
-                feature::Answer::Response(Response::Files(FilesResponse::Picture(Ok(bytes)))) => Ok(bytes.0.as_slice()),
-                feature::Answer::Response(_) | feature::Answer::Dropped => Err(()),
-            };
-            self.pictures.took(app, &reading, bytes);
+        if self.pictures.answered(app, ticket, &answer) {
             return;
         }
         match answer {

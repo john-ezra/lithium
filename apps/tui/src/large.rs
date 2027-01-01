@@ -80,6 +80,7 @@ impl Large {
         self.draft = draft;
         self.stage.clear();
         for (at, picture) in set.pictures.iter().enumerate() {
+            picture.in_dialog();
             let on = Click::Row(RowClick { among: self.among, at });
             self.clicks.within(picture.view(), move |_, _, _| Some(on.clone()));
             self.stage.add(picture.view());

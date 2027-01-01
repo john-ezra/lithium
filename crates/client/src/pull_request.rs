@@ -9,6 +9,7 @@
 //! own field while it is written, and kept here once it is put aside, so that it outlives the pane, as it outlives the
 //! terminal's.
 
+pub mod prose;
 pub mod words;
 
 use crate::data::{
@@ -78,6 +79,8 @@ pub enum Request {
     Read,
     /// Its changes, shown for the first time.
     Changes,
+    /// Open the first picture, with the others in reading order.
+    Images,
     /// The pane closes.
     Close,
     Act(PullRequestAct),
@@ -207,6 +210,7 @@ pub struct PullRequestState {
     id: PullRequestId,
     face: Face,
     read: Option<PullRequestDetail>,
+    pub prose: prose::Prose,
     /// Why the last read gave nothing, in words for the user.
     failed: Option<String>,
     /// In seconds since the Unix epoch.
@@ -244,6 +248,7 @@ impl PullRequestState {
             id,
             face: Face::Summary,
             read: None,
+            prose: prose::Prose::default(),
             failed: None,
             asked_at: 0,
             asking: None,
@@ -332,6 +337,9 @@ impl PullRequestState {
         match said {
             Ok(read) => {
                 let moved = self.read.as_ref().is_some_and(|was| was.updated != read.updated);
+                if self.read.as_ref() != Some(read) {
+                    self.prose = prose::Prose::new(read, self.all);
+                }
                 (self.read, self.failed) = (Some(read.clone()), None);
                 // A confirmation asked of how it stood no longer stands once it stands otherwise.
                 let open = read.state == Stands::Open;
@@ -500,9 +508,13 @@ impl PullRequestState {
         let offered = self.offered(watch);
         let act = |act| Pressed::took(Some(Request::Act(act)));
         match () {
+            () if press.matches("i") && !self.prose.images.is_empty() => return Pressed::took(Some(Request::Images)),
             () if press.matches("tab") || press.matches("shift+tab") => return self.mark_next(press.matches("tab")),
             () if press.matches("h") && offered.hidden.is_some() => {
                 self.all = !self.all;
+                if let Some(read) = &self.read {
+                    self.prose = prose::Prose::new(read, self.all);
+                }
                 self.settle_mark();
             }
             () if press.matches("enter") && offered.write => return self.write(self.marked.clone()),
@@ -817,6 +829,7 @@ impl PullRequestState {
                         Hint::own("esc", "close")
                     }),
                     offered.write.then(|| Hint::control("enter", label(self.marked.is_some(), "reply", "comment"))),
+                    (!self.prose.images.is_empty()).then(|| Hint::control("i", "images")),
                     (!self.threads().is_empty()).then(|| Hint::own("tab", "review thread")),
                     offered.resolve.map(|resolve| Hint::control("s", label(resolve, "resolve", "unresolve"))),
                     offered.merge.then(|| Hint::control("m", "merge")),

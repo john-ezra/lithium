@@ -25,6 +25,11 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+/// Leave image loading to the daemon even where an HTML tag reaches the Markdown view.
+pub fn no_source(_: &gpui::SharedUri) -> gpui::ImageSource {
+    gpui::ImageSource::Custom(Arc::new(|_, _| Some(Err(gpui::ImageCacheError::Asset("not loaded".into())))))
+}
+
 /// The image the bytes hold, where they are of a kind the client library shows as a picture. Its kind is read from
 /// its first bytes, as a daemon's answer names none.
 pub fn image(bytes: Vec<u8>) -> Option<Arc<Image>> {
@@ -115,17 +120,28 @@ impl Pictures {
 
     /// How the picture stands, drawn in this frame; one not yet held is wanted.
     pub fn standing(&self, source: &Source) -> Standing {
+        self.lookup(source, true)
+    }
+
+    /// A scrolling pane lays out even its offscreen children. Only prepaint knows which are visible.
+    pub fn peek(&self, source: &Source) -> Standing {
+        self.lookup(source, false)
+    }
+
+    fn lookup(&self, source: &Source, visible: bool) -> Standing {
         let kept = &mut *self.kept.borrow_mut();
         let frame = kept.frame;
         if let Some(held) = kept.held.get_mut(source) {
-            held.seen = frame;
+            if visible {
+                held.seen = frame;
+            }
             return Standing::Shown(held.image.clone(), held.size);
         }
         if kept.failed.contains(source) {
             return Standing::Failed;
         }
         let asked = kept.asked.values().any(|asked| asked == source);
-        if !asked && !kept.wanted.contains(source) {
+        if visible && !asked && !kept.wanted.contains(source) {
             kept.wanted.push(source.clone());
         }
         Standing::Waiting
@@ -141,10 +157,7 @@ impl Pictures {
         let Some(client) = Daemons::global(cx).client() else { return };
         let kept = &mut *self.kept.borrow_mut();
         for source in kept.wanted.drain(..) {
-            let ticket = match &source {
-                Source::Kept(sha256) => client.read_attachment(at.machine, *sha256),
-                Source::File { path, .. } => client.read_picture(at, path.clone()),
-            };
+            let ticket = client.read_image(at, source.clone());
             kept.asked.insert(ticket, source);
         }
     }
@@ -169,7 +182,7 @@ impl Pictures {
         true
     }
 
-    /// The link came back: those that could not be read are tried again.
+    /// Try failed reads again on reconnect or a manual refresh.
     pub fn retry(&self) {
         self.kept.borrow_mut().failed.clear();
     }

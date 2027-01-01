@@ -531,6 +531,19 @@ impl<W> Connection<'_, W> {
                     Ok(lithium_protocol::DiffPage { diff, more })
                 })
             }
+            ClientMessage::PullRequestImage(asked) => {
+                let reply = asked.replier(request);
+                let Some(thread) = daemon.thread(asked.thread) else {
+                    return Ok(Replying::Now(reply.reply(Err(Failure::not_found(no_such_thread(asked.thread))))));
+                };
+                let git = daemon.git().clone();
+                let folder = thread.folder();
+                Replying::read(reply, async move {
+                    crate::github::image(&git, folder.as_ref(), asked.image)
+                        .await
+                        .ok_or_else(|| Failure::failed("GitHub image unavailable."))
+                })
+            }
             ClientMessage::File(asked) => {
                 let reply = asked.replier(request);
                 let request::File { thread: id, path } = asked;

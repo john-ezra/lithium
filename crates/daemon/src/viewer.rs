@@ -14,7 +14,7 @@ const MOST_SAID: &str = "it is larger than the 256 MB the viewer shows";
 const JUDGED: usize = 1024 * 1024;
 
 /// As the interface's pictures decode at most.
-const PICTURE_MOST: u64 = 64 * 1024 * 1024;
+pub(crate) const PICTURE_MOST: u64 = 64 * 1024 * 1024;
 const PICTURE_MOST_SAID: &str = "it is larger than the 64 MB a picture may be";
 
 /// The kinds the interface's pictures decode, by the file's name.

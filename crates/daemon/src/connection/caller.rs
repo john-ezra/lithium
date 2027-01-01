@@ -76,6 +76,7 @@ fn for_phones(message: &ClientMessage) -> bool {
         | Asked::GitAct(_)
         | Asked::PullRequest(_)
         | Asked::PullRequestDiff(_)
+        | Asked::PullRequestImage(_)
         | Asked::PullRequestAct(_)
         | Asked::OpenTerminal(_)
         | Asked::FollowTerminal(_)

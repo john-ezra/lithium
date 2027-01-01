@@ -2,20 +2,21 @@
 //! and where its bytes are, how large each shows beside the others, how many of a draft's show before the rest are counted,
 //! how much an app keeps decoded, and how a set of them is looked through large. Every app draws its pictures by these.
 //!
-//! A picture's bytes come only from where the thread keeps them: a daemon's stored attachments, or a file a reply names,
-//! which the thread's daemon reads. A reply that names a picture on the web shows it as the words it was written with,
-//! and nothing is fetched.
+//! Conversation pictures come only from a daemon's stored attachments or a file a reply names. Only the pull request
+//! pane asks for pictures on GitHub, through that same daemon.
 
-use crate::conversation::links;
+use crate::conversation::{links, words::WRITTEN_AS};
 use crate::data::{Attachment, ContentHash, ItemId, Upload};
 use crate::keys::Hint;
 use crate::unsent::Draft;
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use std::ops::Range;
 
 /// Where a picture's bytes are.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Source {
+    /// A picture in a GitHub review, never a path on the thread's machine.
+    GitHub(lithium_protocol::GitHubImage),
     /// What a daemon keeps under the hash.
     Kept(ContentHash),
     /// The file a reply names, which the thread's daemon reads when asked. It is the reply's own: a later reply that
@@ -151,14 +152,12 @@ pub struct Said {
 /// GitHub's tables, strikethrough, and task lists. A reply still being written reads as what it holds so far: an image
 /// counts once its address has closed.
 pub fn said(markdown: &str) -> Vec<Said> {
-    const READ_AS: Options =
-        Options::ENABLE_TABLES.union(Options::ENABLE_STRIKETHROUGH).union(Options::ENABLE_TASKLISTS);
     let (mut said, mut depth) = (Vec::new(), 0usize);
     // Of the block at the top being read: its pictures, and whether it is a paragraph of nothing else.
     let (mut pictures, mut alone) = (Vec::new(), false);
     // Of the image being read: how deep in images, its address, its alt text, and where it starts.
     let (mut within, mut address, mut alt, mut from) = (0usize, String::new(), String::new(), 0);
-    for (event, range) in Parser::new_ext(markdown, READ_AS).into_offset_iter() {
+    for (event, range) in Parser::new_ext(markdown, WRITTEN_AS).into_offset_iter() {
         match event {
             Event::Start(tag) => {
                 if depth == 0 {

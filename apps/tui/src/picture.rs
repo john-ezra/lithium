@@ -2,8 +2,13 @@
 //! cannot be shown. A [`Picture`] is the widget alone, for whoever has the image in hand; [`Pictures`] are those of
 //! one view that scrolls, and those shown apart from it, whose bytes a daemon gives.
 
+use crate::feature::{Answer, Context};
+use lithium_client::daemons::Ticket;
+use lithium_client::machine::ThreadAt;
 use lithium_client::pictures::{self, FILLING, Hung, MOST_HELD};
 pub use lithium_client::pictures::{Source, pictured};
+use lithium_client::response::Response;
+use lithium_client::response::files::FilesResponse;
 use opentui::app::AnimationTick;
 use opentui::layout::Rect;
 use opentui::native::{Image, ImageFit};
@@ -62,8 +67,8 @@ thread_local! {
 }
 
 /// One more thing dims the page, or one fewer. OpenTUI has a fill take a picture's cells whole, however faint the fill,
-/// so what dims the page would leave a black box where each picture is. While anything does, every picture gives way to
-/// its line, as one that has yet to come.
+/// so what dims the page would leave a black box where each picture is. A transparent image shown large would also
+/// let the page's pictures through. While a dialog covers the page, only its own pictures show.
 pub fn dim(dims: bool) {
     let before = DIMMED.get();
     let after = if dims { before + 1 } else { before.saturating_sub(1) };
@@ -80,6 +85,7 @@ type Sight = Rc<dyn Fn() -> Rect>;
 
 struct Parts {
     view: View,
+    in_dialog: Cell<bool>,
     /// What scrolls it, where anything does.
     scrolled: Option<Sight>,
     label: String,
@@ -129,6 +135,7 @@ impl Picture {
         view.add(&line).add(&image).add(&bar);
         let picture = Self(Rc::new(Parts {
             view,
+            in_dialog: Cell::new(false),
             scrolled,
             label: label.to_owned(),
             line,
@@ -146,6 +153,11 @@ impl Picture {
 
     pub fn view(&self) -> &View {
         &self.0.view
+    }
+
+    pub fn in_dialog(&self) {
+        self.0.in_dialog.set(true);
+        self.place();
     }
 
     /// Its line of text.
@@ -217,7 +229,7 @@ impl Picture {
             Standing::Shown(_) => (true, false),
             Standing::Failed => (false, true),
         };
-        let shown = held && DIMMED.get() == 0;
+        let shown = held && (DIMMED.get() == 0 || self.0.in_dialog.get());
         image.visible(shown);
         line.visible(!shown);
         let (edge, band) = marked.get().unzip();
@@ -289,6 +301,8 @@ pub struct Pictures {
     placed: Vec<Placed>,
     held: HashMap<Source, Held>,
     asked: HashSet<Source>,
+    /// File and GitHub replies carry no source, so the ticket identifies them.
+    reading: HashMap<Ticket, Source>,
     /// Those that cannot be shown, until the view is drawn afresh.
     failed: HashSet<Source>,
     /// Told by each waiting picture as it is drawn.
@@ -303,6 +317,7 @@ impl Pictures {
             placed: Vec::new(),
             held: HashMap::new(),
             asked: HashSet::new(),
+            reading: HashMap::new(),
             failed: HashSet::new(),
             drawn: Rc::default(),
             clock: 0,
@@ -384,8 +399,51 @@ impl Pictures {
         self.settle_each(app, |pictures, source| !pictures.held.contains_key(source));
     }
 
+    pub fn retry(&mut self, app: &App) {
+        let failed = std::mem::take(&mut self.failed);
+        self.settle_each(app, |_, source| failed.contains(source));
+    }
+
+    /// A closed review can outlive the thread and reopen on another machine.
+    pub fn release(&mut self, cx: &mut dyn Context) {
+        for (ticket, _) in self.reading.drain() {
+            cx.stop_hearing(ticket);
+        }
+        self.placed.clear();
+        self.held.clear();
+        self.asked.clear();
+        self.failed.clear();
+        self.drawn.borrow_mut().clear();
+    }
+
+    /// Asks the thread's daemon for each picture drawn that it has yet to be asked for.
+    pub fn ask(&mut self, app: &App, at: ThreadAt, cx: &mut dyn Context) {
+        for source in self.wanted() {
+            let asked = cx.daemons().read_image(at, source.clone());
+            match asked {
+                Ok(ticket) => {
+                    cx.hear(ticket);
+                    if !matches!(source, Source::Kept(_)) {
+                        self.reading.insert(ticket, source);
+                    }
+                }
+                Err(_) => _ = self.took(app, &source, Err(())),
+            }
+        }
+    }
+
+    pub fn answered(&mut self, app: &App, ticket: Ticket, answer: &Answer) -> bool {
+        let Some(source) = self.reading.remove(&ticket) else { return false };
+        let bytes = match answer {
+            Answer::Response(Response::Files(FilesResponse::Picture(Ok(bytes)))) => Ok(bytes.0.as_slice()),
+            Answer::Response(_) | Answer::Dropped => Err(()),
+        };
+        self.took(app, &source, bytes);
+        true
+    }
+
     /// The pictures drawn whose bytes are to be asked for, each said once.
-    pub fn wanted(&mut self) -> Vec<Source> {
+    fn wanted(&mut self) -> Vec<Source> {
         self.placed.retain(|placed| placed.picture.strong_count() > 0);
         let drawn: Vec<Source> = self.drawn.borrow_mut().drain().collect();
         let wanted: Vec<Source> = drawn
@@ -444,7 +502,7 @@ impl Pictures {
 }
 
 /// The shape in cells of each of `pictures` hung together as `hung` has them, in `room` columns.
-fn shape(hung: Hung, app: &App, pictures: usize, room: usize) -> Shape {
+pub fn shape(hung: Hung, app: &App, pictures: usize, room: usize) -> Shape {
     let columns = u16::try_from(room).unwrap_or(u16::MAX).max(1);
     match hung.shape(pictures) {
         pictures::Shape::Within(rows) => Shape::Within { columns, rows },

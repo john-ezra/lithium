@@ -93,9 +93,9 @@ pub use proxy::{
     ProxyRouting,
 };
 pub use pull_request::{
-    CheckRerun, CheckStatus, ChecksStanding, DiffPage, Discussion, MergeMethod, PullRequestAccess, PullRequestAct,
-    PullRequestActOutcome, PullRequestAddress, PullRequestCheck, PullRequestDetail, Remark, Reviewer, Verdict,
-    checks_standing,
+    CheckRerun, CheckStatus, ChecksStanding, DiffPage, Discussion, GitHubImage, MergeMethod, PullRequestAccess,
+    PullRequestAct, PullRequestActOutcome, PullRequestAddress, PullRequestCheck, PullRequestDetail, Remark, Reviewer,
+    Verdict, checks_standing,
 };
 pub use reply::{Call, Commits, Failure, FailureKind, Reads, Replied, Replier, Replies, ReplyOf};
 pub use schedule::{
@@ -145,6 +145,7 @@ pub const ASSIGN_CHECKOUT: &str = "assign_checkout";
 
 pub const ARCHIVE_SUBAGENTS: &str = "archive_subagents";
 pub const ARCHIVE_WORKTREE: &str = "archive_worktree";
+pub const PULL_REQUEST_IMAGES: &str = "pull_request_images";
 pub const KEEP_AWAKE: &str = "keep_awake";
 
 pub const PROXIES: &str = "proxies";
@@ -184,6 +185,7 @@ impl Hello {
                 ASSIGN_CHECKOUT.into(),
                 ARCHIVE_SUBAGENTS.into(),
                 ARCHIVE_WORKTREE.into(),
+                PULL_REQUEST_IMAGES.into(),
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 KEEP_AWAKE.into(),
                 PROXIES.into(),
@@ -359,6 +361,7 @@ requests! {
         Usage => UsageReport,
         Diff => Diff,
         PullRequestDiff => DiffPage,
+        PullRequestImage => Bytes,
         Content => Bytes,
         Piece => u64,
         File => String,

@@ -18,9 +18,9 @@ use crate::parts::{self, Icon, Lit, ROW_SIDE, ROW_WORDS};
 use crate::pictures::Pictures;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, AppContext, Context, Div, Entity, HighlightStyle, Hsla, ImageCacheError, ImageSource,
-    InteractiveElement, IntoElement, ParentElement, Pixels, Rems, SharedString, StatefulInteractiveElement,
-    StyleRefinement, Styled, StyledText, div, px, rems,
+    AnyElement, App, AppContext, Context, Div, Entity, HighlightStyle, Hsla, InteractiveElement, IntoElement,
+    ParentElement, Pixels, Rems, SharedString, StatefulInteractiveElement, StyleRefinement, Styled, StyledText, div,
+    px, rems,
 };
 use gpui_base::{SelectableText, TextView, TextViewState, text::CodeBlock};
 use lithium_client::comments;
@@ -461,10 +461,7 @@ fn carried(
 /// A reply's Markdown, or a thought's, whose images show as `images` draws them. The view loads none itself, from
 /// Markdown or from HTML: GPUI would load one from what the reply names, which may be on the web.
 fn markdown_view(said: &Entity<TextViewState>, images: gallery::Images) -> TextView {
-    let none = |_: &gpui::SharedUri| {
-        ImageSource::Custom(std::sync::Arc::new(|_, _| Some(Err(ImageCacheError::Asset("not loaded".into())))))
-    };
-    TextView::new(said).image_source(none).plugin(images)
+    TextView::new(said).image_source(crate::pictures::no_source).plugin(images)
 }
 
 fn attachments(item: &Item, color: Hsla) -> Vec<Div> {

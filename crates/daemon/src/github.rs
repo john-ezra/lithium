@@ -8,7 +8,8 @@ pub(crate) mod watch;
 use crate::child::group::CapturedOutput;
 use crate::git::Git;
 use crate::git::actions::Scratch;
-use lithium_protocol::{PullRequestAddress, PullRequestSnapshot};
+use lithium_protocol::{Bytes, GitHubImage, PullRequestAddress, PullRequestSnapshot};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -60,6 +61,10 @@ async fn gh_given(
     kept: usize,
 ) -> Result<GhOutput, String> {
     let ran = gh_ran(git, folder, args, input, kept).await?;
+    output(ran)
+}
+
+fn output(ran: CapturedOutput) -> Result<GhOutput, String> {
     if ran.status.success() || ran.cut {
         return Ok(GhOutput { text: String::from_utf8_lossy(&ran.stdout).into_owned(), cut: ran.cut });
     }
@@ -151,17 +156,70 @@ pub(crate) async fn rest(
     gh_given(git, folder, &args, body.as_deref(), kept).await
 }
 
-/// A job's log holds the colour codes its job wrote, which `gh` prints only when told to, and an older `gh`, which
-/// prints them untold, does not know the flag that tells it.
-pub(crate) async fn log(git: &Git, folder: &Path, host: &str, path: &str, kept: usize) -> Result<GhOutput, String> {
+/// Colour codes in logs and arbitrary bytes in images must survive the CLI's terminal filtering. Older
+/// versions pass them through without the flag and do not know it.
+async fn unfiltered(
+    git: &Git,
+    folder: &Path,
+    host: &str,
+    args: &[&str],
+    kept: usize,
+) -> Result<CapturedOutput, String> {
     const FLAG: &str = "--allow-escape-sequences";
-    let told = ["api", "--hostname", host, "--method", "GET", FLAG, path];
-    match gh_given(git, folder, &told, None, kept).await {
-        Err(why) if why.contains(&format!("unknown flag: {FLAG}")) => {
-            gh_given(git, folder, &["api", "--hostname", host, "--method", "GET", path], None, kept).await
-        }
-        printed => printed,
+    let mut asked = vec!["api", "--hostname", host, "--method", "GET"];
+    let flag_at = asked.len();
+    asked.push(FLAG);
+    asked.extend_from_slice(args);
+    let ran = gh_ran(git, folder, &asked, None, kept).await?;
+    if !ran.status.success() && String::from_utf8_lossy(&ran.stderr).contains(&format!("unknown flag: {FLAG}")) {
+        asked.remove(flag_at);
+        return gh_ran(git, folder, &asked, None, kept).await;
     }
+    Ok(ran)
+}
+
+pub(crate) async fn log(git: &Git, folder: &Path, host: &str, path: &str, kept: usize) -> Result<GhOutput, String> {
+    output(unfiltered(git, folder, host, &[path], kept).await?)
+}
+
+/// Only these two GitHub endpoints. Keep signed redirects and errors inside the daemon.
+pub(crate) async fn image(git: &Git, folder: &Path, image: GitHubImage) -> Option<Bytes> {
+    static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let path = match image {
+        GitHubImage::File { repository, revision, path } => {
+            if !PullRequestAddress::valid_repository(&repository)
+                || revision.is_empty()
+                || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+            {
+                return None;
+            }
+            const SEGMENT: &percent_encoding::AsciiSet =
+                &NON_ALPHANUMERIC.remove(b'.').remove(b'-').remove(b'_').remove(b'~');
+            const PATH: &percent_encoding::AsciiSet = &SEGMENT.remove(b'/');
+            let path = utf8_percent_encode(&path, PATH);
+            let revision = utf8_percent_encode(&revision, SEGMENT);
+            format!("repos/{repository}/contents/{path}?ref={revision}")
+        }
+        GitHubImage::Upload(id) => {
+            if !id.bytes().enumerate().all(|(i, c)| match i {
+                8 | 13 | 18 | 23 => c == b'-',
+                _ => c.is_ascii_hexdigit(),
+            }) || id.len() != 36
+            {
+                return None;
+            }
+            format!("https://github.com/user-attachments/assets/{id}")
+        }
+    };
+    let _permit = READS.acquire().await.ok()?;
+    // With a +json suffix gh can try to interpret binary image data as text.
+    let args = ["-H", "Accept: application/vnd.github.raw", &path];
+    let ran = unfiltered(git, folder, "github.com", &args, crate::viewer::PICTURE_MOST as usize).await.ok()?;
+    if !ran.status.success() || ran.cut {
+        return None;
+    }
+    crate::agent::item::image_type(&ran.stdout)?;
+    Some(Bytes(ran.stdout))
 }
 
 /// Runs these reads together, `AT_ONCE` at most, and gives what they found in the order they were given. One that
