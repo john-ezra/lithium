@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 pub struct BrowserSize {
     pub width: u32,
     pub height: u32,
+    /// Device pixels per hundred CSS pixels.
+    pub scale_percent: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
