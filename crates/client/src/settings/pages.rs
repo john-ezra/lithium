@@ -8,7 +8,7 @@ use crate::data::{Account, Preference, Profile, ProxyConnection, ProxyReading, R
 use crate::family::Family;
 use crate::group::Group;
 use crate::keys::{Command, entry_of};
-use crate::listing::{self, Beside, Listing, Row};
+use crate::listing::{self, Beside, By, Listing, Row};
 use crate::machine::{Machine, Roster, ThreadAt};
 use crate::models::provider_name;
 use crate::theme::ThemeChoice;
@@ -92,6 +92,7 @@ pub struct General<'a, A> {
     pub themes: &'a [ThemeChoice],
     /// The app's own setting of how it tells of a thread, under the theme.
     pub notifications: Vec<Line<A>>,
+    pub threads_by: By,
     /// The group's preferences as this machine's daemon lists them, where it does.
     pub profile: Option<&'a Profile>,
     /// The group's presets, by name.
@@ -188,6 +189,11 @@ pub fn general<A: From<Choice>>(page: General<'_, A>, fit: &dyn Fit) -> Vec<Line
         .map(|(readable, name)| (Choice::Readable(readable), name, shown.readable_line_length == Some(readable)));
     shared(&mut lines, Preference::ThreadWidth, select("Thread width", widths));
     lines.push(Line::Heading("Sidebar".into()));
+    if !page.group_defaults {
+        let groupings = [(By::Project, "By project"), (By::Status, "By status")]
+            .map(|(by, name)| (Choice::ThreadsBy(by), name, page.threads_by == by));
+        lines.push(select("Thread grouping", groupings));
+    }
     let listings = [(false, "With active threads"), (true, "Every project")]
         .map(|(every, name)| (Choice::EveryProject(every), name, shown.every_project == Some(every)));
     shared(&mut lines, Preference::Projects, select("Projects in the list", listings));

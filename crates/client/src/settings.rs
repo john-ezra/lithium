@@ -34,6 +34,7 @@ pub use updates::{
 
 use crate::data::{Preference, PreferenceAction, RuntimeMode, ToolCalls};
 use crate::keys::Command;
+use crate::listing::By;
 use crate::machine::{Machine, ThreadAt};
 use crate::search::SettingsPage;
 use crate::theme::ThemeChoice;
@@ -159,7 +160,7 @@ impl Section {
             Section::AllAccounts => "Compare sign-ins across machines",
             Section::Connection => "Connections, paired phones and starting the server at login",
             Section::Library => "Share skills and instructions",
-            Section::General => "Theme, alerts, tool calls, skills, thread width, and project list",
+            Section::General => "Theme, alerts, tool calls, skills, thread width and sidebar",
             Section::Updates => "Installed versions, release channels and updates for all machines",
             Section::Keybindings => "Search commands and their shortcuts",
             Section::Configuration => "Skills and instructions on this machine",
@@ -219,6 +220,9 @@ impl Section {
                 "width",
                 "readable",
                 "line length",
+                "thread grouping",
+                "by status",
+                "by project",
                 "projects",
                 "empty",
                 "sidebar",
@@ -503,6 +507,7 @@ pub enum Choice {
     ToolCalls(ToolCalls),
     LoadedSkills(bool),
     Readable(bool),
+    ThreadsBy(By),
     EveryProject(bool),
     Mode(RuntimeMode),
     AgentsStartFast(bool),
@@ -559,6 +564,7 @@ impl Choice {
             | Choice::FollowPreset(_)
             | Choice::ToolCalls(_)
             | Choice::Readable(_)
+            | Choice::ThreadsBy(_)
             | Choice::EveryProject(_)
             | Choice::Mode(_) => "choose",
             Choice::AgentsStartFast(_)

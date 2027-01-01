@@ -179,7 +179,7 @@ To add extra Claude Code or Codex logins on a machine, open **Settings > This ma
 
 The icon beside each thread shows its status: working, unread reply, waiting for your approval or answer, or failed.
 
-Press `Leader v g` to group threads by status across every project, with **Needs you** first, then **Working**, then **Idle**. Press `Leader v g` again to return to the project list.
+To see what needs your attention across projects, open **Settings > This machine > Interface > Sidebar** and set **Thread grouping** to **By status**. You'll see **Needs you**, **Working**, then **Idle**. Press `Leader v g` to switch between status and project grouping.
 
 To tidy up finished threads, open thread actions under `Leader t` or right-click a thread on desktop:
 

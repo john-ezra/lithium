@@ -323,8 +323,7 @@ impl View for Threads {
                 self.rows_moved(cx);
                 cx.notify();
             }
-            // Which projects it lists follows "Projects in the list", and what its threads are under the command that
-            // switches it.
+            // Both sidebar settings can move the selected row.
             heard if preferences::moved(heard) => {
                 self.rows_moved(cx);
                 cx.notify();
