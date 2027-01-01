@@ -4,7 +4,7 @@
 
 Your own agent CLIs (`claude`, `codex`, and `agy`) do all the AI work under your existing logins, with no Lithium account, no relay server, and no analytics. A local background daemon (`lithiumd`) owns your sessions, Git worktrees, and terminals, so they keep running after you close the window. Both the desktop app and the terminal app connect to that daemon on Linux and macOS, and an iPhone app is in development.
 
-[Install](#installing) · [Getting Started](docs/GETTING-STARTED.md) · [User Guide](docs/GUIDE.md) · [Machines and Phone](docs/MACHINES.md) · [Manual](docs/TECHNICAL.md) · [Discord](https://discord.gg/qnjBDr5WDX) · [Report a bug](https://github.com/john-ezra/lithium/issues/new?template=bug_report.yml) · [Request a feature](https://github.com/john-ezra/lithium/issues/new?template=feature_request.yml) · [Privacy](PRIVACY.md)
+[Install](#installing) · [Getting Started](docs/GETTING-STARTED.md) · [Using Lithium](docs/GUIDE.md) · [Computers and iPhone](docs/MACHINES.md) · [Command and Settings Reference](docs/TECHNICAL.md) · [Discord](https://discord.gg/qnjBDr5WDX) · [Report a bug](https://github.com/john-ezra/lithium/issues/new?template=bug_report.yml) · [Request a feature](https://github.com/john-ezra/lithium/issues/new?template=feature_request.yml) · [Privacy](PRIVACY.md)
 
 ## Run all your agents in one workspace
 
@@ -68,11 +68,11 @@ For a server that runs only `lithiumd`, pass `--headless`:
 curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh -s -- --headless
 ```
 
-Pass `--dev` for Dev builds, such as `sh -s -- --dev`. See [Installing in the manual](docs/TECHNICAL.md#installing) for Dev desktop downloads, `mise` installs, unattended flags, `lithium doctor`, and `lithium uninstall`.
+Pass `--dev` for Dev builds, such as `sh -s -- --dev`. See [Installation options](docs/TECHNICAL.md#installing) for Dev desktop downloads, `mise` installs, and unattended flags. See [Updates and removal](docs/TECHNICAL.md#updates-and-removal) for `lithium doctor` and `lithium uninstall`.
 
 ### Windows
 
-Windows x86-64 support is experimental and has no published release binaries yet. Build from source on Windows until releases include a Windows archive. See [Windows in the manual](docs/TECHNICAL.md#windows) for current limitations and [Building from source on Windows](docs/DEVELOPMENT.md#building-from-source-on-windows) for build instructions.
+Windows x86-64 support is experimental and has no published release binaries yet. Build from source on Windows until releases include a Windows archive. See [Windows](docs/TECHNICAL.md#windows) for current limitations and [Building from source on Windows](docs/DEVELOPMENT.md#building-from-source-on-windows) for build instructions.
 
 ## Getting started
 
@@ -81,9 +81,9 @@ Open the desktop app, or run `lithium` from a project folder in your terminal. C
 Every action works with the mouse, from the command palette (`Ctrl+K`), or through the two-step **Leader** shortcut menu (`Ctrl+Space` on Linux and Windows, `Ctrl+X` on macOS).
 
 - [Getting Started](docs/GETTING-STARTED.md): your first project and day-one essentials.
-- [User Guide](docs/GUIDE.md): everyday workflows, diffs, Git worktrees, skills, multiple accounts, subscription-pooling proxies, and Linear.
-- [Machines and Phone](docs/MACHINES.md): linking multiple computers and pairing an iPhone.
-- [Manual](docs/TECHNICAL.md): install options, CLI commands, settings, files, login services, and keyboard shortcuts.
+- [Using Lithium](docs/GUIDE.md): everyday workflows, diffs, Git worktrees, skills, multiple accounts, subscription-pooling proxies, and Linear.
+- [Computers and iPhone](docs/MACHINES.md): linking multiple computers and pairing an iPhone.
+- [Command and Settings Reference](docs/TECHNICAL.md): install options, CLI commands, settings, files, login services, and keyboard shortcuts.
 - [Privacy Policy](PRIVACY.md): what Lithium stores locally and what leaves your machine.
 
 ## Connect your machines
@@ -103,7 +103,7 @@ Tailscale is the simplest way to connect across networks. Lithium finds devices 
 > [!WARNING]
 > Pair only your own machines. Full members can run agents under the accounts signed in on your other computers, and [Anthropic's consumer terms](https://www.anthropic.com/legal/consumer-terms) prohibit sharing your login with anyone else.
 
-See [Machines and Phone](docs/MACHINES.md) for setup steps and [Machine roles](docs/MACHINES.md#machine-roles) for details on roles and hubs.
+See [Computers and iPhone](docs/MACHINES.md) for setup steps and [Machine roles](docs/MACHINES.md#machine-roles) for details on roles and hubs.
 
 ## License and contributions
 
