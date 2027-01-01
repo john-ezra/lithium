@@ -1,5 +1,6 @@
 use super::{Activity, AgentSessionState, Change, HandedOver};
 use crate::usage::Used;
+use crate::workflows::RunLine;
 use lithium_protocol::{ItemId, ThreadEvent, encode};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -216,6 +217,11 @@ impl Journal {
             RecordFailure::Closed => "the daemon is stopping".to_owned(),
             RecordFailure::Failed(why) => why,
         })
+    }
+
+    /// As [`Self::record_whole`], of what a workflow's run goes on from after a restart.
+    pub(crate) fn run(&self, line: RunLine) -> Result<(), RecordFailure> {
+        self.write_whole(&Change::Run(line))
     }
 
     /// Unless the file has `event` whole, nothing of it is recorded, now or later. Must be called inside a Tokio
@@ -440,6 +446,7 @@ pub(super) mod tests {
                 handed: None,
                 activity: Activity::default(),
                 usage: Usage::default(),
+                cut: None,
                 rested: None,
                 file,
             }),

@@ -4,7 +4,7 @@
 
 use super::{
     Caller, background, capabilities, delegate, environments, issues, launch, links, project_environment,
-    pull_requests, queue, schedule, send, threads, watching,
+    pull_requests, queue, schedule, send, threads, watching, workflow,
 };
 use crate::jsonrpc::{self, Message};
 use serde::{Deserialize, Serialize};
@@ -92,6 +92,7 @@ const TOOLS: &[Tool] = &[
     schedule::LIST,
     schedule::DELETE,
     schedule::RUN_NOW,
+    workflow::TOOL,
 ];
 
 /// Listed only for a thread whose project has a team in Linear, the one tracker they reach, so that no other thread's

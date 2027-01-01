@@ -2,8 +2,8 @@ use super::{Draft, Trigger, no_such_task, run, time};
 use crate::daemon::Daemon;
 use crate::projects::no_such_project;
 use lithium_protocol::{
-    At, DefaultModel, NewSchedule, ProjectId, RememberedChoice, RunStatus, RuntimeMode, Schedule, ScheduleAct,
-    ScheduleId, ScheduledTask, Selection, Source, ThreadId, ThreadMode,
+    At, NewSchedule, ProjectId, RunStatus, RuntimeMode, Schedule, ScheduleAct, ScheduleId, ScheduledTask, Selection,
+    Source, ThreadId, ThreadMode,
 };
 use std::sync::Arc;
 
@@ -136,23 +136,8 @@ fn enable(daemon: &Daemon, id: ScheduleId, enabled: bool) -> Result<ScheduledTas
 }
 
 fn user_task(daemon: &Daemon, new: NewSchedule) -> Result<ScheduleRequest, String> {
-    let agents = daemon.agents().offered();
     let project = daemon.project(new.project).ok_or_else(|| no_such_project(new.project))?;
-    let own = project.defaults.model.filter(|own| agents.contains(&own.agent));
-    let implicit = new.agent.is_none() && own.is_none();
-    let agent = match new.agent {
-        Some(agent) if !agents.contains(&agent) => return Err(daemon.agents().none_named(&agent)),
-        Some(agent) => agent,
-        None => (own.as_ref().map(|own| own.agent.clone()))
-            .or_else(|| daemon.remembered().last_agent().filter(|last| agents.contains(last)))
-            .or_else(|| agents.first().cloned())
-            .ok_or("Open Providers in the machine’s settings and enable a provider.")?,
-    };
-    let started = match own.filter(|own| own.agent == agent) {
-        Some(DefaultModel { model, options, .. }) => Selection { model: Some(model), options, ..Selection::default() },
-        None => daemon.remembered().choices().get(&agent).map(RememberedChoice::selection).unwrap_or_default(),
-    };
-    let agent = if implicit { daemon.preferred_agent(agent) } else { agent };
+    let (agent, started) = daemon.starts_on(project, new.agent)?;
     let selection = daemon.agents().chooses(&agent).then_some(Selection { mode: RuntimeMode::FullAccess, ..started });
     Ok(ScheduleRequest {
         title: new.title,

@@ -22,6 +22,7 @@ use crate::meters::{self, Meter, Source};
 use crate::palette::Tone;
 use crate::panes::{Companion, FileId, Panes, PullRequestId};
 use crate::terminal_pane;
+use lithium_protocol::WORKFLOW_AGENT;
 
 /// Named in place of the title of a thread yet to start.
 pub const NEW: &str = "New thread";
@@ -355,7 +356,8 @@ fn terminals(thread: &Thread) -> Option<Section<'static>> {
 fn own(facts: &Facts) -> Option<Section<'static>> {
     let runs = facts.runs_on.iter().flat_map(runs);
     let cost = facts.thread.and_then(cost).map(Fact::Cost);
-    let context = facts.thread.map(|thread| Fact::Context(context(thread.context)));
+    let thread = facts.thread.filter(|thread| on_a_model(&thread.agent));
+    let context = thread.map(|thread| Fact::Context(context(thread.context)));
     let rows: Vec<Fact> = runs.chain(cost).chain(context).collect();
     (!rows.is_empty()).then_some(Section::Thread(rows))
 }
@@ -382,8 +384,17 @@ fn context(context: Option<ContextUsage>) -> Context {
     }
 }
 
+/// A workflow's run has no context or limits, where its agents each have their own.
+fn on_a_model(agent: &str) -> bool {
+    agent != WORKFLOW_AGENT
+}
+
 /// None of a new thread until what it starts on is known.
 fn limits(facts: &Facts) -> Option<Section<'static>> {
+    let agent = facts.thread.map(|thread| &thread.agent).or(facts.starts_on.as_ref())?;
+    if !on_a_model(agent) {
+        return None;
+    }
     let offer = facts.offer.as_ref();
     let Source { mut meter, accounts } = match facts.thread {
         Some(thread) => meters::source(offer, &thread.agent, &thread.limits, facts.now),

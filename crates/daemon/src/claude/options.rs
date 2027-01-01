@@ -112,7 +112,7 @@ pub fn models(listed: serde_json::Value) -> Option<ModelList> {
         }
         let name = model.display_name.clone().filter(|name| !name.trim().is_empty());
         let description = model.description.clone().unwrap_or_default();
-        models.push(Model { name: name.unwrap_or_else(|| id.clone()), description, id });
+        models.push(Model { name: name.unwrap_or_else(|| id.clone()), description, id, project: None });
     }
     let default = ids.contains(&DEFAULT_MODEL).then(|| DEFAULT_MODEL.to_owned());
     Some(ModelList::Listed { models, options, default, resolved })

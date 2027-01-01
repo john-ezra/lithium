@@ -12,7 +12,7 @@ use crate::thread::{ForkAt, SentMessage, Thread};
 use lithium_protocol::request;
 use lithium_protocol::{
     At, Call, ClientMessage, Deleted, Delivered, Ended, Failure, FileMatches, Found, RESUME_LISTINGS, Replies,
-    RequestId, SentFile, Source, Streamed, Subscription, ThreadId,
+    RequestId, SentFile, Source, Streamed, Subscription, ThreadId, WORKFLOW_AGENT,
 };
 use std::io;
 use std::path::Path;
@@ -716,7 +716,9 @@ async fn take_message(
     let taken = if from == (Sender::Agent { restart: true }) { taken.restarting(&thread) } else { taken };
     let listed = |count: Option<u64>| count.map_or_else(At::default, |count| At::of(Source::Workspace, count));
     let on = agent.unwrap_or_else(|| thread.runs_on().0);
-    let remembered = selection.as_ref().and_then(|selection| daemon.remembered().remember(&on, selection));
+    // A workflow is chosen for one thread, and is never what the next one starts on unasked.
+    let chosen = selection.as_ref().filter(|_| on != WORKFLOW_AGENT);
+    let remembered = chosen.and_then(|selection| daemon.remembered().remember(&on, selection));
     let touched = daemon.projects().touch(thread.project());
     let titling = crate::naming::title_first(daemon, &thread, send_id, &on);
     let at = taken.at.and(listed(remembered)).and(listed(touched)).and(titling);

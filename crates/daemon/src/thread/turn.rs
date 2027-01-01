@@ -5,12 +5,14 @@ use super::log::{Log, Shown};
 use super::{INTERRUPT_FIRST, INTERRUPTED, Record};
 use crate::agent::{self, Conversation, FromUser, GoesOn, TurnFailed, TurnOpener, TurnOutcome};
 use crate::delegation;
+use crate::store::RecordFailure;
 use crate::subagents::Natives;
 use crate::usage::Count;
+use crate::workflows::{RecordedRun, RunLine};
 use lithium_protocol::{
     AcceptedAnswers, Action, Answer, At, Attachment, BackgroundCommand, ContextUsage, Goal, Item, ItemId, ItemKind,
-    ItemState, Limits, PoolRecovery, Question, Reply, Selection, Settings, Task, ThreadEvent, ThreadId, WaitingMessage,
-    since_cleared,
+    ItemState, Limits, PoolRecovery, Question, Reply, Selection, Settings, Task, ThreadEvent, ThreadId, Todo,
+    WORKFLOW_AGENT, WaitingMessage, since_cleared,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -28,6 +30,8 @@ pub(super) struct TurnState {
     handed: Option<ItemId>,
     /// It and every message that waited before it are not given to the agent.
     withdrawn: Option<ItemId>,
+    /// The run of a workflow that the daemon stopped in the middle of, until its turn goes on.
+    cut: Option<RecordedRun>,
     /// By the item that opened each turn, as [`crate::agent::Turn::mark`] marked its end.
     marks: HashMap<ItemId, String>,
 }
@@ -126,6 +130,8 @@ impl TurnState {
                 }
                 (item, None, None)
             }
+            TurnOpener::GoesOn { .. } if log.closed() => return None,
+            TurnOpener::GoesOn { turn, .. } => (*turn, None, None),
         };
         log.show_recovery(None);
         let ((to_agent, from_user), (interrupt, interrupted)) = (mpsc::unbounded_channel(), oneshot::channel());
@@ -237,7 +243,13 @@ impl TurnState {
 
     /// The daemon's own message, `text`, waits for a turn of its own, ahead of any message held unless it arrives
     /// held itself. `None` where the store has closed.
+    ///
+    /// Nor does a thread whose agent is a workflow: its script hears of its agents as it waits for them, and a message
+    /// would start the workflow again.
     pub(super) fn queue_wake(&self, log: &mut Log, text: String, of: WakeOf) -> Option<ItemId> {
+        if log.thread().agent == WORKFLOW_AGENT {
+            return None;
+        }
         let (item, held) = (log.next_id(), self.arrives_held(log));
         let (tasks, news, question) = match of {
             WakeOf::Ended(tasks) => (tasks, None, None),
@@ -506,6 +518,17 @@ impl TurnState {
         self.change_waiting(log, message, ThreadEvent::WaitingMoved { item: message, before })
     }
 
+    /// The turn of a run cut short stays open, to go on, but for what its script waited on, which it asks for again.
+    pub(super) fn carry_on(&mut self, log: &mut Log, run: RecordedRun) {
+        self.cut = Some(run);
+        let waited_on =
+            |item: &&Item| item.state == ItemState::Open && !matches!(item.kind, ItemKind::Setup | ItemKind::Todos);
+        let items: Vec<ItemId> = log.thread().items.iter().filter(waited_on).map(|item| item.id).collect();
+        for item in items {
+            log.publish(ThreadEvent::ItemFailed { item, at: None });
+        }
+    }
+
     pub(super) fn delete(&mut self) {
         self.live = None;
     }
@@ -644,6 +667,32 @@ impl TurnRecord {
     pub(crate) fn hand_over(&self, selection: Option<&Selection>) -> Result<(), TurnFailed> {
         let state = &mut *self.0.peek();
         state.turn.hand_over(&mut state.log, selection)
+    }
+
+    /// The turn of a run cut short, until it goes on.
+    pub(super) fn goes_on(&self) -> Option<TurnOpener> {
+        self.0.peek().turn.cut.as_ref()?;
+        let state = self.0.lock();
+        let thread = state.log.thread();
+        let turn = thread.running_turn?;
+        let task = thread.items.iter().find(|item| item.id == turn).map(|item| item.text.clone()).unwrap_or_default();
+        Some(TurnOpener::GoesOn { turn, task })
+    }
+
+    pub(crate) fn take_cut_run(&self) -> Option<RecordedRun> {
+        self.0.peek().turn.cut.take()
+    }
+
+    pub(crate) fn record_run(&self, line: RunLine) -> Result<(), RecordFailure> {
+        self.0.peek().log.record_run(line)
+    }
+
+    /// The list of its own work the agent has said in the turn that runs.
+    pub(crate) fn open_todos(&self) -> Option<(ItemId, Vec<Todo>)> {
+        let state = self.0.lock();
+        let mut items = state.log.thread().items.iter().rev();
+        let held = items.find(|item| item.kind == ItemKind::Todos && item.state == ItemState::Open)?;
+        Some((held.id, held.todos.clone()))
     }
 
     pub(crate) fn withdrew(&self, message: ItemId) -> bool {

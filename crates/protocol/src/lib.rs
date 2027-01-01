@@ -1947,7 +1947,13 @@ pub struct Model {
     /// Empty where the provider gives none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
+    /// The one project whose threads it is offered to, as each of [`WORKFLOW_AGENT`]'s is. `None` for every project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectId>,
 }
+
+/// The agent of a thread that runs workflows. Its models are the machine's workflows, each offered to its own project.
+pub const WORKFLOW_AGENT: &str = "workflow";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

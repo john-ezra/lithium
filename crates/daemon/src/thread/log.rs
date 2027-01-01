@@ -6,6 +6,7 @@ use super::{ListChange, ListSender, Proxied};
 use crate::search::searches;
 use crate::store::{Activity, Journal, RecordFailure, Rested, Store, StoredThread, WholeLines};
 use crate::usage::{Count, Reporting, Usage, Used};
+use crate::workflows::RunLine;
 use lithium_protocol::runs::ListedThread;
 use lithium_protocol::{
     At, BackgroundCommand, ContextUsage, Head, Item, ItemId, Limits, ModelUsage, PoolRecovery, SendId, Source,
@@ -334,6 +335,11 @@ impl Log {
     /// For the agent alone, never told: that the message was handed to it, whole in the file or not at all.
     pub(super) fn hand_over(&self, message: ItemId) -> Result<(), String> {
         self.journal.hand_over(message)
+    }
+
+    /// For the agent alone, never told: what a workflow's run goes on from, whole in the file or not at all.
+    pub(super) fn record_run(&self, line: RunLine) -> Result<(), RecordFailure> {
+        self.journal.run(line)
     }
 
     /// For the agent the thread is on alone, never told: what it last kept.

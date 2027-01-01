@@ -7,7 +7,7 @@ use crate::daemons::DaemonOffer;
 use crate::machine::Machine;
 use lithium_protocol::{
     BranchList, DefaultModel, Defaults, NewWorktree, ProxyConnection, RememberedChoice, RuntimeMode, Selection,
-    ThreadId,
+    ThreadId, WORKFLOW_AGENT,
 };
 use serde::{Deserialize, Serialize};
 
@@ -65,9 +65,11 @@ impl NewThread {
 
     /// Another in `folder` on `machine`, as `page`, the page it is asked from, carries to it: `agent`, where that
     /// machine runs it or, `listed` false, has yet to say what it runs, and what the page runs on, where that is the
-    /// same agent. Nothing else the page's own new thread chose goes with it.
+    /// same agent. Nothing else the page's own new thread chose goes with it, and a workflow does not: it is chosen for
+    /// one thread.
     pub fn from_page(page: &impl Facts, agent: Option<String>, machine: Machine, folder: String, listed: bool) -> Self {
         let offered = |agent: &String| page.offered(machine).is_some_and(|offered| offered.runs(agent));
+        let agent = agent.filter(|agent| agent != WORKFLOW_AGENT);
         let agent = agent.filter(|agent| machine == page.on() || !listed || offered(agent));
         let carried = page.selection().filter(|_| agent.is_some() && agent == page.agent());
         Self::carried(agent, carried, folder)

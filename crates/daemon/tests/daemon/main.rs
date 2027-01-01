@@ -30,4 +30,6 @@ mod terminal;
 mod tools;
 #[cfg(unix)]
 mod uninstall;
+#[cfg(unix)]
+mod workflows;
 mod worktree;

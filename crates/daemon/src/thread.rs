@@ -213,9 +213,9 @@ pub(crate) enum ListChange {
 
 pub(crate) const STOP_WITHIN: Duration = Duration::from_secs(5);
 
-const STOPPED_DURING: &str = "The daemon stopped during this turn, so it ended here.";
+pub(crate) const STOPPED_DURING: &str = "The daemon stopped during this turn, so it ended here.";
 
-const HANDED_BEFORE_STOPPING: &str = "The daemon stopped after handing this message to the agent, so it does not know whether the agent took it, and \
+pub(crate) const HANDED_BEFORE_STOPPING: &str = "The daemon stopped after handing this message to the agent, so it does not know whether the agent took it, and \
      has not sent it again.";
 
 const INTERRUPTED: &str = "You interrupted this turn.";
@@ -323,7 +323,7 @@ impl Thread {
     /// [`Setup::begin`] says whether the agent waits for it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_with(
-        stored: StoredThread,
+        mut stored: StoredThread,
         store: Store,
         seated: Seated,
         seating: Seating,
@@ -334,6 +334,7 @@ impl Thread {
         setting_up: bool,
     ) -> Self {
         let (id, handed, started_by) = (stored.thread.id, stored.handed, stored.thread.started_by);
+        let cut = stored.cut.take();
         let native_child = stored.thread.delegated_from.as_ref().is_some_and(|from| from.native);
         let record = Arc::new(Record { natives, ..Record::open(stored, list) });
         {
@@ -341,7 +342,10 @@ impl Thread {
             state.setup.cut_short(&mut state.log, setting_up);
         }
         let (turn_record, account) = (TurnRecord(record.clone()), seated.account.clone());
-        if let Some(turn) = Turn::left_running(turn_record.clone(), store.clone(), account.clone()) {
+        if let Some(run) = cut {
+            let state = &mut *record.lock();
+            state.turn.carry_on(&mut state.log, run);
+        } else if let Some(turn) = Turn::left_running(turn_record.clone(), store.clone(), account.clone()) {
             // A subagent's child says it was cut short, as its task does once its parent is served.
             turn.finish(match native_child {
                 true => TurnOutcome::Interrupted(crate::subagents::CUT_SHORT.to_owned()),
@@ -871,6 +875,7 @@ async fn answer(
         }
         // Finish a running turn through a role or provider change, but keep queued messages on disk until work resumes.
         let works = standing.borrow_and_update().takes_work();
+        let goes_on = works.then(|| record.goes_on()).flatten();
         let next = record.first_to_answer(seats.state().removed()).map(|message| (seats.wanted(&message), message));
         let ready = works && next.as_ref().is_some_and(|(wanted, _)| seats.ready(*wanted));
         let (wanted, opening) = tokio::select! {
@@ -878,6 +883,7 @@ async fn answer(
             // already, since a message it has yet to be given would reach it only in the middle of that turn.
             biased;
             Ok(()) = standing.changed() => continue,
+            opening = async { goes_on.expect("a turn goes on") }, if goes_on.is_some() => (seats.seated_on(), opening),
             Some(RewindRequest { rewind: asked, said }) = rewinds.recv() => {
                 if let Err(reason) = standing.borrow().require_work().and_then(|_| seats.state().require()) {
                     let _ = said.send(Err(reason));
@@ -922,12 +928,13 @@ async fn answer(
         let Some((mut turn, mut interrupted)) = begun else { return };
         if let Some(checkpoints) = &checkpoints
             && checkpointed != Some(turns)
+            && !matches!(opening, TurnOpener::GoesOn { .. })
         {
             Box::pin(checkpoints.before_turn(Path::new(&folder), turns)).await;
         }
         let files = match &opening {
             TurnOpener::Message(message) => store.arrived(&message.attachments),
-            TurnOpener::Woke(_) => store.arrived(&[]),
+            TurnOpener::Woke(_) | TurnOpener::GoesOn { .. } => store.arrived(&[]),
         };
         // A turn the agent started is its own already, and runs whether or not the file can be written or its folder is
         // there.

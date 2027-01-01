@@ -35,6 +35,8 @@ lithium-protocol = { path = "crates/protocol" }
 lithium-remote = { path = "crates/remote" }
 lithium-testing = { path = "crates/testing" }
 lithium-update = { path = "crates/update" }
+# Runs workflows' scripts, on standard Lua, which it builds from source.
+mlua = { version = "0.12.3", default-features = false, features = ["async", "lua54", "vendored"] }
 # Without the default `static` feature, the interface links OpenTUI's shared library, which carries FFmpeg under the
 # LGPL, so that whoever receives Lithium can replace that library.
 opentui = { version = "=0.9.9", default-features = false, features = ["tokio", "tree-sitter"] }

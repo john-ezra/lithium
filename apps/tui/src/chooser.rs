@@ -13,7 +13,7 @@ use crate::theme::Themed;
 use crate::window::Window;
 use lithium_client::chooser::{self, Facts, Row, Subject, Taken};
 use lithium_client::daemons::{DaemonOffer, Ticket};
-use lithium_client::data::{BranchList, GitStanding, RuntimeMode, Selection, Thread};
+use lithium_client::data::{BranchList, GitStanding, ProjectId, RuntimeMode, Selection, Thread};
 use lithium_client::keys::{Command, Hint};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
@@ -208,6 +208,10 @@ impl Facts for feature::Model<'_> {
 
     fn offered(&self, machine: Machine) -> Option<DaemonOffer> {
         feature::Model::offered(self, machine)
+    }
+
+    fn project(&self) -> Option<ProjectId> {
+        feature::Model::project_shown(self)
     }
 
     fn new_thread(&self) -> Arc<NewThread> {
@@ -566,7 +570,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn model(id: &str) -> Model {
-        Model { id: id.to_owned(), name: id.to_owned(), description: "The same reply.".to_owned() }
+        Model { id: id.to_owned(), name: id.to_owned(), description: "The same reply.".to_owned(), project: None }
     }
 
     /// The footer is the row over the message box's last, and a new thread's strip is the first row under the box that

@@ -118,7 +118,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ],
     };
 
-    let model = Model { id: text.clone(), name: text.clone(), description: text.clone() };
+    let model = Model { id: text.clone(), name: text.clone(), description: text.clone(), project: None };
     let selections: Vec<_> = RuntimeMode::ALL
         .into_iter()
         .map(|mode| Selection { mode, ..Selection::default() })
@@ -413,7 +413,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::Diff(request::Diff { thread, turn: None }));
     round_trip(&ClientMessage::Diff(request::Diff { thread, turn: Some(item) }));
     round_trip(&ClientMessage::Models(request::Models { agent: text.clone() }));
-    let models = vec![model, Model { id: text.clone(), name: text.clone(), description: String::new() }];
+    let models = vec![model, Model { id: text.clone(), name: text.clone(), description: String::new(), project: None }];
     let value = |default| OptionValue { id: text.clone(), label: text.clone(), description: text.clone(), default };
     let option = ModelOption { id: text.clone(), label: text.clone(), values: vec![value(true), value(false)] };
     let options = BTreeMap::from([(text.clone(), vec![option])]);

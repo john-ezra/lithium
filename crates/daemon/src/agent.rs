@@ -1,9 +1,10 @@
 use crate::account::{Account, Subscription};
 use crate::attachments::Attached;
-use crate::store::Store;
+use crate::store::{RecordFailure, Store};
 use crate::subagents::Subagents;
 use crate::thread::TurnRecord;
 use crate::usage::Count;
+use crate::workflows::{RecordedRun, RunLine};
 use lithium_protocol::{
     AcceptedAnswers, Answer, Attachment, BackgroundCommand, Command, CommandList, ContextUsage, Goal, Input, ItemId,
     ItemKind, Limit, ModelList, Question, Reply, Selection, Settings, ThreadEvent, ThreadId, Todo, WaitingMessage,
@@ -316,7 +317,7 @@ thread_local! {
     static IN_AN_AGENT: Cell<bool> = const { Cell::new(false) };
 }
 
-fn contained<T>(run: impl FnOnce() -> T) -> std::thread::Result<T> {
+pub(crate) fn contained<T>(run: impl FnOnce() -> T) -> std::thread::Result<T> {
     let outer = IN_AN_AGENT.replace(true);
     let result = std::panic::catch_unwind(AssertUnwindSafe(run));
     IN_AN_AGENT.set(outer);
@@ -429,6 +430,11 @@ pub enum FromUser {
 pub(crate) enum TurnOpener {
     Message(WaitingMessage),
     Woke(String),
+    /// A turn the daemon stopped in the middle of, which was opened by `task`.
+    GoesOn {
+        turn: ItemId,
+        task: String,
+    },
 }
 
 impl TurnOpener {
@@ -436,6 +442,7 @@ impl TurnOpener {
         match self {
             Self::Message(message) => TurnStart::Message(&message.text),
             Self::Woke(_) => TurnStart::Woke,
+            Self::GoesOn { task, .. } => TurnStart::Message(task),
         }
     }
 }
@@ -476,9 +483,11 @@ impl Turn {
     ) -> Option<(Self, oneshot::Receiver<()>)> {
         let attached = match opening {
             TurnOpener::Message(message) => attached(&store, &message.attachments),
-            TurnOpener::Woke(_) => Vec::new(),
+            TurnOpener::Woke(_) | TurnOpener::GoesOn { .. } => Vec::new(),
         };
+        let goes_on = matches!(opening, TurnOpener::GoesOn { .. });
         let (opening, from_user, interrupted, chose) = record.begin(opening)?;
+        let todos = if goes_on { record.open_todos() } else { None };
         let turn = Self {
             record,
             store,
@@ -491,7 +500,7 @@ impl Turn {
             attached,
             set_aside: false,
             limited: None,
-            todos: None,
+            todos,
         };
         Some((turn, interrupted))
     }
@@ -536,6 +545,16 @@ impl Turn {
         {
             self.record.select(chose.clone());
         }
+    }
+
+    /// What a workflow's run has on record, for a turn the daemon stopped in the middle of.
+    pub(crate) fn take_cut_run(&mut self) -> Option<RecordedRun> {
+        self.record.take_cut_run()
+    }
+
+    /// Whole in the thread's file once this returns, or not at all.
+    pub(crate) fn record_run(&mut self, line: RunLine) -> Result<(), RecordFailure> {
+        self.record.record_run(line)
     }
 
     /// Does nothing for a turn already open.

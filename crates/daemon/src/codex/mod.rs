@@ -266,7 +266,12 @@ impl Codex {
                 if !offered.is_empty() {
                     options.insert(entry.model.clone(), offered);
                 }
-                models.push(Model { id: entry.model, name: entry.display_name, description: entry.description });
+                models.push(Model {
+                    id: entry.model,
+                    name: entry.display_name,
+                    description: entry.description,
+                    project: None,
+                });
             }
             cursor = page.next_cursor;
             if cursor.is_none() {

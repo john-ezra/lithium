@@ -5,7 +5,7 @@ use super::log::{Log, Shown};
 use super::turn::WakeOf;
 use super::{Record, Thread};
 use crate::delegation;
-use lithium_protocol::{Attachment, ItemId, MemberId, Selection, Task, TaskStatus, ThreadEvent, ThreadId};
+use lithium_protocol::{Attachment, ItemId, MemberId, Selection, SendId, Task, TaskStatus, ThreadEvent, ThreadId};
 
 pub(crate) enum TaskStart {
     New(Task),
@@ -61,6 +61,13 @@ impl Tasks<'_> {
         let state = self.0.record.peek();
         let open = |task: &&Task| task.machine.as_deref() == machine && task.child == child && task.ended.is_none();
         state.log.thread().tasks.iter().find(open).map(|task| task.id)
+    }
+
+    /// The task that began with that message to a thread of this machine.
+    pub(crate) fn begun_by(&self, child: ThreadId, message: SendId) -> Option<u32> {
+        let state = self.0.record.peek();
+        let begun = |task: &&Task| task.child == child && task.child_message == Some(message);
+        state.log.thread().tasks.iter().find(begun).map(|task| task.id)
     }
 
     /// The newest task delegated to that thread of that machine.

@@ -15,6 +15,7 @@ lithium-local.workspace = true
 lithium-protocol.workspace = true
 lithium-remote.workspace = true
 lithium-update.workspace = true
+mlua.workspace = true
 ring = "0.17.14"
 semver.workspace = true
 serde.workspace = true

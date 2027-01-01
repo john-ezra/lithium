@@ -8,7 +8,7 @@ mod outline;
 pub(crate) mod remote;
 
 pub(crate) use choice::{FAST_MODE_OFF, ModelRequest, held_speed, option_ids};
-pub(crate) use followup::{Author, send};
+pub(crate) use followup::{Author, Taken, send};
 pub(crate) use lithium_protocol::activity::task_title as title;
 pub(crate) use outline::{OutlineFeed, TaskFeed};
 
@@ -31,6 +31,8 @@ use tokio::sync::broadcast::error::RecvError;
 /// Past this, a wake points to `task_status`. A result no longer than this is kept whole in the parent's file, so that
 /// the wake never reads it from elsewhere.
 const WAKE_BUDGET: usize = 16_000;
+
+pub(crate) const STOPPED_BEFORE_STARTING: &str = "The daemon stopped before this task's child thread was made.";
 
 pub(crate) struct DelegationRequest {
     pub task: String,
@@ -211,8 +213,7 @@ pub(crate) fn resume(
                     tokio::spawn(follow(store.clone(), parent.clone(), child.clone(), task.id, models));
                 }
                 None => {
-                    let why = "The daemon stopped before this task's child thread was made.";
-                    parent.tasks().end(task.id, TaskStatus::Failed, inline(why.to_owned()));
+                    parent.tasks().end(task.id, TaskStatus::Failed, inline(STOPPED_BEFORE_STARTING.to_owned()));
                 }
             }
         }

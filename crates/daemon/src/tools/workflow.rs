@@ -1,0 +1,75 @@
+//! An agent writes the project's workflows with this. The user starts them.
+
+use super::Caller;
+use super::arguments::{invalid, needed, number, one_of, text};
+use super::mcp::{Access, CallFuture, Failure, Tool};
+use crate::workflows::{SCRIPT_LIMIT, Workflow, no_such};
+use serde_json::{Map, Value, json};
+
+const GUIDE: &str = include_str!("workflow.md");
+
+const ACTIONS: [&str; 5] = ["guide", "list", "read", "save", "delete"];
+
+pub(super) const TOOL: Tool = Tool {
+    name: "project_workflow",
+    title: "Write this project's workflows",
+    description: "List, read, save or delete this project's workflows: Lua scripts that Lithium runs as threads, each \
+                  starting agents, running commands and asking the user in the order the script sets. Read `guide` \
+                  before writing one. The user starts a saved workflow by choosing it as the model of a new thread.",
+    input: || {
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ACTIONS},
+                "workflowId": {"type": "integer", "minimum": 1,
+                    "description": "For `read` and `delete`, and for `save` to replace that workflow."},
+                "script": {"type": "string", "maxLength": SCRIPT_LIMIT, "description": "For `save`, the whole script."},
+            },
+            "required": ["action"],
+            "additionalProperties": false,
+        })
+    },
+    access: Access::ActsWhen(|arguments| {
+        matches!(arguments.get("action").and_then(Value::as_str), Some("save" | "delete"))
+    }),
+    open_world: false,
+    call,
+};
+
+fn call(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
+    Box::pin(async move {
+        let action = needed(one_of(&arguments, "action", &ACTIONS)?, "action")?;
+        let id = number(&arguments, "workflowId", 1)?.and_then(|id| u64::try_from(id).ok());
+        let project = caller.thread(caller.thread)?.project();
+        let workflows = caller.daemon.workflows();
+        Ok(match action {
+            "guide" => json!({"guide": GUIDE}),
+            "list" => json!({"workflows": workflows.of(project).iter().map(summary).collect::<Vec<_>>()}),
+            "read" => {
+                let id = needed(id, "workflowId")?;
+                let workflow = workflows.get(project, id).ok_or_else(|| not_found(no_such(id)))?;
+                let mut said = summary(&workflow);
+                said["script"] = json!(workflow.script);
+                said
+            }
+            "save" => {
+                let script = needed(text(&arguments, "script", SCRIPT_LIMIT)?, "script")?;
+                let saved = workflows.save(project, id, script).await;
+                summary(&saved.map_err(|why| invalid(format!("The workflow was not saved: {why}")))?)
+            }
+            _ => {
+                let id = needed(id, "workflowId")?;
+                workflows.delete(project, id).map_err(not_found)?;
+                json!({"deleted": id})
+            }
+        })
+    })
+}
+
+fn summary(workflow: &Workflow) -> Value {
+    json!({"workflowId": workflow.id, "name": workflow.name, "steps": workflow.steps})
+}
+
+fn not_found(message: String) -> Failure {
+    Failure { code: "not_found", message }
+}
