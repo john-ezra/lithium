@@ -18,6 +18,7 @@ use gpui::{
 };
 use lithium_client::client::{Outcome, Ticket};
 use lithium_client::machine::ThreadAt;
+use lithium_client::message_box::placing;
 use lithium_client::pictures::{FILLING, MOST_HELD, Shape, Source};
 use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
@@ -201,15 +202,6 @@ pub fn placed(cx: &App) -> HighlightStyle {
     HighlightStyle { background_color: Some(Look::global(cx).tones.chosen), ..HighlightStyle::default() }
 }
 
-/// What says which file an attachment is, where it stands as words: its `label`, after the `number` its message's
-/// text names it by, where it names it.
-pub fn named(number: Option<usize>, label: &str) -> String {
-    match number {
-        Some(number) => format!("{number} · {label}"),
-        None => label.to_owned(),
-    }
-}
-
 /// The number a message's text names a picture by, on the picture's corner, on a ground that reads over any picture.
 fn numbered(number: usize, cx: &App) -> Div {
     let look = Look::global(cx);
@@ -236,7 +228,7 @@ pub fn drawn(
     let (colors, tones) = (look.colors, look.tones);
     let line = || {
         let line = div().size_full().overflow_hidden().px(UNIT * 2.).line_height(LINE);
-        line.text_color(colors.muted).child(named(number, label))
+        line.text_color(colors.muted).child(placing::named(number, label))
     };
     let (high, fits) = match shape {
         Shape::Within(rows) => (LINE * f32::from(rows), ObjectFit::Contain),
