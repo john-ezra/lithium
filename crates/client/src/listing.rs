@@ -78,8 +78,6 @@ pub fn empty_projects(group: Option<&lithium_protocol::MachinesListed>) -> &'sta
 pub struct DraftId(u64);
 
 impl DraftId {
-    pub const FIRST: Self = Self(0);
-
     /// The one after it, for the next draft.
     pub fn next(self) -> Self {
         Self(self.0 + 1)

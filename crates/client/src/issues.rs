@@ -436,7 +436,7 @@ impl<T: Copy + PartialEq> Issues<T> {
         if !said.connected
             && let Some(reason) = &said.detail
         {
-            return (shown(fit, reason), Tone::Muted);
+            return (fit.reason(reason), Tone::Muted);
         }
         let workspace = said.workspace.as_deref().map(|workspace| format!(" · {}", fit.one_line(workspace)));
         let summary = match (&said.account, said.connected) {
@@ -456,12 +456,12 @@ impl<T: Copy + PartialEq> Issues<T> {
             }
         };
         let tone = if said.connected && said.account.is_none() { Tone::Error } else { Tone::Muted };
-        (format!("Linear{} · {}", workspace.unwrap_or_default(), shown(fit, &summary)), tone)
+        (format!("Linear{} · {}", workspace.unwrap_or_default(), fit.reason(&summary)), tone)
     }
 
     /// Why the last ask failed, until the next.
     pub fn failed(&self, fit: &impl Fit) -> Option<String> {
-        self.failed.as_deref().map(|failed| shown(fit, failed))
+        self.failed.as_deref().map(|failed| fit.reason(failed))
     }
 
     /// The rows of what the dialog shows.
@@ -494,7 +494,7 @@ impl<T: Copy + PartialEq> Issues<T> {
                 None => team.team.clone(),
             }));
             if let Some(error) = &team.error {
-                rows.push(Row::TeamRefused(shown(fit, error)));
+                rows.push(Row::TeamRefused(fit.reason(error)));
             } else if team.issues.is_empty() {
                 rows.push(Row::NoIssues);
             }
@@ -578,14 +578,5 @@ impl<T: Copy + PartialEq> Issues<T> {
             }
         };
         hints.into_iter().flatten().collect()
-    }
-}
-
-/// A reason as given, or where nothing of it shows, words that say so, so that the words around it still say
-/// something true.
-fn shown(fit: &impl Fit, reason: &str) -> String {
-    match fit.one_line(reason) {
-        reason if reason.is_empty() => "the reason given shows as nothing".to_owned(),
-        reason => reason,
     }
 }

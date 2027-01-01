@@ -91,14 +91,6 @@ fn toggle<V: Ord>(set: &mut BTreeSet<V>, item: V) {
     }
 }
 
-/// A reason a daemon gave, on one line, as an app shows it.
-pub(super) fn reason_shown(fit: &dyn Fit, reason: &str) -> String {
-    match fit.one_line(reason) {
-        reason if reason.is_empty() => "the reason given shows as nothing".to_owned(),
-        reason => reason,
-    }
-}
-
 impl<T: Copy + Eq> Environment<T> {
     /// The environment of the checkout at `target`, opened from the projects page's row of `opened`, on the machine
     /// named. What it holds is asked for by [`Edit::Open`].
@@ -153,7 +145,7 @@ impl<T: Copy + Eq> Environment<T> {
                 status.clone()
             }
             Some(Response::Refused(why) | Response::Machines(MachinesResponse::Unanswered(why))) => {
-                return Some(reason_shown(fit, why));
+                return Some(fit.reason(why));
             }
             _ => return Some("Connection lost. Refresh to check the current environment.".into()),
         };

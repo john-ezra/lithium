@@ -7,6 +7,7 @@ use crate::data::{
     PullRequestDetail, PullRequestStanding, Remark, Reviewer, Verdict, checks_standing,
 };
 use crate::limits::duration;
+use crate::message_box::not_taken;
 use crate::palette::Tone;
 use crate::standing;
 
@@ -40,10 +41,7 @@ impl Run {
 /// As the app shows it: if nothing of it shows, words that say so, so that the words around it still say something
 /// true.
 pub fn reason(why: &str, line: &dyn Fn(&str) -> String) -> String {
-    match line(why) {
-        said if said.is_empty() => "the reason given shows as nothing".to_owned(),
-        said => said,
-    }
+    not_taken::reason(line(why))
 }
 
 /// Its number, as its address ends.

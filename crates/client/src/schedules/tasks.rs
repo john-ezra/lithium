@@ -157,10 +157,6 @@ impl<T: Copy + Eq + Hash> Tasks<T> {
         self.said.as_deref()
     }
 
-    pub fn say(&mut self, said: String) {
-        self.said = Some(said);
-    }
-
     /// The task pointed at is chosen. Not while a form is up.
     pub fn point(&mut self, at: usize) {
         if self.form.is_none() && at < self.tasks().len() {

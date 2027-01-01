@@ -34,16 +34,8 @@ impl Client {
         self.change(move |daemons| daemons.move_new(machine, folder));
     }
 
-    pub fn choose_new_model(&self, agent: String, selection: Selection) {
-        self.change(move |daemons| daemons.choose_new_model(agent, selection));
-    }
-
     pub fn choose_new_mode(&self, mode: RuntimeMode) {
         self.change(move |daemons| daemons.choose_new_mode(mode));
-    }
-
-    pub fn choose_new_plan(&self, plan: bool) {
-        self.change(move |daemons| daemons.choose_new_plan(plan));
     }
 
     pub fn choose_new_base(&self, branch: String) {
@@ -52,10 +44,6 @@ impl Client {
 
     pub fn want_new_worktree(&self, worktree: bool) {
         self.change(move |daemons| daemons.want_new_worktree(worktree));
-    }
-
-    pub fn name_new_branch(&self, branch: String) {
-        self.change(move |daemons| daemons.name_new_branch(branch));
     }
 
     /// Answered [`super::Outcome::Draft`] with what the new thread's box held, which `draft` replaces.
