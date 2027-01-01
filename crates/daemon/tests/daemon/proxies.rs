@@ -1,5 +1,6 @@
-//! A stand-in for CLIProxyAPI's management API answers for made-up accounts, as version 8.1.37 of the proxy and the two
-//! providers behind it were seen to answer, so that no test reaches a proxy or a provider.
+//! A stand-in for CLIProxyAPI's management API answers for made-up accounts, as version 8.2.0 (and, when asked,
+//! older v0-only versions) of the proxy and the two providers behind it were seen to answer, so that no test reaches a
+//! proxy or a provider.
 
 use crate::claude::SignedIn;
 use crate::client::{Client, Run, SocketPath, conversation, temp_folder};
@@ -148,22 +149,40 @@ struct Asked {
     account: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Api {
+    /// CLIProxyAPI 8.2.0 and newer, where built-in `/v0/management/*` routes are retired.
+    V8,
+    /// Proxies older than v8, which answer only under `/v0/management/*`.
+    V0,
+}
+
 #[derive(Clone)]
 struct StandIn {
     address: String,
     asked: Arc<Mutex<Vec<Asked>>>,
     answers: Arc<Mutex<Answers>>,
-    /// The keys it takes from its clients, as its configuration lists them.
-    client_keys: Arc<Mutex<Vec<&'static str>>>,
+    /// The keys it takes from its clients, as its configuration lists them, or `None` when `access.api-keys` is absent.
+    client_keys: Arc<Mutex<Option<Vec<&'static str>>>>,
 }
 
 impl StandIn {
-    /// A proxy whose management key is `key`.
+    /// A v8.2.0+ proxy whose management key is `key`.
     async fn start(key: &'static str) -> Self {
+        Self::start_api(key, Api::V8).await
+    }
+
+    /// An older proxy answering only `/v0/management/*`, whose management key is `key`.
+    async fn start_v0(key: &'static str) -> Self {
+        Self::start_api(key, Api::V0).await
+    }
+
+    async fn start_api(key: &'static str, api: Api) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let answers = Arc::new(Mutex::new(Answers::Well));
-        let proxy = Self { address, asked: Arc::default(), answers, client_keys: Arc::default() };
+        let client_keys = Arc::new(Mutex::new(Some(Vec::new())));
+        let proxy = Self { address, asked: Arc::default(), answers, client_keys };
         let serving = proxy.clone();
         tokio::spawn(async move {
             loop {
@@ -193,13 +212,28 @@ impl StandIn {
                     let account = body["auth_index"].as_str().map(str::to_owned);
                     let answers = *serving.answers.lock().unwrap();
                     let keyed = authorization == format!("Bearer {key}") && answers != Answers::RefusesKey;
-                    let (status, answer) = match first.split(' ').collect::<Vec<_>>().as_slice() {
-                        _ if !keyed => (401, json!({"error": "invalid management key"})),
-                        ["GET", "/v0/management/auth-files", ..] => (200, json!({"files": files()})),
-                        ["GET", "/v0/management/api-keys", ..] => {
-                            (200, json!({"api-keys": *serving.client_keys.lock().unwrap()}))
+                    let (status, answer) = match (api, first.split(' ').collect::<Vec<_>>().as_slice()) {
+                        (Api::V8, [_, path, ..]) if !path.starts_with("/v8/management/") => {
+                            (404, json!({"error": "not found"}))
                         }
-                        ["POST", "/v0/management/api-call", ..] => {
+                        (Api::V0, [_, path, ..]) if !path.starts_with("/v0/management/") => {
+                            (404, json!({"error": "not found"}))
+                        }
+                        _ if !keyed => (401, json!({"error": "invalid management key"})),
+                        (Api::V8, ["GET", "/v8/management/credentials", ..])
+                        | (Api::V0, ["GET", "/v0/management/auth-files", ..]) => (200, json!({"files": files()})),
+                        (Api::V8, ["GET", "/v8/management/config/access/api-keys", ..]) => {
+                            match serving.client_keys.lock().unwrap().as_ref() {
+                                Some(keys) => (200, json!(keys)),
+                                None => (404, json!({"error": "not_found"})),
+                            }
+                        }
+                        (Api::V0, ["GET", "/v0/management/api-keys", ..]) => (
+                            200,
+                            json!({"api-keys": serving.client_keys.lock().unwrap().as_deref().unwrap_or_default()}),
+                        ),
+                        (Api::V8, ["POST", "/v8/management/requests/api-call", ..])
+                        | (Api::V0, ["POST", "/v0/management/api-call", ..]) => {
                             assert_eq!(body["header"]["Authorization"], "Bearer $TOKEN$", "no place for the token");
                             let (status, usage) = usage(account.as_deref().unwrap_or_default(), answers);
                             (200, json!({"status_code": status, "header": {}, "body": usage.to_string()}))
@@ -226,7 +260,11 @@ impl StandIn {
     }
 
     fn take_from_clients(&self, keys: &[&'static str]) {
-        *self.client_keys.lock().unwrap() = keys.to_vec();
+        *self.client_keys.lock().unwrap() = Some(keys.to_vec());
+    }
+
+    fn omit_client_keys(&self) {
+        *self.client_keys.lock().unwrap() = None;
     }
 
     /// The `authorization` header of each request so far.
@@ -835,4 +873,51 @@ async fn the_key_a_program_runs_through_a_proxy_on_is_kept_in_no_file_and_told_t
             }
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_proxy_that_answers_only_v0_management_routes_still_reads_limits_and_runs_threads() {
+    let path = SocketPath::new();
+    let launches = path.folder().join("launches");
+    std::fs::create_dir(&launches).unwrap();
+    let proxy = StandIn::start_v0("the-key").await;
+    proxy.take_from_clients(&["v0-client-key"]);
+    let mut watching = standing_in(&path, &launches).await;
+    watching.connect(&proxy, "the-key").await;
+
+    let (connection, accounts) = watching.read().await;
+    assert_eq!(said(&accounts), expected());
+    let claude = entry(&path, &connection, "claude").await;
+    let mut client = Client::join(&path.0).await;
+    let mut thread = client.start(&claude.id, &temp_folder()).await;
+    client.exchange(&mut thread, "Hello").await;
+
+    assert_eq!(started(&launches, "claude"), [format!("{}|v0-client-key||unset|1", proxy.address)]);
+
+    proxy.answer(Answers::RefusesKey);
+    watching.refresh().await;
+    let failed = watching.until(|connection| matches!(connection.reading, ProxyReading::Failed { .. })).await;
+    assert_eq!(failed.reading, ProxyReading::Failed { why: ProxyFailure::Status { status: 401 } });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_v8_proxy_whose_config_omits_api_keys_reports_missing_keys_rather_than_404() {
+    let path = SocketPath::new();
+    let launches = path.folder().join("launches");
+    std::fs::create_dir(&launches).unwrap();
+    let proxy = StandIn::start("the-key").await;
+    proxy.omit_client_keys();
+    let mut watching = standing_in(&path, &launches).await;
+    watching.connect(&proxy, "the-key").await;
+    let (connection, _) = watching.read().await;
+    let claude = entry(&path, &connection, "claude").await;
+    let mut client = Client::join(&path.0).await;
+    let mut thread = client.start(&claude.id, &temp_folder()).await;
+
+    client.exchange(&mut thread, "Hello").await;
+
+    assert!(started(&launches, "claude").is_empty());
+    let (kind, text, _) = conversation(&thread).pop().unwrap();
+    assert_eq!(kind, ItemKind::Failure);
+    assert!(text.contains("api-keys") && !text.contains("404"), "unexpected failure: {text}");
 }
