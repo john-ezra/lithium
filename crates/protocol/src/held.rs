@@ -178,7 +178,8 @@ mod tests {
         turn(&mut one_more_turn, 41, "more");
         let answered = ThreadEvent::Answered { item: ItemId(40), answer: Answer::Allow, at: Some(10) };
         let result = Attachment::Inline { media_type: "text/plain".to_owned(), text: "Found".to_owned() };
-        let ended = ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Completed, result, at: Some(11) };
+        let ended =
+            ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Completed, result, at: Some(11), unmade: false };
         let earlier_item = ThreadEvent::TextAppended { item: ItemId(29), text: " and then some".to_owned() };
         let mut another = Thread::new(ThreadId(3), "test", "/work/project");
         turn(&mut another, 0, "nothing alike");

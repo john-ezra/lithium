@@ -370,7 +370,7 @@ impl<'a> Run<'a> {
                 own.tasks().deliver(task.id);
             }
             let said = delegation::result_text(self.daemon.store(), &end.result).await;
-            if end.status == TaskStatus::Failed && self.cut_by_the_stop(&task) {
+            if end.status == TaskStatus::Failed && self.cut_by_the_stop(&task, &end) {
                 child = self.daemon.thread(task.child).map(|child| child.id()).or(child);
                 continue;
             }
@@ -382,13 +382,11 @@ impl<'a> Run<'a> {
         unreachable!("the attempts end only by returning")
     }
 
-    /// Whether the task failed only because the daemon stopped. One whose child was deleted ends as cancelled, so a failed
-    /// one without a child is one the daemon stopped before making.
-    fn cut_by_the_stop(&self, task: &Task) -> bool {
-        match self.daemon.thread(task.child) {
-            Some(child) => task.child_message.is_some_and(|message| child.stopped_since(message)),
-            None => true,
-        }
+    /// Whether the daemon recorded that its own stopping ended the task. Any other failure is the script's to hear of, so
+    /// only a restart leads to another attempt.
+    fn cut_by_the_stop(&self, task: &Task, end: &TaskEnd) -> bool {
+        let stopped = || Some(self.daemon.thread(task.child)?.stopped_since(task.child_message?));
+        end.unmade || stopped().unwrap_or(false)
     }
 
     /// Names one attempt at a call, the same after a restart.

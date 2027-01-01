@@ -213,7 +213,7 @@ pub(crate) fn resume(
                     tokio::spawn(follow(store.clone(), parent.clone(), child.clone(), task.id, models));
                 }
                 None => {
-                    parent.tasks().end(task.id, TaskStatus::Failed, inline(STOPPED_BEFORE_STARTING.to_owned()));
+                    parent.tasks().end_unmade(task.id, inline(STOPPED_BEFORE_STARTING.to_owned()));
                 }
             }
         }

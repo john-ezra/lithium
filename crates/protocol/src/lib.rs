@@ -1241,6 +1241,9 @@ pub enum ThreadEvent {
         result: Attachment,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at: Option<u64>,
+        /// As [`TaskEnd::unmade`].
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unmade: bool,
     },
     /// For a provider's subagent that has yet to end, as the provider reports the model it replies with.
     TaskSelected {
@@ -1509,6 +1512,9 @@ pub struct TaskEnd {
     /// times.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<u64>,
+    /// The daemon stopped before it had made the child, and that alone ended the task.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unmade: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2874,9 +2880,9 @@ impl Thread {
                 self.selection = Some(selection.clone());
             }
             ThreadEvent::TaskStarted { task } => self.tasks.push(Task::clone(task)),
-            ThreadEvent::TaskEnded { task, status, result, at } => {
+            ThreadEvent::TaskEnded { task, status, result, at, unmade } => {
                 if let Some(task) = self.task_mut(*task) {
-                    task.ended = Some(TaskEnd { status: *status, result: result.clone(), at: *at });
+                    task.ended = Some(TaskEnd { status: *status, result: result.clone(), at: *at, unmade: *unmade });
                     task.progress = None;
                 }
             }

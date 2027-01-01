@@ -149,7 +149,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         progress: None,
         started: None,
     };
-    let ended = Some(TaskEnd { status: TaskStatus::Interrupted, result: attachments[0].clone(), at: None });
+    let ended =
+        Some(TaskEnd { status: TaskStatus::Interrupted, result: attachments[0].clone(), at: None, unmade: false });
     let link = PullRequestLink {
         host: "github.com".to_owned(),
         repository: "owner/name".to_owned(),
@@ -1060,8 +1061,20 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::Commands { commands: Vec::new() },
         ThreadEvent::SetupPrinted { lines: vec![text.clone()] },
         ThreadEvent::TaskStarted { task: Box::new(task.clone()) },
-        ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Failed, result: attachments[0].clone(), at: None },
-        ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Failed, result: attachments[0].clone(), at: Some(9) },
+        ThreadEvent::TaskEnded {
+            task: 1,
+            status: TaskStatus::Failed,
+            result: attachments[0].clone(),
+            at: None,
+            unmade: true,
+        },
+        ThreadEvent::TaskEnded {
+            task: 1,
+            status: TaskStatus::Failed,
+            result: attachments[0].clone(),
+            at: Some(9),
+            unmade: false,
+        },
         ThreadEvent::TaskSelected { task: 1, selection: selections[0].clone() },
         ThreadEvent::TaskProgressed { task: 1, progress: text.clone() },
         ThreadEvent::TaskDelivered { task: 1 },
