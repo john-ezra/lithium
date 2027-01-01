@@ -16,8 +16,8 @@ pub(super) const TOOL: Tool = Tool {
     title: "Write this project's workflows",
     description: "List, read, save or delete this project's workflows: Lua scripts that Lithium runs as threads, each \
                   starting agents, running commands and asking the user in the order the script sets. Read `guide` \
-                  before writing one. The user starts a saved workflow by choosing it as the model of a new thread. `delegate_task` \
-                  runs one with `target.agent` 'workflow', and `schedule_task` with `workflowId`.",
+                  before writing one. The user starts a saved workflow by choosing it as the model of a new thread. \
+                  `delegate_task` runs one with `target.agent` 'workflow', and `schedule_task` with `workflowId`.",
     input: || {
         json!({
             "type": "object",

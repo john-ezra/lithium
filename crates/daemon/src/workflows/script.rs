@@ -107,7 +107,7 @@ pub(crate) enum Answer {
         thread: ThreadId,
     },
     Workflow {
-        /// None where it stopped.
+        /// None where it stopped, or ended with nothing said.
         result: Option<String>,
         /// The reason it gave.
         stopped: Option<String>,

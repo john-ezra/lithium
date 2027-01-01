@@ -267,7 +267,7 @@ A workflow runs a job whose order is fixed: which agents start and with what bri
 
 There are three more ways to start one:
 
-- **On a schedule.** Make a [scheduled task](#scheduled-tasks) and choose the workflow under **Runs**, or ask an agent to schedule it. Scheduled runs have **Full access**, and a question they ask waits until you answer it.
+- **On a schedule.** Make a [scheduled task](#scheduled-tasks) and choose the workflow under **Runs**, or ask an agent to schedule it. A question the run asks waits until you answer it, so one that runs while you are away is best without any.
 - **From another workflow.** Ask for a workflow that runs another by name and uses what it returns, such as "Make a release workflow that runs Check first and stops if it finds anything." The second one is listed under the first as a subagent. It works in the same folder with the same permissions, and stopping the first stops it. If it fails, so does the first, unless that one says what to do about it. A workflow cannot run itself, directly or through another.
 - **From an agent.** Ask the agent in a thread to run the workflow. It gets the result when the run ends and goes on from there.
 
