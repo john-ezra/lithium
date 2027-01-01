@@ -92,7 +92,7 @@ impl Snapshot {
     }
 
     /// The models the agent lists on the machine, once it has listed them.
-    pub(super) fn models(&self, machine: Machine, agent: String) -> Option<ModelList> {
+    pub fn models(&self, machine: Machine, agent: String) -> Option<ModelList> {
         self.models.lists.get(&(machine, agent)).cloned()
     }
 

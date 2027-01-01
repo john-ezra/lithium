@@ -561,7 +561,7 @@ impl WriterOffer {
 }
 
 /// What the user knows [`WORKFLOW_AGENT`] by.
-const WORKFLOW: &str = "Workflow";
+pub(crate) const WORKFLOW: &str = "Workflow";
 
 impl DaemonOffer {
     /// Whether its daemon runs `agent`: one of its providers or, as the built-in test agent, one that takes the user's

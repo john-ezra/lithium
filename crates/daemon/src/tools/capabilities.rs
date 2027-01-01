@@ -2,7 +2,7 @@ use super::Caller;
 use super::arguments::text;
 use super::mcp::{Access, CallFuture, Failure, Tool};
 use crate::delegation::{FAST_MODE_OFF, held_speed, mode_name, option_ids, remote};
-use lithium_protocol::{Account, ModelList, ModelOption, RuntimeMode, Workspace};
+use lithium_protocol::{Account, ModelList, ModelOption, RuntimeMode, WORKFLOW_AGENT, Workspace};
 use serde_json::{Map, Value, json};
 
 pub(super) const TOOL: Tool = Tool {
@@ -31,6 +31,9 @@ const ON_ITS_DEFAULT: &str = "Lithium cannot choose this agent's model or modes 
 
 const UNLISTED: &str = "Lithium has not listed this agent's models yet: name one by its id, or leave it out for \
                         the agent's own default. An option the model does not take is refused, naming those it does.";
+
+const RUNS_A_WORKFLOW: &str = "Not an agent: runs one of this project's workflows, each listed as a model, on this \
+                               machine alone. `task` is its input, and you are told what it returned.";
 
 fn call(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
@@ -80,7 +83,19 @@ fn call(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
                 }
             })
             .collect();
-        answer["agents"] = agents.into();
+        let workflows = caller.daemon.workflows().of(thread.project());
+        let workflows: Vec<Value> =
+            workflows.iter().map(|known| json!({"id": known.id.to_string(), "name": known.name})).collect();
+        let running = (!workflows.is_empty()).then(|| {
+            json!({
+                "agent": WORKFLOW_AGENT,
+                "note": RUNS_A_WORKFLOW,
+                "runtimeModes": modes,
+                "interactionModes": ["default", "plan"],
+                "models": workflows,
+            })
+        });
+        answer["agents"] = agents.into_iter().chain(running).collect();
         Ok(answer)
     })
 }

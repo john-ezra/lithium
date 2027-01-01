@@ -11,6 +11,7 @@ use crate::search::{self, Message};
 use crate::store::{Activity, RecordFailure, Store, StoredThread};
 use crate::subagents::Natives;
 use crate::usage::Reporting;
+use crate::workflows::RunEnd;
 use lithium_protocol::runs::ListedThread;
 use lithium_protocol::{
     ARCHIVING_WHILE_RUNNING, Action, Answer, At, Attachment, CommandList, ContentHash, DelegatedFrom, Head, ItemId,
@@ -594,6 +595,11 @@ impl Thread {
     /// Whether the daemon's stopping ended the turn `message` opened, or one since.
     pub(crate) fn stopped_since(&self, message: SendId) -> bool {
         self.record.lock().log.stopped_since(message)
+    }
+
+    /// How a workflow's run last ended in the thread, and the item that opened its turn.
+    pub(crate) fn ended_run(&self) -> Option<(ItemId, RunEnd)> {
+        self.record.peek().log.ended_run()
     }
 
     pub(crate) fn title(&self) -> String {

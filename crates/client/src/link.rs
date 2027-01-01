@@ -11,9 +11,9 @@ use lithium_protocol::machines::{
 };
 use lithium_protocol::{
     ADD_CHECKOUT, ASSIGN_CHECKOUT, Call, ClientLine, ClientMessage, DaemonLine, DecodeError, Ended, Failure, Hello,
-    Incoming, PROTOCOL_VERSION, PROVIDER_SIGN_IN, Project, ProjectId, Replied, Replies, RequestId, SendId,
-    StreamNumbers, Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate, Workspace, WorkspaceUpdate, decode, encode,
-    request,
+    Incoming, PROTOCOL_VERSION, PROVIDER_SIGN_IN, Project, ProjectId, Replied, Replies, RequestId, ScheduleAct, SendId,
+    StreamNumbers, Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate, WORKFLOW_AGENT, Workspace, WorkspaceUpdate,
+    decode, encode, request,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -988,6 +988,13 @@ fn unsupported(hello: &Hello, line: &ClientLine) -> Option<Replied> {
         }
         ClientMessage::SetRemoveWorktreesOnArchive(ask) if !hello.offers(lithium_protocol::ARCHIVE_WORKTREE) => {
             let reason = Failure::refused("Update this machine’s daemon to remove worktrees on archive.");
+            Some(ask.replier(line.id).reply((Err(reason), Default::default())))
+        }
+        ClientMessage::Schedule(ask)
+            if matches!(&ask.act, ScheduleAct::Add { task } if task.agent.as_deref() == Some(WORKFLOW_AGENT))
+                && !hello.offers(lithium_protocol::SCHEDULED_WORKFLOWS) =>
+        {
+            let reason = Failure::refused("Update Lithium on that machine to schedule a workflow there.");
             Some(ask.replier(line.id).reply((Err(reason), Default::default())))
         }
         ClientMessage::SetKeepAwake(ask) if !hello.offers(lithium_protocol::KEEP_AWAKE) => {

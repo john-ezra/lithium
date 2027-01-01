@@ -4,7 +4,7 @@
 mod form;
 mod tasks;
 
-pub use form::{ALL_FIELDS, Field, Form, FormKey, Repeats, Typed, WEEKDAYS};
+pub use form::{ALL_FIELDS, Field, Form, FormKey, Offered, Repeats, Typed, WEEKDAYS};
 use tasks::WHEN_FORMAT;
 pub use tasks::{Chosen, DELETE_CHOICES, Tasks, delete_question, last_run, not_done, under, when};
 

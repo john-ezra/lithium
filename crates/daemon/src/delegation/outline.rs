@@ -121,7 +121,11 @@ impl Source<(u64, ThreadOutline), TaskOutcome> for TaskFeed {
     async fn next(&mut self) -> Streamed<(u64, ThreadOutline), TaskOutcome> {
         loop {
             if self.child.held.settled() {
-                return Streamed::End(Ended::Completed(outcome(&self.child.held, self.message)));
+                return Streamed::End(Ended::Completed(outcome(
+                    &self.child.held,
+                    self.message,
+                    self.child.thread.ended_run(),
+                )));
             }
             if let Some(said) = self.child.say(true) {
                 return Streamed::Item(said);

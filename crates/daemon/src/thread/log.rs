@@ -6,7 +6,7 @@ use super::{ListChange, ListSender, Proxied};
 use crate::search::searches;
 use crate::store::{Activity, Journal, RecordFailure, Rested, Store, StoredThread, WholeLines};
 use crate::usage::{Count, Reporting, Usage, Used};
-use crate::workflows::RunLine;
+use crate::workflows::{RunEnd, RunLine};
 use lithium_protocol::runs::ListedThread;
 use lithium_protocol::{
     At, BackgroundCommand, ContextUsage, Head, Item, ItemId, Limits, ModelUsage, PoolRecovery, SendId, Source,
@@ -60,6 +60,8 @@ pub(super) struct Log {
     usage: Usage,
     /// The turns that ended only because the daemon stopped, each by the item that opened it.
     stopped: HashSet<ItemId>,
+    /// As [`StoredThread::ended_run`] says.
+    ended_run: Option<(ItemId, RunEnd)>,
 }
 
 /// What the daemon learns while it runs, told to the thread's followers and never written to its file: each holds
@@ -135,7 +137,7 @@ impl Followers {
 
 impl Log {
     pub(super) fn open(stored: StoredThread, list: ListSender) -> Self {
-        let StoredThread { thread, next_item, journal, activity, kept, usage, rested, stopped, .. } = stored;
+        let StoredThread { thread, next_item, journal, activity, kept, usage, rested, stopped, ended_run, .. } = stored;
         let summary = ThreadSummary { active: active(&thread, activity), ..thread.summary() };
         let listed = list.send(ListChange::Listed(summary.clone()));
         let followers = Some(Followers::default());
@@ -158,6 +160,7 @@ impl Log {
             pooled: None,
             usage,
             stopped,
+            ended_run,
         }
     }
 
@@ -352,9 +355,19 @@ impl Log {
         opening.is_some_and(|opening| self.stopped.iter().any(|turn| turn.0 >= opening.0))
     }
 
-    /// For the agent alone, never told: what a workflow's run goes on from, whole in the file or not at all.
-    pub(super) fn record_run(&self, line: RunLine) -> Result<(), RecordFailure> {
-        self.journal.run(line)
+    /// Never told: what a workflow's run goes on from, or how it ended, whole in the file or not at all.
+    pub(super) fn record_run(&mut self, line: RunLine) -> Result<(), RecordFailure> {
+        let ended = match &line {
+            RunLine::Ended(ended) => self.thread.running_turn.map(|turn| (turn, ended.clone())),
+            _ => None,
+        };
+        self.journal.run(line)?;
+        self.ended_run = ended.or(self.ended_run.take());
+        Ok(())
+    }
+
+    pub(super) fn ended_run(&self) -> Option<(ItemId, RunEnd)> {
+        self.ended_run.clone()
     }
 
     /// For the agent the thread is on alone, never told: what it last kept.

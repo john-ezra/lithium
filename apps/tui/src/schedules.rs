@@ -10,14 +10,15 @@ use crate::keys_line::KeysLine;
 use crate::theme::{Themed, toned};
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
-use lithium_client::data::{Project, ProjectId, ScheduleAct, ScheduleId};
+use lithium_client::data::{ProjectId, ScheduleAct, ScheduleId, WORKFLOW_AGENT};
 use lithium_client::keys::Hint;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
 use lithium_client::response::Response;
 use lithium_client::response::schedule::ScheduleResponse;
+use lithium_client::revision::Revision;
 use lithium_client::schedules::{
-    ALL_FIELDS, Chosen, DELETE_CHOICES, Field, Tasks, Typed, WEEKDAYS, delete_question, last_run, under, when,
+    ALL_FIELDS, Chosen, DELETE_CHOICES, Field, Offered, Tasks, Typed, WEEKDAYS, delete_question, last_run, under, when,
 };
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -67,6 +68,8 @@ pub struct Schedules {
     window: Window<usize>,
     form_rows: Window<FormRow>,
     confirming: Option<Confirming>,
+    /// Where the workflows a task can run were last listed.
+    workflows_at: Option<Revision>,
     room: Room,
 }
 
@@ -111,7 +114,7 @@ impl Schedules {
                     Field::When => row.add(&when),
                     Field::Every => row.add(&every).add(&minutes),
                     Field::Days => day_texts.iter().fold(row.clone(), |row, day| row.add(day)),
-                    Field::Project | Field::Workspace | Field::Repeats => row.add(&value),
+                    Field::Project | Field::Runs | Field::Workspace | Field::Repeats => row.add(&value),
                 };
                 form_rows.row(&row, FormRow::Field(field));
                 form.add(&row);
@@ -147,6 +150,7 @@ impl Schedules {
             window,
             form_rows,
             confirming: None,
+            workflows_at: None,
             room: room.clone(),
         }
     }
@@ -174,13 +178,13 @@ impl Schedules {
         }
     }
 
-    /// `projects` are in the list's order, and `here` is the project of the page shown, which a new task starts in.
+    /// `offered` is what the machine has for a task, and `here` is the project of the page shown, which a new task starts in.
     /// `now` is milliseconds since the Unix epoch.
     pub fn key(
         &mut self,
         app: &App,
         key: &KeyEvent,
-        projects: &[Project],
+        offered: &Offered,
         here: Option<ProjectId>,
         now: u64,
         reachable: bool,
@@ -195,7 +199,7 @@ impl Schedules {
             return self.chosen(app, delete);
         }
         let typed = self.typed();
-        let chosen = self.tasks.key(&press(key), projects, here, now, reachable, || typed);
+        let chosen = self.tasks.key(&press(key), offered, here, now, reachable, || typed);
         let chosen = self.chosen(app, chosen);
         self.focus(app);
         chosen
@@ -251,12 +255,12 @@ impl Schedules {
             Field::Time => Some(&self.time),
             Field::When => Some(&self.when),
             Field::Every => Some(&self.every),
-            Field::Project | Field::Workspace | Field::Repeats | Field::Days => None,
+            Field::Project | Field::Runs | Field::Workspace | Field::Repeats | Field::Days => None,
         }
     }
 
     /// `now` is milliseconds since the Unix epoch.
-    pub fn draw(&mut self, app: &App, projects: &[Project], machine: Option<&str>, now: u64, down: Option<&str>) {
+    pub fn draw(&mut self, app: &App, offered: &Offered, machine: Option<&str>, now: u64, down: Option<&str>) {
         let theme = app.theme();
         dialog::apply_theme(app, &self.title, Some(&self.zone_text), &self.keys);
         self.notice.fg(theme.error);
@@ -308,7 +312,7 @@ impl Schedules {
         self.rows.clear();
         self.rows.visible(self.tasks.form().is_none());
         if self.tasks.form().is_some() {
-            self.draw_form(app, projects, inside);
+            self.draw_form(app, offered, inside);
             return;
         }
         if self.tasks.tasks().is_empty() {
@@ -340,10 +344,10 @@ impl Schedules {
             line.add(
                 &Text::new(app, format!("  {}", cut_end(app, &when, when_room))).fg(theme.muted).wrap(WrapMode::None),
             );
-            let (said, said_tone) = under(task);
+            let (said, said_tone) = under(task, offered);
             below.add(&Text::new(app, " ".repeat(2 + STATE_COLUMNS)).shrink(0.0).wrap(WrapMode::None));
             below.add(
-                &Text::new(app, cut_end(app, &one_line(app, said), rest))
+                &Text::new(app, cut_end(app, &one_line(app, &said), rest))
                     .fg(toned(&theme, said_tone))
                     .wrap(WrapMode::None),
             );
@@ -354,17 +358,17 @@ impl Schedules {
         }
     }
 
-    fn draw_form(&self, app: &App, projects: &[Project], inside: usize) {
+    fn draw_form(&self, app: &App, offered: &Offered, inside: usize) {
         let theme = app.theme();
         let Some(form) = self.tasks.form() else { return };
         let value_room = inside.saturating_sub(2 + LABEL_COLUMNS);
-        let shown = form.fields();
+        let shown = form.fields(offered);
         for FieldRow { field, row, mark, label, value } in &self.field_rows {
             let chosen = *field == form.field();
             row.visible(shown.contains(field));
             mark.set_text(if chosen { "› " } else { "  " });
             label.fg(if chosen { theme.foreground } else { theme.muted });
-            let Some(text) = form.value(*field, projects, |name| one_line(app, name)) else { continue };
+            let Some(text) = form.value(*field, offered, |name| one_line(app, name)) else { continue };
             let text = if chosen { format!("‹ {text} ›") } else { text };
             value.set_text(cut_end(app, &text, value_room));
         }
@@ -375,6 +379,10 @@ impl Schedules {
         }
         self.hint.set_text(cut_end(app, form.field().hint(), inside));
     }
+}
+
+fn offered(on: Machine, around: &dyn DialogSurroundings) -> Offered {
+    Offered::new(around.list().on(on).projects(), around.model().models_on(on, WORKFLOW_AGENT))
 }
 
 impl Dialog for Schedules {
@@ -396,6 +404,7 @@ impl Dialog for Schedules {
         if around.reachable() {
             // Not sent stays unfollowed, and is asked again the next time the view shows.
             let _ = around.daemons().follow_schedules(on);
+            around.daemons().ask_models(on, WORKFLOW_AGENT.to_owned());
         }
         if self.tasks.on() != on {
             self.tasks.show_on(on, around.daemons().schedules(on));
@@ -424,9 +433,9 @@ impl Dialog for Schedules {
             return DialogOutcome::Passed;
         }
         let on = self.tasks.on();
-        let (projects, here) = (around.list().on(on).projects(), around.here().2.map(|project| project.id));
+        let (offered, here) = (offered(on, around), around.here().2.map(|project| project.id));
         let now = around.now().saturating_mul(1_000);
-        match Schedules::key(self, app, key, &projects, here, now, around.reachable()) {
+        match Schedules::key(self, app, key, &offered, here, now, around.reachable()) {
             Some(SchedulesChoice::Back) => return DialogOutcome::Settings(None),
             Some(SchedulesChoice::Act(act)) => {
                 let ticket = around.daemons().act_on_schedule(on, act.clone()).ok();
@@ -461,10 +470,10 @@ impl Dialog for Schedules {
 
     fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {
         let on = self.tasks.on();
-        let projects = around.list().on(on).projects();
+        let offered = offered(on, around);
         let machine = around.machine_named(app, on);
         let now = around.now().saturating_mul(1_000);
-        Schedules::draw(self, app, &projects, machine.as_deref(), now, around.down());
+        Schedules::draw(self, app, &offered, machine.as_deref(), now, around.down());
     }
 }
 
@@ -478,7 +487,10 @@ impl Feature for Schedules {
         if listed {
             self.still_asks();
         }
-        listed
+        let workflows_at = cx.daemons().models().listed_at(self.tasks.on(), WORKFLOW_AGENT);
+        let named = self.workflows_at != workflows_at;
+        self.workflows_at = workflows_at;
+        listed || named
     }
 
     fn heard(&mut self, _: &App, ticket: Ticket, _: Machine, answer: Answer, _: &mut dyn Context) {

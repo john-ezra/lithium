@@ -3,7 +3,7 @@
 
 use super::Workflows;
 use super::answers::{self, Awaiting};
-use super::record::{Answered, Begun, HandedIn, RecordedRun, RunLine, digest};
+use super::record::{Answered, Begun, HandedIn, RecordedRun, RunEnd, RunLine, digest};
 use super::script::{AgentCall, Answer, Call, Called, Ending, Playing, Said};
 use super::shape::Shape;
 use crate::agent::{
@@ -19,7 +19,7 @@ use crate::thread::{SentMessage, Thread};
 use crate::viewer;
 use lithium_protocol::{
     AcceptedAnswers, Answer as Allowed, Choice, ItemKind, Question, Reply, RuntimeMode, SendId, Task, TaskEnd,
-    TaskStatus, ThreadEvent, ThreadId, Todo, TodoState, WORKFLOW_AGENT,
+    TaskStatus, ThreadEvent, ThreadId, Todo, TodoState,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -80,11 +80,10 @@ impl Agent for Runner {
 /// The workflow the message chose, as it is now, of the thread's own project.
 fn chosen(daemon: &Arc<Daemon>, turn: &Turn, task: &str) -> Result<Begun, TurnFailed> {
     let thread = daemon.thread(turn.thread()).ok_or_else(|| TurnFailed("This thread is gone.".to_owned()))?;
-    let chosen = turn.selection().model.and_then(|model| model.parse().ok());
-    let Some(id) = chosen else {
+    let Some(chosen) = turn.selection().model else {
         return Err(TurnFailed("No workflow is chosen. Choose one where you choose a model.".to_owned()));
     };
-    let workflow = daemon.workflows().get(thread.project(), id).ok_or_else(|| {
+    let workflow = daemon.workflows().chosen(thread.project(), Some(&chosen)).ok_or_else(|| {
         TurnFailed("This project no longer has the workflow this message was for. Choose another.".to_owned())
     })?;
     let task = with_paths(task, turn.attachments());
@@ -124,19 +123,22 @@ async fn play(
     let steps = begun.steps.iter().map(|step| Todo { text: step.clone(), state: TodoState::Pending }).collect();
     let mut run = Run { hands: &hands, user: User { from_user, to_asking }, past: answers, steps, waiting: Vec::new() };
     let ended = run.follow(&begun, &stop).await;
-    let state = if matches!(ended, Ok(Some(Ending::Finished))) { TodoState::Done } else { TodoState::Pending };
+    let state = if matches!(ended, Ok(Some(Ending::Finished(_)))) { TodoState::Done } else { TodoState::Pending };
     for todo in run.steps.iter_mut().filter(|todo| todo.state == TodoState::InProgress) {
         todo.state = state;
     }
     turn.todos(run.steps);
-    match ended? {
-        None | Some(Ending::Finished) => Ok(()),
-        Some(Ending::Stopped(reason)) => {
-            turn.say(ItemKind::AssistantText, &format!("The workflow stopped: {reason}"));
-            Ok(())
-        }
-        Some(Ending::Failed(why)) => Err(TurnFailed(why)),
+    let ended = match ended? {
+        None => return Ok(()),
+        Some(Ending::Finished(result)) => RunEnd { result, stopped: None },
+        Some(Ending::Stopped(reason)) => RunEnd { result: None, stopped: Some(reason) },
+        Some(Ending::Failed(why)) => return Err(TurnFailed(why)),
+    };
+    on_file(turn.record_run(RunLine::Ended(ended.clone()))).await?;
+    if let Some(told) = ended.told() {
+        turn.say(ItemKind::AssistantText, &told);
     }
+    Ok(())
 }
 
 struct Run<'a> {
@@ -208,7 +210,7 @@ impl<'a> Run<'a> {
             for said in moved.said {
                 match said {
                     Said::In(steps) => self.enter(&steps),
-                    Said::Called(called) => open.push(Open { called, begun: false }),
+                    Said::Called(called) => open.push(Open { called: *called, begun: false }),
                 }
             }
             if let Some(ending) = moved.ended {
@@ -255,7 +257,7 @@ impl<'a> Run<'a> {
         let (mut agents, mut waiting, mut busy) = (0, Vec::new(), HashSet::new());
         for open in open {
             let agent = match &open.called.call {
-                Call::Agent(call) => Some(call),
+                Call::Agent(call) | Call::Workflow(call) => Some(call),
                 _ => None,
             };
             let sent_to = agent.and_then(|call| call.thread);
@@ -374,6 +376,7 @@ impl Hands<'_> {
             Call::Run { command } => self.run(command).await,
             Call::Read { path } => Ok(self.read(path).await),
             Call::Agent(call) => self.agent(call, at).await,
+            Call::Workflow(call) => self.agent(call, at).await.map(|answer| self.of_a_workflow(answer)),
         }
     }
 
@@ -536,6 +539,7 @@ impl Hands<'_> {
     fn named(&self, call: &AgentCall) -> Result<String, String> {
         match call.thread {
             Some(child) => Ok(self.child(child)?.title()),
+            None if call.runs_a_workflow() => Ok(call.title.clone().or(call.model.clone()).unwrap_or_default()),
             None => Ok(delegation::title(call.title.as_deref(), &call.brief)),
         }
     }
@@ -545,8 +549,9 @@ impl Hands<'_> {
             Ok(named) => named,
             Err(why) => return Ok(Answer::Refused(why)),
         };
-        let item = self.turn.start_item(ItemKind::ToolCall, &format!("Agent {named}"));
-        self.turn.give_input(&item, ItemInput::Tool(json!({"brief": call.brief}).to_string())).await;
+        let (what, given) = if call.runs_a_workflow() { ("Workflow", "task") } else { ("Agent", "brief") };
+        let item = self.turn.start_item(ItemKind::ToolCall, &format!("{what} {named}"));
+        self.turn.give_input(&item, ItemInput::Tool(json!({given: call.brief}).to_string())).await;
         let replied = match self.agent_reply(call, at).await {
             Ok(replied) => replied,
             Err(Stopped) => {
@@ -575,6 +580,15 @@ impl Hands<'_> {
                 Answer::Refused(why)
             }
         })
+    }
+
+    /// The thread was made for this one run, so the run that ended in it last is the one asked for.
+    fn of_a_workflow(&self, answer: Answer) -> Answer {
+        let Answer::Agent { thread, .. } = answer else { return answer };
+        match self.daemon.thread(thread).and_then(|child| child.ended_run()) {
+            Some((_, ended)) => Answer::Workflow(ended),
+            None => Answer::Refused("The workflow ended, but Lithium has no record of its result.".to_owned()),
+        }
     }
 
     /// What came of the agent, or why nothing did. An agent cut off by the daemon's stopping is given its message again
@@ -643,7 +657,9 @@ impl Hands<'_> {
                 TaskStatus::Completed => delegation::result_text(self.daemon.store(), &end.result).await,
                 status => {
                     let said = delegation::result_text(self.daemon.store(), &end.result).await;
-                    return Ok(Err(format!("The agent {}: {said}", delegation::status_name(status))));
+                    let named = call.model.as_deref().filter(|_| call.runs_a_workflow());
+                    let who = named.map_or("agent".to_owned(), |name| format!("workflow \"{name}\""));
+                    return Ok(Err(format!("The {who} {}: {said}", delegation::status_name(status))));
                 }
             };
             let said = reply.take().unwrap_or(said);
@@ -712,11 +728,16 @@ impl Hands<'_> {
     }
 
     async fn delegate(&self, call: &AgentCall, message: String, request: String) -> Result<Task, String> {
-        if call.agent.as_deref() == Some(WORKFLOW_AGENT) {
-            return Err("A workflow cannot start another workflow yet.".to_owned());
-        }
         let own = self.daemon.thread(self.turn.thread()).ok_or("The run's thread is gone.")?;
+        // Whatever was renamed or removed since a restart, what was started before it is what the call stands for.
+        if let Some(task) = own.tasks().asked_as(&request) {
+            return Ok(task);
+        }
         let (agent, model) = match &call.agent {
+            Some(agent) if call.runs_a_workflow() => {
+                let id = self.daemon.workflows().named(own.project(), call.model.as_deref().unwrap_or_default())?;
+                (agent.clone(), ModelRequest { model: Some(id.to_string()), options: None })
+            }
             Some(agent) => (agent.clone(), ModelRequest { model: call.model.clone(), options: call.options.clone() }),
             // Lithium starts the agent here, so it runs on what a thread of the project would.
             None => {

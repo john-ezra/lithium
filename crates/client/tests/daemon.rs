@@ -454,6 +454,7 @@ fn the_scheduled_tasks_followed_are_the_daemons_own_after_it_comes_back() {
         project,
         worktree: false,
         agent: None,
+        model: None,
     };
     client.daemons.act_on_schedule(Machine::HERE, ScheduleAct::Add { task }).unwrap();
     while client.daemons.schedules(Machine::HERE).is_none_or(|held| held.tasks.is_empty()) {
