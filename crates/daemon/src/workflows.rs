@@ -2,12 +2,14 @@
 //! walks the script, so no agent sees the list it works through. A run is a turn of a thread whose agent is
 //! [`WORKFLOW_AGENT`](lithium_protocol::WORKFLOW_AGENT).
 
+mod answers;
 mod record;
 mod runner;
 mod script;
+mod shape;
 mod shared;
 
-pub(crate) use record::{RecordedRun, RunLine};
+pub(crate) use record::{HandedIn, RecordedRun, RunLine};
 pub(crate) use script::Declared;
 pub(crate) use shared::Packet;
 
@@ -17,9 +19,11 @@ use crate::daemon::Daemon;
 use crate::projects::now;
 use crate::store::replace;
 use crate::thread::{ListChange, ListSender};
-use lithium_protocol::{Model, ModelList, ProjectId, SendId, WORKFLOW_AGENT};
+use answers::Awaited;
+use lithium_protocol::{Model, ModelList, ProjectId, SendId, ThreadId, WORKFLOW_AGENT};
 use runner::Runner;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use shared::{Content, Record, Version};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
@@ -39,6 +43,7 @@ pub(crate) struct Workflows {
     list: ListSender,
     /// Once the daemon serves. A run that goes on after a restart is given to its agent before that.
     daemon: watch::Sender<Option<Weak<Daemon>>>,
+    awaited: Awaited,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -149,7 +154,13 @@ impl Workflows {
             Err(error) if error.kind() == io::ErrorKind::NotFound => WorkflowsFile::new()?,
             Err(error) => return Err(error),
         };
-        Ok(Arc::new(Self { path, held: Mutex::new(held), list, daemon: watch::channel(None).0 }))
+        Ok(Arc::new(Self {
+            path,
+            held: Mutex::new(held),
+            list,
+            daemon: watch::channel(None).0,
+            awaited: Awaited::default(),
+        }))
     }
 
     pub(crate) fn serve(&self, daemon: &Arc<Daemon>) {
@@ -160,6 +171,16 @@ impl Workflows {
         let mut serving = self.daemon.subscribe();
         let daemon = serving.wait_for(Option::is_some).await.ok()?.clone();
         daemon.and_then(|daemon| daemon.upgrade())
+    }
+
+    /// Gives the step that waits for `agent` its answer. The error is in words for the agent.
+    pub(crate) async fn hand_in(
+        &self,
+        daemon: &Daemon,
+        agent: ThreadId,
+        answer: Map<String, Value>,
+    ) -> Result<(), String> {
+        self.awaited.hand_in(daemon, agent, answer).await
     }
 
     pub(crate) fn of(&self, project: ProjectId) -> Vec<Workflow> {

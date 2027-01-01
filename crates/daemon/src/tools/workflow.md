@@ -17,8 +17,14 @@ workflow("Fix and review", {steps = {"Fix", "Test", "Review"}}, function(task)
   if not tests.ok then error("The tests still fail after three attempts.") end
 
   step("Review")
-  local review = agent{title = "Reviewer", brief = "Review the uncommitted changes. They should do this:\n\n" .. task}
-  say(review.reply)
+  local asked = {verdict = {"ship", "revise"}, findings = {"string"}}
+  local review = agent{title = "Reviewer", brief = "Review the uncommitted changes. They should do this:\n\n" .. task, answer = asked}
+  for attempt = 1, 3 do
+    if review.answer.verdict == "ship" then break end
+    agent{thread = fixer.thread, brief = "A reviewer found this. Fix it:\n\n" .. table.concat(review.answer.findings, "\n")}
+    review = agent{thread = review.thread, brief = "The findings were worked on. Review the changes again.", answer = asked}
+  end
+  if review.answer.verdict ~= "ship" then error("The reviewer still asks for changes after three rounds.") end
   if ask{title = "Commit it?", choices = {"Yes", "No"}}.choice ~= "Yes" then
     stop("You chose not to commit.")
   end
@@ -32,8 +38,9 @@ end)
   - `agents_at_once = 2`, how many agents may work at the same time in a run, which is 4 where it is left out.
   - `max_calls = 2000`, how many calls of these functions a run may make before Lithium ends it as failed, so that a loop by mistake does not spend without limit. It is 500 where it is left out. Every call counts, `step` and `say` too.
 - `step(name)` begins one of the declared steps and marks the one before it done. A loop may begin a step again.
-- `agent{brief = ...}` gives an agent a brief and waits for its reply. It returns `{reply, thread}`. The agent works in the run's folder, which is the project's own or the worktree the user chose, and knows nothing of the workflow or of other agents. It has the permission mode the user chose for the run. Also:
-  - `thread = earlier.thread` sends the brief to an agent this workflow started before, which remembers the conversation. Give only `brief` with it.
+- `agent{brief = ...}` gives an agent a brief and waits for its reply. It returns `{reply, thread}`, and `answer` too where you ask for one. The agent works in the run's folder, which is the project's own or the worktree the user chose, and knows nothing of the workflow or of other agents. It has the permission mode the user chose for the run. Also:
+  - `thread = earlier.thread` sends the brief to an agent this workflow started before, which remembers the conversation. Give only `brief` and `answer` with it.
+  - `answer = {verdict = {"ship", "revise"}, findings = {"string"}}` has the agent answer in that shape, so that the script can branch on it, as [below](#an-answer-in-a-shape).
   - `title` names it for the user.
   - `agent`, `model` and `options` (such as `{effort = "high"}`) choose what it runs on, by the ids the `orchestrator_capabilities` tool lists. Leave them out to use the project's own choice.
 - `run(command)` runs a command line in the user's shell, in the run's folder, and waits for it. It returns `{ok, code, output}`. `output` is what it printed to both outputs, its last 64 KB, without the final newline. A command that exits with another code than 0 is not an error: look at `ok`. Unless the run has full access, the user is asked before each command.
@@ -45,6 +52,29 @@ end)
 - `error(reason)` is how a script fails its run, and shows the reason. Use it where the work did not succeed, so that the run shows as failed.
 
 An agent that fails, a command the user does not allow, a file that cannot be read, and any Lua error end the run as failed, with the message shown. To go on instead, use `local ok, result = pcall(agent, {brief = ...})`, or `pcall` with a function of your own around several calls. Where `ok` is false, `result` is the reason, as text.
+
+## An answer in a shape
+
+`reply` is prose, and a script that looks for a word in it will misread it sooner or later. Where the script decides by what an agent says, name the shape of the answer in `answer`, and read it from `answer` in what `agent` returns. Write the shape as the answer itself would look, a table of named fields, with one of these in place of each value:
+
+- `"string"`, `"number"` or `"boolean"`.
+- A list of two or more texts, such as `{"ship", "revise"}`, for exactly one of them.
+- A list of one thing, for a list of any length of those: `{"string"}`, or `{{file = "string", line = "number"}}` for a list of tables.
+- A table of named fields.
+
+```lua
+local review = agent{
+  brief = "Review the uncommitted changes. Say \"revise\" only for a fault a user would meet.",
+  answer = {verdict = {"ship", "revise"}, findings = {{file = "string", problem = "string"}}},
+}
+for _, finding in ipairs(review.answer.findings) do say(finding.file .. ": " .. finding.problem) end
+```
+
+- Lithium tells the agent the shape and how to hand the answer in. Your brief says what the fields mean and when to choose what.
+- Every field is always there. For one that may have nothing to say, tell the agent to give `""` or an empty list.
+- An answer in another shape is refused, and the agent told why. One that ends its turn with no answer accepted is asked for it twice more, without doing the work again. Then the call fails, as for any agent that fails, and `pcall` can catch it.
+- The shape is checked, and what the answer claims is not. Check work with `read` or `run`.
+- `answer` is for one message. Give it again with `thread` to have another.
 
 ## Several at once
 
