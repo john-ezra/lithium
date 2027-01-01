@@ -928,7 +928,6 @@ checksum = "b9d9ed6deb2d17dbd89b71140f7fb8c6a3e5d897cd1bbc82ffaec1658bed6983"
 dependencies = [
  "bstr",
  "either",
- "futures-util",
  "libc",
  "maybe-dangling",
  "mlua-sys",

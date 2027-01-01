@@ -3,12 +3,12 @@
 
 use super::Workflows;
 use super::record::{Answered, Begun, RecordedRun, RunLine, digest};
-use super::script::{AgentCall, Answer, Call, Ending, Playing, Said};
+use super::script::{AgentCall, Answer, Call, Called, Ending, Playing, Said};
 use crate::agent::{
     Agent, FromUser, ItemInput, OpenItem, Turn, TurnFailed, TurnFuture, TurnStart, first_line, unsaved,
 };
 use crate::attachments::with_paths;
-use crate::child::watched::{failure, watched};
+use crate::child::watched::{Stopping, failure, watched};
 use crate::daemon::Daemon;
 use crate::delegation::{self, Author, DelegationRequest, ModelRequest, Taken, held_speed, option_ids};
 use crate::setup::shell_command;
@@ -22,12 +22,17 @@ use lithium_protocol::{
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{HashSet, VecDeque};
-use std::sync::Arc;
+use std::future::poll_fn;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::Poll;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, watch};
 
 /// In bytes, of what a command printed last. The thread keeps more of it for the user.
 const OUTPUT_GIVEN: usize = 64 << 10;
+
+const WAITING_NAMED: usize = 3;
 
 pub(super) const NAMED: &str = "a workflow's command";
 
@@ -62,7 +67,7 @@ impl Agent for Runner {
                     RecordedRun::new(begun)
                 }
             };
-            Run::new(daemon, turn, recorded).play().await
+            play(daemon, turn, recorded).await
         })
     }
 }
@@ -90,104 +95,180 @@ async fn on_file(recorded: Result<(), RecordFailure>) -> Result<(), TurnFailed> 
     }
 }
 
-/// The user interrupted the turn, which then ends however the future does.
-struct Interrupted;
+/// A step that the run ended in without reaching the next is done only where the script ran to its end, and is not left
+/// as one at work however else the run ended.
+async fn play(
+    daemon: Arc<Daemon>,
+    turn: &mut Turn,
+    RecordedRun { begun, answers }: RecordedRun,
+) -> Result<(), TurnFailed> {
+    let from_user = turn.hears_user();
+    let (to_asking, asking) = mpsc::unbounded_channel();
+    let (stop, stopping) = Stopping::new();
+    let turn = &*turn;
+    let workflow = begun.workflow.clone();
+    let hands =
+        Hands { daemon, turn, workflow, allowed: Mutex::default(), user: tokio::sync::Mutex::new(asking), stopping };
+    let steps = begun.steps.iter().map(|step| Todo { text: step.clone(), state: TodoState::Pending }).collect();
+    let mut run = Run { hands: &hands, user: User { from_user, to_asking }, past: answers, steps, waiting: Vec::new() };
+    let ended = run.follow(&begun, &stop).await;
+    let state = if matches!(ended, Ok(Some(Ending::Finished))) { TodoState::Done } else { TodoState::Pending };
+    for todo in run.steps.iter_mut().filter(|todo| todo.state == TodoState::InProgress) {
+        todo.state = state;
+    }
+    turn.todos(run.steps);
+    match ended? {
+        None | Some(Ending::Finished) => Ok(()),
+        Some(Ending::Stopped(reason)) => {
+            turn.say(ItemKind::AssistantText, &format!("The workflow stopped: {reason}"));
+            Ok(())
+        }
+        Some(Ending::Failed(why)) => Err(TurnFailed(why)),
+    }
+}
 
 struct Run<'a> {
-    daemon: Arc<Daemon>,
-    turn: &'a mut Turn,
-    begun: Begun,
-    /// The answers on record that the script has yet to ask for again.
+    hands: &'a Hands<'a>,
+    user: User,
+    /// The answers on record that the script has yet to be given again.
     past: VecDeque<Answered>,
     steps: Vec<Todo>,
-    /// The commands the user allowed for the rest of the run.
-    allowed: HashSet<String>,
+    /// Of the agents that wait for a place, by name.
+    waiting: Vec<String>,
+}
+
+/// A call that the script waits on.
+struct Open {
+    called: Called,
+    begun: bool,
+}
+
+/// The calls being carried out, in the order they were begun, each with what comes of it.
+#[derive(Default)]
+struct AtWork<'a>(Vec<Pin<Box<dyn Future<Output = Came> + Send + 'a>>>);
+
+type Came = (Called, Result<Answer, Stopped>);
+
+impl<'a> AtWork<'a> {
+    /// That of the first to end. Waits for ever where none is at work.
+    async fn next(&mut self) -> Came {
+        poll_fn(|context| {
+            let ended = self.0.iter_mut().enumerate().find_map(|(at, call)| match call.as_mut().poll(context) {
+                Poll::Ready(came) => Some((at, came)),
+                Poll::Pending => None,
+            });
+            let Some((at, came)) = ended else { return Poll::Pending };
+            drop(self.0.remove(at));
+            Poll::Ready(came)
+        })
+        .await
+    }
 }
 
 impl<'a> Run<'a> {
-    fn new(daemon: Arc<Daemon>, turn: &'a mut Turn, RecordedRun { begun, answers }: RecordedRun) -> Self {
-        let steps = begun.steps.iter().map(|step| Todo { text: step.clone(), state: TodoState::Pending }).collect();
-        Self { daemon, turn, begun, past: answers, steps, allowed: HashSet::new() }
+    /// Does what the script asks for until it ends, and stops what is still at work then. `None` once the user has
+    /// interrupted.
+    async fn follow(&mut self, begun: &Begun, stop: &watch::Sender<bool>) -> Result<Option<Ending>, TurnFailed> {
+        let mut at_work = AtWork::default();
+        let ended = self.until_it_ends(begun, &mut at_work).await;
+        stop.send_replace(true);
+        while !at_work.0.is_empty() {
+            let _ = at_work.next().await;
+        }
+        ended
     }
 
-    /// A step that the run ended in without reaching the next is done only where the script ran to its end, and is not
-    /// left as one at work however else the run ended.
-    async fn play(mut self) -> Result<(), TurnFailed> {
-        let ended = self.follow().await;
-        let state = if matches!(ended, Ok(Some(Ending::Finished))) { TodoState::Done } else { TodoState::Pending };
-        for todo in self.steps.iter_mut().filter(|todo| todo.state == TodoState::InProgress) {
-            todo.state = state;
-        }
-        self.turn.todos(self.steps);
-        match ended? {
-            None | Some(Ending::Finished) => Ok(()),
-            Some(Ending::Stopped(reason)) => {
-                self.turn.say(ItemKind::AssistantText, &format!("The workflow stopped: {reason}"));
-                Ok(())
-            }
-            Some(Ending::Failed(why)) => Err(TurnFailed(why)),
-        }
-    }
-
-    /// Does what the script asks for until it ends. `None` once the user has interrupted.
-    async fn follow(&mut self) -> Result<Option<Ending>, TurnFailed> {
+    /// Answers are given to the script one at a time, in the order the record has them, and only once the script is
+    /// back at the end of its record does anything begin. So it goes the same way again, and the calls it then waits on
+    /// stand in the order they stood in before.
+    async fn until_it_ends(&mut self, begun: &Begun, at_work: &mut AtWork<'a>) -> Result<Option<Ending>, TurnFailed> {
         self.show_steps();
-        let mut playing = Playing::start(&self.begun.script, &self.begun.task);
-        let mut made = 0;
-        loop {
-            let said = tokio::select! {
-                said = playing.next() => said,
-                () = interrupted(self.turn) => return Ok(None),
-            };
-            let (call, answering) = match said {
-                Said::Called(call, answering) => (call, answering),
-                Said::Ended(_) if !self.past.is_empty() => return Err(TurnFailed(CHANGED.to_owned())),
-                Said::Ended(ending) => return Ok(Some(ending)),
-            };
-            made += 1;
-            let at = vec![made];
-            let Some(answer) = self.answer(&call, at).await? else { return Ok(None) };
-            // Heard by a script that has ended by itself, whose ending comes next.
-            let _ = answering.send(answer);
-        }
-    }
-
-    /// `None` once the user has interrupted.
-    async fn answer(&mut self, call: &Call, at: Vec<u32>) -> Result<Option<Answer>, TurnFailed> {
-        if let Call::Step(step) = call {
-            self.enter(step);
-            return Ok(Some(Answer::Done));
-        }
-        let asked = digest(call);
-        if let Some(past) = self.past.pop_front() {
-            if past.at != at || past.asked != asked {
-                return Err(TurnFailed(CHANGED.to_owned()));
-            }
-            if let (Call::Run { command }, Answer::Ran { allowed: true, .. }) = (call, &past.answer) {
-                self.allowed.insert(command.clone());
-            }
-            self.show_steps();
-            return Ok(Some(past.answer));
-        }
-        let carried_out = match call {
-            Call::Say(text) => {
-                self.turn.say(ItemKind::AssistantText, text);
-                Ok(Answer::Done)
-            }
-            Call::Ask { title, choices } => self.ask(title, choices).await,
-            Call::Run { command } => self.run(command).await,
-            Call::Read { path } => Ok(self.read(path).await),
-            Call::Agent(call) => self.agent(call, &at).await,
-            Call::Step(_) => Ok(Answer::Done),
+        let started = tokio::select! {
+            started = Playing::start(&begun.script, &begun.task) => started,
+            () = self.user.interrupts() => return Ok(None),
         };
-        let Ok(answer) = carried_out else { return Ok(None) };
-        on_file(self.turn.record_run(RunLine::Answered(Answered { at, asked, answer: answer.clone() }))).await?;
-        Ok(Some(answer))
+        let (mut playing, mut moved) = match started {
+            Ok(started) => started,
+            Err(why) => return Ok(Some(Ending::Failed(why))),
+        };
+        let mut open: Vec<Open> = Vec::new();
+        loop {
+            for said in moved.said {
+                match said {
+                    Said::In(steps) => self.enter(&steps),
+                    Said::Called(called) => open.push(Open { called, begun: false }),
+                }
+            }
+            if let Some(ending) = moved.ended {
+                return if self.past.is_empty() { Ok(Some(ending)) } else { Err(TurnFailed(CHANGED.to_owned())) };
+            }
+            let (at, answer) = match self.past.pop_front() {
+                Some(past) => self.again(&open, past)?,
+                None => {
+                    self.begin_what_may(&mut open, at_work, playing.agents_at_once);
+                    let (called, came) = tokio::select! {
+                        came = at_work.next() => came,
+                        () = self.user.interrupts() => return Ok(None),
+                    };
+                    let Ok(answer) = came else { return Ok(None) };
+                    let (at, asked) = (called.at, digest(&called.call));
+                    let line = Answered { at: at.clone(), asked, answer: answer.clone() };
+                    on_file(self.hands.turn.record_run(RunLine::Answered(line))).await?;
+                    (at, answer)
+                }
+            };
+            open.retain(|open| open.called.at != at);
+            moved = tokio::select! {
+                moved = playing.answer(at, answer) => moved,
+                () = self.user.interrupts() => return Ok(None),
+            };
+        }
     }
 
-    fn enter(&mut self, step: &str) {
+    /// What the script was answered before the daemon stopped.
+    fn again(&mut self, open: &[Open], past: Answered) -> Result<(Vec<u32>, Answer), TurnFailed> {
+        let same = |open: &&Open| open.called.at == past.at && digest(&open.called.call) == past.asked;
+        let Some(open) = open.iter().find(same) else { return Err(TurnFailed(CHANGED.to_owned())) };
+        if let (Call::Run { command }, Answer::Ran { allowed: true, .. }) = (&open.called.call, &past.answer) {
+            self.hands.allowed().insert(command.clone());
+        }
+        self.show_steps();
+        Ok((past.at, past.answer))
+    }
+
+    /// The agents that have a place are the first the script asked for of those it still waits on.
+    fn begin_what_may(&mut self, open: &mut [Open], at_work: &mut AtWork<'a>, agents_at_once: usize) {
+        let hands = self.hands;
+        let (mut agents, mut waiting) = (0, Vec::new());
+        for open in open {
+            let agent = match &open.called.call {
+                Call::Agent(call) => Some(call),
+                _ => None,
+            };
+            agents += usize::from(agent.is_some());
+            if open.begun {
+                continue;
+            }
+            if let Some(call) = agent.filter(|_| agents > agents_at_once) {
+                waiting.push(hands.named(call).unwrap_or_else(|_| delegation::title(None, &call.brief)));
+                continue;
+            }
+            open.begun = true;
+            let called = open.called.clone();
+            at_work.0.push(Box::pin(async move {
+                let came = hands.carry_out(&called).await;
+                (called, came)
+            }));
+        }
+        if waiting != self.waiting {
+            self.waiting = waiting;
+            self.show_steps();
+        }
+    }
+
+    fn enter(&mut self, steps: &[String]) {
         for todo in &mut self.steps {
-            if todo.text == step {
+            if steps.contains(&todo.text) {
                 todo.state = TodoState::InProgress;
             } else if todo.state == TodoState::InProgress {
                 todo.state = TodoState::Done;
@@ -196,30 +277,109 @@ impl<'a> Run<'a> {
         self.show_steps();
     }
 
-    /// Not while the script goes over what is on record, whose steps the thread shows already.
-    fn show_steps(&mut self) {
-        if self.past.is_empty() {
-            self.turn.todos(self.steps.clone());
+    /// Not while the script goes over what is on record, whose steps the thread shows already. What waits stands under
+    /// the steps at work, as the conversation shows only the latest of what goes on at once.
+    fn show_steps(&self) {
+        if !self.past.is_empty() {
+            return;
+        }
+        let mut todos = self.steps.clone();
+        if !self.waiting.is_empty() {
+            let at_work = todos.iter().rposition(|todo| todo.state == TodoState::InProgress);
+            let waits = Todo { text: waits(&self.waiting), state: TodoState::Pending };
+            todos.insert(at_work.map_or(0, |at| at + 1), waits);
+        }
+        self.hands.turn.todos(todos);
+    }
+}
+
+/// Names the first few.
+fn waits(named: &[String]) -> String {
+    let (first, rest) = named.split_at(named.len().min(WAITING_NAMED));
+    let more = if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) };
+    let agents = if named.len() == 1 { "agent" } else { "agents" };
+    format!("{} {agents} waiting: {}{more}", named.len(), first.join(", "))
+}
+
+/// What the user does in the turn.
+struct User {
+    from_user: mpsc::UnboundedReceiver<FromUser>,
+    /// To the call that asks them something.
+    to_asking: mpsc::UnboundedSender<FromUser>,
+}
+
+impl User {
+    /// Returns once they interrupt the turn. Dropping it loses nothing.
+    async fn interrupts(&mut self) {
+        while let Some(said) = self.from_user.recv().await {
+            if said == FromUser::Interrupt {
+                return;
+            }
+            let _ = self.to_asking.send(said);
+        }
+        std::future::pending().await
+    }
+}
+
+/// The run ended, by the user's interrupt or the script's own word, before the call did.
+struct Stopped;
+
+/// What carries out the calls of a run, several at once where its branches make them.
+struct Hands<'a> {
+    daemon: Arc<Daemon>,
+    turn: &'a Turn,
+    workflow: String,
+    /// The commands the user allowed for the rest of the run.
+    allowed: Mutex<HashSet<String>>,
+    /// What the user answers, held by the one call that asks them: another that has something to ask waits for it, and
+    /// then need not ask where the answer before settled it.
+    user: tokio::sync::Mutex<mpsc::UnboundedReceiver<FromUser>>,
+    stopping: Stopping,
+}
+
+impl Hands<'_> {
+    async fn carry_out(&self, Called { at, call, step }: &Called) -> Result<Answer, Stopped> {
+        match call {
+            Call::Say(text) => {
+                self.turn.say(ItemKind::AssistantText, text);
+                Ok(Answer::Done)
+            }
+            Call::Ask { title, choices } => {
+                self.unless_stopped(self.ask(step.as_ref().unwrap_or(&self.workflow), title, choices)).await
+            }
+            Call::Run { command } => self.run(command).await,
+            Call::Read { path } => Ok(self.read(path).await),
+            Call::Agent(call) => self.agent(call, at).await,
         }
     }
 
-    async fn ask(&mut self, title: &str, choices: &[String]) -> Result<Answer, Interrupted> {
-        let step = self.steps.iter().find(|todo| todo.state == TodoState::InProgress);
+    async fn unless_stopped<T>(&self, done: impl Future<Output = T>) -> Result<T, Stopped> {
+        tokio::select! {
+            done = done => Ok(done),
+            () = self.stopping.asked() => Err(Stopped),
+        }
+    }
+
+    fn allowed(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.allowed.lock().expect("a command is only ever added")
+    }
+
+    async fn ask(&self, header: &str, title: &str, choices: &[String]) -> Answer {
         let question = Question {
-            header: step.map_or(&self.begun.workflow, |step| &step.text).clone(),
+            header: header.to_owned(),
             text: title.to_owned(),
             choices: choices.iter().map(|label| Choice { label: label.clone(), description: String::new() }).collect(),
             several: false,
         };
+        let mut user = self.user.lock().await;
         let asked = self.turn.ask_questions(vec![question]);
         let reply = loop {
-            match self.turn.from_user().await {
-                FromUser::Interrupt => return Err(Interrupted),
+            match heard(&mut user).await {
                 FromUser::Reply { questions, replies } if questions == asked.id() => break replies.into_iter().next(),
                 _ => {}
             }
         };
-        Ok(match reply {
+        match reply {
             Some(Reply::Chose(chosen)) => {
                 let label = chosen.first().and_then(|at| choices.get(*at as usize)).cloned();
                 Answer::Asked { text: label.clone().unwrap_or_default(), choice: label }
@@ -229,10 +389,10 @@ impl<'a> Run<'a> {
                 Answer::Asked { choice: choices.iter().find(|choice| *choice == written).cloned(), text }
             }
             None => Answer::Asked { choice: None, text: String::new() },
-        })
+        }
     }
 
-    async fn run(&mut self, command: &str) -> Result<Answer, Interrupted> {
+    async fn run(&self, command: &str) -> Result<Answer, Stopped> {
         let folder = match self.folder() {
             Ok(folder) => folder,
             Err(why) => return Ok(Answer::Refused(why)),
@@ -240,32 +400,25 @@ impl<'a> Run<'a> {
         let item =
             self.turn.start_item(ItemKind::ToolCall, &format!("Run {}", first_line(command).unwrap_or_default()));
         self.turn.give_input(&item, ItemInput::Command(command.to_owned())).await;
-        match self.may_run(command, &item).await? {
-            true => {}
-            false => {
+        match self.unless_stopped(self.may_run(command, &item)).await {
+            Ok(true) => {}
+            Ok(false) => {
                 self.turn.fail(item);
                 return Ok(Answer::Refused(format!("The user did not allow the command: {command}")));
+            }
+            Err(Stopped) => {
+                self.turn.fail(item);
+                return Err(Stopped);
             }
         }
         let shell = shell_command(self.daemon.git(), command, &folder);
         let (git, own) = (self.daemon.git().clone(), self.turn.thread());
-        let (stop, stopped) = oneshot::channel::<()>();
         let start = |command: &mut tokio::process::Command| git.start_own(Some(own), NAMED, command);
-        // Waits for ever where the sender is dropped, which only the end of the command does.
-        let asked = async {
-            if stopped.await.is_err() {
-                std::future::pending::<()>().await;
-            }
-        };
-        let mut running = std::pin::pin!(watched(shell, start, asked, |_| {}));
-        let ran = tokio::select! {
-            ran = &mut running => ran,
-            () = interrupted(self.turn) => {
-                let _ = stop.send(());
-                let _ = running.await;
-                return Err(Interrupted);
-            }
-        };
+        let ran = watched(shell, start, self.stopping.asked(), |_| {}).await;
+        if self.stopping.is_asked() {
+            self.turn.fail(item);
+            return Err(Stopped);
+        }
         let (status, printed) = match ran {
             Ok(ran) => ran,
             Err(error) => {
@@ -288,7 +441,7 @@ impl<'a> Run<'a> {
             None => self.turn.complete(item),
             Some(_) => self.turn.fail(item),
         }
-        Ok(Answer::Ran { code: status.code(), output, allowed: self.allowed.contains(command) })
+        Ok(Answer::Ran { code: status.code(), output, allowed: self.allowed().contains(command) })
     }
 
     /// Where the run's commands and agents work too.
@@ -297,7 +450,7 @@ impl<'a> Run<'a> {
     }
 
     /// Unasked in every mode, as an agent reads the files of its folder.
-    async fn read(&mut self, path: &str) -> Answer {
+    async fn read(&self, path: &str) -> Answer {
         let item = self.turn.start_item(ItemKind::ToolCall, &format!("Read {}", first_line(path).unwrap_or_default()));
         let read = match self.folder() {
             Ok(folder) => viewer::read_within(folder, path.to_owned(), self.daemon.store().home().userdata()).await,
@@ -324,60 +477,73 @@ impl<'a> Run<'a> {
 
     /// The daemon runs a command as the user, with none of the limits a provider puts on its agent's. So only a run in
     /// full access runs one unasked, which is where an agent would too, and in every other mode the user is asked.
-    async fn may_run(&mut self, command: &str, item: &OpenItem) -> Result<bool, Interrupted> {
+    async fn may_run(&self, command: &str, item: &OpenItem) -> bool {
         let selection = self.turn.selection();
-        if (selection.mode == RuntimeMode::FullAccess && !selection.plan) || self.allowed.contains(command) {
-            return Ok(true);
+        if selection.mode == RuntimeMode::FullAccess && !selection.plan {
+            return true;
+        }
+        let mut user = self.user.lock().await;
+        if self.allowed().contains(command) {
+            return true;
         }
         let line = format!("Run {}", first_line(command).unwrap_or_default());
         let takes = AcceptedAnswers { session: true, words: false };
         let request = self.turn.ask(&line, Some(item), Some(command), takes).await;
         loop {
-            match self.turn.from_user().await {
-                FromUser::Interrupt => return Err(Interrupted),
+            match heard(&mut user).await {
                 FromUser::Answer { request: answered, answer } if answered == request.id() => {
                     if answer == Allowed::AllowForSession {
-                        self.allowed.insert(command.to_owned());
+                        self.allowed().insert(command.to_owned());
                     }
-                    return Ok(matches!(answer, Allowed::Allow | Allowed::AllowForSession));
+                    return matches!(answer, Allowed::Allow | Allowed::AllowForSession);
                 }
                 _ => {}
             }
         }
     }
 
-    async fn agent(&mut self, call: &AgentCall, at: &[u32]) -> Result<Answer, Interrupted> {
-        let named = match call.thread.map(|child| self.child(child)) {
-            Some(Ok(child)) => child.title(),
-            Some(Err(why)) => return Ok(Answer::Refused(why)),
-            None => delegation::title(call.title.as_deref(), &call.brief),
+    /// As the user knows the agent, or why the one the call names cannot be sent to.
+    fn named(&self, call: &AgentCall) -> Result<String, String> {
+        match call.thread {
+            Some(child) => Ok(self.child(child)?.title()),
+            None => Ok(delegation::title(call.title.as_deref(), &call.brief)),
+        }
+    }
+
+    async fn agent(&self, call: &AgentCall, at: &[u32]) -> Result<Answer, Stopped> {
+        let named = match self.named(call) {
+            Ok(named) => named,
+            Err(why) => return Ok(Answer::Refused(why)),
         };
         let item = self.turn.start_item(ItemKind::ToolCall, &format!("Agent {named}"));
         self.turn.give_input(&item, ItemInput::Tool(json!({"brief": call.brief}).to_string())).await;
-        let answer = match self.agent_reply(call, at).await? {
-            Ok((reply, thread)) => Answer::Agent { reply, thread },
-            Err(why) => Answer::Refused(why),
+        let replied = match self.agent_reply(call, at).await {
+            Ok(replied) => replied,
+            Err(Stopped) => {
+                self.turn.fail(item);
+                return Err(Stopped);
+            }
         };
-        let (said, failed) = match &answer {
-            Answer::Agent { reply, .. } => (reply, false),
-            Answer::Refused(why) => (why, true),
-            _ => return Ok(answer),
+        let said = match &replied {
+            Ok((reply, _)) => reply,
+            Err(why) => why,
         };
         let _ = self.turn.attach(&item, "text/markdown", said.clone().into_bytes()).await;
-        match failed {
-            true => self.turn.fail(item),
-            false => self.turn.complete(item),
-        }
-        Ok(answer)
+        Ok(match replied {
+            Ok((reply, thread)) => {
+                self.turn.complete(item);
+                Answer::Agent { reply, thread }
+            }
+            Err(why) => {
+                self.turn.fail(item);
+                Answer::Refused(why)
+            }
+        })
     }
 
     /// What the agent replied, and its thread, or why there is no reply. An agent cut off by the daemon's stopping is
     /// given the brief again in the same thread, where it finds what it had done, until one of them ends by itself.
-    async fn agent_reply(
-        &mut self,
-        call: &AgentCall,
-        at: &[u32],
-    ) -> Result<Result<(String, ThreadId), String>, Interrupted> {
+    async fn agent_reply(&self, call: &AgentCall, at: &[u32]) -> Result<Result<(String, ThreadId), String>, Stopped> {
         let mut child = call.thread;
         for attempt in 0_u32.. {
             let key = self.key(at, attempt);
@@ -392,14 +558,11 @@ impl<'a> Run<'a> {
                 Err(why) => return Ok(Err(why)),
             };
             let own = self.turn.thread();
-            let end = tokio::select! {
-                end = ended(&self.daemon, own, task.id) => end,
-                () = interrupted(self.turn) => {
-                    if let Some(own) = self.daemon.thread(own) {
-                        delegation::cancel(&self.daemon, &own, &task);
-                    }
-                    return Err(Interrupted);
+            let Ok(end) = self.unless_stopped(ended(&self.daemon, own, task.id)).await else {
+                if let Some(own) = self.daemon.thread(own) {
+                    delegation::cancel(&self.daemon, &own, &task);
                 }
+                return Err(Stopped);
             };
             if let Some(own) = self.daemon.thread(own) {
                 own.tasks().deliver(task.id);
@@ -505,8 +668,11 @@ impl<'a> Run<'a> {
     }
 }
 
-async fn interrupted(turn: &mut Turn) {
-    while turn.from_user().await != FromUser::Interrupt {}
+async fn heard(user: &mut mpsc::UnboundedReceiver<FromUser>) -> FromUser {
+    match user.recv().await {
+        Some(said) => said,
+        None => std::future::pending().await,
+    }
 }
 
 /// Returns once the task has ended, however long that takes.

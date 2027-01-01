@@ -28,7 +28,9 @@ end)
 
 ## The functions
 
-- `workflow(name, {steps = {...}}, function(task) ... end)` is called once, and everything below only inside its function. `task` is the message the user typed. The steps are shown from the start, before any has begun.
+- `workflow(name, {steps = {...}}, function(task) ... end)` is called once, and everything below only inside its function. `task` is the message the user typed. The steps are shown from the start, before any has begun. Beside `steps` may stand:
+  - `agents_at_once = 2`, how many agents may work at the same time in a run, which is 4 where it is left out.
+  - `max_calls = 2000`, how many calls of these functions a run may make before Lithium ends it as failed, so that a loop by mistake does not spend without limit. It is 500 where it is left out. Every call counts, `step` and `say` too.
 - `step(name)` begins one of the declared steps and marks the one before it done. A loop may begin a step again.
 - `agent{brief = ...}` gives an agent a brief and waits for its reply. It returns `{reply, thread}`. The agent works in the run's folder, which is the project's own or the worktree the user chose, and knows nothing of the workflow or of other agents. It has the permission mode the user chose for the run. Also:
   - `thread = earlier.thread` sends the brief to an agent this workflow started before, which remembers the conversation. Give only `brief` with it.
@@ -38,19 +40,53 @@ end)
 - `read(path)` returns the text of a file in the run's folder, or nil where there is no such file, and never asks the user. An empty file gives `""`, which Lua takes as true. `path` is from the run's folder, such as `"stages/01/CONTRACT.md"`, and one that leads outside it, by `..` or a link too, is an error. So is a folder, a file that is not text, and one over 256 KB: use `run` for those.
 - `ask{title = "Ship it?", choices = {"Yes", "No"}}` asks the user and waits. It returns `{choice, text}`, where both are the choice. The user may write an answer instead: `choice` is then nil and `text` is what they wrote, so test for the choice that lets the run go on.
 - `say(text)` shows the user a message, in Markdown.
+- `parallel({function() ... end, function() ... end})` does several pieces of work at once and waits for all of them, as [below](#several-at-once).
 - `stop(reason)` ends the run at once and shows the reason. Nothing can catch it. A stopped run ends as done, so use it only for an ending the user chose, or where there is nothing to do.
 - `error(reason)` is how a script fails its run, and shows the reason. Use it where the work did not succeed, so that the run shows as failed.
 
-An agent that fails, a command the user does not allow, a file that cannot be read, and any Lua error end the run as failed, with the message shown. To go on instead, use `local ok, result = pcall(agent, {brief = ...})`.
+An agent that fails, a command the user does not allow, a file that cannot be read, and any Lua error end the run as failed, with the message shown. To go on instead, use `local ok, result = pcall(agent, {brief = ...})`, or `pcall` with a function of your own around several calls. Where `ok` is false, `result` is the reason, as text.
+
+## Several at once
+
+`parallel` takes a list of functions, its branches, and returns a list of what each returned, in the order you wrote them, whichever ended first. A branch is ordinary script: it can start an agent, check its work and send it a fix. Build the list with a loop where the number of pieces is not fixed:
+
+```lua
+workflow("Document modules", {steps = {"Write", "Combine"}, agents_at_once = 2}, function(task)
+  step("Write")
+  local branches = {}
+  for i, module in ipairs{"auth", "billing", "search"} do
+    branches[i] = function()
+      local file = "docs/" .. module .. ".md"
+      local writer = agent{title = "Write " .. module, brief = task .. "\n\nCover only the module " .. module .. ". Write to " .. file .. " and change no other file."}
+      if (read(file) or "") == "" then
+        agent{thread = writer.thread, brief = file .. " is missing or empty. Write it."}
+      end
+      return file .. ":\n" .. writer.reply
+    end
+  end
+  local written = parallel(branches)
+
+  step("Combine")
+  say(agent{title = "Combine", brief = "Write docs/index.md from these:\n\n" .. table.concat(written, "\n\n")}.reply)
+end)
+```
+
+- Give `parallel` functions, not calls: `parallel{function() return agent{brief = "..."} end}`. `parallel{agent{brief = "..."}}` would run the agent first, and is an error.
+- Start as many branches as there is work. Only `agents_at_once` agents work at a time, and the next agent asked for begins when one of them replies. The user sees which wait. An agent that waits for the user to allow something keeps its place. Commands do not count toward it.
+- All agents work in the same folder, so give each files of its own.
+- If a branch fails, the others still run to their end, and then `parallel` raises an error that says which failed and why, which fails the run. To keep what the others returned, catch the failure inside the branch: `function() local ok, result = pcall(agent, {brief = "..."}) return ok and result.reply or "Failed: " .. result end`.
+- A branch that returns nothing has `false` in the list.
+- `step` in a branch says where that branch is, so several steps can be under way at once, and a step is done when no branch is in it. Where the branches do the same kind of work, call `step` once before `parallel`.
+- `stop` in a branch ends the whole run, and what the other branches have at work is stopped. If several branches ask the user something, the user is asked one at a time.
 
 ## What to know
 
 - Check an agent's work with `read` or `run`, not by its reply: `if (read("report.md") or "") == "" then error("There is no report.") end`. Use `read`, not a command such as `cat` or `test`, which the user may be asked about. To write a file, use `run` or have an agent do it.
+- A file can be there from an earlier run. Where that matters, have `run` remove it before the agent starts.
 - Put text into a command only through a quoting function, since a brief or a file name may hold anything: `local function quoted(text) return "'" .. text:gsub("'", "'\\''") .. "'" end`.
 - The script has `string`, `table`, `math` and `utf8`, and the basics such as `pairs`, `pcall` and `tostring`. It has no `os`, `io`, `require`, `load`, `print`, `coroutine` or random numbers: whatever it needs from outside comes from `read`, `run`, `agent` or `ask`. `pairs` goes over keys in order.
 - Lithium can restart in the middle. It runs the script again from the top and gives it every answer it had, so nothing that finished is done twice. An agent or a command that was at work is given its brief or started again, so write commands that can be run twice.
-- A script that works for 10 seconds without calling one of these functions, or uses more than 64 MB, is stopped. It may make 10,000 calls.
-- One thing runs at a time.
+- A script that works for 10 seconds without calling one of these functions, or uses more than 64 MB, is stopped.
 - Saving checks the script and refuses one that does not load, saying why. It runs only what stands outside the function given to `workflow`, where plain Lua such as tables and helper functions may stand.
 - A run that ended is not resumed. A new message in its thread starts the workflow again from the top.
 - A run keeps the script it started with. Saving a change takes effect from the next run.
