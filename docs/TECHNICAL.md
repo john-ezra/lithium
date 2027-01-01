@@ -718,7 +718,7 @@ Put a JSON array in `~/.lithium/userdata/keybindings.json`. Both apps read it; t
 | --- | --- |
 | `key` | Join modifiers and a key name with `+`, such as `enter`, `esc`, `tab`, `space`, `up`, or `f5`. Separate leader steps with spaces, as in `leader p o`, `leader w s left`, or `leader t shift+s`. |
 | `command` | Must match an Action ID from the tables above. |
-| `when` | Optional boolean expression using `!`, `&&`, `||`, and parentheses over the context variables below. |
+| `when` | Optional boolean expression using `!`, `&&`, `\|\|`, and parentheses over the context variables below. |
 
 | Modifier | Aliases |
 | --- | --- |
