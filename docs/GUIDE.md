@@ -317,7 +317,7 @@ When the run asks you something, press `Tab` to answer. You can pick a choice or
 
 `Leader t x` stops the run and every agent it has working. Files they already changed stay changed.
 
-A failed run says why at the end of the conversation, and **Tasks** marks the step it failed in. Fix what stopped it, in the folder or in the workflow itself, then type `/resume` in the thread or press `Leader a w`. See [Resuming a failed run](#resuming-a-failed-run).
+A failed run says why at the end of the conversation, and **Tasks** marks the step it failed in. Fix what stopped it, in the folder or in the workflow itself, then type `/resume` in the thread or press `Leader a w`. On an iPhone, tap **Resume** above the message box. See [Resuming a failed run](#resuming-a-failed-run).
 
 Sending a message in the thread instead starts the workflow again from the first step, with that message as its task. The new run starts new agents, and finds the files as the last one left them.
 
