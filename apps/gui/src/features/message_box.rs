@@ -1075,8 +1075,13 @@ impl View for MessageBox {
         }
     }
 
-    fn key_state(&self, _cx: &App) -> KeyState {
-        KeyState { page: ThreadPane { menu: self.menu.is_open(), ..ThreadPane::default() }, ..KeyState::default() }
+    fn key_state(&self, cx: &App) -> KeyState {
+        let drafting = !self.draft.is_empty() || !self.input.read(cx).value().is_empty();
+        KeyState {
+            drafting,
+            page: ThreadPane { menu: self.menu.is_open(), ..ThreadPane::default() },
+            ..KeyState::default()
+        }
     }
 
     fn hints(&self, cx: &App) -> Vec<Hint> {
@@ -1101,7 +1106,7 @@ impl View for MessageBox {
 
     fn context(&self, context: &mut KeyContext, keyed: bool, cx: &App) {
         context.composer = keyed;
-        context.empty = keyed && self.draft.is_empty() && self.input.read(cx).value().is_empty();
+        context.empty = keyed && !self.key_state(cx).drafting;
         if let Some(at) = self.page(cx).thread() {
             let thread = Daemons::global(cx).snapshot().thread(at);
             context.turn = thread.is_some_and(|of| of.thread().running_turn.is_some());

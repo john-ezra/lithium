@@ -1,11 +1,7 @@
-//! The request that asks of the page's thread, or of a side chat's in its pane, between the activity line and the message box, as the terminal interface
-//! shows it: while it waits, a line that says what asks and how to review it, which leaves the message box and its
-//! draft as they are; once the user reviews it, the request itself in the message box's place, the box's draft kept. An
-//! approval shows a button for each response its provider accepts, with feedback written in a line of its own; a
-//! question shows its choices and a line for an answer of the user's own. Escape goes back to the draft without
-//! answering or stopping the turn. Which request asks, what each key and click does, what answering sends and the
-//! answers kept while the user looks elsewhere are the client library's, in [`lithium_client::review`]; this draws them
-//! and sends what they say. A private request has a dialog of its own, in [`super::private`].
+//! Questions open with their choices and a line for the user's own answer. A draft in progress keeps the keys.
+//! Approvals wait above the box until opened. Escape returns to the draft without answering or stopping the turn.
+//! [`lithium_client::review`] follows the request, handles keys and clicks, and keeps unfinished answers.
+//! A private request has a dialog of its own, in [`super::private`].
 
 mod details;
 mod drawn;
@@ -129,10 +125,12 @@ impl Request {
                 }
             }
         }
-        if !reachable {
-            review.leave(&written);
+        if reachable {
+            review.open_question();
+        } else {
+            review.suspend(&written);
         }
-        if reviewing && !review.reviewing() {
+        if reviewing && !review.reviewing() && self.focus.contains_focused(window, cx) {
             cx.emit(Ask::Close);
         }
         cx.notify();
@@ -200,9 +198,6 @@ impl Request {
         let (Some(of), true) = (self.thread(cx), self.reachable(cx)) else { return };
         let written = self.written(cx);
         let Some((_, review)) = &mut self.review else { return };
-        if !review.reviewing() {
-            return;
-        }
         let reviewed = review.point(&of.thread(), at, &written);
         self.carry(reviewed, window, cx);
     }
@@ -235,7 +230,7 @@ impl View for Request {
         let (Command::Review, Some(of), Some((_, review))) = (command, self.thread(cx), &self.review) else {
             return false;
         };
-        self.reachable(cx) && !review.reviewing() && review.target(&of.thread()).is_some()
+        self.reachable(cx) && (!review.reviewing() || review.offered()) && review.target(&of.thread()).is_some()
     }
 
     fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
@@ -259,8 +254,11 @@ impl View for Request {
     }
 
     fn key_state(&self, _cx: &App) -> KeyState {
-        let reviewing = self.review.as_ref().is_some_and(|(_, review)| review.reviewing());
-        KeyState { page: ThreadPane { reviewing, ..ThreadPane::default() }, ..KeyState::default() }
+        let Some((_, review)) = &self.review else { return KeyState::default() };
+        let question =
+            review.reviewing() && matches!(review.asking(), Some(Open { answering: Answering::Question(_), .. }));
+        let page = ThreadPane { reviewing: review.reviewing() && !review.offered(), ..ThreadPane::default() };
+        KeyState { page, question, ..KeyState::default() }
     }
 
     fn hints(&self, cx: &App) -> Vec<Hint> {

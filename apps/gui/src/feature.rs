@@ -108,6 +108,9 @@ pub struct KeyState {
     /// Over the page's conversation and its message box, top down: find, the box's menu, a choosing among the
     /// conversation's steps or links with the command that ends it, and a request the user reviews.
     pub page: ThreadPane,
+    /// The choices and an unfinished draft stay in place when the user clicks a choice to mark it.
+    pub question: bool,
+    pub drafting: bool,
     /// The projects column asks the user something, as a rename in place does, and keeps every key but those that
     /// run over it, so that its field types them.
     pub asking: bool,
@@ -962,15 +965,16 @@ impl Features {
 
     /// What is open on the page.
     pub fn open(&self, cx: &App) -> ThreadPane {
-        let mut page = ThreadPane::default();
-        for view in [Place::Page, Place::Request, Place::MessageBox].into_iter().filter_map(|place| self.at(place)) {
-            let open = view.key_state(cx).page;
-            page.finding |= open.finding;
-            page.menu |= open.menu;
-            page.choosing = page.choosing.or(open.choosing);
-            page.reviewing |= open.reviewing;
-        }
+        let mut page = self.state(Place::Page, cx).page;
+        let request = self.state(Place::Request, cx);
+        let composer = self.state(Place::MessageBox, cx);
+        page.menu = composer.page.menu;
+        page.reviewing = request.page.reviewing || (request.question && !composer.drafting);
         page
+    }
+
+    fn state(&self, place: Place, cx: &App) -> KeyState {
+        self.at(place).map(|view| view.key_state(cx)).unwrap_or_default()
     }
 
     /// The view that hears the page's layer: the message box its menu, its own keys and recalling what was sent, the
@@ -989,11 +993,17 @@ impl Features {
         div().flex_1().min_h_0().children(page)
     }
 
-    /// What stands under the conversation: the activity line, what asks, and the message box. While the user reviews
-    /// what asks, the request takes the box's place, which keeps its draft.
+    /// The menu needs its message box. A question can share the space with a draft.
     pub fn page_foot(&self, cx: &App) -> impl Iterator<Item = AnyView> {
-        let boxed = (!self.open(cx).reviewing).then_some(Place::MessageBox);
-        let places = [Some(Place::Activity), Some(Place::Request), boxed].into_iter().flatten();
+        let request = self.state(Place::Request, cx);
+        let composer = self.state(Place::MessageBox, cx);
+        let boxed = match request.question {
+            true => composer.drafting,
+            false => !request.page.reviewing,
+        };
+        let boxed = (boxed || composer.page.menu).then_some(Place::MessageBox);
+        let request = (!composer.page.menu).then_some(Place::Request);
+        let places = [Some(Place::Activity), request, boxed].into_iter().flatten();
         places.filter_map(|place| Some(self.at(place)?.view.clone()))
     }
 }

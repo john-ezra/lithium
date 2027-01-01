@@ -32,7 +32,7 @@ pub enum PageLayer {
     Menu,
     /// Choosing among the conversation's steps or links, which a key it does not use ends, as the command does.
     Choosing(Command),
-    /// An approval or question the user chose to review.
+    /// An open question or approval.
     Review,
     /// The box's own keys, while it edits a waiting message or has something attached to take off.
     MessageBox,

@@ -23,7 +23,7 @@ pub(super) fn request(request: &Request, cx: &mut Context<Request>) -> Div {
     let outer = div().w_full().flex().justify_center().px(MARGIN * 2.).pb(UNIT * 2.);
     let (Some((_, review)), Some(of)) = (&request.review, request.thread(cx)) else { return outer };
     let thread = of.thread();
-    let reviewed = review.current(&thread).filter(|(asking, _)| asking.reviewing);
+    let reviewed = review.current(&thread).filter(|(asking, _)| asking.expanded());
     let block = match reviewed {
         Some((asking, item)) => reviewing(request, review, asking, item, cx),
         None => match waiting(request, review, &thread, cx) {

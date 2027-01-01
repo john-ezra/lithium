@@ -70,6 +70,16 @@ pub struct RequestRows {
     pub minimum_glance: u16,
     /// None while they cannot act.
     pub keys: u16,
+    pub draft: DraftRows,
+}
+
+/// A question leaves an unfinished message in place. On a short screen the one with the keys takes priority.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DraftRows {
+    #[default]
+    None,
+    Typing,
+    IfRoom,
 }
 
 /// A part given none is not drawn.
@@ -108,17 +118,22 @@ pub fn share(height: u16, wants: WantedRows) -> Rows {
     let mut left = Left(height);
     let mut rows = Rows { bar: left.take(1), ..Rows::default() };
     let footer = if wants.footer { FOOTER_ROWS } else { 0 };
-    // Review takes the box's place only if the choices and their context fit together.
+    let box_rows = BOX_ROWS + footer + 1;
+    let draft = wants.request.map_or(DraftRows::None, |request| request.draft);
+    if draft == DraftRows::Typing {
+        rows.message = left.take_whole(box_rows).min(1);
+    }
     if let Some(request) = wants.request.filter(|request| request.keys > 0)
         && left.take_whole(request.keys.saturating_add(request.lead).saturating_add(request.minimum_glance)) > 0
     {
         rows.keys = request.keys;
         rows.line = request.lead;
         rows.glance = request.minimum_glance + left.take(request.glance - request.minimum_glance);
-    } else {
-        rows.message = left.take_whole(BOX_ROWS + footer + 1).min(1);
-        rows.footer = if rows.message > 0 { footer } else { 0 };
     }
+    if (rows.keys == 0 && rows.message == 0) || draft == DraftRows::IfRoom {
+        rows.message = left.take_whole(box_rows).min(1);
+    }
+    rows.footer = if rows.message > 0 { footer } else { 0 };
     if let Some(request) = wants.request {
         rows.line += left.take(request.line.saturating_sub(rows.line));
     }
@@ -934,9 +949,18 @@ impl Page {
         // no key while find is open, so it does not show then.
         let finding = conversation.is_some_and(|conversation| conversation.borrow().finding());
         let menu = if finding { 0 } else { self.message_box.menu.wants() };
+        // Clicking back into the visible draft gives the text area focus before the next key reaches the page.
+        if self.message_box.is_focused()
+            && let Some(shown) = conversation
+            && shown.borrow().holds_keys()
+        {
+            shown.borrow_mut().leave_review();
+        }
         let wants = WantedRows {
             session,
-            request: conversation.filter(|_| menu == 0).and_then(|conversation| conversation.borrow_mut().wants(app)),
+            request: conversation
+                .filter(|_| menu == 0)
+                .and_then(|conversation| conversation.borrow_mut().wants(app, !page.is_empty())),
             refusal: rows(about.len() + usize::from(facts.updates > 0)),
             notice,
             goal,
@@ -1027,7 +1051,7 @@ impl Page {
         let shows = !subagent && !unplaced;
         let naming = self.choice.has_keyboard();
         let keyed = facts.keyed;
-        let keyboard = given.message > 0 && keyed && !finding && !naming && shows;
+        let keyboard = given.message > 0 && keyed && !finding && !naming && shows && !self.open().reviewing;
         self.message_box.lay_out(app, &page, inside, given.message, tray, shows, keyboard, given.footer);
         if let Some(conversation) = conversation.filter(|_| keyed) {
             conversation.borrow().keep_keyboard();

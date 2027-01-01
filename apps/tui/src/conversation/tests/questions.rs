@@ -13,73 +13,57 @@ fn answering(frame: &str) -> Vec<String> {
 }
 
 #[test]
-fn a_question_leaves_the_draft_alone_and_digits_just_move_the_mark() {
-    let (app, sent) = waiting_question(80, 24, vec![library()]);
+fn continuing_a_draft_as_a_question_arrives_cannot_answer_it() {
+    let (app, sent) = questioned_over_draft(80, 30, vec![library()], "Try ");
     app.type_text("jk12");
-    for key in ["escape", "tab", "enter", "2"] {
+    app.press("enter");
+    assert_eq!(unnamed(&sent.borrow()), [message_into(THREAD, "Try jk12", ItemId(2))]);
+}
+
+#[test]
+fn a_question_needs_a_choice_and_digits_just_move_the_mark() {
+    let (app, sent) = questioned(80, 24, vec![library()]);
+    for key in ["enter", "2"] {
         app.press(key);
     }
     assert!(sent.borrow().is_empty());
     app.press("enter");
     let enter = KeyEvent::from_shortcut("enter").unwrap();
     app.key(KeyEvent { kind: KeyEventKind::Repeat, ..enter });
-    assert!(boxed(&settled(&app)).starts_with("jk12"));
     assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, vec![Reply::Chose(vec![1])])]);
 }
 
 #[test]
 fn the_users_own_answer_is_written_on_its_row_and_the_box_keeps_its_draft_for_after() {
-    let (app, sent) = showing(80, 30, earlier());
-    app.type_text("Half a thought");
-    for message in [
-        waiting(2, "Pick a date library"),
-        event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
-        event(ThreadEvent::Questioned { item: ItemId(3), questions: vec![library()], at: None }),
-    ] {
-        app.proxy().send(message).unwrap();
-    }
-    settled(&app);
-    app.press("tab");
-    settled(&app);
-    for key in ["up", "enter"] {
+    let (app, sent) = questioned_over_draft(80, 30, vec![library()], "Half a thought");
+    for key in ["tab", "up", "enter"] {
         app.press(key);
     }
     app.type_text("Neither, try Temporal");
-    let writing = settled(&app);
     app.press("enter");
     app.proxy().send(replied(3, Reply::Wrote("Neither, try Temporal".to_owned()))).unwrap();
     settled(&app);
     app.type_text("!");
     let after = settled(&app);
 
-    assert!(!writing.contains("Half a thought"), "the box shows beside the question:\n{writing}");
     assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, vec![Reply::Wrote("Neither, try Temporal".to_owned())])]);
     assert!(boxed(&after).contains("Half a thought!"), "the box's draft did not come back to it:\n{after}");
 }
 
 #[test]
-fn the_boxs_own_keys_send_nothing_while_a_question_hides_it_and_send_once_it_shows_again() {
-    let (app, sent) = showing(80, 30, earlier());
-    app.type_text("Draft");
-    for message in [
-        waiting(2, "Pick a date library"),
-        event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
-        event(ThreadEvent::Questioned { item: ItemId(3), questions: vec![library()], at: None }),
-    ] {
-        app.proxy().send(message).unwrap();
-    }
-    settled(&app);
+fn the_queue_shortcut_cannot_send_the_draft_while_the_question_has_the_keys() {
+    let (app, sent) = questioned_over_draft(80, 30, vec![library()], "Draft");
     app.press("tab");
     settled(&app);
     crate::testing::shortcut(&app, "m q");
-    let hidden = unnamed(&sent.borrow());
+    let during = unnamed(&sent.borrow());
     app.press("1");
     app.press("enter");
     app.proxy().send(replied(3, Reply::Chose(vec![0]))).unwrap();
     settled(&app);
     crate::testing::shortcut(&app, "m q");
 
-    assert!(hidden.is_empty(), "the hidden draft was sent: {hidden:?}");
+    assert!(during.is_empty(), "the draft was sent: {during:?}");
     assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, vec![Reply::Chose(vec![0])]), message(THREAD, "Draft")]);
 }
 
@@ -206,8 +190,6 @@ fn questions_behind_a_request_wait_their_turn_and_ask_once_it_is_answered() {
     app.press("right");
     app.press("enter");
     app.proxy().send(event(ThreadEvent::Answered { item: ItemId(4), answer: Answer::Allow, at: None })).unwrap();
-    settled(&app);
-    app.press("tab");
     let asks = settled(&app);
     app.press("down");
     app.press("enter");
