@@ -246,7 +246,13 @@ Press `Tab` or `Leader a r` to review the request. Select a response with the ar
 
 ### Answer a question
 
-Questions open automatically. If you're typing when a question arrives, keep writing or press `Tab` to answer. You can also click a choice. If you leave a question with `Esc`, press `Tab` to reopen it.
+Questions open automatically. If you're typing when a question arrives, keep writing or press `Tab` to answer. If you leave a question with `Esc`, press `Tab` to reopen it.
+
+Click an answer or use the arrow keys and press `Enter`. A single choice takes you to the next question or to the review screen. If there's only one question and it takes one choice, Lithium sends your answer immediately.
+
+For questions with checkboxes, select as many answers as you like. Click the next tab or press `Tab` to move on.
+
+Choose **Review** to check your answers. Click a question's tab to change an answer. Click **Submit** or press `Enter` on the review screen to send all your answers together. If you missed a question, Lithium takes you back to it.
 
 ## Subagents
 

@@ -9,14 +9,15 @@ use crate::look::{EMPHASIS, HAIRLINE, LINE, Look, MARGIN, ROW, SMALL, TEXT, UNIT
 use crate::parts::{self, Edge, Icon, Lit};
 use crate::preferences;
 use gpui::{
-    AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
+    AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, Stateful, StatefulInteractiveElement,
     Styled, Window, div,
 };
 use gpui_component::input::Input;
 use lithium_client::data::{Item, Question, Thread};
 use lithium_client::review::question::{self, Row, reply_words};
 use lithium_client::review::{
-    Answering, Approval, Call, Decision, NOT_ANSWERED, OFFLINE, OWN_ANSWER, Open, REVIEW, Review, SUBMIT, unanswered,
+    Answering, Approval, Call, Decision, NOT_ANSWERED, OFFLINE, OWN_ANSWER, Open, REVIEW, Review, SUBMIT, Tap,
+    unanswered,
 };
 
 pub(super) fn request(request: &Request, cx: &mut Context<Request>) -> Div {
@@ -78,7 +79,14 @@ fn reviewing(request: &Request, review: &Review, asking: &Open, item: &Item, cx:
             None => div(),
         },
     };
-    let asked = div().px(inset()).py(UNIT * 3.).flex().gap(UNIT * 2.).child(mark(cx)).child(body.flex_1().min_w_0());
+    let asked = div()
+        .id(("request", asking.number))
+        .px(inset())
+        .py(UNIT * 3.)
+        .flex()
+        .gap(UNIT * 2.)
+        .child(mark(cx))
+        .child(body.flex_1().min_w_0());
     surface(cx).track_focus(&request.focus).child(asked)
 }
 
@@ -95,8 +103,10 @@ fn approval_drawn(
         true => line(&request.feedback, cx).into_any_element(),
         false => {
             let labels = approval.choices.iter().map(|choice| Decision::label(*choice));
-            let clicked = |request: &mut Request, at: usize, window: &mut Window, cx: &mut Context<Request>| {
-                request.point(at, window, cx)
+            let number = asking.number;
+            let choices = approval.choices.clone();
+            let clicked = move |request: &mut Request, at: usize, window: &mut Window, cx: &mut Context<Request>| {
+                request.point(number, Tap::Decide(choices[at]), window, cx)
             };
             parts::buttons(labels, approval.selected, clicked, cx).into_any_element()
         }
@@ -119,50 +129,83 @@ fn question_drawn(
     cx: &mut Context<Request>,
 ) -> Div {
     let asker = review.asker(asking).map(|asker| one_line(&asker)).filter(|asker| !asker.is_empty());
-    let heading = heading(call, questions, asker, cx);
+    let number = asking.number;
+    let heading = heading(number, call, questions, asker, cx);
     let shown = call.question(questions);
     let title = shown.map(|question| div().line_height(LINE).font_weight(EMPHASIS).child(question.text.clone()));
     let rows: Vec<AnyElement> = match shown {
-        Some(question) => choices(request, call, question, cx),
+        Some(question) => choices(request, number, call, question, question::single(questions), cx),
         None => answered(call, questions, cx),
     };
     // A row keeps room at its sides for its ground, so the rows stand that much further out, their words under the
     // question's.
-    let rows = div().mx(-UNIT * 2.).flex().flex_col().children(rows);
+    let rows = div().id(("question", call.tab())).mx(-UNIT * 2.).flex().flex_col().children(rows);
     let asked = div().flex().flex_col().gap(UNIT / 2.).children(heading).children(title);
     div().flex().flex_col().gap(UNIT * 2.).child(asked).child(rows)
 }
 
+fn submit(number: u64, target: Tap, cx: &Context<Request>) -> Stateful<Div> {
+    parts::button(true, cx)
+        .id("submit")
+        .child(SUBMIT)
+        .on_click(cx.listener(move |request, _, window, cx| request.point(number, target, window, cx)))
+}
+
 /// Over the question: whose it is where it is a task's, then its header where it is alone, or else a tab for each
 /// question and one for the review, the answered ticked and the one shown set apart.
-fn heading(call: &Call, questions: &[Question], asker: Option<String>, cx: &Context<Request>) -> Option<Div> {
+fn heading(
+    number: u64,
+    call: &Call,
+    questions: &[Question],
+    asker: Option<String>,
+    cx: &Context<Request>,
+) -> Option<Div> {
     if question::single(questions) {
         let said = question::heading(asker.as_deref(), questions.first()?, one_line);
         return (!said.is_empty()).then(|| parts::aside(said, cx).line_height(LINE));
     }
     let look = Look::global(cx);
     let (foreground, note) = (look.colors.foreground, look.tones.note);
-    let tab = |name: SharedString, current: bool, answered: bool| {
+    let tabs = call.tabs(questions, one_line).enumerate().map(|(at, tab)| {
+        let target = tab.target;
+        if target == Tap::Submit {
+            return submit(number, target, cx);
+        }
+        let current = at == call.tab();
         let ink = if current { foreground } else { note };
-        let tab = div().flex_none().flex().items_center().gap(UNIT).text_color(ink);
-        let tab = if current { tab.font_weight(EMPHASIS) } else { tab };
-        tab.children(answered.then(|| parts::small_icon(Icon::Picked, ink))).child(name)
-    };
-    let tabs = questions.iter().enumerate().map(|(at, question)| {
-        let name = question::tab_name(at, &one_line(&question.header));
-        tab(name.into(), at == call.tab(), call.reply(at).is_some())
+        let tick = tab.answered.then(|| parts::small_icon(Icon::Picked, ink));
+        let tab = div()
+            .id(("tab", at))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(UNIT)
+            .text_color(ink)
+            .children(tick)
+            .child(tab.name);
+        if current {
+            return tab.font_weight(EMPHASIS);
+        }
+        tab.cursor_pointer()
+            .hover(move |tab| tab.text_color(foreground))
+            .on_click(cx.listener(move |request, _, window, cx| request.point(number, target, window, cx)))
     });
-    let review = tab(SUBMIT.into(), call.question(questions).is_none(), false);
     let lead = asker.map(|asker| div().flex_none().text_color(note).child(format!("{asker} ·")));
-    let line = div().flex().flex_wrap().gap_x(UNIT * 4.).text_size(SMALL).line_height(LINE);
-    Some(line.children(lead).children(tabs).child(review))
+    let line = div().flex().items_center().flex_wrap().gap_x(UNIT * 4.).text_size(SMALL).line_height(LINE);
+    Some(line.children(lead).children(tabs))
 }
 
 /// Each choice as a row with a box ticked or not where the question takes
 /// several and a check after the one picked where it takes one, its description under it, and last the row of the
-/// user's own answer. The row marked is lit as the one the keys are on. A click on a row marks it, and on the marked
-/// one picks it.
-fn choices(request: &Request, call: &Call, question: &Question, cx: &mut Context<Request>) -> Vec<AnyElement> {
+/// user's own answer. The row marked is lit as the one the keys are on.
+fn choices(
+    request: &Request,
+    request_number: u64,
+    call: &Call,
+    question: &Question,
+    single: bool,
+    cx: &mut Context<Request>,
+) -> Vec<AnyElement> {
     let note = Look::global(cx).tones.note;
     let mark = call.mark();
     let picked = call.picked();
@@ -191,24 +234,35 @@ fn choices(request: &Request, call: &Call, question: &Question, cx: &mut Context
             };
             let tick = question.several.then(|| ticked(chosen));
             let after = (chosen && !question.several).then(|| parts::leading(parts::icon(Icon::Picked, ink)));
-            let drawn = parts::row_tall(lit, cx).id(("choice", at)).cursor_pointer();
-            let drawn = if own && call.writing() {
+            let drawn = parts::row_tall(lit, cx).id(("choice", at));
+            if own && call.writing() {
                 let number = div().flex_none().child(number);
-                drawn.items_center().child(number).children(tick).child(line(&request.own, cx).flex_1())
-            } else {
-                let unwritten = own && text.is_empty();
-                let words = div().flex_1().min_w_0().line_height(LINE);
-                let words = match unwritten {
-                    true => words.text_color(note).child(OWN_ANSWER),
-                    false => words.child(text),
-                };
-                let first = div().flex().gap(UNIT * 2.).child(words).children(after);
-                let under = (!description.is_empty()).then(|| parts::aside(description, cx));
-                let said = div().flex_1().min_w_0().flex().flex_col().child(first).children(under);
-                let number = div().flex_none().h(LINE).flex().items_center().child(number);
-                drawn.child(number).children(tick).child(said)
+                return drawn
+                    .items_center()
+                    .child(number)
+                    .children(tick)
+                    .child(line(&request.own, cx).flex_1().min_w_0())
+                    .children(single.then(|| submit(request_number, Tap::Give, cx)))
+                    .into_any_element();
+            }
+            let unwritten = own && text.is_empty();
+            let words = div().flex_1().min_w_0().line_height(LINE);
+            let words = match unwritten {
+                true => words.text_color(note).child(OWN_ANSWER),
+                false => words.child(text),
             };
-            drawn.on_click(cx.listener(move |request, _, window, cx| request.point(at, window, cx))).into_any_element()
+            let first = div().flex().gap(UNIT * 2.).child(words).children(after);
+            let under = (!description.is_empty()).then(|| parts::aside(description, cx));
+            let said = div().flex_1().min_w_0().flex().flex_col().child(first).children(under);
+            let number = div().flex_none().h(LINE).flex().items_center().child(number);
+            let target = Tap::Row { tab: call.tab(), row: at };
+            drawn
+                .child(number)
+                .children(tick)
+                .child(said)
+                .cursor_pointer()
+                .on_click(cx.listener(move |request, _, window, cx| request.point(request_number, target, window, cx)))
+                .into_any_element()
         })
         .collect()
 }

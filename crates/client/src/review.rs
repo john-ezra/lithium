@@ -22,6 +22,7 @@ use crate::keys::{Hint, KeyCode, Press};
 use crate::machine::{Machine, ThreadAt};
 pub use question::{Act, Call, Outcome, Row};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The oldest request still open in the thread; the others wait their turn.
@@ -288,7 +289,7 @@ pub struct Open {
     pub item: ItemId,
     /// As it was when the review began to follow it. Nothing is answered once the request no longer reads so.
     pub shown: Item,
-    /// Told apart by it from every request this review followed before, the same one as it read otherwise among them.
+    /// A click can start in one thread and end in another, so the number must be unique across reviews.
     pub number: u64,
     state: State,
     pub answering: Answering,
@@ -403,7 +404,13 @@ impl Reviewed {
     }
 }
 
-/// What a finger does to the review, which chooses what it touches at once, where a key or a click first marks it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pointer {
+    Mouse,
+    Touch,
+}
+
+/// A target on the request as drawn, for a click or a tap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tap {
     /// A response of an approval: sent, or feedback begins to be written.
@@ -414,7 +421,7 @@ pub enum Tap {
     /// The words written: the denial goes with them, or they are the user's own answer to the question shown, which is
     /// taken back where they are empty.
     Give,
-    /// The row at `row` of the question at `tab`, which drops what is written as [`Tap::Back`] does.
+    /// The row at `row` of the question at `tab`.
     Row {
         tab: usize,
         row: usize,
@@ -447,8 +454,6 @@ pub struct Review {
     delegated_private: Option<DelegatedPrivate>,
     machine: Machine,
     answers: Answers,
-    /// How many requests it has followed, by which each is numbered.
-    followed: u64,
     /// Of the answer last sent, whose sending can fail.
     sending: Option<Ticket>,
 }
@@ -456,15 +461,7 @@ pub struct Review {
 impl Review {
     /// Of a thread on `machine`, keeping unsent answers in `answers`.
     pub fn new(machine: Machine, answers: Answers) -> Self {
-        Self {
-            asking: None,
-            delegated: Vec::new(),
-            delegated_private: None,
-            machine,
-            answers,
-            followed: 0,
-            sending: None,
-        }
+        Self { asking: None, delegated: Vec::new(), delegated_private: None, machine, answers, sending: None }
     }
 
     pub fn asking(&self) -> Option<&Open> {
@@ -500,9 +497,9 @@ impl Review {
         if renewed {
             let now = now.map(|(id, item)| (id, item.clone()));
             self.leave(line);
-            self.followed += 1;
-            let number = self.followed;
             self.asking = now.map(|(thread, item)| {
+                static NEXT: AtomicU64 = AtomicU64::new(1);
+                let number = NEXT.fetch_add(1, Ordering::Relaxed);
                 let answering = match unanswered(&item) {
                     Some((_, questions)) => Answering::Question(Call::new(questions.len())),
                     None => Answering::Approval(Approval::new(&item)),
@@ -791,20 +788,34 @@ impl Review {
         }
     }
 
-    /// A tap on the request numbered `number`, as it was drawn: nothing comes of one drawn for another request, for one
-    /// that reads otherwise now or for one answered already, nor of one on another question than the call shows. What
-    /// it sends, the request then stands as sent.
-    pub fn tap(&mut self, thread: &Thread, number: u64, tap: Tap, line: &str) -> Reviewed {
+    /// A click chooses an answer immediately. Only a permission decision needs a second click to confirm.
+    pub fn point(&mut self, thread: &Thread, number: u64, target: Tap, line: &str) -> Reviewed {
+        self.activate(thread, number, target, line, Pointer::Mouse)
+    }
+
+    /// The phone confirms even a permission decision on the first tap and tracks the answer until it arrives.
+    pub fn tap(&mut self, thread: &Thread, number: u64, target: Tap, line: &str) -> Reviewed {
+        self.activate(thread, number, target, line, Pointer::Touch)
+    }
+
+    /// A click or tap belongs to the request and question it was drawn for, even if another has taken its place.
+    fn activate(&mut self, thread: &Thread, number: u64, target: Tap, line: &str, pointer: Pointer) -> Reviewed {
         if !self.validated(thread).is_some_and(|asking| asking.expanded() && asking.number == number) {
             return Reviewed::Taken;
         }
         let Some(asking) = self.asking.as_mut() else { return Reviewed::Taken };
-        let reviewed = match (&mut asking.answering, tap) {
+        if pointer == Pointer::Mouse {
+            asking.state = State::Reviewing;
+        }
+        let reviewed = match (&mut asking.answering, target) {
             (Answering::Approval(approval), Tap::Decide(decision)) if !approval.writing => {
                 let Some(at) = approval.choices.iter().position(|choice| *choice == decision) else {
                     return Reviewed::Taken;
                 };
-                approval.selected = Some(at);
+                let previous = approval.selected.replace(at);
+                if pointer == Pointer::Mouse && previous != Some(at) {
+                    return Reviewed::Taken;
+                }
                 self.confirm_approval(line)
             }
             (Answering::Approval(approval), Tap::Back) if approval.writing => {
@@ -817,7 +828,10 @@ impl Review {
             }
             (Answering::Approval(approval), Tap::Give) if approval.writing => self.confirm_approval(line),
             (Answering::Question(call), Tap::Row { tab, row }) if call.tab() == tab => {
-                call.abandon();
+                // The phone dismisses its separate editor. An inline editor keeps the words for later.
+                if pointer == Pointer::Touch {
+                    call.abandon();
+                }
                 self.question_act(Act::Select(row), line)
             }
             (Answering::Question(call), Tap::Tab { tab, to }) if call.tab() == tab => {
@@ -828,7 +842,10 @@ impl Review {
             _ => Reviewed::Taken,
         };
         if reviewed.sends() {
-            self.close(line, State::Sent);
+            match pointer {
+                Pointer::Mouse => self.leave(line),
+                Pointer::Touch => self.close(line, State::Sent),
+            }
         }
         reviewed
     }
@@ -867,33 +884,6 @@ impl Review {
             _ => false,
         }
     }
-
-    /// A click on the button or row at `at`: on an approval's button it selects it, or, already selected, chooses it;
-    /// on a question's row it marks it, or, already marked, picks it.
-    pub fn point(&mut self, thread: &Thread, at: usize, line: &str) -> Reviewed {
-        if !self.validated(thread).is_some_and(Open::expanded) {
-            return Reviewed::Taken;
-        }
-        let Some(asking) = self.asking.as_mut() else { return Reviewed::Taken };
-        asking.state = State::Reviewing;
-        let reviewed = match &mut asking.answering {
-            Answering::Approval(approval) => {
-                if approval.selected != Some(at) {
-                    approval.selected = Some(at);
-                    return Reviewed::Taken;
-                }
-                self.confirm_approval(line)
-            }
-            Answering::Question(call) => {
-                let act = if call.mark() == Some(at) { Act::Select(at) } else { Act::Mark(at) };
-                self.question_act(act, line)
-            }
-        };
-        if reviewed.sends() {
-            self.leave(line);
-        }
-        reviewed
-    }
 }
 
 #[cfg(test)]
@@ -904,6 +894,28 @@ mod tests {
     fn asks(thread: &mut Thread, item: ItemId, text: &str) {
         let takes = AcceptedAnswers::default();
         thread.apply(&ThreadEvent::Asked { item, text: text.to_owned(), call: None, input: None, takes, at: None });
+    }
+
+    #[test]
+    fn a_click_started_in_one_thread_cannot_answer_another() {
+        let open = |id| {
+            let mut thread = Thread::new(ThreadId(id), "test", "/srv/p");
+            let question = Question {
+                header: String::new(),
+                text: "Which greeting?".to_owned(),
+                choices: vec![lithium_protocol::Choice { label: "Hello".to_owned(), description: String::new() }],
+                several: false,
+            };
+            thread.apply(&ThreadEvent::Questioned { item: ItemId(1), questions: vec![question], at: None });
+            let mut review = Review::new(Machine::HERE, Answers::default());
+            review.follow(&thread, "");
+            review.open_question();
+            (thread, review)
+        };
+        let (_, first) = open(1);
+        let pressed = first.asking().unwrap().number;
+        let (thread, mut second) = open(2);
+        assert_eq!(second.point(&thread, pressed, Tap::Row { tab: 0, row: 0 }, ""), Reviewed::Taken);
     }
 
     /// The same finger, a moment late: the request it was meant for has gone, or it has answered it already.

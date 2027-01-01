@@ -3,7 +3,7 @@ use super::*;
 use crate::keys_line::{self, NamedKeys};
 use crate::theme::BLOCK_SIDES;
 use lithium_client::review::question::{self, PICKED, TICKED, UNTICKED};
-use lithium_client::review::{Call, NOT_ANSWERED, OWN_ANSWER, SUBMIT, WHY_DENY, unanswered};
+use lithium_client::review::{Call, NOT_ANSWERED, OWN_ANSWER, Tap, WHY_DENY, unanswered};
 use opentui::widget::Input as Field;
 
 pub(super) struct Panel {
@@ -19,7 +19,8 @@ pub(super) struct Panel {
     /// Where the user's own answer is written. Kept as other rows are drawn afresh, so that it keeps the keyboard.
     pub(super) own_line: Field,
     /// Each choice with the request it answers, so that a click made on one request never answers the next.
-    pub(super) rows: Window<(ThreadId, ItemId, usize)>,
+    pub(super) rows: Window<(u64, Tap)>,
+    tabs: NamedKeys,
     keys: Text,
     named: NamedKeys,
 }
@@ -28,7 +29,9 @@ impl Panel {
     pub(super) fn new(app: &App, clicks: &Clicks) -> Self {
         let inside = View::new(app).column();
         let lines = Lines::new(app, &inside);
-        clicks.on(&lines.line, crate::click::Click::Command(Command::Review));
+        clicks.on(&lines.row, crate::click::Click::Command(Command::Review));
+        let tabs = NamedKeys::new(clicks);
+        tabs.clicked_in(&lines.line);
         // Broken into the rows given it before it is shown.
         lines.line.wrap(WrapMode::None);
         lines.under.overflow(Overflow::Hidden);
@@ -45,7 +48,7 @@ impl Panel {
         let view = View::new(app).padding_edge(Edge::Left, BAR).padding_edge(Edge::Right, RIGHT).child(&block);
         view.visible(false);
         let rows = Window::new(clicks);
-        Self { view, block, lines, answers, choices, own, own_label, own_line, rows, keys, named }
+        Self { view, block, lines, answers, choices, own, own_label, own_line, rows, tabs, keys, named }
     }
 }
 
@@ -120,8 +123,8 @@ impl Review {
                 let theme = theme::in_room(app.theme(), &self.room);
                 let heading = question_heading(app, call, questions, self.core.asker(asking).as_deref(), room, &theme);
                 let question = call.question(questions);
-                let line = question_line_rows(app, room, heading.is_empty(), question);
-                let lead = if heading.is_empty() || question.is_none() { 1 } else { 2 };
+                let line = question_line_rows(app, room, heading.spans.is_empty(), question);
+                let lead = if heading.spans.is_empty() || question.is_none() { 1 } else { 2 };
                 let controls = keys_line::controls(app, &question::hints(call, questions), room, 0);
                 let keys = if requests.reachable && controls.fit {
                     answer_rows(call, questions, controls.rows.len())
@@ -157,6 +160,7 @@ impl Review {
         panel.choices.clear();
         panel.own_label.clear();
         panel.rows.afresh();
+        panel.tabs.show(Vec::new());
         let current = self.core.current(&requests.thread);
         let Some((asking, item)) = current.filter(|(asking, _)| asking.expanded() && rows.keys > 0) else {
             panel.named.show(Vec::new());
@@ -180,7 +184,9 @@ impl Review {
                 panel.own_line.in_theme(theme).placeholder(WHY_DENY).visible(approval.writing);
                 let detail = self.glance.shown(rows.glance);
                 panel.lines.under.set_text(detail.fg(theme.muted));
-                (line, buttons(app, approval, room), self.glance.hints(approval), 0)
+                let click = |at: usize| panel.rows.click((asking.number, Tap::Decide(approval.choices[at])));
+                let buttons = buttons(app, approval, room).into_iter().map(|row| row.line(click)).collect();
+                (line, buttons, self.glance.hints(approval), 0)
             }
             Answering::Question(call) => {
                 let Some((_, questions)) = unanswered(item) else {
@@ -188,8 +194,11 @@ impl Review {
                     return;
                 };
                 let heading = question_heading(app, call, questions, self.core.asker(asking).as_deref(), room, theme);
+                let clicks =
+                    heading.tabs.into_iter().map(|(range, target)| (range, panel.rows.click((asking.number, target))));
+                panel.tabs.show(vec![keys_line::Line::clickable(clicks.collect())]);
                 let question = call.question(questions);
-                let line = question_line(app, room, heading, question, usize::from(rows.line), theme);
+                let line = question_line(app, room, heading.spans, question, usize::from(rows.line), theme);
                 let mark = call.mark();
                 let shown = match question {
                     Some(question) => choices_shown(app, room, question, mark, call.picked(), theme),
@@ -198,7 +207,7 @@ impl Review {
                 for (at, choice) in shown {
                     let choice = Text::new(app, choice).wrap(WrapMode::None);
                     if question.is_some() {
-                        panel.rows.row(&choice, (asking.thread, asking.item, at));
+                        panel.rows.row(&choice, (asking.number, Tap::Row { tab: call.tab(), row: at }));
                     }
                     panel.choices.add(&choice);
                 }
@@ -214,9 +223,8 @@ impl Review {
                 (line, Vec::new(), hints, QUESTION_PADDING)
             }
         };
-        let buttons = buttons.into_iter().map(|row| row.line(|at| panel.rows.click((asking.thread, asking.item, at))));
         let controls = keys_line::controls(app, &hints, room, 0);
-        let (spans, lines) = buttons.chain(controls.rows).unzip();
+        let (spans, lines) = buttons.into_iter().chain(controls.rows).unzip();
         let keys = keys_line::stacked(spans);
         panel.named.show(lines);
         panel.lines.line.set_text(line).height(rows.line);
@@ -237,6 +245,7 @@ impl Review {
         let (panel, theme) = (&self.panel, theme::in_room(app.theme(), &self.room));
         panel.own.visible(true);
         let at = question.choices.len();
+        let target = (asking.number, Tap::Row { tab: call.tab(), row: at });
         let marked = call.mark() == Some(at);
         let (written, wrote) = call.words();
         let tick = match (question.several, wrote) {
@@ -265,11 +274,17 @@ impl Review {
             };
             let chosen = if chose { PICKED } else { "" }.fg(theme.foreground);
             let words = Text::new(app, vec![words, chosen]).wrap(WrapMode::None);
-            panel.rows.row(&words, (asking.thread, asking.item, at));
+            panel.rows.row(&words, target);
             panel.own_label.add(&words);
         }
-        panel.rows.row(&number, (asking.thread, asking.item, at));
+        panel.rows.row(&number, target);
     }
+}
+
+#[derive(Default)]
+struct Heading {
+    spans: Vec<Span<'static>>,
+    tabs: Vec<(Range<usize>, Tap)>,
 }
 
 /// Above the question: whose it is where it is a task's, and then its header where it is alone, or else a tab for each
@@ -282,49 +297,48 @@ fn question_heading(
     asker: Option<&str>,
     room: usize,
     theme: &Theme,
-) -> Vec<Span<'static>> {
-    let room = room.saturating_sub(2);
+) -> Heading {
+    let inside = room.saturating_sub(2);
     if question::single(questions) {
         let said = question::heading(asker, &questions[0], |text| one_line(app, text));
-        return match said.is_empty() {
+        let heading = match said.is_empty() {
             true => Vec::new(),
-            false => vec![cut_end(app, &said, room).fg(theme.muted)],
+            false => vec![cut_end(app, &said, inside).fg(theme.muted)],
         };
+        return Heading { spans: heading, ..Heading::default() };
     }
     let asker = asker.map(|asker| one_line(app, asker)).filter(|asker| !asker.is_empty());
     let lead = asker.map(|asker| format!("{asker} · ")).unwrap_or_default();
-    let label = |at: usize, question: &Question| {
-        cut_end(app, &question::tab_name(at, &one_line(app, &question.header)), TAB_MOST)
-    };
-    let answered = (0..questions.len()).filter(|&at| call.reply(at).is_some()).count();
-    let mut tabs: Vec<(String, bool)> = questions
-        .iter()
-        .enumerate()
-        .map(|(at, question)| {
-            let tick = if call.reply(at).is_some() { "✓ " } else { "" };
-            (format!("{tick}{}", label(at, question)), at == call.tab())
-        })
-        .collect();
-    tabs.push((SUBMIT.to_owned(), call.question(questions).is_none()));
-    let width = columns(app, &lead)
-        + tabs.iter().map(|(tab, _)| columns(app, tab)).sum::<usize>()
-        + TAB_GAP.len() * (tabs.len() - 1);
-    if width > room {
-        let at = call.tab();
-        let shown = match call.question(questions) {
-            Some(question) => format!("{lead}{} · {} of {}", label(at, question), at + 1, questions.len()),
-            None => format!("{lead}Review · {answered} of {} answered", questions.len()),
-        };
-        return vec![cut_end(app, &shown, room).fg(theme.muted)];
-    }
-    let mut shown = vec![lead.fg(theme.muted)];
-    for (at, (tab, current)) in tabs.into_iter().enumerate() {
+    let mut from = 2 + columns(app, &lead);
+    let mut shown = vec![lead.clone().fg(theme.muted)];
+    let mut tabs = Vec::new();
+    for (at, tab) in call.tabs(questions, |text| one_line(app, text)).enumerate() {
+        let tick = if tab.answered { "✓ " } else { "" };
+        let label = format!("{tick}{}", cut_end(app, &tab.name, TAB_MOST));
         if at > 0 {
             shown.push(TAB_GAP.into());
+            from += TAB_GAP.len();
         }
-        shown.push(if current { tab.fg(theme.foreground).bold() } else { tab.fg(theme.muted) });
+        let to = from + columns(app, &label);
+        if to > room {
+            let at = call.tab();
+            let summary = match call.question(questions) {
+                Some(question) => {
+                    let name = question::tab_name(at, &one_line(app, &question.header));
+                    format!("{lead}{} · {} of {}", cut_end(app, &name, TAB_MOST), at + 1, questions.len())
+                }
+                None => {
+                    let answered = (0..questions.len()).filter(|&at| call.reply(at).is_some()).count();
+                    format!("{lead}Review · {answered} of {} answered", questions.len())
+                }
+            };
+            return Heading { spans: vec![cut_end(app, &summary, inside).fg(theme.muted)], ..Heading::default() };
+        }
+        tabs.push((from..to, tab.target));
+        from = to;
+        shown.push(if at == call.tab() { label.fg(theme.foreground).bold() } else { label.fg(theme.muted) });
     }
-    shown
+    Heading { spans: shown, tabs }
 }
 
 /// Opencode's limit on a tab's label.

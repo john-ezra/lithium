@@ -149,22 +149,20 @@ fn on_a_terminal_too_short_for_the_keys_they_do_nothing_and_nothing_names_them()
 #[test]
 fn a_click_opens_review_and_a_drag_cannot_answer() {
     let (app, sent) = questioned(80, 30, vec![library()]);
+    let position = |label: &str| {
+        let at = |(y, row): (usize, &str)| Some((row.split_once(label)?.0.chars().count() as u16, y as u16));
+        settled(&app).lines().enumerate().find_map(at).unwrap()
+    };
     app.press("escape");
-    let frame = settled(&app);
-    let review = frame.lines().position(|line| line.contains("review")).unwrap() as u16;
-    app.click(10, review);
+    let (x, y) = position("review");
+    app.click(x, y);
     app.press("up");
     app.press("enter");
     app.type_text("Custom answer");
-    let frame = settled(&app);
-    let row = frame.lines().position(|line| line.contains("Luxon")).unwrap() as u16;
-    app.click(12, row);
-    settled(&app);
-    app.mouse(MouseEventKind::Down(MouseButton::Left), 12, row);
-    app.mouse(MouseEventKind::Up(MouseButton::Left), 12, row - 8);
+    let choice = position("Luxon");
+    app.drag(choice, position("date-fns"));
     assert!(unnamed(&sent.borrow()).is_empty());
-    settled(&app);
-    app.press("enter");
+    app.click(choice.0, choice.1);
     let replies = vec![Reply::Chose(vec![1])];
     assert_eq!(
         unnamed(&sent.borrow()),
