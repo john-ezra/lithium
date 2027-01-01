@@ -52,8 +52,8 @@ pub enum DetailsAction {
     PreviousAgents,
     /// The agents' view, with every agent of the group the column left some out of.
     MoreAgents(agents::AgentGroup),
-    /// The thread delegated or forked from, which shows in the thread's place.
-    Parent(ThreadAt),
+    /// The linked thread opens on the page.
+    Thread(ThreadAt),
     /// A thread delegated to, which opens beside.
     Child(ThreadAt),
 }
@@ -233,7 +233,7 @@ fn action(choice: Choice) -> Option<DetailsAction> {
         Choice::PullRequest(id) => DetailsAction::PullRequest(id),
         Choice::Issue(address) => DetailsAction::Issue(Rc::new(links::address(&address)?)),
         Choice::Skill(id) => DetailsAction::Skill(id),
-        Choice::Parent(thread) => DetailsAction::Parent(thread),
+        Choice::Thread(thread) => DetailsAction::Thread(thread),
         Choice::Child(thread) => DetailsAction::Child(thread),
         Choice::MoreAgents(group) => DetailsAction::MoreAgents(group),
     })
@@ -329,7 +329,7 @@ impl Pen<'_> {
         let heading = section.heading().unwrap_or_default();
         let one = |section: Section| vec![section];
         match section {
-            Said::Title(title) => one(self.title(&title)),
+            Said::Title { title, links } => one(self.title(&title, links)),
             Said::Panes(rows) => self.panes(rows).into_iter().collect(),
             Said::Issues(issues) => one(self.issues(heading, issues)),
             Said::Commands(commands) => one(self.commands(heading, commands)),
@@ -360,9 +360,14 @@ impl Pen<'_> {
         Section { presses, ..Section::listed(head, entries, usize::MAX) }
     }
 
-    fn title(&self, title: &str) -> Section {
+    fn title(&self, title: &str, links: Vec<details::ThreadLink>) -> Section {
         let rows = wrapped_within(self.app, &one_line(self.app, title), self.inside, details::TITLE_ROWS);
-        Section::whole(rows.into_iter().map(|row| vec![row.fg(self.theme.foreground).bold()]).collect(), false)
+        let head = rows.into_iter().map(|row| vec![row.fg(self.theme.foreground).bold()]).collect();
+        let (entries, presses) = links
+            .into_iter()
+            .map(|link| (vec![self.muted(&one_line(self.app, &link.text))], action(link.choice)))
+            .unzip();
+        Section { presses, ..Section::listed(head, entries, usize::MAX) }
     }
 
     fn panes(&self, panes: Vec<PaneRow>) -> Option<Section> {
