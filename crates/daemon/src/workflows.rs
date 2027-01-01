@@ -104,7 +104,9 @@ impl WorkflowsFile {
             }
             used.insert(name.clone());
             let Content { steps, script, .. } = Content::clone(content);
-            Workflow { id: record.id, name, steps, script, copy_of: record.copy_of }
+            // Once the other is removed, this is the workflow and no longer a copy beside it.
+            let copy_of = record.copy_of.filter(|of| records.iter().any(|(other, _)| other.id == *of));
+            Workflow { id: record.id, name, steps, script, copy_of }
         });
         listed.collect()
     }
@@ -312,8 +314,10 @@ impl Workflows {
 }
 
 impl Kept {
+    /// A copy changed here has been taken in hand, and is a workflow of its own from then on.
     fn write(&mut self, writer: &str, content: Option<Content>) {
         self.record.content = content;
+        self.record.copy_of = None;
         self.record.version.advance(writer);
         self.unsent = true;
     }

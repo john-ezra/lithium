@@ -98,7 +98,7 @@ fn copy_id(of: SendId, script: &str) -> SendId {
 }
 
 /// What one machine tells another: which version it holds of each shared workflow, and those the other lacks.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Packet {
     known: Vec<(SendId, Version)>,
     pub(super) records: Vec<Record>,
