@@ -943,6 +943,7 @@ impl Page {
         let typed = self.message_box.rows_wanted(app, inside);
         let subagent = self.subagent_parent(on).is_some();
         let page = self.draft(unsent, on);
+        self.message_box.mark(&app.theme(), page.images_named(model.thread_shown().as_deref()));
         let tray = if subagent || self.editing().is_some() { 0 } else { Tray::rows_wanted(&page) };
         let rows = |count: usize| u16::try_from(count).unwrap_or(u16::MAX);
         // While the menu shows, what asks neither shows nor answers, since its choices must be seen to act. The menu takes

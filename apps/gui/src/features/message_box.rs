@@ -317,11 +317,8 @@ impl MessageBox {
     /// How many images the markers of the box's text number: those of the waiting message it edits, which stay as
     /// they were sent, or else the draft's.
     fn images(&self, cx: &App) -> usize {
-        let Some(edit) = &self.draft.edit else { return images(&self.draft) };
         let thread = self.page(cx).thread().and_then(|at| Daemons::global(cx).snapshot().thread(at));
-        let thread = thread.map(|of| of.thread());
-        let edited = thread.as_ref().and_then(|thread| thread.waiting.iter().find(|held| held.id == edit.message));
-        edited.map_or(0, |edited| placing::images(edited.attachments.iter().map(|held| held.media_type())))
+        self.draft.images_named(thread.map(|of| of.thread()).as_deref())
     }
 
     /// The images the box attached since it last placed any are the draft's last, as attaching adds them there. Each
@@ -331,7 +328,7 @@ impl MessageBox {
         if owed == 0 || self.draft.edit.is_some() {
             return;
         }
-        let images = images(&self.draft);
+        let images = self.draft.images();
         let numbers = images.saturating_sub(owed) + 1..=images;
         self.input.update(cx, |input, cx| {
             let written = placing::written(&input.value(), input.cursor(), numbers);
@@ -839,7 +836,7 @@ impl MessageBox {
             if lithium_client::pictures::thumbnailed(file) {
                 continue;
             }
-            let chip = chip(crate::pictures::named(numbers[index], &attach::upload_label(file)), cx);
+            let chip = chip(placing::named(numbers[index], &attach::upload_label(file)), cx);
             chips = chips.child(chip.child(remove(("unattach", index), Some(index), cx)));
         }
         let files = self.draft.files.len();
@@ -944,11 +941,6 @@ fn chooser(id: (&'static str, usize), text: String, command: Command, cx: &mut C
 fn alone(machine: Machine, cx: &App) -> bool {
     let snapshot = Daemons::global(cx).snapshot();
     snapshot.offer(machine).and_then(|offer| offer.scratch) == Some(snapshot.new_thread().choices.folder)
-}
-
-/// How many of the draft's files the markers of its text number.
-fn images(draft: &Draft) -> usize {
-    placing::images(draft.files.iter().map(|file| file.media_type.as_str()))
 }
 
 /// The field's chips are those of the text it holds, for a message of so many `images`. The kit refuses them while
