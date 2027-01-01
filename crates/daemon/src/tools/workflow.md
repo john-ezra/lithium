@@ -35,18 +35,19 @@ end)
   - `title` names it for the user.
   - `agent`, `model` and `options` (such as `{effort = "high"}`) choose what it runs on, by the ids the `orchestrator_capabilities` tool lists. Leave them out to use the project's own choice.
 - `run(command)` runs a command line in the user's shell, in the run's folder, and waits for it. It returns `{ok, code, output}`. `output` is what it printed to both outputs, its last 64 KB, without the final newline. A command that exits with another code than 0 is not an error: look at `ok`. Unless the run has full access, the user is asked before each command.
+- `read(path)` returns the text of a file in the run's folder, or nil where there is no such file, and never asks the user. An empty file gives `""`, which Lua takes as true. `path` is from the run's folder, such as `"stages/01/CONTRACT.md"`, and one that leads outside it, by `..` or a link too, is an error. So is a folder, a file that is not text, and one over 256 KB: use `run` for those.
 - `ask{title = "Ship it?", choices = {"Yes", "No"}}` asks the user and waits. It returns `{choice, text}`, where both are the choice. The user may write an answer instead: `choice` is then nil and `text` is what they wrote, so test for the choice that lets the run go on.
 - `say(text)` shows the user a message, in Markdown.
 - `stop(reason)` ends the run at once and shows the reason. Nothing can catch it. A stopped run ends as done, so use it only for an ending the user chose, or where there is nothing to do.
 - `error(reason)` is how a script fails its run, and shows the reason. Use it where the work did not succeed, so that the run shows as failed.
 
-An agent that fails, a command the user does not allow, and any Lua error end the run as failed, with the message shown. To go on instead, use `local ok, result = pcall(agent, {brief = ...})`.
+An agent that fails, a command the user does not allow, a file that cannot be read, and any Lua error end the run as failed, with the message shown. To go on instead, use `local ok, result = pcall(agent, {brief = ...})`.
 
 ## What to know
 
-- Check an agent's work with `run`, not by reading its reply: `run("test -s report.md").ok`. To read a file, use `run("cat notes.md").output`. To write one, use `run` or have an agent do it.
+- Check an agent's work with `read` or `run`, not by its reply: `if (read("report.md") or "") == "" then error("There is no report.") end`. Use `read`, not a command such as `cat` or `test`, which the user may be asked about. To write a file, use `run` or have an agent do it.
 - Put text into a command only through a quoting function, since a brief or a file name may hold anything: `local function quoted(text) return "'" .. text:gsub("'", "'\\''") .. "'" end`.
-- The script has `string`, `table`, `math` and `utf8`, and the basics such as `pairs`, `pcall` and `tostring`. It has no `os`, `io`, `require`, `load`, `print`, `coroutine` or random numbers: whatever it needs from outside comes from `run`, `agent` or `ask`. `pairs` goes over keys in order.
+- The script has `string`, `table`, `math` and `utf8`, and the basics such as `pairs`, `pcall` and `tostring`. It has no `os`, `io`, `require`, `load`, `print`, `coroutine` or random numbers: whatever it needs from outside comes from `read`, `run`, `agent` or `ask`. `pairs` goes over keys in order.
 - Lithium can restart in the middle. It runs the script again from the top and gives it every answer it had, so nothing that finished is done twice. An agent or a command that was at work is given its brief or started again, so write commands that can be run twice.
 - A script that works for 10 seconds without calling one of these functions, or uses more than 64 MB, is stopped. It may make 10,000 calls.
 - One thing runs at a time.

@@ -253,7 +253,7 @@ Create recurring prompts under **Settings > Scheduled tasks**. Choose **New task
 
 ## Workflows
 
-A workflow runs a job whose order is fixed: which agents start and with what brief, which commands run between them, and where you are asked. Lithium follows the order itself, so no agent has to remember it. You can start one from the terminal app or the desktop app.
+A workflow runs a job whose order is fixed: which agents start and with what brief, which files it reads and commands it runs between them, and where you are asked. Lithium follows the order itself, so no agent has to remember it. You can start one from the terminal app or the desktop app.
 
 1. Ask an agent in the project to write one, such as "Make a workflow that fixes the bug I describe, runs the tests, sends failures back to the same agent up to three times, and asks me before it commits." The agent saves it with the project. Ask the same way to list, change, or remove workflows.
 2. Start a new thread in the project, press `Leader a m`, and choose the workflow under **Workflow**. Your message is its task.
@@ -268,7 +268,7 @@ In a [group](MACHINES.md), a project's workflows are on every Controller and Bot
 - **Changed during a run.** The run finishes with the script it started with.
 - **Project removed from one machine.** Its workflows stay with the project on the others, and come back if you add it again.
 
-Agents in a workflow get the permissions you gave its thread. Unless that is **Full access**, you are asked before each command.
+Agents in a workflow get the permissions you gave its thread. Unless that is **Full access**, you are asked before each command. A workflow reads files in the thread's folder without asking, and none outside it, so ask for one that uses `read` rather than a command to look at a file.
 
 ## Settings, themes, and updates
 
