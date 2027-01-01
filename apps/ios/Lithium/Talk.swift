@@ -154,8 +154,11 @@ struct Talk: View {
     /// The line of what the agent is doing keeps its room where it has nothing to say, so that nothing moves as it does.
     private var foot: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Activity(doing: showing.around?.activity, stops: showing.draft?.box?.stop, stop: showing.stop)
-                .layoutPriority(1)
+            Activity(
+                doing: showing.around?.activity, steps: showing.around?.steps, stops: showing.draft?.box?.stop,
+                stop: showing.stop
+            )
+            .layoutPriority(1)
             if showing.around?.writes == true, let draft = showing.draft {
                 if let asks = showing.asks, let request = asks.request, let asked = request.asked {
                     Answering(asks: asks, request: request, asked: asked).id(request.number)
@@ -177,9 +180,15 @@ struct Talk: View {
 
 /// What the agent is doing: its mark, in words where the mark does not say it, and how long the turn has run. What stops
 /// it stands at the end of the line, where it is in reach whatever the message box holds.
+///
+/// Of a workflow the line says the step at hand, and a tap lists every step over it, so that the line stays under the
+/// finger that shuts them again.
 private struct Activity: View {
     @Environment(\.look) private var look
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var listed = false
     let doing: Doing?
+    let steps: Steps?
     /// What the button that stops it says, where it can be stopped.
     let stops: String?
     let stop: () -> Void
@@ -189,23 +198,21 @@ private struct Activity: View {
             if let preview = doing?.preview, !preview.isEmpty {
                 Text(preview).lineLimit(2).padding(.top, Size.unit * 2)
             }
+            if listed, let steps {
+                InRoom(atMost: 160) { Tasks(tasks: steps.tasks).frame(maxWidth: .infinity, alignment: .leading) }
+                    .padding(.top, Size.unit * 3)
+            }
             HStack(spacing: Size.unit * 2) {
-                HStack(spacing: Size.unit * 2) {
-                    if let doing {
-                        ThreadMark(mark: doing.mark, ink: doing.ink)
-                        if !doing.said.isEmpty {
-                            Text(doing.said).lineLimit(1)
-                        }
-                        if !doing.said.isEmpty, !doing.time.isEmpty {
-                            Text(verbatim: "·").foregroundStyle(Color(look.tones.note))
-                        }
-                        if !doing.time.isEmpty {
-                            Text(doing.time).monospacedDigit().lineLimit(1).fixedSize().foregroundStyle(
-                                Color(look.tones.note))
-                        }
+                if steps != nil {
+                    Button {
+                        listed.toggle()
+                    } label: {
+                        line.contentShape(.rect.inset(by: -Size.unit * 2.5))
                     }
+                    .buttonStyle(.plain)
+                } else {
+                    line
                 }
-                .accessibilityElement(children: .combine)
                 Spacer(minLength: 0)
                 if let stops {
                     Press(word: stops, icon: "Stop", tint: Color(look.palette.error), look: .outlined, does: stop)
@@ -216,6 +223,58 @@ private struct Activity: View {
         }
         .font(.sans(Size.step, relativeTo: .subheadline))
         .foregroundStyle(Color(look.palette.muted))
+    }
+
+    private var line: some View {
+        HStack(spacing: Size.unit * 2) {
+            if let doing {
+                ThreadMark(mark: doing.mark, ink: doing.ink)
+            } else if steps != nil {
+                Icon(name: "Tasks", color: Color(look.palette.muted))
+            }
+            if let steps {
+                words(steps.line)
+            } else if let doing {
+                if !doing.said.isEmpty {
+                    Text(doing.said).lineLimit(1)
+                }
+                time(after: !doing.said.isEmpty)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    /// At the largest text sizes the count and the step stand one over the other, and are all the line has room for.
+    @ViewBuilder private func words(_ line: StepLine) -> some View {
+        if typeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 0) {
+                Text(verbatim: line.said)
+                if !line.aside.isEmpty {
+                    Text(verbatim: line.aside)
+                }
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+        } else {
+            Text(verbatim: line.said).lineLimit(1).layoutPriority(1)
+            if !line.aside.isEmpty {
+                Text(verbatim: line.aside).lineLimit(1)
+            }
+            time(after: true)
+            if listed {
+                Icon(name: "Unfolded", color: Color(look.palette.muted), side: Size.small)
+            }
+        }
+    }
+
+    /// How long the turn has run, set apart from what it stands after.
+    @ViewBuilder private func time(after: Bool) -> some View {
+        if let time = doing?.time, !time.isEmpty {
+            if after {
+                Text(verbatim: "·").foregroundStyle(Color(look.tones.note))
+            }
+            Text(time).monospacedDigit().lineLimit(1).fixedSize().foregroundStyle(Color(look.tones.note))
+        }
     }
 }
 

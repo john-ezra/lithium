@@ -6,7 +6,7 @@
 use lithium_client::conversation::input::Given;
 use lithium_client::conversation::lines::{Leads, StepLine};
 use lithium_client::conversation::markdown::{Block, Cell, Cells, Marker, Side, Span, Written};
-use lithium_client::conversation::rows::{Card, Edit, ListedTask, Row, RowId, Shows, Stands, Tells};
+use lithium_client::conversation::rows::{Card, Edit, ListedTask, Row, RowId, Shows, Stands, Steps, Tells};
 use lithium_client::data::{ItemId, SendId, ThreadId, TodoState};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::palette::{Hues, Mode, Palette, Rgb, Tone};
@@ -365,6 +365,12 @@ pub struct ListedTask {
     pub mark: Tone,
     pub words: Tone,
     pub text: String,
+}
+
+#[uniffi::remote(Record)]
+pub struct Steps {
+    pub line: StepLine,
+    pub tasks: Vec<ListedTask>,
 }
 
 #[uniffi::remote(Enum)]

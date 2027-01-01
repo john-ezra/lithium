@@ -257,11 +257,11 @@ Create recurring prompts under **Settings > Scheduled tasks**. Choose **New task
 
 ## Workflows
 
-A workflow runs a job whose order is fixed: which agents start and with what brief, which files it reads and commands it runs between them, and where you are asked. Lithium follows the order itself, so no agent has to remember it. You can start one from the terminal app or the desktop app.
+A workflow runs a job whose order is fixed: which agents start and with what brief, which files it reads and commands it runs between them, and where you are asked. Lithium follows the order itself, so no agent has to remember it. You can start one from the terminal app, the desktop app, or the iPhone app.
 
 1. Ask an agent in the project to write one, such as "Make a workflow that fixes the bug I describe, runs the tests, sends failures back to the same agent up to three times, and asks me before it commits." The agent saves it with the project. Ask the same way to list, change, or remove workflows.
-2. Start a new thread in the project, press `Leader a m`, and choose the workflow under **Workflow**. Your message is its task.
-3. Follow it like any other thread. **Details** shows its steps under **Tasks** and each agent it started as a subagent.
+2. Start a new thread in the project, press `Leader a m`, and choose the workflow under **Workflow**. On an iPhone, tap the model in the message box instead. Your message is its task.
+3. Follow it like any other thread. **Details** shows its steps under **Tasks** and each agent it started as a subagent. On an iPhone, the line over the message box says which step it is on, and a tap lists them all.
 
 A workflow can also act on what an agent concludes. Name the conclusions you want it to tell apart, such as "have a reviewer say ship or revise, send its findings back to the builder on revise, at most three times, and ask me before you ship." The agent then has to hand in one of those, and Lithium refuses anything else, so the workflow never guesses from the wording of a reply. To see the answer, open the agent's line in the run's conversation. It is still the agent's own judgment: have the workflow run your tests as well. An agent that hands in nothing usable is asked twice more, and then the run fails unless the workflow says what to do about it.
 

@@ -153,6 +153,32 @@ pub struct ListedTask {
     pub text: String,
 }
 
+impl ListedTask {
+    fn of(list: &Item) -> Vec<Self> {
+        let listed = list.todos.iter().map(|todo| Self {
+            state: todo.state,
+            mark: todos::mark(todo.state).1,
+            words: todos::tone(todo.state),
+            text: one_line(&todo.text),
+        });
+        listed.collect()
+    }
+}
+
+/// The steps of the workflow a thread runs, for an app with no column beside the conversation to list them in, where
+/// their row in it scrolls away. They read as that row does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Steps {
+    pub line: StepLine,
+    pub tasks: Vec<ListedTask>,
+}
+
+impl Steps {
+    pub fn of(thread: &Thread) -> Option<Self> {
+        todos::steps(thread).map(|list| Self { line: StepLine::tasks(list, false), tasks: ListedTask::of(list) })
+    }
+}
+
 /// What a note tells of, by which it is marked and how loud it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tells {
@@ -394,13 +420,7 @@ impl<'a> Making<'a> {
             ItemKind::Todos => {
                 self.line(id, stands, StepLine::tasks(item, opened));
                 if opened {
-                    let listed = item.todos.iter().map(|todo| ListedTask {
-                        state: todo.state,
-                        mark: todos::mark(todo.state).1,
-                        words: todos::tone(todo.state),
-                        text: one_line(&todo.text),
-                    });
-                    self.whole(item, Shows::Tasks { tasks: listed.collect() });
+                    self.whole(item, Shows::Tasks { tasks: ListedTask::of(item) });
                 }
             }
             ItemKind::Setup => {

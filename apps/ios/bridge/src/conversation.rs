@@ -9,7 +9,7 @@ use crate::session::{Listener, Said, Shared, Unsaid, why};
 use crate::{Ink, ink};
 use lithium_client::client::{Client, Notice, Outcome, Part, Snapshot, Ticket};
 use lithium_client::conversation::activity::{self, Activity};
-use lithium_client::conversation::rows::{Edit, RowId, Rows};
+use lithium_client::conversation::rows::{Edit, RowId, Rows, Steps};
 use lithium_client::conversation::words::{self, one_line};
 use lithium_client::daemons::NotReopened;
 use lithium_client::data::ToolCalls;
@@ -87,6 +87,7 @@ impl Conversation {
         if state.rows.is_empty() {
             around.said = Some(said::NOTHING_SAID.to_owned());
         }
+        around.steps = Steps::of(&thread);
         let doing = of.activity(visibility);
         let since = doing.as_ref().and_then(|doing| doing.since);
         around.activity = doing.map(|doing| Doing::of(doing, now));
@@ -253,6 +254,8 @@ pub struct Around {
     /// The thread is there to write to, now or once it can be reached, so its message box shows.
     pub writes: bool,
     pub activity: Option<Doing>,
+    /// Where the thread runs a workflow.
+    pub steps: Option<Steps>,
 }
 
 /// How the thread stands, by a mark and in a word.

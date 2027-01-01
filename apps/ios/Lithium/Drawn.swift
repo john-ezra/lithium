@@ -243,7 +243,7 @@ private struct Whole: View {
 }
 
 /// The agent's list of its work, each thing with a mark of how it stands.
-private struct Tasks: View {
+struct Tasks: View {
     @Environment(\.look) private var look
     let tasks: [ListedTask]
 
