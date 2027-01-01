@@ -1,5 +1,5 @@
 use crate::agent::TurnFailed;
-use crate::attachments::{Attached, with_paths};
+use crate::attachments::{Attached, Piece, placed, with_paths};
 use agent_client_protocol_schema::v1::{
     AudioContent, ContentBlock, EmbeddedResource, EmbeddedResourceResource, ImageContent, ResourceLink, TextContent,
     TextResourceContents,
@@ -56,15 +56,18 @@ const TEXT_MOST: u64 = MIB;
 /// In all, for a message's blocks of files; a PDF may take it alone.
 const ALL_MOST: u64 = 50 * MIB;
 
-/// An image larger than Antigravity takes fails the message.
+/// An image the text places goes there, and each other file after the text. An image larger than Antigravity takes
+/// fails the message.
 pub(crate) async fn prompt(
     text: &str,
     attached: &[Attached],
     prompts: Prompts,
 ) -> Result<Vec<ContentBlock>, TurnFailed> {
-    let mut blocks = vec![ContentBlock::Text(TextContent::new(with_paths(text, attached)))];
+    let text = with_paths(text, attached);
+    // Each with its file's place among what is attached.
+    let mut blocks = Vec::new();
     let mut total = 0;
-    for file in attached {
+    for (at, file) in attached.iter().enumerate() {
         let essence = file.essence();
         let extension = Path::new(&file.name).extension().and_then(|extension| extension.to_str());
         let image = file.is_image() && IMAGES.contains(&essence.as_str());
@@ -108,24 +111,38 @@ pub(crate) async fn prompt(
         let uri = file_url(&file.path);
         if pdf {
             let link = ResourceLink::new(&file.name, uri).mime_type(essence).size(i64::try_from(file.size).ok());
-            blocks.push(ContentBlock::ResourceLink(link));
+            blocks.push((at, ContentBlock::ResourceLink(link)));
             continue;
         }
         let bytes = file.read().await.map_err(TurnFailed)?;
         if image {
-            blocks.push(ContentBlock::Image(ImageContent::new(Bytes(bytes).base64(), essence)));
+            blocks.push((at, ContentBlock::Image(ImageContent::new(Bytes(bytes).base64(), essence))));
         } else if audio {
-            blocks.push(ContentBlock::Audio(AudioContent::new(Bytes(bytes).base64(), essence)));
+            blocks.push((at, ContentBlock::Audio(AudioContent::new(Bytes(bytes).base64(), essence))));
         } else if let Some(text) = decoded(&bytes) {
             let contents = TextResourceContents::new(text, uri).mime_type(essence);
             let resource = EmbeddedResource::new(EmbeddedResourceResource::TextResourceContents(contents));
-            blocks.push(ContentBlock::Resource(resource));
+            blocks.push((at, ContentBlock::Resource(resource)));
         } else {
             // Text in another encoding, and what is not text, Antigravity reads by its path with its own tools.
             total -= file.size;
         }
     }
-    Ok(blocks)
+    let images: Vec<usize> =
+        blocks.iter().filter(|(_, block)| matches!(block, ContentBlock::Image(_))).map(|(at, _)| *at).collect();
+    let placed = placed(&text, attached, &images);
+    // A message of no words is still handed over as a block of text.
+    let pieces = if placed.pieces.is_empty() { vec![Piece::Text(&text)] } else { placed.pieces };
+    let mut block = |at| blocks.iter().position(|(block, _)| *block == at).map(|block| blocks.remove(block).1);
+    let mut prompt = Vec::new();
+    for piece in pieces {
+        prompt.extend(match piece {
+            Piece::Text(text) => Some(ContentBlock::Text(TextContent::new(text))),
+            Piece::Image(at) => block(at),
+        });
+    }
+    prompt.extend(blocks.into_iter().map(|(_, block)| block));
+    Ok(prompt)
 }
 
 /// UTF-16 where a byte order mark says so, and else UTF-8 holding no NUL.

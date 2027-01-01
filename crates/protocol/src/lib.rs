@@ -63,7 +63,7 @@ pub use account::{
     Account, AccountChange, AccountPreference, PreferenceEdit, PreferenceSource, ProviderSetting, SignIn,
 };
 pub use allows::{ARCHIVING_WHILE_RUNNING, Action, SETTLING_WHILE_RUNNING};
-pub use attachment::{Attachment, ContentHash, Following, SentFile, Upload};
+pub use attachment::{Attachment, ContentHash, Following, SentFile, Upload, image_marker, image_markers};
 pub use browse::{Folder, FolderListing};
 pub use choice::{Favorites, ModelOption, OptionValue, Options, RememberedChoice, Writer};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
