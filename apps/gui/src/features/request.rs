@@ -57,8 +57,13 @@ impl Request {
         let focus = cx.focus_handle();
         let feedback = cx.new(|cx| InputState::new(window, cx).placeholder(WHY_DENY));
         let own = cx.new(|cx| InputState::new(window, cx).placeholder(OWN_ANSWER));
-        // Whatever takes the keys from the review, a click elsewhere or a dialog put up, leaves it.
-        let left = cx.on_focus_out(&focus, window, |request: &mut Self, _, _, cx| request.left(cx));
+        // A mouse press can briefly focus the choices before the draft takes focus back. Only the completed
+        // click moves the keys from the draft to the question.
+        let left = cx.on_focus_out(&focus, window, |request: &mut Self, _, _, cx| {
+            if !request.review.as_ref().is_some_and(|(_, review)| review.offered()) {
+                request.left(cx);
+            }
+        });
         let answers = cx.default_global::<Begun>().0.clone();
         let details = details::Details::default();
         let mut request = Self { focus, of, review: None, answers, feedback, own, details, _subscriptions: vec![left] };
