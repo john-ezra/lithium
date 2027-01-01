@@ -96,7 +96,7 @@ The sidebar shows a status mark beside each thread so you can scan active work a
 
 Under **Settings > This machine > Interface > Sidebar**, set **Thread grouping** to **By project** (the default) or **By status**. Press `Leader v g` to switch between the two. The terminal and desktop apps share this choice on each machine. If both are open, the other app picks up the change the next time you open Settings.
 
-When grouped by status, threads appear under **Needs you**, **Working**, and **Idle**, with each thread naming its project. Pinned threads stay at the top and the Settled shelf stays at the bottom either way.
+When grouped by status, threads appear under **Needs you**, **Working**, and **Idle**, with each thread naming its project. A thread whose reply you read stays under **Needs you**, with its unread mark, while you have it open. It moves once you open another thread or it goes back to work. Pinned threads stay at the top and the Settled shelf stays at the bottom either way.
 
 Four actions under `Leader t` keep your sidebar tidy:
 

@@ -2325,7 +2325,8 @@ impl Screen {
             self.interface.remember(&starts, Some(start));
         }
         let at = ThreadAt::new(self.on, id);
-        self.visited.visit(ended, unseen, |turn| self.daemons.mark_seen(at, turn).is_ok());
+        let found = self.visited.visit(ended, unseen, |turn| self.daemons.mark_seen(at, turn).is_ok());
+        self.list.visited(at, found);
     }
 
     /// Whether the pane's controls or a question of the screen's own has the keys, so that nothing under them is typed

@@ -3,8 +3,11 @@ use crate::click::RowClick;
 use lithium_client::data::{ThreadPlace, ThreadSummary};
 use lithium_client::family::Family;
 use lithium_client::group::{Group, GroupKey};
+use lithium_client::history::Found;
 use lithium_client::keys::Hint;
-use lithium_client::listing::{self, Beside, By, DraftId, Listing, NEW_THREAD, Row, SETTLED, Spot, first, row_shown};
+use lithium_client::listing::{
+    self, Beside, By, DraftId, Listing, NEW_THREAD, ReadHere, Row, SETTLED, Spot, first, row_shown,
+};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::revision::Revision;
 use lithium_client::thread_list::ThreadList;
@@ -34,6 +37,8 @@ pub(super) struct Rows {
     /// What the threads are listed under.
     by: By,
     here: Option<ThreadAt>,
+    /// What was read on the page, as the list last saw the page.
+    read: ReadHere,
     drafting: Option<ProjectAt>,
     show_draft: bool,
     aside: Arc<Aside>,
@@ -79,17 +84,18 @@ impl Rows {
     }
 
     fn jumps(&self, list: &ThreadList, family: &Family, here: Option<ThreadAt>) -> Listing {
-        Listing::Projects { here: row_shown(list, family, here), open: self.settled_open, by: self.by }
+        let here = row_shown(list, family, here);
+        Listing::Projects { here, read: self.read, open: self.settled_open, by: self.by }
     }
 
-    fn listing(&self, list: &ThreadList, family: &Family) -> Listing {
+    pub(super) fn listing(&self, list: &ThreadList, family: &Family) -> Listing {
         self.jumps(list, family, self.here)
     }
 
     /// The rows by project with the shelf open, whatever the list shows: every settled thread, and every project that
     /// has a row of its own there.
     fn every_row() -> Listing {
-        Listing::Projects { here: None, open: true, by: By::Project }
+        Listing::Projects { here: None, read: ReadHere::default(), open: true, by: By::Project }
     }
 
     fn remember(&mut self, list: &ThreadList, rows: &[Row]) {
@@ -325,6 +331,7 @@ impl List {
         self.rows.here = here.thread;
         self.rows.aside = here.aside.clone();
         let list = self.copy.read();
+        self.rows.read.shows(&self.family(), here.thread);
         let drafting = here.thread.is_none().then(|| list.project_in(here.machine, here.folder)).flatten();
         self.rows.show_draft = here.draft;
         self.rows.drafting = drafting.map(|project| ProjectAt::new(here.machine, project.id));
@@ -347,6 +354,13 @@ impl List {
     /// The thread the list takes the page to show, as it last saw the page.
     pub fn here(&self) -> Option<ThreadAt> {
         self.rows.here
+    }
+
+    /// What the page's visit found of its thread, which the rows by status follow.
+    pub fn visited(&mut self, thread: ThreadAt, found: Found) {
+        if found != Found::Nothing {
+            self.rows.read.visited(&self.family(), thread, found);
+        }
     }
 
     /// The threads listed after `thread`'s row, on round from the top, for the page to go on to once it settles.
