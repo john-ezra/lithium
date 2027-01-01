@@ -38,7 +38,7 @@ pub fn works(command: Command, standing: &Standing) -> bool {
             stack.panes_have_the_screen() && panes.has_companions()
         }
         Command::UndoArrangement => stack.panes_have_the_screen() && panes.can_undo(),
-        Command::HidePane => in_terminal,
+        Command::HidePane => in_terminal || stack.companion() == Some(Companion::Browser),
         // The thread's pane is never closed. A terminal's pane ends its shell as it closes, and asks first.
         Command::ClosePane => stack.companion().is_some(),
         // Only where the panes show side by side, zoomed or not.
@@ -65,6 +65,7 @@ pub fn title(
 ) -> &'static str {
     match command {
         Command::Terminal if terminals => "Hide terminals",
+        Command::HidePane if stack.companion() == Some(Companion::Browser) => "Hide browser",
         Command::Threads if stack.place() == CommandPlace::List => "Hide projects",
         Command::ThreadsColumn if !shows(Column::Threads) => "Show projects column",
         Command::DetailsColumn if !shows(Column::Details) => "Show details column",

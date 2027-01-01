@@ -64,15 +64,13 @@ pub fn works<P: Copy + PartialEq>(command: Command, shown: &impl Shown<P>) -> bo
     if command == Command::Review && !can_review(shown) {
         return false;
     }
-    let terminal = terminal(shown);
-    // The terminal's keys are its shell's, even those run before the pane with the keys hears them.
-    if command == Command::Quit
-        && let Some(terminal) = terminal
-    {
-        return !terminal.running;
-    }
-    if Ahead::Anywhere.holds(entry) && terminal.is_some() && !entry.reach.holds(Reach::TERMINAL) {
-        return false;
+    if let Some(pane) = direct_input(shown) {
+        if command == Command::Quit {
+            return !pane.running;
+        }
+        if Ahead::Anywhere.holds(entry) && !entry.reach.holds(pane.kind) {
+            return false;
+        }
     }
     shown.available(command)
 }
@@ -90,15 +88,15 @@ pub fn can_review<P: Copy + PartialEq>(shown: &impl Shown<P>) -> bool {
     }
 }
 
-/// The terminal with the keys, if one has them.
-fn terminal<P: Copy + PartialEq>(shown: &impl Shown<P>) -> Option<PaneKeys> {
-    shown.pane(shown.stack().companion()?).filter(|pane| pane.kind == Reach::TERMINAL)
+/// A shell or browser with the keys.
+fn direct_input<P: Copy + PartialEq>(shown: &impl Shown<P>) -> Option<PaneKeys> {
+    shown.pane(shown.stack().companion()?).filter(|pane| pane.kind.meets(Reach::DIRECT_INPUT))
 }
 
-/// Whether the press goes no further for being Enter held down outside a terminal: a review it answered can give the
-/// message box back before the repeats end.
+/// A review that Enter answered can give the message box back before the repeats end. Outside a terminal or
+/// browser those repeats go no further.
 pub fn held_enter<P: Copy + PartialEq>(press: &Press, shown: &impl Shown<P>) -> bool {
-    press.repeat && press.is(Key::new(KeyCode::Enter, Modifiers::NONE)) && terminal(shown).is_none()
+    press.repeat && press.is(Key::new(KeyCode::Enter, Modifiers::NONE)) && direct_input(shown).is_none()
 }
 
 /// Offers the press down what has the keys, top first.

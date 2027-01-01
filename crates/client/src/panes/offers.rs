@@ -44,6 +44,7 @@ pub fn hints(offers: &[Offer]) -> Vec<Hint> {
         if let Aside::Letter(key) = offer.aside {
             let action = match offer.companion {
                 Companion::Changes => "changes",
+                Companion::Browser => "browser",
                 Companion::Terminal(_) => "new terminal",
                 Companion::PullRequest(_) => "pull request",
                 _ => continue,
@@ -63,6 +64,8 @@ pub struct Offering<'a> {
     pub changes: bool,
     /// A terminal can open, as its command can run.
     pub terminals: bool,
+    /// This app can display an interactive browser for the thread.
+    pub browser: bool,
     /// The number a new terminal takes, as [`super::new_terminal`] gives it.
     pub next_terminal: TerminalNumber,
     /// The name of the machine the thread is on.
@@ -83,6 +86,9 @@ pub fn offers(offering: &Offering) -> Vec<Offer> {
     let mut offers = Vec::new();
     if changes {
         offers.push(Offer { companion: Companion::Changes, name: "Changes".to_owned(), aside: Aside::Letter("c") });
+    }
+    if offering.browser {
+        offers.push(Offer { companion: Companion::Browser, name: "Browser".to_owned(), aside: Aside::Letter("b") });
     }
     if terminals {
         let companion = Companion::Terminal(next_terminal);

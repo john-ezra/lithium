@@ -839,8 +839,8 @@ impl Daemons {
         self.transport.borrow_mut().send(machine, ClientLine { id, message }).then_some(id)
     }
 
-    /// Of everything the library holds, which rises with anything heard but a terminal's output, of which the library
-    /// holds nothing: a view that draws from more than a part with a revision of its own draws again where this moved.
+    /// A view that draws from more than one part with its own revision draws again when this moves. Terminal output and
+    /// browser frames never change it because the library keeps neither.
     pub fn revision(&self) -> Revision {
         self.revision
     }

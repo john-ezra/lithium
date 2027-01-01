@@ -2,6 +2,7 @@
 //! to the commands of the file of the same name in [`crate::commands`], so that nothing of the wire leaves the two.
 
 pub mod agent;
+pub mod browser;
 pub mod files;
 pub mod git;
 pub mod linear;
@@ -14,7 +15,7 @@ pub mod terminal;
 pub mod thread;
 pub mod usage;
 
-use lithium_protocol::{Failure, TerminalEvent};
+use lithium_protocol::{BrowserEvent, Failure, TerminalEvent};
 
 /// What a daemon replied to a command, under the ticket the command gave out.
 #[derive(Clone, Debug, PartialEq)]
@@ -22,6 +23,7 @@ pub enum Response {
     /// The daemon would not do it. `reason` is in words for the user. Any command may be refused so.
     Refused(String),
     Agent(agent::AgentResponse),
+    Browser(browser::BrowserResponse),
     Files(files::FilesResponse),
     Git(git::GitResponse),
     Linear(linear::LinearResponse),
@@ -36,10 +38,13 @@ pub enum Response {
 }
 
 impl Response {
-    /// Whether it is what a terminal's programs wrote since its screen was told, which only the app's own emulator of
-    /// the terminal holds.
+    /// Output held only by a view, so the library's snapshot needs no update.
     pub fn is_output(&self) -> bool {
-        matches!(self, Self::Terminal(terminal::TerminalResponse::Event(TerminalEvent::Output { .. })))
+        matches!(
+            self,
+            Self::Terminal(terminal::TerminalResponse::Event(TerminalEvent::Output { .. }))
+                | Self::Browser(browser::BrowserResponse::Event(BrowserEvent::Frame { .. }))
+        )
     }
 }
 

@@ -55,19 +55,28 @@ impl Layouts {
 
     /// `None` keeps none for the thread.
     pub fn keep(&mut self, thread: SendId, panes: Option<&Panes<StoredChild>>) {
-        let (thread, panes) = (thread.to_string(), panes.and_then(|panes| serde_json::to_value(panes).ok()));
-        if self.kept.get(&thread) == panes.as_ref() {
+        let thread = thread.to_string();
+        let layout = panes.and_then(|panes| serde_json::to_value(panes).ok());
+        if self.kept.get(&thread) == layout.as_ref() {
             return;
         }
-        let set = |kept: &mut Map<String, Value>| match &panes {
-            Some(panes) => kept.insert(thread.clone(), panes.clone()),
+        let set = |kept: &mut Map<String, Value>, layout: Option<Value>| match layout {
+            Some(panes) => kept.insert(thread.clone(), panes),
             None => kept.remove(&thread),
         };
-        set(&mut self.kept);
+        set(&mut self.kept, layout.clone());
         if let Some(state) = &self.state {
-            // Kept in memory where the file cannot be written, as the app's other choices are.
+            // A browser belongs in this window's layout for this run only. Restoring it from disk could start a
+            // new process without being asked, and the terminal interface shares the file.
+            let saved = match panes {
+                Some(panes) if panes.companions().contains(&Companion::Browser) => {
+                    let shared = panes.map(|pane| (pane != Companion::Browser).then_some(pane));
+                    shared.has_companions().then(|| serde_json::to_value(shared).ok()).flatten()
+                }
+                _ => layout,
+            };
             let _ = edit_interface(state, |file: &mut KeptFile| {
-                set(&mut file.panes);
+                set(&mut file.panes, saved);
             });
         }
     }

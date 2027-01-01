@@ -69,7 +69,7 @@ impl<P> Layer<P> {
 /// Commands of the table that run before a layer hears the key, wherever a layer lets them through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Ahead {
-    /// Everywhere but the terminal.
+    /// Except where the thread’s shell or browser has the keys.
     Anywhere,
     /// Commands a dialog can run on its own selection.
     Dialog(DialogKind),
@@ -273,7 +273,7 @@ pub struct PaneKeys {
     pub over: Option<PageLayer>,
     /// An input or confirmation keeps even the keys it leaves to its widget.
     pub holds_keys: bool,
-    /// A terminal whose program may be running, which then has the keys that quit.
+    /// A terminal or browser whose program may be running, which then has the keys that quit.
     pub running: bool,
 }
 
@@ -305,11 +305,11 @@ impl Reaches {
         !held && entry.reach.holds(self.kind)
     }
 
-    /// Other conversations and shells own their input. The remaining panes give the thread its commands after their
-    /// own, including commands added to the page without a pane binding.
+    /// Other conversations, shells and browsers own their input. The remaining panes give the thread its commands
+    /// after their own, including commands added to the page without a pane binding.
     pub fn thread(&self, command: Command) -> bool {
         let entry = entry_of(command);
-        !matches!(self.kind, Reach::TERMINAL | Reach::CHILD | Reach::SIDE_CHAT)
+        !self.kind.meets(Reach::DIRECT_INPUT.and(Reach::CONVERSATIONS))
             && entry.page_order.is_some()
             && !entry.reach.holds(self.kind)
             && !command.sends()
@@ -353,7 +353,7 @@ impl<P> Answers<P> {
             // A conversation beside the thread's has a message box and choosers of its own, for all but the commands
             // of the workspace as a whole.
             Owner::MessageBox | Owner::Dialog(DialogKind::Chooser)
-                if keys.kind.meets(Reach::CONVERSATIONS) && !entry.reach.holds(Reach::BUT_TERMINAL) =>
+                if keys.kind.meets(Reach::CONVERSATIONS) && !entry.reach.holds(Reach::APP_PANES) =>
             {
                 in_pane
             }
