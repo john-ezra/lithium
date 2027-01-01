@@ -5,9 +5,9 @@
 
 use crate::environment::CheckoutId;
 use crate::{
-    AccountChange, Bytes, ContentHash, Defaults, Held, HeldListing, ItemId, LinearAsk, NewWorktree, OrganizeAction,
-    ProjectAction, ProjectId, RequestId, RuntimeMode, ScheduleAct, Selection, SendId, SentFile, TerminalId,
-    TerminalNumber, TerminalSize, ThreadId, Writer,
+    AccountChange, BrowserAction, BrowserSize, Bytes, ContentHash, Defaults, Held, HeldListing, ItemId, LinearAsk,
+    NewWorktree, OrganizeAction, ProjectAction, ProjectId, RequestId, RuntimeMode, ScheduleAct, Selection, SendId,
+    SentFile, TerminalId, TerminalNumber, TerminalSize, ThreadId, Writer,
 };
 #[cfg(doc)]
 use crate::{ClientMessage, ItemKind, Retitled, Thread, ThreadEvent, ThreadNotLoaded, ThreadUpdate, WorkspaceUpdate};
@@ -508,6 +508,21 @@ pub struct File {
 pub struct Picture {
     pub thread: ThreadId,
     pub path: String,
+}
+
+/// Opens a stream of the browser's state and frames. If no browser is running for this thread, starts one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenBrowser {
+    pub thread: ThreadId,
+    pub size: BrowserSize,
+}
+
+/// The session comes from the state on this connection's stream. Input for an earlier session cannot act on a new one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserInput {
+    pub thread: ThreadId,
+    pub session: u64,
+    pub action: BrowserAction,
 }
 
 /// Follows the thread's terminal of that number while it runs, or starts one at `size`, failing where no shell
