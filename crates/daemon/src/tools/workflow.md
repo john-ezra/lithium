@@ -60,6 +60,7 @@ What the function given to `workflow` returns is the run's result: text or a num
 
 - A workflow that runs this one is given exactly what was returned, and nothing where nothing was. It never sees what `say` showed, so return what it needs to go on.
 - An agent that runs this one is told the result too. Where nothing was returned, it is told the last thing the run said, as with any subagent.
+- The user is left reading the result. Once a run has ended, the apps fold everything before its last message into one line, what `say` showed included. So return the report the run was for, which is shown in Markdown as `say` is and can hold a Markdown table, and use `say` for progress along the way. Where nothing is returned, the last thing said is what stays in view.
 
 ## Running another workflow
 

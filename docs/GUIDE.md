@@ -472,6 +472,7 @@ In a project thread, describe the job to your agent. Include the following detai
 - **The order**, and what should be checked between the steps.
 - **What happens when a check fails.** Who fixes it, and how many tries before the run gives up.
 - **Where you want to be asked.**
+- **What you want to be left with.** A summary, a table of findings, a list of the files that changed. When a run ends, its work folds into one line and this stays in view.
 
 Try asking for this workflow.
 
