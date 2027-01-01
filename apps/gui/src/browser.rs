@@ -22,10 +22,20 @@ use lithium_client::machine::ThreadAt;
 use lithium_client::response::{Response, browser::BrowserResponse};
 use std::sync::Arc;
 
+const MAC: bool = cfg!(target_os = "macos");
+const ADDRESS: &str = if MAC { "cmd+l" } else { "ctrl+l" };
+const RELOAD: &str = if MAC { "cmd+r" } else { "ctrl+r" };
+const BACK: &str = if MAC { "cmd+[" } else { "ctrl+[" };
+const FORWARD: &str = if MAC { "cmd+]" } else { "ctrl+]" };
+const CONTROL: &str = if MAC { "cmd+shift+a" } else { "ctrl+shift+a" };
+const PICK: &str = if MAC { "cmd+shift+c" } else { "ctrl+shift+c" };
+
 pub struct Browser {
     at: Option<ThreadAt>,
     focus: FocusHandle,
     address: Entity<InputState>,
+    /// An address being edited survives a temporary disconnect only for the same session.
+    address_session: Option<u64>,
     following: Option<Ticket>,
     page: Option<Page>,
     /// The size asked for, which can differ from the size allowed by the daemon.
@@ -66,6 +76,7 @@ impl Browser {
             at: Showing::global(cx).page().thread(),
             focus: cx.focus_handle(),
             address,
+            address_session: None,
             following: None,
             page: None,
             room: None,
@@ -78,6 +89,10 @@ impl Browser {
             picking: false,
             pressed: false,
         }
+    }
+
+    fn connected(&self, cx: &App) -> bool {
+        self.at.is_some_and(|at| Daemons::global(cx).reaches(at.machine))
     }
 
     fn agent(&self) -> bool {
@@ -186,7 +201,8 @@ impl Browser {
                         self.picking = false;
                         self.pressed = false;
                     }
-                    if *agent_allowed || !self.address.focus_handle(cx).is_focused(window) {
+                    let replaced = self.address_session.replace(*session).is_some_and(|last| last != *session);
+                    if replaced || *agent_allowed || !self.address.focus_handle(cx).is_focused(window) {
                         self.show_url(window, cx);
                     }
                     if let Some(link) = self.link.take() {
@@ -203,7 +219,7 @@ impl Browser {
                 }
                 BrowserEvent::Problem(why) => cx.emit(Ask::Remark(why.clone().into())),
             },
-            Outcome::Dropped => self.leave(cx),
+            Outcome::Dropped | Outcome::NotSent(_) => self.leave(cx),
             Outcome::Response(Response::Browser(BrowserResponse::Ended)) => {
                 self.leave(cx);
                 cx.emit(Ask::Close);
@@ -212,12 +228,13 @@ impl Browser {
                 self.leave(cx);
                 self.failed = Some(why.clone());
             }
-            Outcome::NotSent(why) => {
-                self.leave(cx);
-                self.failed = Some(why.to_string());
-            }
             _ => return,
         }
+        cx.notify();
+    }
+
+    fn retry(&mut self, cx: &mut Context<Self>) {
+        self.failed = None;
         cx.notify();
     }
 
@@ -321,7 +338,14 @@ impl View for Browser {
 
     fn run(&mut self, command: Command, _window: &mut Window, cx: &mut Context<Self>) {
         if command == Command::ClosePane {
-            let Some(page) = &self.page else { return cx.emit(Ask::Close) };
+            if self.failed.is_some() {
+                return cx.emit(Ask::Close);
+            }
+            let Some(page) = self.page.as_ref().filter(|_| self.connected(cx)) else {
+                return cx.emit(Ask::Remark(
+                    "Wait for the browser to connect before closing it. Hide keeps the session running.".into(),
+                ));
+            };
             self.confirming = Some((page.session, Action::Close));
             cx.emit(Ask::Confirm(Confirmation::new(
                 "Close this thread’s browser?",
@@ -341,29 +365,57 @@ impl View for Browser {
     }
 
     fn hints(&self, _cx: &App) -> Vec<Hint> {
-        if self.picking {
-            return vec![Hint::own("esc", "cancel pick")];
-        }
         if self.agent() {
-            return Vec::new();
+            return vec![Hint::own(CONTROL, "take control")];
         }
-        let (address, reload) = if cfg!(target_os = "macos") { ("cmd+l", "cmd+r") } else { ("ctrl+l", "ctrl+r") };
-        vec![Hint::own(address, "address"), Hint::own(reload, "reload")]
+        let mut hints = vec![Hint::own(ADDRESS, "address")];
+        if self.failed.is_some() {
+            hints.push(Hint::own(RELOAD, "try again"));
+        } else if self.page.is_some() {
+            hints.extend([
+                Hint::own(BACK, "back"),
+                Hint::own(FORWARD, "forward"),
+                Hint::own(RELOAD, "reload"),
+                Hint::own(PICK, "add focused element to draft"),
+                Hint::own(CONTROL, "allow agent"),
+            ]);
+        }
+        if self.picking {
+            hints.push(Hint::own("esc", "cancel pick"));
+        }
+        hints
     }
 
     fn key(&mut self, stroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let held = stroke.modifiers;
+        let press = keys::press(stroke, false).filter(|_| held.secondary(cx));
+        let shortcut = |key| press.as_ref().is_some_and(|press| press.matches(key));
+        if shortcut(CONTROL) {
+            self.control(cx);
+            return true;
+        }
         if self.agent() {
             return true;
         }
-        let held = stroke.modifiers;
-        let shortcut = held.secondary(cx) && held.number_of_modifiers() == 1;
         let field = self.address.focus_handle(cx);
-        if shortcut && stroke.key == "l" {
+        if shortcut(ADDRESS) {
             self.picking = false;
             window.focus(&field, cx);
             self.address.update(cx, |input, cx| input.select_all(window, cx));
-        } else if shortcut && stroke.key == "r" {
-            self.send(Action::Reload, cx);
+        } else if shortcut(RELOAD) {
+            if self.failed.is_some() {
+                self.retry(cx);
+            } else {
+                self.send(Action::Reload, cx);
+            }
+        } else if shortcut(BACK) {
+            self.send(Action::Back, cx);
+        } else if shortcut(FORWARD) {
+            self.send(Action::Forward, cx);
+        } else if shortcut(PICK) {
+            self.picking = false;
+            self.send(Action::PickFocused, cx);
+            cx.notify();
         } else if field.is_focused(window) {
             match stroke.key.as_str() {
                 "enter" => {
@@ -377,7 +429,7 @@ impl View for Browser {
         } else if self.picking && stroke.key == "escape" {
             self.picking = false;
             cx.notify();
-        } else if shortcut && stroke.key == "v" {
+        } else if held.secondary(cx) && held.number_of_modifiers() == 1 && stroke.key == "v" {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 self.send(Action::Insert(text), cx);
             }
@@ -409,8 +461,11 @@ impl View for Browser {
             Heard::Confirmed(_) => {
                 if let Some((session, action)) = self.confirming.take()
                     && self.page.as_ref().is_some_and(|page| page.session == session)
+                    && self.connected(cx)
                 {
                     self.send(action, cx);
+                } else {
+                    cx.emit(Ask::Remark("The browser connection changed. Please try again.".into()));
                 }
             }
             _ => {}
@@ -488,17 +543,19 @@ impl Render for Browser {
         )
         .size_full();
         let status = if let Some(why) = &self.failed {
-            Some(div().child(parts::instead(why.clone(), true, cx)).child(
-                parts::button(false, cx).id("browser-retry").ml(UNIT * 3.).child("Try again").on_click(cx.listener(
-                    |browser, _, _, cx| {
-                        browser.failed = None;
-                        cx.notify();
-                    },
-                )),
-            ))
+            Some(
+                div().child(parts::instead(why.clone(), true, cx)).child(
+                    parts::button(false, cx)
+                        .id("browser-retry")
+                        .ml(UNIT * 3.)
+                        .child("Try again")
+                        .on_click(cx.listener(|browser, _, _, cx| browser.retry(cx))),
+                ),
+            )
         } else if self.picture.is_none() {
-            let up = self.at.is_some_and(|at| Daemons::global(cx).reaches(at.machine));
-            Some(parts::instead(if up { "Opening browser…" } else { "Waiting for the thread’s machine…" }, false, cx))
+            let status =
+                if self.connected(cx) { "Opening browser…" } else { "Waiting for the thread’s machine…" };
+            Some(parts::instead(status, false, cx))
         } else {
             None
         };
