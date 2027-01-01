@@ -1,114 +1,114 @@
 # Lithium
 
-**One home for all your coding agents, across all your machines.**
+**One workspace for Claude Code, Codex, and Antigravity across all your machines.**
 
-Run Claude Code, Codex, and Antigravity in the terminal or desktop app on Linux and macOS. Switch computers mid-task, delegate work across providers, and keep agents and terminals running after you close the app. An iPhone app is in development.
+Your own agent CLIs (`claude`, `codex`, and `agy`) do all the AI work under your existing logins, with no Lithium account, no relay server, and no analytics. A local background daemon (`lithiumd`) owns your sessions, Git worktrees, and terminals, so they keep running after you close the window. Both the desktop app and the terminal app connect to that daemon on Linux and macOS, and an iPhone app is in development.
 
-[![Side by side in Lithium, Codex fixes an installer on Linux and Claude Code tests it on a Mac mini.](docs/DELEGATION.svg)](docs/DELEGATION.svg?raw=true)
+[Install](#installing) · [Getting Started](docs/GETTING-STARTED.md) · [User Guide](docs/GUIDE.md) · [Machines and Phone](docs/MACHINES.md) · [Manual](docs/TECHNICAL.md) · [Discord](https://discord.gg/qnjBDr5WDX) · [Report a bug](https://github.com/john-ezra/lithium/issues/new?template=bug_report.yml) · [Request a feature](https://github.com/john-ezra/lithium/issues/new?template=feature_request.yml) · [Privacy](PRIVACY.md)
 
-[Install](#installing) · [Getting started](docs/GETTING-STARTED.md) · [Connect your machines](#connect-your-machines) · [Manual](docs/TECHNICAL.md) · [Discord](https://discord.gg/qnjBDr5WDX) · [Report a bug](https://github.com/john-ezra/lithium/issues/new?template=bug_report.yml) · [Request a feature](https://github.com/john-ezra/lithium/issues/new?template=feature_request.yml) · [Privacy](PRIVACY.md)
+## Run all your agents in one workspace
 
-## Put your machines to work together
-
-Say your installer breaks on macOS, and you keep checkouts on a Linux desktop and a Mac mini.
-
-- **Linux desktop.** Codex pushes a fix to a branch and asks Claude Code to test it on the Mac.
-- **Mac mini.** Claude Code checks out the branch, runs the installer, and reports back to Codex.
-- **Laptop.** Watch both agents side by side, comment on the diff, and merge the pull request. Your laptop needs neither Git nor local agents.
-
-By default, Lithium [asks Linux and macOS to stay awake](docs/TECHNICAL.md#keeping-a-machine-awake) on the machines doing the work. A laptop used only to watch can sleep.
-
-## Check your agent's work
+Even on a single laptop, Lithium puts your agents, diffs, files, and terminals side by side in one interface.
 
 [![A conversation beside a diff that spaces out webhook retries, with a question on line 13 and test results below.](docs/CODE-REVIEW.svg)](docs/CODE-REVIEW.svg?raw=true)
 
-- Inspect diffs for one turn or the whole thread, mark lines, and attach a question to your next message.
-- Open a linked GitHub pull request to read the diff, check CI, reply to reviewers, rerun failed jobs, or merge. Agents can also watch a PR for new reviews and failures.
-- Open file paths from chat at the exact line, preview Markdown, or enlarge screenshots.
-- Run persistent terminals beside the diff in the same checkout your agent uses, even on another machine.
+- Run Claude Code, Codex, and Antigravity in the same app, or switch providers mid-thread and pass the conversation history to the new agent.
+- Inspect diffs for one turn or the whole thread, mark lines to attach inline comments to your next message, and review linked GitHub pull requests, CI checks, and comments in the same pane.
+- Open persistent terminals beside the chat in the same folder your agent uses, and open linked files at the exact line, Markdown previews, or images in companion panes.
+- Keep parallel coding tasks out of each other's way with Git worktrees, project setup commands, synced Git-ignored files, and masked project secrets.
+- Track live provider limits, loaded skills, token totals, and estimated API cost with `/usage`. Add extra Claude or Codex logins, or route requests through a subscription-pooling proxy you run yourself.
+- Close the app without stopping running agents or terminals. Fork from any reply, open a side chat while a turn runs, link Linear issues, and schedule recurring prompts.
 
-## On one machine or several
+## Put your machines to work together
 
-- Add separate Claude and Codex logins, or [route through a proxy](docs/TECHNICAL.md#proxies) per thread, by default, or for every request on a machine.
-- Fork from a reply, open a side chat, switch providers mid-thread, or start in a scratch folder and turn it into a project later.
-- Isolate parallel threads in Git worktrees with a setup command, sync chosen Git-ignored files, and save project secrets in a masked dialog.
-- Keep one [agent library](docs/TECHNICAL.md#agent-configuration) across machines, symlinked into each provider's native folders.
-- Track live limits, loaded skills, and group [tokens and estimated API cost](docs/TECHNICAL.md#tokens-and-cost) with `/usage`.
-- Link Linear issues, schedule recurring prompts, save pane layouts per thread, and update machines remotely.
+Link your computers together over direct, encrypted connections with no relay server. You can drive a Linux desktop or a Mac from a laptop that has no Git and no local agent CLIs installed, and agents can delegate tasks across providers and machines.
 
-Machines connect directly over encrypted links with no relay, no Lithium account, and no analytics. Agents talk straight to their providers unless you route them through a proxy.
+[![Side by side in Lithium, Codex fixes an installer on Linux and Claude Code tests it on a Mac mini.](docs/DELEGATION.svg)](docs/DELEGATION.svg?raw=true)
+
+Say a macOS installer breaks and you keep checkouts on a Linux desktop and a Mac mini:
+
+- **Linux desktop.** Codex pushes a fix to a branch and asks Claude Code to verify it on the Mac.
+- **Mac mini.** Claude Code checks out the branch, runs the installer, and reports back to Codex.
+- **Laptop.** You watch both agents side by side, comment on the diff, and merge the pull request.
+
+By default, Lithium asks Linux and macOS to stay awake while an agent works on that machine, while a laptop used only to watch can sleep. You can also share one library of skills and instructions across linked machines and update them remotely.
 
 ## Installing
 
-Lithium runs on Linux x86-64, Linux ARM64, and Apple silicon Macs. [Windows x86-64](docs/TECHNICAL.md#windows) is experimental. You need neither a compiler nor Node.js.
+Lithium supports Linux x86-64, Linux ARM64, and Apple silicon Macs. You don't need a compiler or Node.js.
 
-On Linux, the desktop and terminal installs share one `lithiumd` daemon, so you can add the other interface later without losing work. On macOS, the desktop app bundles the daemon and terminal app together.
+**1. Sign in to at least one agent CLI.** Skip this step on a machine that will only drive agents on your other computers. Install a provider CLI and run its command in a terminal to sign in:
 
-Install Lithium first, then enable agents on the machines that run them. Skip this table on a controller-only laptop.
+| Tool | Needed for | Install |
+| --- | --- | --- |
+| `claude` | Claude Code | [Claude Code native installer](https://code.claude.com/docs/en/setup) |
+| `codex` | OpenAI Codex | [Codex CLI](https://developers.openai.com/codex/cli/) |
+| `agy` | Antigravity | [Antigravity CLI](https://antigravity.google/download) |
+| `git` | Diffs, branches, worktrees, and cloning | Optional, on machines with Git checkouts |
+| `gh` | GitHub pull requests and CI checks | Optional, signed in where the thread runs |
 
-| To use | You need |
-| --- | --- |
-| Codex | Signed-in `codex` |
-| Claude Code | Signed-in `claude` via the [native installer](https://code.claude.com/docs/en/setup) |
-| Antigravity | Signed-in `agy` |
-| Git repositories | `git` on each machine with a checkout |
-| GitHub pull requests | Signed-in `gh` where the thread runs |
+**2. Install Lithium.** Choose the desktop app, the terminal app, or both.
 
 ### Desktop app
 
-- **macOS on Apple silicon.** Download [Lithium for Mac](https://github.com/john-ezra/lithium/releases/latest/download/lithium-desktop-macos-arm64.dmg), drag **Lithium** to **Applications**, and open it. Skip the terminal install below.
-- **Linux.** Download [Linux x64](https://github.com/john-ezra/lithium/releases/latest/download/lithium-desktop-linux-x64.tar.gz) or [Linux ARM64](https://github.com/john-ezra/lithium/releases/latest/download/lithium-desktop-linux-arm64.tar.gz), extract the archive, and run **Install Lithium**.
-
-See [the desktop download](docs/TECHNICAL.md#the-desktop-download) for Dev builds and existing installs.
+- **macOS on Apple silicon.** Download [Lithium for Mac](https://github.com/john-ezra/lithium/releases/latest/download/lithium-desktop-macos-arm64.dmg), drag **Lithium** to **Applications**, and open it. The Mac app bundles `lithiumd` and the `lithium` terminal command together, so skip the terminal install below.
+- **Linux x64 and ARM64.** Download [Linux x64](https://github.com/john-ezra/lithium/releases/latest/download/lithium-desktop-linux-x64.tar.gz) or [Linux ARM64](https://github.com/john-ezra/lithium/releases/latest/download/lithium-desktop-linux-arm64.tar.gz), extract the archive, and run **Install Lithium**. On Linux, the desktop and terminal apps share one `lithiumd` daemon, so you can install both without splitting your history.
 
 ### Terminal on Linux and macOS
+
+Install the Stable release of `lithiumd` and `lithium`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh
 ```
 
-For a daemon-only server, pass `--headless`:
+For a server that runs only `lithiumd`, pass `--headless`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh -s -- --headless
 ```
 
-See [the install script](docs/TECHNICAL.md#the-install-script) for Dev builds, `mise`, unattended flags, and [migrating from the older combined package](docs/TECHNICAL.md#from-the-older-combined-package).
+Pass `--dev` for Dev builds, such as `sh -s -- --dev`. See [Installing in the manual](docs/TECHNICAL.md#installing) for Dev desktop downloads, `mise` installs, unattended flags, `lithium doctor`, and `lithium uninstall`.
 
 ### Windows
 
-Windows builds are experimental and not published to releases yet. [Build from source](docs/TECHNICAL.md#building) on Windows until one is. Once published, install from PowerShell:
-
-```powershell
-irm https://raw.githubusercontent.com/john-ezra/lithium/main/install.ps1 | iex
-```
-
-Run `lithium doctor`, or `lithiumd doctor` without the terminal app, to check your install. Run `lithium uninstall` to remove Lithium; it previews changes and keeps local data by default. See [checking an installation](docs/TECHNICAL.md#checking-an-installation) and [uninstalling](docs/TECHNICAL.md#uninstalling).
+Windows x86-64 support is experimental and has no published release binaries yet. Build from source on Windows until releases include a Windows archive. See [Windows in the manual](docs/TECHNICAL.md#windows) for current limitations and [Building from source on Windows](docs/DEVELOPMENT.md#building-from-source-on-windows) for build instructions.
 
 ## Getting started
 
-Open the desktop app or run `lithium` in your project folder. Choose **Start working on this machine**, enable a signed-in agent, and add your folder. The local daemon starts on its own.
+Open the desktop app, or run `lithium` from a project folder in your terminal. Choose **Start working on this machine**, enable a signed-in agent, and add your folder. Lithium starts `lithiumd` for you.
 
-![Lithium offers local work, forming a group with another machine, and joining an existing group](docs/FIRST-LAUNCH.png)
+Every action works with the mouse, from the command palette (`Ctrl+K`), or through the two-step **Leader** shortcut menu (`Ctrl+Space` on Linux and Windows, `Ctrl+X` on macOS).
 
-Follow [Your first project](docs/GETTING-STARTED.md#your-first-project) to ask how your project runs, check the answer against your files, and review a small change. You can follow along without Git.
-
-Press and release **`Ctrl+Space`**, or **`Ctrl+X`** on macOS, to open the shortcut menu. This first key is the *leader*. Follow it with a category letter and an action letter, like `Leader t n` for a new thread or `Leader s h` for in-app **Help**. Use `Ctrl+P` to search everything, `Ctrl+K` for commands, and `Leader k` for **Keyboard shortcuts**.
-
-See the [technical manual](docs/TECHNICAL.md) for CLI commands, configuration, keybindings, and building from source.
+- [Getting Started](docs/GETTING-STARTED.md): your first project and day-one essentials.
+- [User Guide](docs/GUIDE.md): everyday workflows, diffs, Git worktrees, skills, multiple accounts, subscription-pooling proxies, and Linear.
+- [Machines and Phone](docs/MACHINES.md): linking multiple computers and pairing an iPhone.
+- [Manual](docs/TECHNICAL.md): install options, CLI commands, settings, files, login services, and keyboard shortcuts.
+- [Privacy Policy](PRIVACY.md): what Lithium stores locally and what leaves your machine.
 
 ## Connect your machines
 
-Press `Leader s p` to form or join a group. Its members and their roles are under **Settings > Group > Members & roles**. Pair only your own machines. Full members can run agents under the accounts signed in on other machines, and [Anthropic's terms](https://www.anthropic.com/legal/consumer-terms) prohibit sharing yours.
+Press `Leader s p` to form or join a machine group, and manage its members under **Settings > Group > Members & roles**.
 
-Tailscale is the easiest way to connect. It finds Lithium on devices signed in to your own Tailscale account; request access once and approve the device on any full member. On a local network, generate a five-minute one-time pairing link instead.
+Each computer in a group gets one of three roles:
 
-Pick one always-on full member as your **hub** to manage membership and introduce machines. Each machine gets a role, defaulting to **Worker** for delegated tasks only. Set a machine to **Both** for local agents and full access, or **Controller** to drive remote projects without local agents. See [machine roles](docs/TECHNICAL.md#what-a-machine-is-for).
+- **Worker.** The default role. Runs delegated tasks from your other machines and doesn't control remote projects.
+- **Controller.** Drives projects and agents on your other computers without running local agent CLIs.
+- **Both.** Runs local agents and controls projects across the group.
+
+Machines set to **Controller** or **Both** are **full members** of the group. They can start threads and approve actions on any linked computer. Pick one always-on full member as your **hub** to manage group membership and introduce machines when they reconnect.
+
+Tailscale is the simplest way to connect across networks. Lithium finds devices signed in to your own Tailscale account, so you request access once and approve the device on any full member. On a local network, generate a five-minute one-time pairing link instead.
+
+> [!WARNING]
+> Pair only your own machines. Full members can run agents under the accounts signed in on your other computers, and [Anthropic's consumer terms](https://www.anthropic.com/legal/consumer-terms) prohibit sharing your login with anyone else.
+
+See [Machines and Phone](docs/MACHINES.md) for setup steps and [Machine roles](docs/MACHINES.md#machine-roles) for details on roles and hubs.
 
 ## License and contributions
 
-Lithium is source-available under [FSL-1.1-MIT](LICENSE.md). You can use it for free at home and at work, and read, modify, and share the code under the license. Offering Lithium or a derivative as a competing commercial product or service needs separate permission. Each version converts to MIT two years after release. Third-party material keeps its own license.
+Lithium is source-available under [FSL-1.1-MIT](LICENSE.md). You can use it for free at home and at work, and read, modify, and share the code under the license. Offering Lithium or a derivative as a competing commercial product or service requires separate permission. Each version converts to MIT two years after release, and third-party material keeps its own license.
 
 Lithium is an independent product, not endorsed by Anthropic, OpenAI, or Google. Your use of each agent stays under your agreement with its provider.
 
-Before opening a pull request, read [CONTRIBUTING.md](CONTRIBUTING.md). You keep your copyright and let Null.ltd release your contribution under MIT sooner.
+Before opening a pull request, read [CONTRIBUTING.md](CONTRIBUTING.md). You keep your copyright and let Null.ltd release your contribution under MIT sooner. See [Developing Lithium](docs/DEVELOPMENT.md) to build and test from source.

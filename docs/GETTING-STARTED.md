@@ -1,268 +1,202 @@
 # Getting Started
 
-Lithium brings Claude Code, Codex, and Antigravity together across your computers. The terminal and desktop apps share the same conversations and keyboard shortcuts. You can start work in one and pick it up in the other.
+Lithium puts Claude Code, Codex, and Antigravity in one workspace across your computers, with the same threads and shortcuts in both the desktop and terminal apps. This guide walks you through adding your first project, reviewing an agent edit, and learning the essentials you'll use on day one.
 
-[Install Lithium](../README.md#installing) on Linux or macOS. You sign in with your agent provider. There is no Lithium account, no relay, and no analytics.
+## How Lithium fits together
+
+Three pieces work together on each machine:
+
+- **Your agent CLIs.** `claude`, `codex`, and `agy` do all the AI work under your own accounts, settings, and skills. There is no Lithium account, no relay server, and no analytics.
+- **The background daemon (`lithiumd`).** One local daemon owns your agents, terminals, and thread history, so active work keeps going after you close the app.
+- **The app.** Both the desktop app and the terminal app connect to `lithiumd`, so you can start a task in one and pick it up in the other.
+
+You'll see three core terms throughout the interface:
+
+- **Project.** A folder on disk that you work in.
+- **Thread.** One conversation with an agent inside a project.
+- **Workspace.** The center area showing your active thread alongside any open diffs, files, or terminals.
+
+![How Lithium connects apps, the local daemon, agents, and linked machines](ARCHITECTURE.svg)
+
+## Before you start
+
+Install and sign in to at least one provider CLI on the computer that holds your code. If you already use it in a terminal, Lithium reuses that login, config, and set of skills. Otherwise install one and run its command in a terminal to sign in:
+
+| Agent | Command | Install |
+| --- | --- | --- |
+| Claude Code | `claude` | [Native installer](https://code.claude.com/docs/en/setup) |
+| Codex | `codex` | [Codex CLI](https://developers.openai.com/codex/cli/) |
+| Antigravity | `agy` | [Antigravity CLI](https://antigravity.google/download) |
+
+Next, [install Lithium](../README.md#installing) on Linux or macOS. If this machine will only control agents running on your other computers, skip the local agent CLIs and go straight to [Machines and Phone](MACHINES.md) after installing Lithium.
 
 ## Your first project
 
-Pick a folder you already work in. You'll ask an agent how to run the project, check the answer against your files, then add the instructions to the project's README. The screenshots show Atlas, an example app that maps hiking trails. You can follow along in your own folder without Git.
+Pick a folder you already work in. You'll ask an agent how the project runs, check the answer against your files, and review a small edit. The screenshots show Atlas, an example app that maps hiking trails, and you can follow along in any folder even without Git.
 
 ### Choose an agent
 
-You need one agent on the computer that holds your files. If you already use it in a terminal, Lithium uses the same login, settings, and skills. Otherwise, install one of the following and run its command in a terminal to sign in.
-
-| Agent | Command |
-| --- | --- |
-| [Claude Code](https://code.claude.com/docs/en/setup) | `claude` |
-| [Codex](https://developers.openai.com/codex/cli/) | `codex` |
-| [Antigravity](https://antigravity.google/download) | `agy` |
-
-Open the desktop app or run `lithium` from your project folder in a terminal. On the welcome screen, choose **Start working on this machine**. If your files live on another computer, see [Several machines](#several-machines).
+Open the desktop app, or run `lithium` from your project folder in a terminal. On the welcome screen, choose **Start working on this machine**.
 
 ![Welcome to Lithium with Start working on this machine selected](FIRST-LAUNCH.png)
 
-Choose your agent with the arrow keys and press `Enter`. **Installed · Enable** means Lithium found the program. You can leave the others marked **Missing**.
+Select your agent with the arrow keys or mouse and press `Enter`. **Installed · Enable** means Lithium found the CLI on your system. You can leave the others marked **Missing**.
 
 ![Choose an agent with Claude installed and Codex and Antigravity missing](FIRST-AGENT.png)
 
-If your agent still shows as **Missing** after you install it, choose **Skip for now**. Open **Settings > This machine > Providers**, choose **Refresh providers**, then enable your agent there.
+> [!NOTE]
+> If an agent you installed still shows as **Missing**, choose **Skip for now**. Open **Settings > This machine > Providers**, choose **Refresh providers**, and enable your agent there.
 
 ### Add your folder
 
-In Lithium, a *project* starts with a folder. During setup, **Add project** opens after you choose an agent. It suggests the folder you ran `lithium` from.
+After you choose an agent, **Add project** opens. It starts in the folder you ran `lithium` from in the terminal, or in your home folder (`~/`).
 
-If you finished or skipped setup, press `Ctrl+K`, type `Add project`, and press `Enter`. The browser starts in your home folder (`~/`).
+Type or paste a path in the box at the top, and press `Tab` to complete a partial folder name when no subfolder is highlighted. To browse the list below, use the arrow keys and press `Enter` to open a highlighted subfolder or move up with `..`. In the desktop app, you can click folders directly. Once the top box shows the folder you want and no subfolder is highlighted, press `Enter` to add it. You can also press `Alt+Enter` at any time to add the path in the box. Lithium creates the folder if it doesn't exist yet.
 
-Check the path at the top. To change it, paste the full path or use the arrow keys and `Enter` to browse. Once the path shows the folder you want, press `Enter` to add it. Lithium creates the folder if it doesn't exist.
+Want to try a quick question without picking a folder? Choose **Start without a project** to open a thread in a temporary scratch folder. On desktop, click the button; in the terminal app, press `Esc`.
 
 ![Add project with the path ending in Atlas, its docs, src and tests folders below it, and no subfolder selected](FIRST-PROJECT.png)
 
-Adding an existing folder leaves your files unchanged. The agent works directly in that folder, on the current branch if you use Git. It reads the same instructions, such as `CLAUDE.md` or `AGENTS.md`, that it uses outside Lithium.
+Adding an existing folder leaves your files untouched. The agent works right inside that folder, on its current Git branch if you use Git, and reads the same instructions (`CLAUDE.md`, `AGENTS.md`, and similar files) that it uses outside Lithium.
+
+> [!TIP]
+> Skipped setup or want to add another folder later? Press `Ctrl+K` to open the command palette, type `Add project`, and press `Enter`, or press `Leader p n`.
+
+### The workspace at a glance
+
+![The Lithium desktop workspace showing the Projects sidebar, the Atlas thread conversation, and the Details panel](WORKSPACE.png)
+
+Here is how the main window is laid out in both apps:
+
+- **Projects** on the left lists your projects and threads, newest activity first, with **Settings**, **Usage**, and **Help** at the bottom.
+- **Workspace** in the center holds your active conversation and any companion panes you open beside it, such as diffs, files, or terminals.
+- **Details** on the right shows the thread's permissions, context size, live provider limits, tasks, running commands, subagents, linked pull requests and issues, and loaded skills. Quick buttons at the bottom under **Panes** open **New pane**, **Changes**, and **Terminal**.
+
+You can trigger actions in three ways:
+
+- **Click in the interface.** Buttons, file links, tabs, and dialogs work with the mouse in both apps.
+- **Press `Ctrl+K`.** Opens the command palette so you can type any action name, such as `Add project` or `Show changes`.
+- **Press `Ctrl+P`.** Jumps across projects, threads, commands, settings pages, and messages on the machine running your open thread.
 
 ### Ask about the project
 
-During setup, **Permissions** opens next. Choose **Supervised** to review commands and file changes. Your [permission mode](#permissions) becomes the default for new conversations on this machine.
+During setup, **Permissions** opens next. Choose **Supervised** so the agent asks before running commands or editing files. Your choice becomes the default for new threads on this machine.
 
 ![Permissions with Supervised selected for new conversations on this machine](FIRST-PERMISSIONS.png)
 
-You're ready to start a *thread*, a conversation with an agent in this project. Type a question in the message box and press `Enter`.
+Type a read-only question in the message box and press `Enter`:
 
 > What does this project do, and how do I run it locally? Link to the files you used. Don't change anything.
 
 If you skipped setup, **Permissions** opens the first time you try to send. Choose a mode, then press `Enter` again to send your draft.
 
-If **Approval waiting** appears, press `Tab` to read the request. Use the left and right arrows to choose **Allow once** or **Deny**, then press `Enter`.
+If **Approval waiting** appears in the conversation, press `Tab` to inspect the request. Pick **Allow once** or **Deny** with the arrow keys or mouse, then press `Enter`.
 
 ![In the Atlas thread, the agent links to README.md and the Makefile and explains how to start the map with make serve](FIRST-REPLY.png)
 
-Click a file link in the reply to read it. In Atlas, the Makefile tells us how to start the app, but the README leaves that step out. Press `Esc` to close the file and return to the conversation.
+Click a file link in the reply to open it in a pane beside the conversation. In Atlas, the `Makefile` explains how to start the app, while `README.md` leaves that step out. Press `Esc` to close the preview pane and return to the thread.
 
 ### Make a small change
 
-Pick a small edit you can check. In Atlas, we can add the missing instructions by sending a follow-up in the same thread. The agent can refer back to the steps it just found.
+Send a follow-up in the same thread so the agent can use what it just read:
 
 > Add a short "Run locally" section to README.md with those steps. Change only that file.
 
-When the agent asks to edit the file, press `Tab` and check the path and the proposed change. Use `Ctrl+PageDown` to read any further pages. Choose **Allow once** if the edit looks right.
+When the agent asks to edit `README.md`, press `Tab` to open the approval card and check the path and proposed diff. Longer diffs split into pages, marked with labels like `Page 2 of 2` at the bottom of the preview. Press `Ctrl+PageDown` and `Ctrl+PageUp` to move between pages. Choose **Allow once** to apply the edit, **Deny** to reject it, or **Deny with feedback** to tell the agent what to change.
 
 ![The second page of the proposed edit to Atlas/README.md with Allow once selected](FIRST-APPROVAL.png)
 
 ### Check the result
 
-Open `README.md` in your editor or click its link in the reply. Check that the instructions match the project. You can ask for a revision in the same thread, such as "Add a step explaining how to stop the server."
+Click the `README.md` link in the reply or check it in your editor to verify the new section. If something looks off, ask for a revision in the same thread.
 
-If your folder is a Git repository with at least one commit, press `Ctrl+K`, type `Show changes`, and press `Enter`. The first view compares your files with the commit where the thread started, so it can include earlier edits. Press `←` to see just the latest turn, the work since your last message. Press `Esc` to close the pane.
+In a Git repository with at least one commit, open the diff by clicking **Changes** under **Panes** in the right panel, or by pressing `Ctrl+K`, typing `Show changes`, and pressing `Enter`. The first view compares your files with the commit where the thread started, so it can include earlier edits. Press `←` to see just the latest turn, and press `Esc` to close the pane.
 
 ![Changes in the latest turn shows five lines added to README.md and no other files changed](FIRST-CHANGES.png)
 
 ### Pick up where you left off
 
-You can close either app while an agent works. Lithium starts a background program, `lithiumd`, that keeps agents and terminals running. Quitting discards unsent drafts, so copy any you want to keep first.
+Close the app whenever you want, even while an agent is mid-turn. Because `lithiumd` keeps running in the background, your agents and terminals stay alive.
 
-When you reopen Lithium, select the conversation under **Projects** or press `Ctrl+P` and choose it under **Recent Threads**. You can also type part of its title and press `Enter` on the matching thread.
+> [!NOTE]
+> Quitting the app discards unsent drafts in the message box, so copy anything you haven't sent yet before closing it.
+
+When you reopen Lithium, select the thread in the **Projects** sidebar, or press `Ctrl+P` to pick it under **Recent Threads**. You can also type part of its title and press `Enter`.
 
 ![Run Atlas locally selected under Recent Threads in search](FIRST-THREAD.png)
 
-For a different task in the same project, press `Ctrl+K`, type `New thread`, and press `Enter`. You get a fresh conversation in the same folder. If you want to keep two sets of edits apart, start the new thread in a [Git worktree](#git-worktrees-and-pull-requests).
+To start a second task in the same project, click **+** next to **Projects** in the desktop sidebar, or press `Ctrl+K`, type `New thread`, and press `Enter`. You get a fresh conversation in the same folder. If you want two threads to edit files at the same time without colliding, use a [Git worktree](#parallel-work-with-git-worktrees).
 
 ## Finding your way
 
-Both apps share three columns. **Projects** on the left lists threads by project, newest activity first, with **Settings**, **Usage**, and **Help** at the foot. The center **workspace** holds your conversation and any panes beside it. **Details** on the right shows the thread's model, permissions, context size, live limits, tasks, agents, running commands, linked pull requests and issues, and loaded skills.
-
-Keyboard and mouse work everywhere. In the desktop app, click outside a dialog to close it. Three keys reach everything else:
-
-- The *leader* key opens the [shortcut menu](SHORTCUTS-TERMINAL.png). Press and release `Ctrl+Space` on Linux and Windows, or `Ctrl+X` on macOS, then press a category letter and an action letter. `Leader t n` starts a new thread. Pause after either step to see what comes next, or type straight through once you know it. Unavailable actions are dimmed, and `Esc` steps back.
-- `Ctrl+P` searches. It finds commands, settings pages, projects, and threads, and the messages on the machine that runs the thread you have open.
-- `Ctrl+K` opens the command palette. Type an action such as "rename".
+You don't need to memorize keyboard chords to get around. Press and release the **Leader** key (`Ctrl+Space` on Linux and Windows, `Ctrl+X` on macOS) to open the shortcut menu. Press a category letter and then an action letter, such as `Leader t n` for a new thread. Pause after either key to read what comes next, or type straight through once a sequence sticks. Unavailable actions are dimmed, and `Esc` steps back.
 
 ![The Shortcuts menu in the desktop app, listing ten categories by letter, then Keyboard shortcuts](SHORTCUTS-DESKTOP.png)
 
-An embedded terminal keeps `Ctrl+P` and `Ctrl+K` for its shell, so use `Leader f f` and `Leader f c` there. If a Linux input method like fcitx5 claims `Ctrl+Space`, free it there or pick another leader in [custom keybindings](TECHNICAL.md#custom-keybindings).
+![The Thread category inside the Shortcuts menu showing actions such as New thread, Pin thread, and Fork from a reply](SHORTCUTS-DESKTOP-THREAD.png)
 
-Help lives in the app. Click **Help** at the foot of Projects or press `Leader s h` for a guide to each feature, shown with your own keys. `Leader k` opens [Keyboard shortcuts](KEYBOARD-SHORTCUTS.png), which lists every shortcut with those for your current view first. The manual has the [full table of commands and keys](TECHNICAL.md#keys).
+The terminal app uses the same categories in the [terminal shortcut menu](SHORTCUTS-TERMINAL.png). Press `Leader k` at any time to open [Keyboard shortcuts](KEYBOARD-SHORTCUTS.png), which puts the shortcuts for your current view at the top.
 
-![Help in the desktop app on Getting started, which offers this guide, the shortcut menu, search and the command palette, beside the list of topics](HELP.png)
+In-app **Help** lives at the bottom of **Projects**, or press `Leader s h`. Typing in **Help** searches every topic and shortcut using your own keybindings.
 
-## What you can do
+![Help in the desktop app on Getting started, showing the search box and list of feature topics](HELP.png)
 
-Each section says what a feature is for and how to begin. Where a feature needs something, such as Git or a second machine, the section says so.
+Inside an embedded terminal, `Ctrl+P` and `Ctrl+K` go to the shell, so use `Leader f f` and `Leader f c` instead. See [Keyboard shortcuts](TECHNICAL.md#keys) in the manual for the complete list of commands and custom keybinding options.
 
-### Projects and threads
+## Day-one essentials
 
-Add a folder as a project with `Leader p n`. Lithium opens a blank conversation for a new project. Use `Leader t n` to start another thread in it.
+### Agents, models, and permissions
 
-To try an idea without choosing a folder, press `Esc` in **Add project** during first setup, or choose **Start without a project** in the desktop app. After setup, `Leader t w` starts a thread without a project. Each gets a scratch folder under `~/.lithium/scratch`. `Leader p t` turns that folder into a project later.
+A thread uses one agent and model at a time, and you can switch mid-thread without losing your place. Click the model or permissions pill at the bottom of the message box, type `/model` or `/permissions`, or press `Leader a m` for models and `Leader a p` for permissions. Press `Ctrl+F` in the model picker to star favorites. When you switch to another provider mid-thread, the new agent receives the conversation so far.
 
-The mark beside a thread says where it stands: working, finished with a reply you have not read, waiting for your approval or an answer, or failed.
+| Mode | What the agent can do |
+| --- | --- |
+| **Supervised** | Asks before running commands or editing files. Good default for everyday work. |
+| **Full access** | Runs commands and edits files without asking. Best for trusted tasks or isolated worktrees. |
+| **Plan** | Toggle in the permissions picker that asks the agent to propose a plan before changing anything. |
 
-To see what is waiting for you across every project, press `Leader v g`. The threads are then listed by that standing instead of by project: **Needs you** first, then **Working**, then **Idle**, each thread naming its project. Pinned threads stay at the top and the Settled shelf at the bottom. The same keys list them by project again.
+**Auto-accept edits** and **Auto** are also in the permissions picker when you want file edits or routine actions approved without prompts while still reviewing commands.
 
-When a thread is done, put it away under `Leader t`:
+To add extra Claude Code or Codex logins on a machine, open **Settings > This machine > Providers > Launch options**. See [Usage, limits, and accounts](GUIDE.md#usage-limits-and-accounts) for managing multiple logins and provider limits.
+
+### Writing, steering, and rewinding messages
+
+- **Send and add lines.** Press `Enter` to send, and `Shift+Enter` on desktop or `Ctrl+J` in the terminal app for a new line.
+- **Inline menus.** Type `/` for Lithium commands, `$` to pick a skill, and `@` to mention a file in the thread's folder.
+- **Attachments.** Drop files onto the conversation, press `Leader m a` on desktop to open your file chooser, or paste an image from your clipboard with your normal paste shortcut on desktop or `Ctrl+V` in the terminal app.
+- **While the agent works.** Press `Enter` to steer the running turn with a new note. To wait until the turn finishes, press `Leader m q` or click **Queue**. To stop the turn right away, press `Leader t x` or click **Stop**. Messages that change the model, effort, permissions, or **Plan** setting join the queue instead of steering.
+- **Rewind a wrong turn.** Press `Leader m r` to edit and rerun from an earlier message when the provider supports it. In a worktree Lithium created, **Revert files too** also restores tracked files to that point, including your own edits.
+
+### Changes and terminals
+
+- **Diffs and inline comments.** Click **Changes** under **Panes** in the right panel or press `Leader g c`. Press `←` and `→` to move between individual turns and the whole thread. Press `c` in the diff to mark lines and leave a comment that attaches to your next message.
+- **Persistent terminals.** Click **Terminal** in the right panel or press `Leader v t` to open a shell in the thread's folder. Press `Leader v t` again or `Leader w h` to hide it while keeping your processes running, even after you quit Lithium. Press `Leader w x` to close a pane; closing a terminal asks before ending its shell.
+
+### Parallel work with Git worktrees
+
+Two threads in the same folder edit the same working tree and can overwrite each other's changes. Starting a thread in a Git worktree gives it a separate checkout on its own branch under `~/.lithium/worktrees`, so parallel work stays isolated.
+
+| Before your first message | Where the thread runs | When to use it |
+| --- | --- | --- |
+| **Same folder (branch)** (`Leader g b`) | Checks out the branch in your project folder for every thread using that folder. | Quick tasks or one active edit at a time. |
+| **New worktree** (`Leader g w`) | Creates a separate checkout on a new branch from your chosen base branch, without uncommitted local edits. | Running two or more coding tasks in the same repo at once. |
+
+See [Git, worktrees, and pull requests](GUIDE.md#git-worktrees-and-pull-requests) for cleaning up worktrees when archiving, project setup commands, syncing Git-ignored files, committing, and reviewing GitHub pull requests.
+
+### Organizing threads
+
+The icon beside each thread shows its status: working, unread reply, waiting for your approval or answer, or failed.
+
+Press `Leader v g` to group threads by status across every project, with **Needs you** first, then **Working**, then **Idle**. Press `Leader v g` again to return to the project list.
+
+To tidy up finished threads, open thread actions under `Leader t` or right-click a thread on desktop:
 
 - **Pin** keeps a thread at the top of the list.
-- **Settle** moves it to the Settled shelf at the bottom. A new message brings it back.
-- **Archive** hides it from Projects and search and ends its terminals. Restore it from **Settings > Archive**.
-- **Delete** removes it from Lithium's disk for good. Any transcript the provider keeps stays.
-
-#### A folder you already work in
-
-You can [add an existing folder](#add-your-folder) at any point, including a Git worktree you made yourself. Each worktree you add this way appears as its own project.
-
-Lithium lists only the threads it started. To pick up work from a conversation you started outside Lithium, ask the agent in that session to summarize where the work stands. Paste the summary into a new thread in the same folder.
-
-#### Without Git
-
-A project does not have to be a Git repository. Conversations, terminals, the file viewer, delegation, Linear issues, and scheduled tasks work in any folder. These need Git:
-
-- **Changes**, the diff of a turn or a thread.
-- Branches, worktrees, Git actions, and pull requests.
-- Sharing private files between checkouts.
-- Adding a project to another machine, which clones it from its Git remote.
-
-In a folder without Git, these are dimmed or say why they cannot run.
-
-### Agents and models
-
-A thread runs on one agent and one model at a time, and you can change both. `Leader a m` lists every model across the providers you have turned on, and `Ctrl+F` there stars a favorite. Reasoning effort, permissions, and **Plan** are under `Leader a` too. With Plan on, the agent proposes a plan before it changes anything.
-
-You can switch provider in the middle of a thread, for instance when one provider's limit runs out or you want a second model's view. The new agent receives the conversation so far. Each provider keeps its own session, so switching back picks up where that one left off.
-
-When the agent needs your approval or asks a question, press `Tab` to review it. Your draft stays as it was.
-
-**What it needs.** Each provider's program must be installed and signed in on the machine that runs the thread. Turn providers on under **Providers** in that machine's settings. Manage Claude Code and Codex logins under **Accounts** there, or press `Leader a s` in a thread to sign in again without losing your draft.
-
-#### Permissions
-
-Press `Leader a p` to change how much the agent can do without asking you in this thread.
-
-- **Supervised** asks before commands and file changes. Lithium offers it first.
-- **Auto-accept edits** approves file edits and asks before other actions.
-- **Auto** approves routine actions where the provider supports that, and asks otherwise.
-- **Full access** allows commands and edits without asking.
-
-### Messages
-
-Press `Enter` to send, and `Shift+Enter`, or `Ctrl+J` in the terminal app, for a new line. In the message box, `/` lists commands, `$` lists skills, and `@` mentions a file in the thread's folder. To attach files from your computer, drop them on the conversation, or on the terminal's window in the terminal app. In the desktop app, `Leader m a` opens your system's file chooser instead. `Ctrl+V` attaches an image from the clipboard.
-
-While the agent works you have three choices. `Enter` steers the running turn with your new message. `Leader m q` queues the message until the turn ends. `Leader t x` stops the turn. A message you send with a different model, effort, permission mode, or Plan setting is queued too.
-
-To take back a wrong turn, press `Leader m r` and choose an earlier message to edit from, where the provider supports it. In a worktree Lithium made, **Revert files too** also puts the files back as they were then, your own edits included. Files that Git ignores stay as they are.
-
-### Side chats, forks, and handoffs
-
-Four tools keep a long piece of work manageable.
-
-- A **side chat** is a second conversation beside a busy thread, for a question you do not want to interrupt the agent with. Type `/side` and your question, or press `Leader c n`. `Leader c a` attaches the chat to your next message in the main thread.
-- A **fork** starts a new thread from an earlier reply, to try another approach. Press `Leader t f`. Both threads work on the same files.
-- **Compact** asks the agent to summarize the earlier work when its context fills up, then continues in the same thread. Type `/compact` between turns.
-- A **handoff** starts a fresh thread from a briefing that the agent writes and you can edit. Type `/handoff`. The new thread keeps the folder, branch, model, and permissions, and none of the old conversation.
-
-### Checking the agent's work
-
-Press `Leader g c` to open **Changes**. The whole thread's diff can include edits you made before the thread began. Press `←` and `→` to move between turns and the whole thread. Mark lines in the diff to attach a comment to your next message.
-
-The whole thread's diff needs a Git repository with at least one commit. Lithium saves a checkpoint before and after each turn as a Git ref under `refs/lithium/checkpoints`, and leaves your files, index, and branches alone.
-
-Click a file path in the conversation, or press `Leader m l`, to read the file in a pane beside the thread. Markdown opens as a preview and pictures open as pictures. When the file is on the computer in front of you, you can also open it in your own editor.
-
-![A conversation beside a diff that spaces out webhook retries, with a question on line 13 and test results below.](CODE-REVIEW.svg)
-
-### Terminals and panes
-
-`Leader v t` opens a terminal in the thread's folder, and pressed again it hides the terminal. With a terminal focused, `Leader v n` opens another. A terminal keeps running when you hide it with `Leader w h` and when you quit the app. Closing one with `Leader w x` ends its shell, and Lithium asks first.
-
-Panes sit beside the conversation. Split, move, resize, and zoom them under `Leader w`, and press `/` in an empty pane to choose what it shows. Each thread remembers its own layout.
-
-Inside a terminal, press the leader twice to send that key to the shell.
-
-### Git, worktrees, and pull requests
-
-These need `git` on the machine that holds the checkout. Pull requests also need a signed-in `gh` there.
-
-Before a thread's first message, you choose where it works:
-
-- `Leader g b` picks or creates a branch in the project's folder. That checks the branch out for every thread using the folder.
-- `Leader g w` starts the thread in a new Git worktree, a second checkout of the same repository in a folder of its own. Use one when you want several threads on one repository at once without them editing the same files.
-
-Lithium makes the worktree under `~/.lithium/worktrees`, on a new branch named after your first message. The worktree starts from the branch you pick, or else the repository's default branch, so uncommitted changes in your own checkout do not come along. Lithium copies in the private files you chose for the project and runs the project's setup command. You set both under **Settings > Projects**. Deleting the thread offers to remove its worktree too, and the branch stays.
-
-Archiving keeps the worktree by default. To free up space, open **Settings**, choose the machine that runs the thread, and turn on **Thread defaults > Remove clean worktrees on archive**. This also applies to **Archive settled threads**. Lithium removes only worktrees it created for those threads. It keeps the worktree if Git finds uncommitted changes or untracked files, another unarchived thread uses it, or Lithium cannot confirm that removal is safe. The confirmation tells you why.
-
-The local branch and its commits stay, even if you never pushed them. **Ignored files disappear with the worktree**, including local `.env` files and installed dependencies. Unarchiving in **Settings > Archive** restores the conversation. To resume work, check out the branch in a worktree at its original path and restore any private files and dependencies you need.
-
-`Leader g g` commits, pushes, or opens a pull request. Leave the commit message blank and Lithium writes one. Once a thread has a pull request, `Leader g p` shows its diff, reviews, and checks. You can reply, rerun failed jobs, or merge from the same pane.
-
-### Delegation
-
-An agent can hand part of its work to another agent, on another provider or another machine. Ask for it in plain words, such as "have Codex review these changes". One model checking another's work is the usual reason. `Leader a a` shows the subagents beside your conversation, and one mark on the parent thread covers them all.
-
-![Side by side in Lithium, Codex fixes an installer on Linux and Claude Code tests it on a Mac mini.](DELEGATION.svg)
-
-Delegating to another provider needs that provider turned on. Delegating to another machine needs the two linked, which the next section covers.
-
-### Several machines
-
-Link your own computers into a group and you can work across them. A desktop can do the work while you watch from a laptop that has no agents and no Git. A thread can run on a Mac because the tests need macOS.
-
-Press `Leader s p` to form or join a group. Its members and their roles are under **Settings > Group > Members & roles**. The machines reach each other over Tailscale or your local network, directly and encrypted, with no relay. Pair only your own machines. A full member can run agents under the accounts signed in on the others.
-
-Each machine has a role. A **Worker**, the default, only takes delegated tasks. A **Controller** drives projects on other machines and runs no agents itself. **Both** runs agents and drives other machines. One full member that stays on is the **hub**, which manages membership.
-
-Once machines are linked, `Leader p m` picks the machine a new thread runs on. `Leader p a` adds a project to another machine, which clones it there from its Git remote. Conversations, files, and terminals stay on the machine that runs them.
-
-See [connecting your machines](../README.md#connect-your-machines) and [machine roles](TECHNICAL.md#what-a-machine-is-for).
-
-### Skills and instructions
-
-A skill is a set of instructions for a particular job. Type `$` in the message box to choose one. Lithium offers the skills the provider finds on the machine that runs the thread, so the ones you already have appear with no setup. **Details** lists the skills a thread has loaded.
-
-If you use several providers or machines, Lithium can keep one library of skills and instructions and link it into each provider's own folders. It is off until you turn it on, under **Installed skills** in a machine's settings or, for a whole group, under **Settings > Group > Skills library**. Lithium shows what will change before it changes anything. The manual covers [agent configuration](TECHNICAL.md#agent-configuration).
-
-### Usage and limits
-
-Each provider limits how much you can use. **Details** shows the limits for the open thread. `/usage`, or `Leader a u`, shows them for every provider on the thread's machine, with token totals and an estimated cost across your group. The cost is an estimate at API prices, never what a subscription charges.
-
-You can add separate Claude Code and Codex logins under **Accounts**, or route requests through a [proxy](TECHNICAL.md#proxies) you run.
-
-### Linear issues
-
-If you track work in Linear, connect it once for the group under **Settings > Group > Linear** with a personal API key. Then press `Leader p i` and `t` to choose teams for a project.
-
-The Issues page lists the open issues of the teams you have chosen. Link one to the open thread and it shows in **Details**, or start a new thread from an issue. Agents working in that project can read, file, edit, and comment on issues themselves.
-
-### Scheduled tasks
-
-A scheduled task sends a prompt on a timetable, for work you want done without asking each time. Create one under **Settings > Scheduled tasks** with a prompt, a project, and a schedule. Each run starts a new thread with Full access, so write the prompt with that in mind. In a Git project, a run can work in a new worktree, which keeps each run's changes apart.
-
-### Settings and updates
-
-`Leader s s` opens Settings. Type to search every page and option. Both apps check for updates when they start and install nothing until you confirm, under **Settings > Updates** or with `Leader s u`.
-
-On Linux and macOS, Lithium asks the machine doing the work to stay awake, even on battery. You can still lock the screen and let the display turn off. To opt out, open **Settings**, choose **This machine** or a computer under **Remote machines**, then turn off **Keep awake while agents work** under **Thread defaults**. See [when the machine can sleep](TECHNICAL.md#keeping-a-machine-awake).
+- **Settle** moves it to the **Settled** shelf at the bottom until a new message brings it back.
+- **Archive** hides it from **Projects** and search and ends its terminals. Restore archived threads anytime from **Settings > Archive**.
 
 ## Where to go next
 
-- **Help** in the app, `Leader s h`, explains each feature with your own keys.
-- The [technical manual](TECHNICAL.md) is the reference for commands, settings, files, and keys.
-- The [privacy policy](../PRIVACY.md) says what Lithium stores and sends.
+- [User Guide](GUIDE.md): side chats, forks, handoffs, checkpoints, subagents and delegation, skills libraries, multiple accounts, subscription-pooling proxies, Linear issues, and scheduled tasks.
+- [Machines and Phone](MACHINES.md): link your computers over Tailscale or a local network, assign machine roles, and pair an iPhone.
+- [Manual](TECHNICAL.md): install options, CLI flags, settings, file paths, login services, and the full keyboard shortcut table.
