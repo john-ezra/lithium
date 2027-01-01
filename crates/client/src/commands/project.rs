@@ -5,7 +5,7 @@ use crate::machine::{Machine, ProjectAt, ThreadAt};
 use crate::response::project::ProjectResponse;
 use crate::response::{self, Response};
 use lithium_protocol::request::ProjectChange;
-use lithium_protocol::{Call, Defaults, Ended, ProjectAction, ProjectId, Streamed, request};
+use lithium_protocol::{Call, Defaults, Ended, ProjectAction, ProjectId, Streamed, WorkflowAsk, request};
 
 impl Daemons {
     /// `~` names the home directory on the daemon's machine; any other path is absolute. A missing folder is made with
@@ -75,6 +75,13 @@ impl Daemons {
     /// Ends the adding under way on `machine` for that folder, which [`Self::add_checkout`]'s ticket then hears.
     pub fn stop_checkout(&self, machine: Machine, folder: String) -> bool {
         self.send(machine, request::StopCheckout { folder })
+    }
+
+    /// The workflows the machine keeps of the project, and what is done with them.
+    pub fn project_workflows(&self, at: ProjectAt, ask: WorkflowAsk) -> Result<Ticket, NotSent> {
+        self.call(at.machine, request::ProjectWorkflows { project: at.id, ask }, |_, _, answered| {
+            Some(response::read(answered, |answer| Response::Project(ProjectResponse::Workflows(answer))))
+        })
     }
 
     /// Overrides, for the project's new threads, the daemon's defaults and what it remembers. Answered once the list

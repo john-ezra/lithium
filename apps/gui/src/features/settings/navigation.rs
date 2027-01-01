@@ -67,6 +67,14 @@ impl Settings {
         })
     }
 
+    /// What shows has changed whole: it shows from its top, or as little below it as brings the marked row into view.
+    pub(super) fn show_from_top(&self, cx: &App) {
+        self.scroll.set_offset(Default::default());
+        if let Some(act) = self.cursor {
+            self.reveal(&self.lines(cx), Mark::Act(act), false, cx);
+        }
+    }
+
     fn reveal(&self, lines: &[Line], mark: Mark, leading: bool, cx: &App) {
         let scroll = if self.page.is_none() && !self.searching(cx) { &self.sidebar } else { &self.scroll };
         let mut first = 0;

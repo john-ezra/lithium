@@ -567,7 +567,7 @@ impl ItemDisplay {
             Body::Plain(text) => {
                 // A message of pictures alone keeps no empty row above them.
                 let said = shown_text(item).into_owned();
-                text.visible(!said.is_empty()).set_text(said);
+                text.visible(!said.is_empty()).set_text(placing_words(said, &item.attachments, theme));
             }
             Body::Note(text) => {
                 let words = words::note(item, |text| one_line(app, text)).unwrap_or_else(|| printable(&item.text));
@@ -628,9 +628,13 @@ impl ItemDisplay {
             let unmarked = if let Body::Plain(_) = body { theme.surface } else { Color::TRANSPARENT };
             column.bg(if drawing.marked == Some(Mark::Message(id)) { theme.highlight_bg } else { unmarked });
         }
-        if let Body::Plain(_) | Body::Note(_) | Body::Wake(_) | Body::Failure(_) | Body::Markdown(..) = body {
-            for attachment in &item.attachments[*attached..] {
-                let label = attachment_text(attachment);
+        if let Body::Plain(_) | Body::Note(_) | Body::Wake(_) | Body::Failure(_) | Body::Markdown(..) = body
+            && *attached < item.attachments.len()
+        {
+            // Only the words of a message the user sent place what it carries.
+            let words = if let Body::Plain(_) = body { shown_text(item) } else { Cow::Borrowed("") };
+            let carried = Carried::of(&words, &item.attachments);
+            for (attachment, number) in &carried.0[*attached..] {
                 match picture::pictured(attachment) {
                     Some(kept) => {
                         let gallery = gallery.get_or_insert_with(|| {
@@ -638,11 +642,14 @@ impl ItemDisplay {
                             column.add(&gallery.view);
                             gallery
                         });
-                        let at = gallery.add(app, pictures, kept, &label, picture_room);
+                        let at = gallery.add(app, pictures, kept, &attachment_text(attachment), picture_room);
                         hung.push((Hangs::Under(id), at..at + 1));
                     }
-                    None => _ = column.add(&Text::new(app, label).fg(theme.muted)),
+                    None => _ = column.add(&Text::new(app, carried_line(attachment, *number)).fg(theme.muted)),
                 }
+            }
+            if let Some(gallery) = gallery {
+                gallery.number(theme, carried.pictures());
             }
             *attached = item.attachments.len();
         }

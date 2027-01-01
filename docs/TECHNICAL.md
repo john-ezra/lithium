@@ -409,6 +409,10 @@ Configure a setup command under **Settings > Projects**. The daemon runs it in y
 - **Private file sharing.** Under **Settings > Projects > Environment**, Lithium syncs selected untracked, Git-ignored regular files up to 1 MiB directly between opted-in checkouts and copies them into new worktrees before the setup command runs.
 - **Project secrets.** The masked secrets dialog writes values to a Git-ignored `.env`, `.env.*`, or `.dev.vars` file without recording them in chat history or logs. Commands and agents with file access can still read that file.
 
+#### Workflows
+
+**Settings > Projects > Workflows** lists a project's workflows with their steps and scripts, and exports, imports, and removes them. An exported file is the bare Lua script, UTF-8, at most 100,000 characters. The app reads and writes it on its own machine and sends only the script to the project's daemon.
+
 #### Linear and scheduled tasks
 
 - **Linear.** Connect one personal API key for full members under **Settings > Group > Linear**, then press `Leader p i` and `t` to assign teams per project. Checkouts match across machines by primary Git remote.

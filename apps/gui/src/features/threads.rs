@@ -27,7 +27,7 @@ use lithium_client::client::{Notice, Part, Ticket};
 use lithium_client::daemons::Page;
 use lithium_client::data::ThreadPlace;
 use lithium_client::down;
-use lithium_client::listing::{self, Beside, By, DraftId, Listing, Row, Spot};
+use lithium_client::listing::{self, Beside, By, DraftId, Listing, ReadHere, Row, Spot};
 use lithium_client::machine::{ProjectAt, ThreadAt};
 use lithium_client::unsent::{DraftOf, has_draft};
 use prompts::Asking;
@@ -96,14 +96,16 @@ impl Threads {
     }
 
     fn listing(&self, read: &Listed, cx: &App) -> Listing {
-        let here = listing::row_shown(read.list(), read.family(), Showing::global(cx).page().thread());
-        Listing::Projects { here, open: self.settled_open, by: preferences::threads_by(cx) }
+        let showing = Showing::global(cx);
+        let here = listing::row_shown(read.list(), read.family(), showing.page().thread());
+        Listing::Projects { here, read: showing.read_here(), open: self.settled_open, by: preferences::threads_by(cx) }
     }
 
     /// The rows by project with the shelf open, whatever the list shows: every settled thread, and every project that
     /// has a row of its own there.
     fn every_row<'a>(&self, read: &'a Listed, cx: &App) -> Vec<Row<'a>> {
-        self.ordered(read, Listing::Projects { here: None, open: true, by: By::Project }, cx)
+        let every = Listing::Projects { here: None, read: ReadHere::default(), open: true, by: By::Project };
+        self.ordered(read, every, cx)
     }
 
     fn ordered<'a>(&self, read: &'a Listed, listing: Listing, cx: &App) -> Vec<Row<'a>> {

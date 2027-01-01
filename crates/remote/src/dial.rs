@@ -42,11 +42,45 @@ pub async fn dial_any<T, F: Future<Output = Result<T, Fault>>>(
     first: Option<SocketAddr>,
     handshake: impl Fn(TcpStream) -> F,
 ) -> Result<(SocketAddr, T), Vec<(SocketAddr, Fault)>> {
+    dial(listed, first, handshake, None).await
+}
+
+/// Time spent waiting across all addresses. A race for the first TCP connection counts once, and every handshake
+/// counts, even one that timed out before another address answered.
+#[derive(Default)]
+pub struct DialTimes {
+    pub tcp: Duration,
+    pub handshake: Duration,
+    pub handshake_count: usize,
+}
+
+async fn measured<T>(total: Option<&mut Duration>, work: impl Future<Output = T>) -> T {
+    let Some(total) = total else { return work.await };
+    let start = Instant::now();
+    let result = work.await;
+    *total += start.elapsed();
+    result
+}
+
+pub(crate) async fn dial<T, F: Future<Output = Result<T, Fault>>>(
+    listed: &[SocketAddr],
+    first: Option<SocketAddr>,
+    handshake: impl Fn(TcpStream) -> F,
+    mut times: Option<&mut DialTimes>,
+) -> Result<(SocketAddr, T), Vec<(SocketAddr, Fault)>> {
     let mut untried = listed.to_vec();
     untried.sort_by_key(|address| Some(*address) != first);
     let (mut tried, mut refused) = (Vec::new(), None);
-    while let Some((address, stream, until)) = first_to_connect(&mut untried, &mut tried).await {
-        match tokio::time::timeout_at(until, handshake(stream)).await.unwrap_or(Err(Fault::Silent)) {
+    loop {
+        let tcp = times.as_deref_mut().map(|times| &mut times.tcp);
+        let connecting = first_to_connect(&mut untried, &mut tried);
+        let Some((address, stream, until)) = measured(tcp, connecting).await else { break };
+        let greeting = times.as_deref_mut().map(|times| {
+            times.handshake_count += 1;
+            &mut times.handshake
+        });
+        let answer = tokio::time::timeout_at(until, handshake(stream));
+        match measured(greeting, answer).await.unwrap_or(Err(Fault::Silent)) {
             Ok(linked) => return Ok((address, linked)),
             Err(Fault::NotAllowed) => {
                 refused = Some(address);

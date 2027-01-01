@@ -1,5 +1,6 @@
 //! What goes with a message being written, above its text: its images as thumbnails in a row, and its other files and
-//! its contexts as chips in a line under them.
+//! its contexts as chips in a line under them. Where the text places any of its images, each image carries the number
+//! the text names it by.
 
 use crate::attach;
 use crate::click::{Click, Clicks, RowClick};
@@ -10,6 +11,7 @@ use crate::large;
 use crate::picture::{Picture, Shape};
 use lithium_client::comments::MessageContext;
 use lithium_client::data::Upload;
+use lithium_client::message_box::placing;
 use lithium_client::pictures::{self, THUMBNAIL_ROWS, thumbnailed};
 use lithium_client::unsent::{Draft, DraftOf};
 use opentui::input::{KeyCode, KeyEvent, Modifiers};
@@ -161,12 +163,15 @@ impl Tray {
     fn show(&self, app: &App, draft: &Draft, inside: u16, rows: u16, unattaches: bool) -> u16 {
         let pictures = rows >= Self::rows_wanted(draft);
         let rows = if pictures { Self::rows_wanted(draft) } else { rows.min(1) };
+        // The draft's own words place its files, which an edit of a waiting message sets aside.
+        let numbers = placing::numbers(&draft.text, draft.files.iter().map(|file| file.media_type.as_str()));
         let (pictured, chipped): (Vec<_>, Vec<_>) =
             draft.files.iter().enumerate().partition(|(_, file)| pictures && thumbnailed(file));
         // The contexts show after the files, and the last shown is the first to go.
         let last_pictured = draft.contexts.is_empty() && pictures && draft.files.last().is_some_and(thumbnailed);
-        self.show_strip(app, &pictured, usize::from(inside));
-        let files = chipped.into_iter().map(|(_, file)| attach::upload_label(file));
+        self.show_strip(app, &pictured, &numbers, usize::from(inside));
+        let files =
+            chipped.into_iter().map(|(index, file)| placing::named(numbers[index], &attach::upload_label(file)));
         let contexts = draft.contexts.iter().map(MessageContext::chip);
         let chips: Vec<String> = files.chain(contexts).map(|label| format!("[{label}]")).collect();
         // The mark keeps its column whether or not it shows, so that typing moves nothing.
@@ -178,8 +183,9 @@ impl Tray {
         rows
     }
 
-    /// The latest of `pictured` that fit in `room` columns, after the count of those before them.
-    fn show_strip(&self, app: &App, pictured: &[(usize, &Upload)], room: usize) {
+    /// The latest of `pictured` that fit in `room` columns, after the count of those before them, each with the one of
+    /// `numbers` that is its file's.
+    fn show_strip(&self, app: &App, pictured: &[(usize, &Upload)], numbers: &[Option<usize>], room: usize) {
         self.cells.set(app.session().cell_aspect());
         let shape = Shape::square(app, THUMBNAIL_ROWS);
         let each = usize::from(shape.columns() + GAP) + columns(app, REMOVE);
@@ -198,6 +204,7 @@ impl Tray {
                 None => self.thumbnail(app, file, shape, index),
             };
             thumbnail.picture.reshape(shape);
+            thumbnail.picture.number(&app.theme(), numbers[index]);
             thumbnails.push(thumbnail);
         }
         moved |= !kept.is_empty();
