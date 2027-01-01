@@ -119,11 +119,7 @@ jobs:
           rustup toolchain install 1.100.1 --profile minimal
           export RUSTUP_TOOLCHAIN=1.100.1
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            candidate=HEAD
-            if [[ "$GITHUB_BASE_REF" == main ]] && ! grep -Fxq '[workspace.metadata.release-lines]' Cargo.toml; then
-              candidate=origin/dev
-            fi
-            plan=$(bin/next-version check "$candidate")
+            plan=$(bin/next-version check HEAD)
           else
             channel=dev
             if [[ "$BRANCH" == main ]]; then channel=stable; fi
