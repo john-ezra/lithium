@@ -165,6 +165,11 @@ pub fn refused(name: &str) -> String {
     format!("Lithium has no /{name} command")
 }
 
+/// Said where words follow a command that takes none and acts at once.
+pub fn alone(command: Command) -> String {
+    format!("Use /{} on its own", name(command).unwrap_or_default())
+}
+
 /// The name a message starts with as a command, and what follows it. A first word that holds another `/` or `\` is a
 /// path.
 fn command(text: &str) -> Option<(&str, &str)> {

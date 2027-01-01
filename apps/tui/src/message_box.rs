@@ -414,7 +414,7 @@ impl MessageBox {
             Typed::Carried(command @ (Command::Handoff | Command::Compact | Command::ResumeRun), rest)
                 if !rest.is_empty() =>
             {
-                cx.remark(format!("Use /{} on its own", slash::name(command).unwrap()).into());
+                cx.remark(slash::alone(command).into());
             }
             Typed::Carried(command @ (Command::Handoff | Command::Compact), rest) => {
                 Self::directive(command, rest, true, cx);

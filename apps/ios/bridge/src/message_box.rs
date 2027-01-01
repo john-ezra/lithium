@@ -164,10 +164,8 @@ impl Writer {
         let Some(snapshot) = drawn else { return false };
         let stands = self.stands(&snapshot, &text);
         let sending = stands.sending(if queued { SendMode::Queued } else { SendMode::Steering });
-        if matches!(sending, Sending::Send { .. })
-            && let Some(rest) = self.asks_to_resume(&snapshot, &stands, &text)
-        {
-            self.typing().typed(&client, self.draft(), rest);
+        if matches!(sending, Sending::Send { .. }) && self.asks_to_resume(&snapshot, &stands, &text) {
+            self.typing().typed(&client, self.draft(), String::new());
             self.resume_run();
             return true;
         }
@@ -249,17 +247,15 @@ impl Writer {
         snapshot.stands(self.page(snapshot), &snapshot.draft(self.draft()), text)
     }
 
-    /// What follows `/resume`, where the text is that and the thread's run can be taken up again. It stays in the box, as
-    /// in the other apps.
-    fn asks_to_resume(&self, snapshot: &Snapshot, stands: &Stands, text: &str) -> Option<String> {
-        snapshot.here(self.page(snapshot), stands, |here| match slash::typed(text, here) {
-            slash::Typed::Carried(Command::ResumeRun, rest) => Some(rest.to_owned()),
-            _ => None,
+    /// Whether the text is `/resume` with nothing after it, where the thread's run can be taken up again.
+    fn asks_to_resume(&self, snapshot: &Snapshot, stands: &Stands, text: &str) -> bool {
+        snapshot.here(self.page(snapshot), stands, |here| {
+            matches!(slash::typed(text, here), slash::Typed::Carried(Command::ResumeRun, ""))
         })
     }
 
     /// Why the text cannot go, though the thread takes messages: it is one of Lithium's own commands, of which a phone
-    /// carries out `/resume` alone, or one Lithium never sends, or nothing would run it.
+    /// carries out `/resume` alone and with nothing after it, or one Lithium never sends, or nothing would run it.
     fn refuses(&self, snapshot: &Snapshot, stands: &Stands, text: &str) -> Option<String> {
         let page = self.page(snapshot);
         let command = text.split_whitespace().next().unwrap_or_default();
@@ -267,6 +263,7 @@ impl Writer {
         let typed = snapshot.here(page, stands, |here| match slash::typed(text, here) {
             slash::Typed::Sent => None,
             slash::Typed::Refused(name) => Some(slash::refused(name)),
+            slash::Typed::Carried(Command::ResumeRun, _) => Some(sentence(&slash::alone(Command::ResumeRun))),
             slash::Typed::Unavailable(why) if resumes => Some(sentence(why)),
             slash::Typed::Carried(..) | slash::Typed::Unavailable(_) => Some(said::command_elsewhere(command)),
         });
