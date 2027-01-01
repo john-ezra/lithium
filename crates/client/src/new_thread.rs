@@ -140,7 +140,7 @@ impl NewThread {
     pub(crate) fn moved(&mut self, folder: String, runs: impl Fn(&String) -> bool) {
         let runs = |agent: &String| agent != WORKFLOW_AGENT && runs(agent);
         self.handoff = None;
-        self.named = self.named.take().filter(&runs);
+        self.named = self.named.take().filter(runs);
         self.choice = self.choice.take().filter(|_| self.named.is_some());
         self.carried = self.carried.take().filter(|carried| runs(&carried.agent));
         (self.folder, self.base) = (folder, None);
