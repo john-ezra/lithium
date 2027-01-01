@@ -259,41 +259,371 @@ In a project that has [workflows](#workflows), **Runs** chooses between an agent
 
 ## Workflows
 
-A workflow runs a job whose order is fixed: which agents start and with what brief, which files it reads and commands it runs between them, and where you are asked. Lithium follows the order itself, so no agent has to remember it. You can start one from the terminal app or the desktop app.
+A workflow is a script that runs a job in a fixed order. It says which agents to start and what to tell them, which commands to run between them, and when to ask you. Your agent writes the script and Lithium runs it.
 
-1. Ask an agent in the project to write one, such as "Make a workflow that fixes the bug I describe, runs the tests, sends failures back to the same agent up to three times, and asks me before it commits." The agent saves it with the project. Ask the same way to list, change, or remove workflows.
-2. Start a new thread in the project, press `Leader a m`, and choose the workflow under **Workflow**. Your message is its task.
-3. Follow it like any other thread. **Details** shows its steps under **Tasks** and each agent it started as a subagent.
+Without one, you give an agent a list of steps and trust it to follow the list. On a long job it can skip the tests, or call its own work reviewed. In a workflow the order belongs to Lithium, and each agent sees only its own piece. Ask for one when you do the same job in stages again and again, or when a step must never be skipped. For a single task, or one where you want to steer as you go, an ordinary thread is simpler.
 
-There are three more ways to start one:
+Lithium guarantees three things:
 
-- **On a schedule.** Make a [scheduled task](#scheduled-tasks) and choose the workflow under **Runs**, or ask an agent to schedule it. A question the run asks waits until you answer it, so one that runs while you are away is best without any.
-- **From another workflow.** Ask for a workflow that runs another by name and uses what it returns, such as "Make a release workflow that runs Check first and stops if it finds anything." The first is given only what the second returns, not the messages it shows on the way, so when you ask for a workflow that others will run, say what it should return, such as "return the problems found, or nothing if there are none." The second one is listed under the first as a subagent. It works in the same folder with the same permissions, and stopping the first stops it. If it fails, so does the first, unless that one says what to do about it. A workflow cannot run itself, directly or through another.
-- **From an agent.** Ask the agent in a thread to run the workflow. When the run ends, it is told what the workflow returned, or that it stopped and why, and goes on from there. A workflow that returns nothing leaves it with the last message the run showed.
+- The steps run in the order the script says.
+- A check that the script makes cannot be skipped. If the script runs your tests before the review, the review does not start until they have run.
+- The run's record is what Lithium did and saw: the commands and what they printed, the briefs and the replies, your answers.
 
-A workflow can also act on what an agent concludes. Name the conclusions you want it to tell apart, such as "have a reviewer say ship or revise, send its findings back to the builder on revise, at most three times, and ask me before you ship." The agent then has to hand in one of those, and Lithium refuses anything else, so the workflow never guesses from the wording of a reply. To see the answer, open the agent's line in the run's conversation. It is still the agent's own judgment: have the workflow run your tests as well. An agent that hands in nothing usable is asked twice more, and then the run fails unless the workflow says what to do about it.
+It does not guarantee that an agent followed its brief, or that one step handed good work to the next. Those are for the workflow to check, so ask for the checks you want:
 
-A workflow can split a job between several agents that work at once. Say how many may, such as "one agent for each module, two at a time"; it is four if you don't. **Tasks** shows which agents are waiting for a place. If one fails, the others finish first, and then the run fails unless the workflow says what to do about it. Stopping the run stops them all.
+- **A command.** "Run `npm test` after every change." This is the strongest check, because no agent's opinion is involved.
+- **A second agent with a fixed set of verdicts.** "Have another agent review it and say ship or revise." Lithium refuses any other verdict, so the script never has to guess what a reply meant. The verdict is still that agent's judgment.
+- **A question to you.** "Ask me before you commit."
 
-If the daemon restarts in the middle, the run goes on without being asked. What had finished is not done again; an agent or a command that was at work is started again, except an agent that had handed in its answer. A run ends as failed after 500 calls to Lithium, in case its script loops by mistake, and a workflow that needs more can raise that. To run the workflow once more, send another message in the thread.
+### Getting a workflow
 
-In a [group](MACHINES.md), a project's workflows are on every Controller and Both machine, and each keeps its own copy. You can run or change one while the other machines are out of reach. The change reaches them when the machines reconnect. Lithium matches projects by their Git remote, so the workflows of a folder without one stay on that machine. A workflow never starts by arriving: it runs when you, a scheduled task, another workflow, or an agent you are working with starts it.
+Open a thread in the project and tell the agent what you want, in your own words. Three things are worth saying:
 
-- **Changed on two machines while apart.** Both versions stay. The later one keeps its place and the other is listed beside it with a number after its name, as in "Fix and review 2". Ask an agent to combine them, or remove one in **Settings > Projects > Workflows**, where the earlier one says what it is an earlier version of.
-- **Removed on one machine and changed on another while apart.** The changed workflow stays.
-- **Changed during a run.** The run finishes with the script it started with.
-- **Project removed from one machine.** Its workflows stay with the project on the others, and come back if you add it again.
+- **The order**, and what should be checked between the steps.
+- **What happens when a check fails.** Who fixes it, and how many tries before the run gives up.
+- **Where you want to be asked.**
 
-To see a project's workflows, open **Settings > Projects > Workflows**. Each one shows its steps, and **Read script** shows exactly what it does. **Remove** takes it out of the project and leaves runs already started alone.
+For example: "Make a workflow that fixes the bug I describe, runs the tests, sends failures back to the same agent up to three times, and asks me before it commits." There are [three longer examples](#example-build-test-review-and-approve) below, each with its script.
+
+The agent reads Lithium's guide to writing workflows, writes the script, and saves it with the project. Lithium refuses a script it cannot load and tells the agent why. Saving starts nothing. Ask the same way to list, change, or remove workflows.
+
+### Reading it before you trust it
+
+Lithium holds a workflow to its script, and the script may not say what you meant. Open **Settings > Projects**, choose the project, then **Workflows** and the workflow. You see its steps, and **Read script** shows all of it.
+
+You can follow a script without knowing Lua. Look for these words:
+
+| In the script | What happens |
+| --- | --- |
+| `agent{...}` | An agent gets the text after `brief`. With `thread = ...`, it is one from earlier, which remembers the conversation. |
+| `run("npm test")` | Lithium runs that command. |
+| `read("report.md")` | Lithium reads that file. |
+| `ask{...}` | The run waits for your answer. |
+| `for _ = 1, 3 do` | What follows repeats, at most three times. |
+| `error(...)` | The run ends as failed. |
+| `stop(...)` | The run ends early, and not as a failure. |
+
+Then ask three questions. Is each check a `run`, a `read`, or an `answer` from another agent, and not just a line in a brief asking an agent to be careful? What happens after the last failed try? Does the `ask` come before the thing you wanted to approve? If you can't tell, ask an agent to walk you through it. Try the first run on something small.
+
+The [script reference](TECHNICAL.md#workflow-scripts) explains every call.
+
+### Starting, watching, and stopping a run
+
+1. In the terminal app or the desktop app, start a new thread in the project, press `Leader a m`, and choose the workflow under **Workflow**.
+2. Type the task and send it. The script gets your message as its task.
+3. Follow it like any other thread. **Details** shows its steps under **Tasks**, and each agent it started under **Agents**. Open an agent's line in the conversation to see its reply, and its verdict if the script asked for one.
+
+When the run asks you something, press `Tab` to answer. You can pick a choice or type your own answer. What a typed answer does is up to the script.
+
+`Leader t x` stops the run and every agent it has working. Files they already changed stay changed.
+
+A failed run says why at the end of the conversation. It cannot be picked up from where it failed. Send another message in the thread to start the workflow again from the first step, with that message as its task. The new run starts new agents, and finds the files as the last one left them.
+
+There are three more ways to start a workflow:
+
+- **On a schedule.** Make a [scheduled task](#scheduled-tasks) and choose the workflow under **Runs**, or ask an agent to schedule it. A question waits until you answer it, so a workflow that runs while you are away should ask none.
+- **From another workflow.** Ask for something like "Make a release workflow that runs Check first and stops if it finds anything." The first workflow gets only what the second one returns, not the messages it shows along the way. So say what the second should return, such as "return the problems found, or nothing if there are none." It works in the same folder with the same permissions, and shows as a subagent of the first. Stopping the first stops both. If the second fails, so does the first, unless its script says otherwise. A workflow cannot run itself, directly or through another.
+- **From an agent.** Ask the agent in a thread to run the workflow. When the run ends, the agent hears what it returned, or that it stopped and why, and carries on. If it returned nothing, the agent gets the last message the run showed.
+
+#### If the daemon restarts
+
+The run goes on by itself. Lithium keeps the result of every agent, command, and answer, so nothing that had finished is done twice. Work that was cut off starts again: an agent gets its brief again in the same conversation, unless it had already handed in the verdict it was asked for, and a command runs again from its beginning. If a command would do harm run twice, such as one that sends an email, tell the agent that writes the workflow. A question you had not answered is asked again.
+
+#### Limits
+
+Up to four agents work at once unless you ask for another number, such as "two at a time". **Tasks** names the ones waiting for a place. If one of several fails, the others finish first, and then the run fails unless the script says otherwise.
+
+A run fails after 500 calls to Lithium, counting every agent, command, question, and message. That catches a script that loops by mistake. A workflow that needs more can raise the limit.
+
+### What a workflow may do
+
+Agents in a workflow get the permissions you gave its thread. Unless that is **Full access**, you are also asked before each command the script runs. **Allow for session** covers that same command for the rest of the run, and denying one fails the run unless the script says otherwise. Scheduled runs always have **Full access**.
+
+A script can read files in the thread's folder without asking, and none outside it. If you are asked too often, have the agent use `read` in place of commands that only look at a file.
+
+### Sharing workflows
 
 To use a workflow in another project, or give it to someone:
 
-1. Choose **Export** and say where to save it. The file holds the workflow's script and nothing else.
-2. In the other project, choose **Import a workflow** and enter the file's path. You see its name and steps, and can read its script, before it is added. Importing starts nothing, but once added it can start agents and run commands, so read a script you did not write.
+1. Open it under **Settings > Projects > Workflows**, choose **Export**, and say where to save it. The file holds the script and nothing else.
+2. In the other project, choose **Import a workflow** and enter the file's path. You see its name and steps, and can read its script, before it is added. Importing starts nothing. Once added it can start agents and run commands, so read a script you did not write.
 
 If the project already has a workflow of that name, you choose whether to replace it. To keep both, change the name in the file first. Files are read and saved on the machine you are looking at, even when the project is on another one.
 
-Agents in a workflow get the permissions you gave its thread. Unless that is **Full access**, you are asked before each command. A workflow reads files in the thread's folder without asking, and none outside it, so ask for one that uses `read` rather than a command to look at a file.
+**Remove** takes a workflow out of the project. Like a change to the script, it leaves runs already started alone.
+
+In a [group](MACHINES.md), a project's workflows are on every Controller and Both machine, and each keeps its own copy. You can run or change one while the other machines are out of reach, and the change reaches them when they reconnect. Lithium matches projects by their Git remote, so the workflows of a folder without one stay on that machine. A workflow never starts by arriving.
+
+- **Changed on two machines while apart.** Both versions stay. The later one keeps its place and the other is listed beside it with a number after its name, as in "Fix and review 2". Ask an agent to combine them, or remove one in **Settings > Projects > Workflows**, where the earlier one says what it is an earlier version of.
+- **Removed on one machine and changed on another while apart.** The changed workflow stays.
+- **Project removed from one machine.** Its workflows stay with the project on the others, and come back if you add it again.
+
+### Example: build, test, review, and approve
+
+An agent given each of these three prompts, and Lithium's guide to writing workflows, wrote the script below it. Nobody edited the scripts. Yours will differ, because an agent writes it for your project. To use one of these, save it in a file and [import it](#sharing-workflows).
+
+> Make a workflow for making changes to this project. I'll describe the change when I start it. One agent makes the change, then run `npm test`. If the tests fail, send the failures back to the same agent to fix, three tries at most. When they pass, have a different agent review the change and decide whether it's good to ship or needs more work. If it needs more work, send its notes back to the first agent, then test and review again, up to three times. When the reviewer is happy, ask me before you commit it.
+
+The tests and the reviewer both send work back to the first agent, and both give up after three rounds. Only `run("npm test")` decides whether the tests passed. After you say yes, an agent makes the commit, and the script checks with Git that there is a new one.
+
+```lua
+workflow("Change, test and review", {steps = {"Change", "Test", "Review", "Commit"}}, function(task)
+  local max_fixes, max_revisions = 3, 3
+
+  step("Change")
+  local author = agent{
+    title = "Author",
+    brief = "Make this change to the project in the current folder. Do not commit anything. When you are done, say what you changed and why.\n\n" .. task,
+  }
+
+  local function test_until_passing()
+    step("Test")
+    local tests = run("npm test")
+    for _ = 1, max_fixes do
+      if tests.ok then return end
+      agent{
+        thread = author.thread,
+        brief = "`npm test` fails with the output below. Fix the cause, without weakening or skipping tests to make them pass. Do not commit anything.\n\n" .. tests.output,
+      }
+      tests = run("npm test")
+    end
+    if not tests.ok then
+      error("The tests still fail after " .. max_fixes .. " attempts to fix them. The changes are not committed.\n\n" .. tests.output)
+    end
+  end
+
+  local shape = {verdict = {"ship", "revise"}, findings = {"string"}, summary = "string"}
+  local guide = [[
+
+
+Do not change any files or commit anything. Answer with:
+- verdict: "ship" if the change is good to commit, or "revise" if it needs more work first. Say "revise" only for something that must be fixed: the change does not do what was asked, it has a bug, or it would make the project harder to maintain.
+- findings: for "revise", at least one finding, each saying which file, what is wrong and why it matters. For "ship", an empty list.
+- summary: a few plain sentences on what the whole change does, for the user who decides whether to commit it.]]
+
+  test_until_passing()
+  step("Review")
+  local review = agent{
+    title = "Reviewer",
+    brief = "Review the uncommitted changes in the current folder, new files included. `npm test` passes. Read the code around the changes too, and judge whether they do this, and do it well:\n\n" .. task .. guide,
+    answer = shape,
+  }
+
+  for _ = 1, max_revisions do
+    if review.answer.verdict == "ship" then break end
+    step("Change")
+    local notes = "- " .. table.concat(review.answer.findings, "\n- ")
+    local revision = agent{
+      thread = author.thread,
+      brief = "A reviewer asks for more work on your change. Address each of these notes. If you think one is wrong, leave it and say why. Do not commit anything.\n\n" .. notes,
+    }
+    test_until_passing()
+    step("Review")
+    review = agent{
+      thread = review.thread,
+      brief = "The author worked on your notes, and `npm test` passes. Review all of the uncommitted changes again. The author says:\n\n" .. revision.reply .. guide,
+      answer = shape,
+    }
+  end
+  if review.answer.verdict ~= "ship" then
+    error("The reviewer still asks for more work after " .. max_revisions .. " rounds. The changes are not committed.\n\n- " .. table.concat(review.answer.findings, "\n- "))
+  end
+
+  step("Commit")
+  say("The tests pass and the reviewer is happy with the change.\n\n" .. review.answer.summary)
+  local decision = ask{title = "Commit this change?", choices = {"Yes", "No"}}
+  if decision.choice ~= "Yes" then
+    local reason = "The change is not committed. It is still in the folder."
+    if not decision.choice then reason = reason .. " You wrote: " .. decision.text end
+    stop(reason)
+  end
+
+  local before = run("git rev-parse HEAD").output
+  local commit = agent{
+    thread = author.thread,
+    brief = "The user approved the change. Commit it now, on the current branch, with a message in the style of the project's recent commits. Include every file you changed or added for this task, and leave out any other uncommitted work. Do not push. If the commit fails, say why and do not change the code to get past it.",
+  }
+  local after = run("git rev-parse HEAD")
+  if not after.ok or after.output == before then
+    error("The change was not committed. The agent says:\n\n" .. commit.reply)
+  end
+  return "Committed as " .. after.output:sub(1, 10) .. ".\n\n" .. review.answer.summary
+end)
+```
+
+### Example: several agents at once
+
+> Make a workflow that writes a help page for each part of our app: accounts, billing, search and notifications. Use one agent for each part, all working at the same time, and save the pages as docs/help/accounts.md and so on. When they're done, check that every page is really there, then have one more agent read them all, fix anything that disagrees, and write an index page.
+
+Each agent writes its own file, so they don't get in each other's way. The script then reads every page itself, and sends an agent back if its page is missing.
+
+```lua
+local parts = {"accounts", "billing", "search", "notifications"}
+local index = "docs/help/index.md"
+
+local function page(part) return "docs/help/" .. part .. ".md" end
+local function missing(file) return not (read(file) or ""):find("%S") end
+
+workflow("Write help pages", {steps = {"Write", "Check", "Combine"}, agents_at_once = #parts}, function(task)
+  local request = "\n\nThe user started this work with the message:\n\n" .. task
+
+  step("Write")
+  local branches = {}
+  for i, part in ipairs(parts) do
+    branches[i] = function()
+      return agent{
+        title = "Write " .. part,
+        brief = "Write the help page for the " .. part .. " part of the app in this project. It is for people who use the app, not for its developers."
+          .. " Read the code first, and describe only what the app really does, in plain language: what this part is for, how to do the common tasks, and what to do when something goes wrong."
+          .. " Save the page as " .. page(part) .. ", in Markdown. If the page already exists, bring it up to date."
+          .. " Other agents are writing the pages for the other parts at the same time, so change no other file."
+          .. request,
+      }.thread
+    end
+  end
+  local writers = parallel(branches)
+
+  step("Check")
+  local retries = {}
+  for i, part in ipairs(parts) do
+    if missing(page(part)) then
+      retries[#retries + 1] = function()
+        agent{thread = writers[i], brief = page(part) .. " is missing or empty. Write the page and save it there."}
+      end
+    end
+  end
+  if #retries > 0 then parallel(retries) end
+
+  local files = {}
+  for i, part in ipairs(parts) do
+    files[i] = page(part)
+    if missing(files[i]) then error(files[i] .. " is still missing or empty after a second try.") end
+  end
+
+  step("Combine")
+  local list = "- " .. table.concat(files, "\n- ")
+  local editor = agent{
+    title = "Combine the pages",
+    brief = "These help pages for the app in this project were each written by a different author:\n\n" .. list
+      .. "\n\nRead all of them. Where they disagree, in facts, in the names they use for things, or in the steps they give, find out from the code which is right and correct the pages."
+      .. " Leave alone what already agrees. Then write " .. index .. ", an index page that says in a sentence or two what each page covers and links to it with a relative link."
+      .. " If the index already exists, bring it up to date. Change no files but these pages and the index."
+      .. " Reply with what disagreed and how you settled it, or that nothing did."
+      .. request,
+  }
+  if missing(index) then
+    editor = agent{
+      thread = editor.thread,
+      brief = index .. " is missing or empty. Write it. Then reply again with what disagreed between the pages and how you settled it.",
+    }
+  end
+
+  files[#files + 1] = index
+  for _, file in ipairs(files) do
+    if missing(file) then error(file .. " is missing or empty after the pages were combined.") end
+  end
+
+  return "The help pages are written:\n\n- " .. table.concat(files, "\n- ") .. "\n\n" .. editor.reply
+end)
+```
+
+### Example: work kept in numbered stages
+
+This suits work already laid out in folders, one per stage, with a file in each that says what the stage needs and what it must produce. The ICM method works this way. The folders stay as they are, and the workflow adds an order that is enforced and a record of each run. Lithium has no rules of its own about such folders. The script names them and reads the contracts, so if you add a stage, ask an agent to update the workflow.
+
+> I keep my work in numbered folders: stages/01-research, stages/02-draft and stages/03-edit. Each one has a CONTRACT.md that says what the stage reads, what it has to do and what it must leave in its output folder. Make a workflow that runs the stages in order, with a new agent for each stage that works from that stage's contract. After each stage, check that it left something in its output folder, then ask me whether to go on to the next one. If I write back with changes, send them to the same agent and ask me again. Don't change the folders or the contracts.
+
+The run fails if a contract is missing, or if an agent changes one. Its `find` command looks for a file made during this run, so output left from last time does not count. That check shows there is something in the folder. Whether it is any good is what the question is for. Outside **Full access**, you are also asked before each of those `find` commands.
+
+```lua
+local stages = {
+  {name = "Research", folder = "stages/01-research"},
+  {name = "Draft", folder = "stages/02-draft"},
+  {name = "Edit", folder = "stages/03-edit"},
+}
+
+local steps = {}
+for i, stage in ipairs(stages) do
+  stage.contract = stage.folder .. "/CONTRACT.md"
+  steps[i] = stage.name
+end
+
+local function quoted(text) return "'" .. text:gsub("'", "'\\''") .. "'" end
+
+workflow("Run the stages", {steps = steps}, function(task)
+  local contracts = {}
+  for _, stage in ipairs(stages) do
+    local text = read(stage.contract) or ""
+    if text == "" then error(stage.contract .. " is missing or empty.") end
+    contracts[stage.contract] = text
+  end
+
+  -- Output can be there from an earlier run. Only files newer than this marker count.
+  local marker = run("mktemp")
+  if not marker.ok then error("Could not make a temporary file:\n\n" .. marker.output) end
+
+  -- Gives a stage's agent a brief, and returns its reply once its output folder holds something new.
+  local function work(stage, brief, thread)
+    local asked = {output_folder = "string"}
+    local shape = "\n\nIn output_folder, give the path of the output folder that " .. stage.contract
+      .. " names, written from the project's top folder, such as " .. stage.folder .. "/output."
+
+    for attempt = 1, 3 do
+      local done
+      if thread then
+        done = agent{thread = thread, brief = brief .. shape, answer = asked}
+      else
+        done = agent{title = stage.name, brief = brief .. shape, answer = asked}
+      end
+      thread = done.thread
+
+      for path, text in pairs(contracts) do
+        if read(path) ~= text then error(path .. " was changed during the stage " .. stage.name .. ".") end
+      end
+
+      local folder = done.answer.output_folder
+      local found = run("find -H " .. quoted(folder) .. " -type f -size +0 ! -name CONTRACT.md -newer " .. quoted(marker.output))
+      if found.ok and found.output ~= "" then
+        return {reply = done.reply, thread = thread, files = found.output}
+      end
+      brief = "A check found no new file with anything in it in the output folder you named, \"" .. folder
+        .. "\". Read " .. stage.contract .. " again and leave there what it asks for. If you named the wrong folder, name the right one."
+    end
+    error("The stage " .. stage.name .. " left nothing in its output folder after three attempts.")
+  end
+
+  for i, stage in ipairs(stages) do
+    step(stage.name)
+    local following = stages[i + 1]
+    local result = work(stage, "Do the work of one stage of a project, the one in the folder " .. stage.folder .. ".\n\n"
+      .. "Start by reading " .. stage.contract .. ". It says what to read, what to do and what to leave in the stage's output folder. Follow it exactly, and do only this stage.\n\n"
+      .. "Do the work now even if the output folder already holds files, which may be from an earlier run. "
+      .. "Do not change any CONTRACT.md, do not rename, move or delete any folder, and do not change files in the folders of other stages.\n\n"
+      .. "When you are done, say briefly what you did and what the user should look at.\n\n"
+      .. "The user started the work with this message:\n\n" .. task)
+
+    while true do
+      say("**" .. stage.name .. "**\n\n" .. result.reply .. "\n\nIn its output folder:\n\n```\n" .. result.files .. "\n```")
+
+      local onward = following and "Go on" or "Finish"
+      local question = following
+        and stage.name .. " is done. Go on to " .. following.name .. "? To change something, write what."
+        or stage.name .. " is done, and it is the last stage. Finish? To change something, write what."
+      local reply = ask{title = question, choices = {onward, "Stop"}}
+
+      if reply.choice == onward then break end
+      if reply.choice == "Stop" then stop("You chose to stop after " .. stage.name .. ".") end
+
+      result = work(stage, "The user looked at your work and wrote this:\n\n" .. reply.text
+        .. "\n\nMake the changes they ask for in the stage's output folder. " .. stage.contract
+        .. " still holds, and so do the limits on what you may change. Then say briefly what you changed.", result.thread)
+    end
+  end
+
+  run("rm -f " .. quoted(marker.output))
+  return "All three stages are done: Research, Draft and Edit."
+end)
+```
 
 ## Settings, themes, and updates
 

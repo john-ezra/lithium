@@ -121,6 +121,7 @@ async function main() {
     }),
     run("cargo fmt", "cargo", ["fmt", "--all", "--check"]),
     run("cargo clippy", "cargo", ["clippy", "--workspace", "--all-targets", "--locked", "--", "--deny", "warnings"]),
+    run("workflow-reference", "bin/workflow-reference", ["--check"]),
     run("doctests", "cargo", ["test", "--workspace", "--locked", "--doc"]),
     checkPrograms(),
     rustTests(tests),
