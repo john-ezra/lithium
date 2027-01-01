@@ -76,6 +76,7 @@ impl Settings {
             },
             _ if self.logins.showing() => "Private sign-in".into(),
             _ if let Some(editor) = &self.environment => environment::title(editor, app, held),
+            _ if let Some(page) = &self.workflows => page.title(&held.projects, &fit),
             _ if let Some(page) = self.adding.page() => page.title(),
             _ if let Some(homing) = self.homing.and_then(|of| projects::homing(&held.projects, of)) => {
                 projects::homes_title(homing)
@@ -111,15 +112,22 @@ impl Settings {
         self.title.set_text(cut_end(app, &title, inside.saturating_sub(gap)));
     }
 
-    fn question(&self, app: &App, list: &List, inside: usize) -> Option<Vec<String>> {
+    fn question(&self, app: &App, held: &SettingsValues, list: &List, inside: usize) -> Option<Vec<String>> {
         let fit = TerminalFit { app, inside };
+        let worded = |question: &str, says: &str| {
+            let mut rows = wrapped(app, question, inside);
+            rows.extend(wrapped(app, says, inside));
+            rows
+        };
         match self.asking.as_ref()?.act {
             Act::Remove(project) if list.has_listed(project.machine) => list.removal_asked(app, project, inside),
-            Act::Configure(action) => self.configuration.question(action, &fit).map(|asked| {
-                let mut rows = wrapped(app, &asked.question, inside);
-                rows.extend(wrapped(app, &asked.says, inside));
-                rows
-            }),
+            Act::Configure(action) => {
+                self.configuration.question(action, &fit).map(|asked| worded(&asked.question, &asked.says))
+            }
+            Act::Workflow(row) => {
+                let asked = self.workflows.as_ref()?.question(row, &held.projects, &fit)?;
+                Some(worded(&asked.question, &asked.says))
+            }
             Act::MakeHome { of, to } => list.home_asked(app, of, to, inside),
             _ => None,
         }
@@ -152,6 +160,9 @@ impl Settings {
             None if let Some(hints) = self.logins.hints() => self.named.row(app, hints, width),
             None if let Some(editor) = &self.environment => {
                 self.named.row(app, environment::hints(editor, self.cursor), width)
+            }
+            None if let Some(page) = &self.workflows => {
+                self.named.row(app, page.hints(workflows::row_of(self.cursor)), width)
             }
             None if let Some(page) = self.adding.page() => {
                 self.named.row(app, page.hints(adding::add_of(self.cursor)), width)
@@ -200,6 +211,7 @@ impl Settings {
             let clickable = !self.logins.showing()
                 && self.asking.is_none()
                 && self.environment.is_none()
+                && self.workflows.is_none()
                 && self.adding.page().is_none()
                 && self.configuration.input.is_none()
                 && (!self.page.is_some_and(Section::is_configuration) || self.positions.is_empty());
@@ -232,7 +244,7 @@ impl Settings {
             self.draw_review(&TerminalFit { app, inside }, review, room);
             return;
         }
-        let asked = self.question(app, list, inside);
+        let asked = self.question(app, held, list, inside);
         if asked.is_none() {
             self.asking = None;
         }
@@ -243,6 +255,7 @@ impl Settings {
             }
             _ if standalone => vec![],
             _ if let Some(editor) = &self.environment => environment::lines(editor, app, held, inside, self.cursor),
+            _ if let Some(page) = &self.workflows => workflows::lines(page, app, held, inside),
             _ if let Some(page) = self.adding.page() => adding::lines(page, app, inside),
             Some(section)
                 if preview

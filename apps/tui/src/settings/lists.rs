@@ -4,6 +4,7 @@ use super::{Act, Add, Edit, Line, Mark, Section, Settings, SettingsValues};
 use lithium_client::data::Defaults;
 use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::settings::projects::{self, ProjectHeld};
+use lithium_client::settings::workflows::WorkflowRow;
 use lithium_client::settings::{self, Fit, Providers};
 
 fn project_of(act: Act) -> Option<ProjectAt> {
@@ -13,6 +14,7 @@ fn project_of(act: Act) -> Option<ProjectAt> {
         | Act::Home(at)
         | Act::Remove(at)
         | Act::Environment(Edit::Open(at))
+        | Act::Workflow(WorkflowRow::Open(at))
         | Act::Adding(Add::Open(at)) => Some(at),
         _ => None,
     }

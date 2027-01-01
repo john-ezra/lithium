@@ -16,11 +16,14 @@ pub(crate) use shared::Packet;
 use crate::agent::Lister;
 use crate::agents::Agents;
 use crate::daemon::Daemon;
-use crate::projects::now;
+use crate::projects::{no_such_project, now};
 use crate::store::replace;
 use crate::thread::{ListChange, ListSender};
 use answers::Awaited;
-use lithium_protocol::{Model, ModelList, ProjectId, SendId, ThreadId, WORKFLOW_AGENT};
+use lithium_protocol::{
+    Failure, Model, ModelList, ProjectId, SendId, ThreadId, WORKFLOW_AGENT, WORKFLOW_SCRIPT_MOST, Workflow,
+    WorkflowAnswer, WorkflowAsk,
+};
 use runner::Runner;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -33,9 +36,6 @@ use tokio::sync::watch;
 
 /// A daemon refuses a file of a later version, which it would misread.
 const VERSION: u32 = 2;
-
-/// In characters, of a script.
-pub(crate) const SCRIPT_LIMIT: usize = 100_000;
 
 pub(crate) struct Workflows {
     path: PathBuf,
@@ -66,16 +66,6 @@ struct Kept {
     /// Holds a change made here that the hub has yet to confirm it has.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unsent: bool,
-}
-
-/// One as its project lists it.
-pub(crate) struct Workflow {
-    pub(crate) id: SendId,
-    /// Numbered where an older one of the project declares the same, as two machines apart can each have made one.
-    pub(crate) name: String,
-    pub(crate) steps: Vec<String>,
-    pub(crate) script: String,
-    pub(crate) copy_of: Option<SendId>,
 }
 
 impl WorkflowsFile {
@@ -122,6 +112,12 @@ impl WorkflowsFile {
             .iter()
             .position(|kept| kept.record.id == id && kept.record.content.is_some() && self.belongs(kept, project));
         at.map(|at| &mut self.workflows[at]).ok_or_else(|| no_such(id))
+    }
+
+    fn declaring(&self, project: ProjectId, name: &str) -> Vec<SendId> {
+        let declares = |kept: &&Kept| kept.record.content.as_ref().is_some_and(|content| content.name == name);
+        let theirs = self.workflows.iter().filter(|kept| self.belongs(kept, project));
+        theirs.filter(declares).map(|kept| kept.record.id).collect()
     }
 
     fn take(&mut self, theirs: Record, unsent: bool) {
@@ -191,32 +187,30 @@ impl Workflows {
         self.of(project).into_iter().find(|workflow| workflow.id == id)
     }
 
-    /// In place of `id` where it is given, and otherwise a new one. The error is in words for the one who wrote the
-    /// script.
+    /// In place of `id` where it is given, and otherwise a new one. `seen` is the script it is to have until then,
+    /// where that matters. The error is in words for the one who wrote the script.
     pub(crate) async fn save(
         &self,
         project: ProjectId,
         id: Option<SendId>,
+        seen: Option<&str>,
         script: String,
     ) -> Result<Workflow, String> {
         let Declared { name, steps } = script::declared(&script).await?;
         let new = SendId::new().map_err(|error| format!("the daemon cannot name it: {error}"))?;
         let saved = id.unwrap_or(new);
         self.change(|held| {
-            let declares = |kept: &&Kept| kept.record.content.as_ref().is_some_and(|content| content.name == name);
-            let mut namesakes = held.workflows.iter().filter(|kept| held.belongs(kept, project)).filter(declares);
+            let namesakes = held.declaring(project, &name);
             // One that shares its name already, as a copy does, can be changed without first being renamed.
-            if !namesakes.clone().any(|kept| Some(kept.record.id) == id)
-                && let Some(other) = namesakes.next()
-            {
+            if let Some(other) = namesakes.first().filter(|_| !namesakes.iter().any(|known| Some(*known) == id)) {
                 return Err(format!(
-                    "this project already has a workflow named \"{name}\", with id {}. Save with that id to replace it.",
-                    other.record.id
+                    "this project already has a workflow named \"{name}\", with id {other}. Save with that id to replace \
+                     it."
                 ));
             }
             let (writer, content) = (held.writer.clone(), Some(Content { name, steps, script }));
             if let Some(id) = id {
-                held.held_mut(project, id)?.write(&writer, content);
+                held.held_mut(project, id)?.as_seen(seen)?.write(&writer, content);
                 return Ok(());
             }
             let known = held.projects.get(&project).cloned();
@@ -239,10 +233,11 @@ impl Workflows {
         self.get(project, saved).ok_or_else(|| no_such(saved))
     }
 
-    pub(crate) fn delete(&self, project: ProjectId, id: SendId) -> Result<(), String> {
+    /// `seen` as [`Self::save`] takes it.
+    pub(crate) fn delete(&self, project: ProjectId, id: SendId, seen: Option<&str>) -> Result<(), String> {
         self.change(|held| {
             let writer = held.writer.clone();
-            held.held_mut(project, id)?.write(&writer, None);
+            held.held_mut(project, id)?.as_seen(seen)?.write(&writer, None);
             // No other machine has to hear of one that never left this one.
             held.workflows.retain(|kept| kept.project.is_none() || kept.record.content.is_some());
             Ok(())
@@ -335,6 +330,16 @@ impl Workflows {
 }
 
 impl Kept {
+    fn as_seen(&mut self, seen: Option<&str>) -> Result<&mut Self, String> {
+        match (seen, &self.record.content) {
+            (Some(seen), Some(content)) if content.script != seen => {
+                Err("it has changed since you opened this page. Go back and open it again to see the change."
+                    .to_owned())
+            }
+            _ => Ok(self),
+        }
+    }
+
     /// A copy changed here has been taken in hand, and is a workflow of its own from then on.
     fn write(&mut self, writer: &str, content: Option<Content>) {
         self.record.content = content;
@@ -379,6 +384,39 @@ fn from_first(bytes: &[u8]) -> Result<WorkflowsFile, String> {
         held.workflows.push(Kept { record, project: Some(project), unsent: true });
     }
     Ok(held)
+}
+
+/// What an interface asks of a project's workflows, for the user.
+pub(crate) async fn answer(daemon: &Daemon, project: ProjectId, ask: WorkflowAsk) -> Result<WorkflowAnswer, Failure> {
+    if daemon.projects().get(project).is_none() {
+        return Err(Failure::not_found(no_such_project(project)));
+    }
+    let workflows = daemon.workflows();
+    if let WorkflowAsk::Check { script } | WorkflowAsk::Import { script, .. } = &ask
+        && script.chars().count() > WORKFLOW_SCRIPT_MOST
+    {
+        return Err(Failure::refused(format!(
+            "it is longer than the {WORKFLOW_SCRIPT_MOST} characters a script may have"
+        )));
+    }
+    match ask {
+        WorkflowAsk::List => {}
+        WorkflowAsk::Check { script } => {
+            let Declared { name, steps } = script::declared(&script).await.map_err(Failure::refused)?;
+            let namesakes = workflows.lock().declaring(project, &name);
+            return Ok(WorkflowAnswer::Declares { name, steps, namesakes });
+        }
+        WorkflowAsk::Import { script, replaces } => {
+            let (id, seen) = replaces.map(|seen| (seen.id, seen.script)).unzip();
+            workflows.save(project, id, seen.as_deref(), script).await.map_err(Failure::refused)?;
+            daemon.machines.share_changes();
+        }
+        WorkflowAsk::Remove { workflow } => {
+            workflows.delete(project, workflow.id, Some(&workflow.script)).map_err(Failure::refused)?;
+            daemon.machines.share_changes();
+        }
+    }
+    Ok(WorkflowAnswer::Listed { workflows: workflows.of(project) })
 }
 
 pub(crate) fn no_such(id: impl std::fmt::Display) -> String {
@@ -440,10 +478,10 @@ mod tests {
         };
         let script =
             |says: &str| format!("workflow(\"Ship\", {{steps = {{\"Say\"}}}}, function() say(\"{says}\") end)");
-        let id = desk.save(project, None, script("first")).await.unwrap().id;
+        let id = desk.save(project, None, None, script("first")).await.unwrap().id;
         meet();
-        desk.save(project, Some(id), script("desk")).await.unwrap();
-        laptop.save(project, Some(id), script("laptop")).await.unwrap();
+        desk.save(project, Some(id), None, script("desk")).await.unwrap();
+        laptop.save(project, Some(id), None, script("laptop")).await.unwrap();
         meet();
 
         for machine in [desk, laptop] {
@@ -451,5 +489,23 @@ mod tests {
             scripts.sort();
             assert_eq!(scripts, [script("desk"), script("laptop")]);
         }
+    }
+
+    /// The user would lose a script nobody had read.
+    #[tokio::test]
+    async fn a_workflow_changed_since_it_was_read_is_neither_replaced_nor_removed() {
+        let directory = TestDirectory::new();
+        let project = ProjectId(1);
+        let workflows = Workflows::open(directory.beside("workflows.json"), ListSender::new(4)).unwrap();
+        let script =
+            |says: &str| format!("workflow(\"Ship\", {{steps = {{\"Say\"}}}}, function() say(\"{says}\") end)");
+        let read = workflows.save(project, None, None, script("read")).await.unwrap();
+        workflows.save(project, Some(read.id), None, script("changed")).await.unwrap();
+
+        let replaced = workflows.save(project, Some(read.id), Some(&read.script), script("imported")).await;
+        let removed = workflows.delete(project, read.id, Some(&read.script));
+
+        assert!(replaced.is_err() && removed.is_err());
+        assert_eq!(workflows.get(project, read.id).unwrap().script, script("changed"));
     }
 }
