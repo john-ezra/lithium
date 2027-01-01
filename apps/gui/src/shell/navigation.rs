@@ -11,7 +11,7 @@ use crate::listing::Listed;
 use crate::shown::Showing;
 use gpui::{App, Context, Window};
 use lithium_client::data::SendId;
-use lithium_client::history::{History, Visited};
+use lithium_client::history::{Found, History, Visited};
 use lithium_client::listing;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 
@@ -34,10 +34,12 @@ pub(super) struct Navigation {
 
 impl Navigation {
     /// The page arrived where it now shows.
-    pub(super) fn arrived(&mut self, window: &Window, cx: &App) {
+    pub(super) fn arrived(&mut self, window: &Window, cx: &mut App) {
         let shown = Showing::global(cx).page().thread();
         self.history.arrived(shown);
         self.visited.left();
+        let family = Daemons::global(cx).snapshot().family();
+        cx.global_mut::<Showing>().read(|read| read.shows(&family, shown));
         self.visit(window, cx);
         let Some(at) = shown else { return };
         let read = Listed::of(cx);
@@ -54,7 +56,7 @@ impl Navigation {
 
     /// The user sees the page's thread, as the window is in front and the daemon reached: a turn of it ended since is
     /// marked seen.
-    pub(super) fn visit(&mut self, window: &Window, cx: &App) {
+    pub(super) fn visit(&mut self, window: &Window, cx: &mut App) {
         let Some(at) = Showing::global(cx).page().thread() else { return };
         let daemons = Daemons::global(cx);
         if !window.is_window_active() || daemons.link() != Link::Linked {
@@ -62,10 +64,14 @@ impl Navigation {
         }
         let (Some(of), Some(client)) = (daemons.snapshot().thread(at), daemons.client()) else { return };
         let thread = of.thread();
-        self.visited.visit(thread.ended, thread.unseen(), |turn| {
+        let found = self.visited.visit(thread.ended, thread.unseen(), |turn| {
             client.mark_seen(at, turn);
             true
         });
+        if found != Found::Nothing {
+            let family = daemons.snapshot().family();
+            cx.global_mut::<Showing>().read(|read| read.visited(&family, at, found));
+        }
     }
 
     /// Where Back, or Forward, goes from the page.

@@ -3,12 +3,12 @@
 use crate::agent::item::{self, Key, Keys, TextBlock};
 use crate::agent::reading::{Each, Fields, Maybe, lenient};
 use crate::agent::{CompactionOutcome, ItemInput, first_line};
+use crate::child::watched::without_terminal_control;
 use lithium_protocol::{
-    BackgroundCommand, Choice, DecodeError, ItemKind, Limit, Models, Question, Reply, Setting, Settings, Todo,
+    BackgroundCommand, Bytes, Choice, DecodeError, ItemKind, Limit, Models, Question, Reply, Setting, Settings, Todo,
     TodoState, UsedPercent, Window, decode,
 };
 use serde::Deserialize;
-use serde::de::IgnoredAny;
 use serde_json::json;
 use std::collections::HashMap;
 use std::fmt;
@@ -949,7 +949,7 @@ impl Translator {
                 steps.extend(uuid.map(Step::Cursor));
             }
             Message::User {
-                message: UserMessage { content: UserContent::Blocks(blocks) },
+                message: UserMessage { content: Maybe::Expected(blocks) },
                 parent_tool_use_id: None,
                 tool_result_meta,
                 tool_use_result,
@@ -1070,7 +1070,7 @@ impl Translator {
         match decode(line) {
             Ok(Message::Assistant { message, parent_tool_use_id: Some(_), .. }) => self.whole(message, &mut steps),
             Ok(Message::User {
-                message: UserMessage { content: UserContent::Blocks(blocks) },
+                message: UserMessage { content: Maybe::Expected(blocks) },
                 parent_tool_use_id: Some(own),
                 tool_result_meta,
                 tool_use_result,
@@ -1271,7 +1271,7 @@ impl Translator {
                 }
                 ToolResultPart::Text { text } => ("text/plain".to_owned(), text.into_bytes()),
                 ToolResultPart::Image { source: ImageSource::Base64 { media_type, data } } => {
-                    let Some(image) = decode_base64(&data) else {
+                    let Some(Bytes(image)) = Bytes::from_base64(&data) else {
                         continue;
                     };
                     (media_type, image)
@@ -1556,7 +1556,7 @@ impl RequestOptions {
 
     /// The SDK does not say which check asked, so the warning is known by its words.
     fn removal(&self, tool: &str) -> Option<String> {
-        let reason = self.decision_reason.as_deref().map(strip_controls)?;
+        let reason = self.decision_reason.as_deref().map(without_terminal_control)?;
         let reason = reason.trim();
         let lowered = reason.to_lowercase();
         let in_word = |char: char| char.is_alphanumeric() || char == '_';
@@ -1601,22 +1601,6 @@ fn session_change(update: &serde_json::Value) -> Option<String> {
         }
         _ => None,
     }
-}
-
-/// Claude Code's warnings may colour their words.
-fn strip_controls(text: &str) -> String {
-    let mut stripped = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(char) = chars.next() {
-        if char != '\u{1b}' {
-            stripped.push(char);
-            continue;
-        }
-        if chars.next_if_eq(&'[').is_some() {
-            while chars.next().is_some_and(|char| !('@'..='~').contains(&char)) {}
-        }
-    }
-    stripped
 }
 
 /// What it says of the plan beside, such as whether extra usage may be bought, is the account's, and is not read.
@@ -1768,7 +1752,7 @@ enum ContentBlock {
 
 #[derive(Deserialize)]
 struct UserMessage {
-    content: UserContent,
+    content: Maybe<Each<UserBlock>>,
 }
 
 /// Positions count from 0. Each item that could not be read is a [`Step::Skipped`], named as the `item` of `list` it
@@ -1783,13 +1767,6 @@ fn read<T>(each: Each<T>, item: &'static str, list: &'static str, steps: &mut Ve
         }
     }
     read
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum UserContent {
-    Blocks(Each<UserBlock>),
-    Text(#[allow(dead_code, reason = "read only to tell it from blocks")] IgnoredAny),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1859,37 +1836,6 @@ enum ImageSource {
     },
     #[serde(other)]
     Other,
-}
-
-/// Standard, padded base64, as the Messages API writes an image.
-fn decode_base64(text: &str) -> Option<Vec<u8>> {
-    let value = |digit: u8| match digit {
-        b'A'..=b'Z' => Some(digit - b'A'),
-        b'a'..=b'z' => Some(digit - b'a' + 26),
-        b'0'..=b'9' => Some(digit - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    };
-    let (quads, rest) = text.as_bytes().as_chunks::<4>();
-    if !rest.is_empty() {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(quads.len() * 3);
-    for (number, quad) in quads.iter().enumerate() {
-        // Padding only ends the text: two at most, at the end of the last four digits.
-        let padding = quad.iter().rev().take_while(|digit| **digit == b'=').count();
-        if padding > 2 || (padding > 0 && number + 1 < quads.len()) {
-            return None;
-        }
-        let mut word = 0u32;
-        for digit in &quad[..4 - padding] {
-            word = word << 6 | u32::from(value(*digit)?);
-        }
-        word <<= 6 * padding as u32;
-        bytes.extend_from_slice(&word.to_be_bytes()[1..4 - padding]);
-    }
-    Some(bytes)
 }
 
 #[derive(Deserialize)]

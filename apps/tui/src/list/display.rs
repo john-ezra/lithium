@@ -1,7 +1,7 @@
 use super::rows::Visible;
 use super::{GUTTER, List, Presentation, TITLE_LEAST};
 use crate::feature::Model;
-use crate::fit::{columns, cut_end, one_line, wrapped};
+use crate::fit::{columns, cut_end, one_line, span_columns, wrapped};
 use crate::theme::toned;
 use lithium_client::data::ThreadSummary;
 use lithium_client::family::Activity;
@@ -38,15 +38,17 @@ const WORD_LEAST: usize = 48;
 const PROJECT_MOST: usize = 10;
 
 impl List {
+    /// How the thread's row stands, with its reply `unseen` as the list takes it.
     pub(super) fn row_stands(
         &self,
         list: &ThreadList,
         activity: Activity,
         machine: Machine,
         thread: &ThreadSummary,
+        unseen: bool,
     ) -> ThreadStanding {
         let deleting = self.removal.is_deleting(ThreadAt::new(machine, thread.id));
-        ThreadStanding::listed(thread, &activity, list.activity_current(machine), deleting)
+        ThreadStanding::listed(thread.state, unseen, &activity, list.activity_current(machine), deleting)
     }
 
     fn across(&self) -> usize {
@@ -99,7 +101,7 @@ impl List {
             status.push(said);
         }
         let title = cut_end(app, "Projects", inside);
-        let wide: usize = status.iter().map(|said| columns(app, &said.content)).sum();
+        let wide = span_columns(app, &status);
         if columns(app, &title) + 1 + wide > inside {
             status.clear();
         }
@@ -109,6 +111,7 @@ impl List {
         self.body.clear();
         self.spinning.clear();
         let Visible { rows, open, marked: cursor } = self.visible(&list, &family, presentation.keyboard());
+        let listing = self.rows.listing(&list, &family);
         let empty = match () {
             () if list.projects.is_empty() => Some(listing::empty_projects(model.machines_listed())),
             () if rows.is_empty() => Some(&[NO_THREADS][..]),
@@ -213,15 +216,16 @@ impl List {
                 }
                 Row::Thread { machine, thread, project } => {
                     // Reading a reply reveals whatever still runs. The dot itself never joins the spinner.
-                    let stands = if narrow && thread.unseen {
+                    let at = ThreadAt::new(*machine, thread.id);
+                    let unseen = listing.unseen(at, thread);
+                    let stands = if narrow && unseen {
                         ThreadStanding::Done
                     } else {
-                        let activity = family.activity(&list, ThreadAt::new(*machine, thread.id));
-                        let stands = self.row_stands(&list, activity, *machine, thread);
+                        let stands = self.row_stands(&list, family.activity(&list, at), *machine, thread, unseen);
                         // By status a row says the standing it is listed under, so that its word agrees with its
                         // heading.
                         match self.listed_by() {
-                            By::Status => stands.marked(thread.unseen),
+                            By::Status => stands.marked(unseen),
                             By::Project => stands,
                         }
                     };

@@ -1978,7 +1978,7 @@ impl Daemons {
         self.unsent.take_up(id)
     }
 
-    pub fn choose_new_model(&mut self, agent: String, selection: Selection) {
+    fn choose_new_model(&mut self, agent: String, selection: Selection) {
         self.unsent.choose_model(agent, selection);
     }
 
@@ -1986,7 +1986,7 @@ impl Daemons {
         self.unsent.choose_mode(mode);
     }
 
-    pub fn choose_new_plan(&mut self, plan: bool) {
+    fn choose_new_plan(&mut self, plan: bool) {
         self.unsent.choose_plan(plan);
     }
 
@@ -2073,14 +2073,6 @@ impl Daemons {
         self.refused_change(id, item, NotChanged::Edit(reason));
     }
 
-    /// A delivery while the box is open recovers the same words as reopening it after delivery.
-    pub fn edit_gone(&mut self, id: ThreadAt) -> Option<String> {
-        if matches!(self.take_up_edit(id)?, EditTakenUp::Editing(_)) {
-            return None;
-        }
-        Some(self.unsent.draft(DraftOf::Thread(id)).text.clone())
-    }
-
     /// As a box comes back on screen holding an edit begun before: the edit goes on while its message waits, and
     /// otherwise ends, its words above the draft where they changed anything.
     pub fn take_up_edit(&mut self, id: ThreadAt) -> Option<EditTakenUp> {
@@ -2122,7 +2114,7 @@ impl Daemons {
     }
 
     /// The thread's next message runs on `agent` as `selection` says, and the thread goes on with it from there.
-    pub fn choose(&mut self, id: ThreadAt, agent: String, selection: Selection) {
+    fn choose(&mut self, id: ThreadAt, agent: String, selection: Selection) {
         self.daemon(id.machine).chosen.insert(id.id, Choice { agent: Some(agent), selection });
     }
 
@@ -2190,7 +2182,7 @@ impl Daemons {
     }
 
     /// Whether no attempt to reach the machine has ended yet: it may be reachable, and has had no chance to say so.
-    pub fn untried(&self, machine: Machine) -> bool {
+    fn untried(&self, machine: Machine) -> bool {
         self.each
             .get(&machine)
             .is_some_and(|daemon| daemon.down.as_ref().is_some_and(|down| down.outage == Outage::Untried))

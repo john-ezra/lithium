@@ -3,6 +3,7 @@
 
 mod mock;
 
+use lithium_client::chooser;
 use lithium_client::client::NewThreadState;
 use lithium_client::link::{Disconnected, Heard, Outage};
 use lithium_client::machine::Machine;
@@ -59,7 +60,7 @@ fn a_new_thread_starts_once_where_and_on_what_the_app_last_drew_whatever_moved_s
     client.daemons.open_new_thread(choices);
     client.daemons.type_into(DraftOf::New, "Hello".to_owned());
     client.daemons.move_new(Machine::HERE, OTHER.to_owned());
-    client.daemons.choose_new_model("codex".to_owned(), Selection::default());
+    client.daemons.apply_choice(None, "codex".to_owned(), Selection::default(), chooser::Part::Model);
     client.daemons.choose_new_mode(RuntimeMode::FullAccess);
     // Drawn before its machine said what the agent picked takes, it shows no permissions, and does not start.
     client.daemons.start_drawn(&NewThreadState { selection: None, ..drawn.clone() }).unwrap();

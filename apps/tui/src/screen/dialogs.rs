@@ -350,6 +350,7 @@ impl Screen {
             | Act::Chose(Choice::Login(_) | Choice::Archived(..))
             | Act::Remove(_)
             | Act::Environment(_)
+            | Act::Workflow(_)
             | Act::Adding(_)
             | Act::Home(_)
             | Act::MakeHome { .. } => {}

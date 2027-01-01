@@ -48,7 +48,7 @@ use lithium_client::unsent::DraftOf;
 use rows::{Drawing, Rows};
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// Which of the agent's work the conversation shows: the "Tool calls in chat" preference in force.
 pub fn tool_calls(cx: &App) -> Visibility {
@@ -316,11 +316,6 @@ impl Conversation {
     }
 }
 
-/// Milliseconds since the Unix epoch.
-pub fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64)
-}
-
 impl View for Conversation {
     fn available(&self, command: Command, cx: &App) -> bool {
         match command {
@@ -431,7 +426,7 @@ impl View for Conversation {
 
 impl Render for Conversation {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let now = now_ms();
+        let now = crate::now_ms();
         self.pictures.frame(window, cx);
         // Within the lane, past a message's block and its padding.
         let width = self.list.viewport_bounds().size.width - MARGIN * 4.;

@@ -1,12 +1,11 @@
 use super::Caller;
 use super::arguments::{invalid, text};
-use super::mcp::{Access, CallFuture, Failure, NOT_ACTIVE, Tool};
+use super::mcp::{Access, CallFuture, Failure, Tool};
 use crate::delegation::{held_speed, within};
 use crate::schedules::{self, ScheduleRequest, Trigger, time};
 use crate::thread::Thread;
 use lithium_protocol::{ProjectId, RunStatus, RuntimeMode, Schedule, ScheduleId, ScheduledTask, ThreadId, ThreadMode};
 use serde_json::{Map, Value, json};
-use std::sync::Arc;
 
 /// In characters. `REQUEST_LIMIT` is for the key a call may be named by.
 const PROMPT_LIMIT: usize = 120_000;
@@ -123,7 +122,7 @@ pub(super) const RUN_NOW: Tool = Tool {
 
 fn schedule(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
-        let parent = calling(&caller)?;
+        let parent = caller.own()?;
         let prompt = text(&arguments, "prompt", PROMPT_LIMIT)?.filter(|prompt| !prompt.trim().is_empty());
         let schedule = arguments.get("schedule").filter(|given| !given.is_null()).map(schedule_of).transpose()?;
         let title = text(&arguments, "title", TITLE_LIMIT)?.filter(|title| !title.trim().is_empty());
@@ -244,7 +243,7 @@ fn list(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
 
 fn delete(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
-        let parent = calling(&caller)?;
+        let parent = caller.own()?;
         let id = task_id(&arguments, "scheduledTaskId")?
             .ok_or_else(|| invalid("`scheduledTaskId` must be given.".to_owned()))?;
         permitted(&caller, &parent, id)?;
@@ -258,7 +257,7 @@ fn delete(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
 
 fn run_now(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
-        let parent = calling(&caller)?;
+        let parent = caller.own()?;
         let held = parent.selection().unwrap_or_default();
         if held.mode != RuntimeMode::FullAccess || held.plan {
             let message = "Changing projects or environment settings needs a live full-access/default calling thread \
@@ -283,11 +282,6 @@ fn run_now(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     })
 }
 
-fn calling(caller: &Caller) -> Result<Arc<Thread>, Failure> {
-    let gone = || Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() };
-    caller.daemon.thread(caller.thread).ok_or_else(gone)
-}
-
 /// Only a task whose runs and bound thread use modes no broader than the caller's, so that a changed prompt runs no
 /// work beyond what the caller may do.
 fn permitted(caller: &Caller, parent: &Thread, id: ScheduleId) -> Result<ScheduledTask, Failure> {
@@ -296,8 +290,7 @@ fn permitted(caller: &Caller, parent: &Thread, id: ScheduleId) -> Result<Schedul
     let held = parent.selection().unwrap_or_default();
     let bound = task.thread.and_then(|thread| caller.daemon.thread(thread)).and_then(|thread| thread.selection());
     for runs_on in [Some(task.selection.clone().unwrap_or_default()), bound].into_iter().flatten() {
-        within(&held, runs_on.mode, runs_on.plan)
-            .map_err(|refusal| Failure { code: refusal.code, message: refusal.message })?;
+        within(&held, runs_on.mode, runs_on.plan)?;
     }
     Ok(task)
 }
@@ -408,6 +401,7 @@ mod tests {
     use crate::test_agent::TestAgent;
     use crate::thread::SentMessage;
     use lithium_protocol::{Selection, SendId};
+    use std::sync::Arc;
     use tokio::sync::{Notify, mpsc};
 
     struct Report(mpsc::UnboundedSender<Selection>, Arc<Notify>);

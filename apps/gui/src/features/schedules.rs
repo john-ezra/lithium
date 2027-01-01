@@ -26,7 +26,7 @@ use lithium_client::response::schedule::ScheduleResponse;
 use lithium_client::schedules::{
     Chosen, DELETE_CHOICES, Field, Tasks, Typed, WEEKDAYS, delete_question, last_run, under, when,
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// How often the times said of the tasks are said again, as the terminal ages them.
 const AGES_EVERY: Duration = Duration::from_secs(30);
@@ -47,11 +47,6 @@ pub struct Schedules {
     /// The task whose deletion was asked to be confirmed.
     deleting: Option<ScheduleId>,
     _ages: Task<()>,
-}
-
-/// Milliseconds since the Unix epoch.
-fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64)
 }
 
 /// The project of the page shown: its thread's, or the one its new thread's folder is.
@@ -171,7 +166,7 @@ impl Schedules {
         if self.tasks.tasks().is_empty() {
             return vec![dialog::said(self.tasks.empty(), cx).into_any_element()];
         }
-        let (zone, now) = (self.tasks.zone().clone(), now());
+        let (zone, now) = (self.tasks.zone().clone(), crate::now_ms());
         let tasks = self.tasks.tasks().iter().enumerate();
         tasks
             .map(|(at, task)| {
@@ -256,7 +251,7 @@ impl Schedules {
                     .child(label)
                     .child(div().flex_1().min_w_0().child(value))
                     .on_click(cx.listener(move |schedules, _, window, cx| {
-                        let projects = projects_of(schedules, cx);
+                        let projects = self::projects(schedules.on(), cx);
                         if let Some(form) = schedules.tasks.form_mut()
                             && form.choose(field)
                             && field.turns()
@@ -309,10 +304,6 @@ impl Schedules {
     }
 }
 
-fn projects_of(schedules: &Schedules, cx: &App) -> Vec<Project> {
-    projects(schedules.on(), cx)
-}
-
 /// Why the act sent was not done, `None` where it was; nothing where the outcome tells nothing of it.
 fn refused(outcome: &Outcome) -> Option<Option<String>> {
     match outcome {
@@ -333,7 +324,7 @@ impl View for Schedules {
             return false;
         }
         let on = self.on();
-        let (projects, now) = (projects(on, cx), now());
+        let (projects, now) = (projects(on, cx), crate::now_ms());
         let here = page_project(cx).filter(|at| at.machine == on).map(|at| at.id);
         let reachable = Daemons::global(cx).reaches(on);
         let typed = self.typed(cx);

@@ -171,7 +171,7 @@ pub async fn read_frame(reader: &mut (impl AsyncRead + Unpin), limit: usize) -> 
     Ok(frame)
 }
 
-pub async fn write_frame(writer: &mut (impl AsyncWrite + Unpin), message: &[u8]) -> io::Result<()> {
+pub(crate) async fn write_frame(writer: &mut (impl AsyncWrite + Unpin), message: &[u8]) -> io::Result<()> {
     let length = u16::try_from(message.len()).expect("a Noise message is at most 65,535 bytes");
     writer.write_all(&[&length.to_be_bytes()[..], message].concat()).await?;
     writer.flush().await
@@ -193,7 +193,7 @@ pub async fn write_transport(
     write_frame(writer, &seal(transport, plain)?).await
 }
 
-pub fn open(transport: &mut snow::TransportState, frame: &[u8]) -> io::Result<Vec<u8>> {
+pub(crate) fn open(transport: &mut snow::TransportState, frame: &[u8]) -> io::Result<Vec<u8>> {
     if frame.len() < TAG {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "a frame is shorter than a transport message's tag"));
     }
@@ -203,7 +203,7 @@ pub fn open(transport: &mut snow::TransportState, frame: &[u8]) -> io::Result<Ve
     Ok(plain)
 }
 
-pub fn seal(transport: &mut snow::TransportState, plain: &[u8]) -> io::Result<Vec<u8>> {
+pub(crate) fn seal(transport: &mut snow::TransportState, plain: &[u8]) -> io::Result<Vec<u8>> {
     let mut sealed = vec![0; plain.len() + TAG];
     let length = transport.write_message(plain, &mut sealed).map_err(failed)?;
     sealed.truncate(length);
@@ -254,18 +254,11 @@ pub async fn receive<T: for<'de> Deserialize<'de>>(
 
 /// Lowercase, the one form a key is written in.
 pub fn hex(bytes: &[u8; 32]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    lithium_protocol::hex::encode(bytes)
 }
 
 pub fn parse_hex(text: &str) -> Option<[u8; 32]> {
-    if text.len() != 64 || !text.bytes().all(|digit| matches!(digit, b'0'..=b'9' | b'a'..=b'f')) {
-        return None;
-    }
-    let mut bytes = [0; 32];
-    for (byte, at) in bytes.iter_mut().zip((0..64).step_by(2)) {
-        *byte = u8::from_str_radix(&text[at..at + 2], 16).ok()?;
-    }
-    Some(bytes)
+    lithium_protocol::hex::parse(text)
 }
 
 impl Serialize for PublicKey {

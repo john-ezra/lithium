@@ -652,10 +652,6 @@ impl Link {
         self.machines.as_ref().is_some_and(|hello| hello.supports(name))
     }
 
-    pub fn supports_thread(&self, name: &str) -> bool {
-        self.threads.offers(name)
-    }
-
     fn offered(&self) -> Vec<String> {
         self.threads.capabilities.clone()
     }
@@ -984,6 +980,10 @@ fn unsupported(hello: &Hello, line: &ClientLine) -> Option<Replied> {
     match &line.message {
         ClientMessage::PullRequestImage(ask) if !hello.offers(lithium_protocol::PULL_REQUEST_IMAGES) => {
             let reason = Failure::refused("Update this machine’s daemon to see pull request images.");
+            Some(ask.replier(line.id).reply(Err(reason)))
+        }
+        ClientMessage::ProjectWorkflows(ask) if !hello.offers(lithium_protocol::WORKFLOWS) => {
+            let reason = Failure::refused("Update Lithium on that machine to manage its workflows from here.");
             Some(ask.replier(line.id).reply(Err(reason)))
         }
         ClientMessage::SetRemoveWorktreesOnArchive(ask) if !hello.offers(lithium_protocol::ARCHIVE_WORKTREE) => {

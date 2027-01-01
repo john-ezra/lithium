@@ -1,7 +1,7 @@
 //! Every tool goes through the user's own `gh`. Tools that take a number default to the thread's branch.
 
 use super::Caller;
-use super::mcp::{Access, CallFuture, Failure, NOT_ACTIVE, Tool};
+use super::mcp::{Access, CallFuture, Failure, Tool};
 use crate::git_actions::{self, NewPullRequest};
 use crate::github::Target;
 use crate::github::pulls::{self, Check, Detail, LocateFailure, PullRequestQuery};
@@ -13,7 +13,6 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 pub(super) const CHILD_REPORT: &str = "End your reply with: PR <full URL>, head <SHA>, checks and reviews <state>.";
 
@@ -252,14 +251,6 @@ pub(super) fn identity(target: &Target) -> Value {
     json!({"host": target.host, "repository": target.repository(), "number": target.number, "url": target.url})
 }
 
-fn thread_of(caller: &Caller) -> Result<Arc<Thread>, Failure> {
-    caller.daemon.thread(caller.thread).ok_or_else(inactive)
-}
-
-fn inactive() -> Failure {
-    Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() }
-}
-
 async fn checkout(caller: &Caller, thread: &Thread, folder: Option<&str>) -> Result<PathBuf, Failure> {
     let home = PathBuf::from(thread.folder());
     let Some(folder) = folder else { return Ok(home) };
@@ -301,7 +292,7 @@ async fn locate(caller: &Caller, named: PullRequestRef<'_>) -> Result<(PathBuf, 
     if named.repository.is_some_and(|repository| !PullRequestAddress::valid_repository(repository)) {
         return Err(invalid("Pass repository as owner/name, without the host."));
     }
-    let folder = PathBuf::from(thread_of(caller)?.folder());
+    let folder = PathBuf::from(caller.own()?.folder());
     let git = caller.daemon.git();
     let branch = match named.number {
         Some(_) => None,
@@ -562,7 +553,7 @@ fn list(caller: Caller, given: Map<String, Value>) -> CallFuture {
                 .map_err(|_| invalid("This cursor is not from this tool. Pass a nextCursor from its last result."))?,
             None => 0,
         };
-        let thread = thread_of(&caller)?;
+        let thread = caller.own()?;
         let folder = checkout(&caller, &thread, asked.folder.as_deref()).await?;
         let listing = PullRequestQuery { state, involvement, query: asked.query.as_deref(), most: from + limit + 1 };
         let listed = pulls::list(caller.daemon.git(), &folder, &listing).await.map_err(failed)?;
@@ -597,7 +588,7 @@ fn create(caller: Caller, given: Map<String, Value>) -> CallFuture {
                     .to_owned(),
             ));
         }
-        let acting = caller.daemon.acting(caller.thread).ok_or_else(inactive)?;
+        let acting = caller.daemon.acting(caller.thread).ok_or_else(Caller::gone)?;
         let folder = checkout(&caller, &acting.thread, asked.folder.as_deref()).await?;
         let delegated = acting.thread.delegated_from().is_some();
         let given = NewPullRequest {
@@ -877,6 +868,7 @@ mod tests {
     use lithium_protocol::{LinkSource, PullRequestLink, PullRequestSnapshot, SendId};
     use std::ffi::OsStr;
     use std::path::Path;
+    use std::sync::Arc;
 
     const HEAD: &str = "abcdef1234567890abcdef1234567890abcdef12";
     const URL: &str = "https://github.com/Owner/Repo/pull/7";

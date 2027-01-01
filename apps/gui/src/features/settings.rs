@@ -14,8 +14,10 @@ mod projects;
 mod proxies;
 mod setup;
 mod updates;
+mod workflows;
 
 use crate::daemons::Daemons;
+use crate::dialog::DesktopFit;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, SaidIn, View, Word};
 use crate::keys::{Command, DialogKind, Hint, Owner, entry_of};
 use crate::listing::Listed;
@@ -38,8 +40,9 @@ use lithium_client::settings::adding::Add;
 use lithium_client::settings::configuration::Action as ConfigAction;
 use lithium_client::settings::environment::Edit;
 use lithium_client::settings::projects::ProjectRow;
+use lithium_client::settings::workflows::WorkflowRow;
 use lithium_client::settings::{
-    self, Choice, Fit, General, Host, Manage, Providers, SEARCH_ASKS, STARTUP_CHECK_AFTER, Section,
+    self, Choice, General, Host, Manage, Providers, SEARCH_ASKS, STARTUP_CHECK_AFTER, Section,
 };
 use logins::SigningIn;
 use machine_page::MachinePage;
@@ -60,6 +63,8 @@ pub enum Act {
     Project(ProjectRow),
     /// A row of a checkout's environment.
     Environment(Edit),
+    /// A row of a project's workflows.
+    Workflow(WorkflowRow),
     /// A row of the page that adds a project to another machine.
     Adding(Add),
 }
@@ -79,6 +84,12 @@ impl From<ProjectRow> for Act {
 impl From<Edit> for Act {
     fn from(edit: Edit) -> Self {
         Act::Environment(edit)
+    }
+}
+
+impl From<WorkflowRow> for Act {
+    fn from(row: WorkflowRow) -> Self {
+        Act::Workflow(row)
     }
 }
 
@@ -102,6 +113,7 @@ impl Act {
             Act::Updates(act) => act.does(),
             Act::Notify(_) | Act::Configure(_) => "choose",
             Act::Project(row) => row.does(),
+            Act::Workflow(row) => row.does(),
             Act::Environment(_) | Act::Adding(_) => "open",
         }
     }
@@ -143,20 +155,6 @@ pub struct Settings {
 }
 
 impl EventEmitter<Ask> for Settings {}
-
-/// How the app sets a name or a reason in a row: on one line where it is a name, and as it is where it is a reason,
-/// which the row wraps.
-struct DesktopFit;
-
-impl Fit for DesktopFit {
-    fn one_line(&self, text: &str) -> String {
-        crate::look::one_line(text)
-    }
-
-    fn wrapped(&self, text: &str) -> Vec<String> {
-        vec![self.one_line(text)]
-    }
-}
 
 impl Settings {
     fn machine(&self) -> Machine {
@@ -353,6 +351,11 @@ impl Settings {
             Act::Environment(edit) => {
                 let focus = self.focus.clone();
                 self.said = self.projects.edit(edit, &mut self.cursor, &focus, window, cx);
+            }
+            Act::Workflow(row) => {
+                let focus = self.focus.clone();
+                self.said = self.projects.workflow(row, &mut self.cursor, &focus, window, cx);
+                self.show_from_top(cx);
             }
             Act::Adding(add) => {
                 let focus = self.focus.clone();
@@ -556,6 +559,18 @@ impl View for Settings {
             return true;
         }
         if self.page == Some(Section::Projects) {
+            if self.projects.reading() && self.scrolled(keystroke) {
+                cx.notify();
+                return true;
+            }
+            if let Some((taken, row)) = self.projects.workflow_key(keystroke, cx) {
+                self.said = None;
+                if let Some(row) = row {
+                    self.act(Act::Workflow(row), window, cx);
+                }
+                cx.notify();
+                return taken;
+            }
             let focus = self.focus.clone();
             if let Some((taken, said)) = self.projects.key(keystroke, &mut self.cursor, &focus, window, cx) {
                 self.said = said;
@@ -686,7 +701,7 @@ impl View for Settings {
             return page.hints(act, cx);
         }
         if self.page == Some(Section::Projects)
-            && let Some(hints) = self.projects.hints(self.cursor)
+            && let Some(hints) = self.projects.hints(act)
         {
             return hints;
         }
@@ -751,11 +766,17 @@ impl View for Settings {
         self.updates.not_updated()
     }
 
-    fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {
+    fn heard(&mut self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {
         match heard {
             Heard::Notice(Notice::Answered { ticket, outcome, .. }) => {
                 self.login_answer(*ticket, outcome, cx);
-                if self.projects.heard_adding(*ticket, outcome, &mut self.cursor, cx) {
+                let focus = self.focus.clone();
+                if let Some(said) =
+                    self.projects.heard_workflows(*ticket, outcome, &mut self.cursor, &focus, window, cx)
+                {
+                    self.said = said;
+                    self.show_from_top(cx);
+                } else if self.projects.heard_adding(*ticket, outcome, &mut self.cursor, cx) {
                 } else if let Some(said) = self.projects.answered(*ticket, outcome, cx) {
                     self.said = Some(said);
                 } else if let Some(said) = self.asked.answered(*ticket, outcome, &mut self.refreshed, cx) {
@@ -812,7 +833,7 @@ impl View for Settings {
                 for ask in self.configuration.confirmed(cx) {
                     cx.emit(ask);
                 }
-                if let Some(said) = self.projects.confirmed(cx) {
+                if let Some(said) = self.projects.confirmed(&mut self.cursor, cx) {
                     self.said = Some(said);
                 }
                 if let Some(page) = &mut self.within {

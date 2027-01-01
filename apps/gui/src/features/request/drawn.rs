@@ -9,8 +9,8 @@ use crate::look::{EMPHASIS, HAIRLINE, LINE, Look, MARGIN, ROW, SMALL, TEXT, UNIT
 use crate::parts::{self, Edge, Icon, Lit};
 use crate::preferences;
 use gpui::{
-    AnyElement, Context, Div, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div,
+    AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
+    Styled, Window, div,
 };
 use gpui_component::input::Input;
 use lithium_client::data::{Item, Question, Thread};
@@ -42,7 +42,7 @@ fn surface(cx: &Context<Request>) -> Div {
 
 /// The mark of a request, in the warning, beside the first line of what it is the mark of.
 fn mark(cx: &Context<Request>) -> Div {
-    beside(Icon::Asking, Look::global(cx).colors.warning)
+    parts::leading(parts::icon(Icon::Asking, Look::global(cx).colors.warning))
 }
 
 /// The line that says what waits to be reviewed, and how: a click on it reviews it, as its key does.
@@ -186,11 +186,11 @@ fn choices(request: &Request, call: &Call, question: &Question, cx: &mut Context
             };
             let own = *row == Row::Own;
             let ticked = |ticked: bool| match ticked {
-                true => beside(Icon::Ticked, ink),
-                false => beside(Icon::Unticked, note),
+                true => parts::leading(parts::icon(Icon::Ticked, ink)),
+                false => parts::leading(parts::icon(Icon::Unticked, note)),
             };
             let tick = question.several.then(|| ticked(chosen));
-            let after = (chosen && !question.several).then(|| beside(Icon::Picked, ink));
+            let after = (chosen && !question.several).then(|| parts::leading(parts::icon(Icon::Picked, ink)));
             let drawn = parts::row_tall(lit, cx).id(("choice", at)).cursor_pointer();
             let drawn = if own && call.writing() {
                 let number = div().flex_none().child(number);
@@ -211,11 +211,6 @@ fn choices(request: &Request, call: &Call, question: &Question, cx: &mut Context
             drawn.on_click(cx.listener(move |request, _, window, cx| request.point(at, window, cx))).into_any_element()
         })
         .collect()
-}
-
-/// An icon beside a line of a row's words, in the middle of that line whatever is under it.
-fn beside(icon: Icon, ink: Hsla) -> Div {
-    div().flex_none().h(LINE).flex().items_center().child(parts::icon(icon, ink))
 }
 
 /// On the review of a call: each question by its header, or its text where it has none, and the answer held for it.

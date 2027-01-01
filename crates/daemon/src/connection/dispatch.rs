@@ -645,6 +645,10 @@ impl<W> Connection<'_, W> {
                     Ok(daemon.standing(folder).await)
                 })
             }
+            ClientMessage::ProjectWorkflows(asked) => {
+                let (reply, daemon) = (asked.replier(request), daemon.clone());
+                Replying::run(reply, async move { crate::workflows::answer(&daemon, asked.project, asked.ask).await })
+            }
             // A change cut off part way would leave the key or the teams as no one asked.
             ClientMessage::Linear(asked) => {
                 let (reply, daemon) = (asked.replier(request), daemon.clone());

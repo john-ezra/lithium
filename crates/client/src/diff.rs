@@ -15,6 +15,7 @@ pub use layout::{Half, Layout, Row, comment_said, lay_out, said};
 use crate::comments::{Comment, Rows};
 use crate::data::{Change, Contents, Cut, Diff, FileDiff, Since};
 use crate::keys::{Hint, Key, Press};
+use crate::message_box::not_taken;
 use hunks::{place, quoted};
 use std::ops::RangeInclusive;
 
@@ -338,7 +339,7 @@ impl DiffState {
                 self.chosen = kept.unwrap_or(self.chosen).min(diff.files.len().saturating_sub(1));
                 State::Read(cleaned(diff, &clean))
             }
-            Err(reason) => refused(&clean(reason)),
+            Err(reason) => refused(clean(reason)),
         };
         true
     }
@@ -346,7 +347,7 @@ impl DiffState {
     /// `why` as a reason, made one line.
     pub fn unanswered(&mut self, why: &str) {
         if matches!(self.state, State::Reading) {
-            self.state = refused(why);
+            self.state = refused(why.to_owned());
         }
     }
 
@@ -358,7 +359,7 @@ impl DiffState {
                 self.sent.extend(more.files.iter().map(|file| file.path.clone()));
                 diff.files.extend(cleaned(more, &clean).files);
             }
-            Err(reason) => self.unread = Some(reason_shown(&clean(reason))),
+            Err(reason) => self.unread = Some(not_taken::reason(clean(reason))),
         }
     }
 
@@ -392,12 +393,6 @@ impl DiffState {
     /// Whether it shows two sides, as chosen, where the pane is `wide` enough for them.
     pub fn shows_side_by_side(&self, wide: bool) -> bool {
         self.side_by_side && wide
-    }
-
-    /// The chosen file's change laid out, as it shows in a pane `wide` or not.
-    pub fn laid_out(&self, wide: bool) -> Option<Layout> {
-        let file = self.chosen_file()?;
-        Some(lay_out(file, self.shows_side_by_side(wide), &self.comments))
     }
 
     /// What shows in place of the files and the change: that they are being read, why they cannot be, or that nothing
@@ -543,14 +538,6 @@ fn cleaned(diff: &Diff, clean: &impl Fn(&str) -> String) -> Diff {
     Diff { since, files, cut: diff.cut.clone() }
 }
 
-/// If nothing of it shows, words that say so, so that the words around it still say something true.
-fn reason_shown(reason: &str) -> String {
-    match reason {
-        "" => "the reason given shows as nothing".to_owned(),
-        reason => reason.to_owned(),
-    }
-}
-
-fn refused(reason: &str) -> State {
-    State::Refused(format!("Cannot show the changes: {}", reason_shown(reason)))
+fn refused(reason: String) -> State {
+    State::Refused(format!("Cannot show the changes: {}", not_taken::reason(reason)))
 }

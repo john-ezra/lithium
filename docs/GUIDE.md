@@ -96,7 +96,7 @@ The sidebar shows a status mark beside each thread so you can scan active work a
 
 Under **Settings > This machine > Interface > Sidebar**, set **Thread grouping** to **By project** (the default) or **By status**. Press `Leader v g` to switch between the two. The terminal and desktop apps share this choice on each machine. If both are open, the other app picks up the change the next time you open Settings.
 
-When grouped by status, threads appear under **Needs you**, **Working**, and **Idle**, with each thread naming its project. Pinned threads stay at the top and the Settled shelf stays at the bottom either way.
+When grouped by status, threads appear under **Needs you**, **Working**, and **Idle**, with each thread naming its project. A thread whose reply you read stays under **Needs you**, with its unread mark, while you have it open. It moves once you open another thread or it goes back to work. Pinned threads stay at the top and the Settled shelf stays at the bottom either way.
 
 Four actions under `Leader t` keep your sidebar tidy:
 
@@ -263,14 +263,25 @@ A workflow runs a job whose order is fixed: which agents start and with what bri
 2. Start a new thread in the project, press `Leader a m`, and choose the workflow under **Workflow**. Your message is its task.
 3. Follow it like any other thread. **Details** shows its steps under **Tasks** and each agent it started as a subagent.
 
-If the daemon restarts in the middle, the run goes on without being asked. What had finished is not done again; an agent or a command that was at work is started again. To run the workflow once more, send another message in the thread.
+A workflow can split a job between several agents that work at once. Say how many may, such as "one agent for each module, two at a time"; it is four if you don't. **Tasks** shows which agents are waiting for a place. If one fails, the others finish first, and then the run fails unless the workflow says what to do about it. Stopping the run stops them all.
+
+If the daemon restarts in the middle, the run goes on without being asked. What had finished is not done again; an agent or a command that was at work is started again. A run ends as failed after 500 calls to Lithium, in case its script loops by mistake, and a workflow that needs more can raise that. To run the workflow once more, send another message in the thread.
 
 In a [group](MACHINES.md), a project's workflows are on every Controller and Both machine, and each keeps its own copy. You can run or change one while the other machines are out of reach. The change reaches them when the machines reconnect. Lithium matches projects by their Git remote, so the workflows of a folder without one stay on that machine. A workflow never starts by arriving: it runs when you or a scheduled task starts it.
 
-- **Changed on two machines while apart.** Both versions stay. The later one keeps its place and the other is listed beside it with a number after its name, as in "Fix and review 2". Ask an agent to combine them or remove one.
+- **Changed on two machines while apart.** Both versions stay. The later one keeps its place and the other is listed beside it with a number after its name, as in "Fix and review 2". Ask an agent to combine them, or remove one in **Settings > Projects > Workflows**, where the earlier one says what it is an earlier version of.
 - **Removed on one machine and changed on another while apart.** The changed workflow stays.
 - **Changed during a run.** The run finishes with the script it started with.
 - **Project removed from one machine.** Its workflows stay with the project on the others, and come back if you add it again.
+
+To see a project's workflows, open **Settings > Projects > Workflows**. Each one shows its steps, and **Read script** shows exactly what it does. **Remove** takes it out of the project and leaves runs already started alone.
+
+To use a workflow in another project, or give it to someone:
+
+1. Choose **Export** and say where to save it. The file holds the workflow's script and nothing else.
+2. In the other project, choose **Import a workflow** and enter the file's path. You see its name and steps, and can read its script, before it is added. Importing starts nothing, but once added it can start agents and run commands, so read a script you did not write.
+
+If the project already has a workflow of that name, you choose whether to replace it. To keep both, change the name in the file first. Files are read and saved on the machine you are looking at, even when the project is on another one.
 
 Agents in a workflow get the permissions you gave its thread. Unless that is **Full access**, you are asked before each command. A workflow reads files in the thread's folder without asking, and none outside it, so ask for one that uses `read` rather than a command to look at a file.
 

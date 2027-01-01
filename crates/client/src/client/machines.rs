@@ -22,11 +22,6 @@ impl Client {
         self.change(move |daemons| daemons.connect(machine));
     }
 
-    /// Of a machine that went from the group, once the app has done what it does for it.
-    pub fn forget(&self, machine: Machine) {
-        self.change(move |daemons| daemons.forget(machine));
-    }
-
     /// Of a daemon that speaks only to a newer app, where none is to take this one's place: what it had yet to take is
     /// given back, as told in a [`super::Notice::Dropped`].
     pub fn give_up(&self, machine: Machine, reason: String) {
@@ -77,16 +72,8 @@ impl Client {
         self.ask(move |daemons| daemons.forget_phone(machine, name))
     }
 
-    pub fn pair_machine(&self, name: String, link: PairingLink) -> Ticket {
-        self.ask(move |daemons| daemons.pair_machine(name, link))
-    }
-
     pub fn list_tailnet(&self) -> Ticket {
         self.ask(|daemons| daemons.list_tailnet())
-    }
-
-    pub fn pair_tailnet_device(&self, device: String, name: Option<String>, port: Option<u16>) -> Ticket {
-        self.ask(move |daemons| daemons.pair_tailnet_device(device, name, port))
     }
 
     pub fn forget_machine(&self, name: String) -> Ticket {
@@ -95,10 +82,6 @@ impl Client {
 
     pub fn switch_machine(&self, name: String, on: bool) -> Ticket {
         self.ask(move |daemons| daemons.switch_machine(name, on))
-    }
-
-    pub fn read_reachability(&self) -> Ticket {
-        self.ask(|daemons| daemons.read_reachability())
     }
 
     pub fn set_lan(&self, enabled: bool) -> Ticket {
@@ -231,8 +214,6 @@ pub struct MachineState {
     pub updating: bool,
     /// Whether it is a member up whose workspace nothing has asked for, which [`Client::connect`] asks for.
     pub dormant: bool,
-    /// Whether no attempt to reach it has ended yet: it may be reachable, and has had no chance to say so.
-    pub untried: bool,
 }
 
 /// A few machines, compared by value.
@@ -243,7 +224,7 @@ impl Read for Vec<MachineState> {
         let state = |(machine, name, kind)| {
             let (down, updating, dormant) =
                 (daemons.down(machine), daemons.updating(machine), daemons.dormant(machine));
-            MachineState { machine, name, kind, down, updating, dormant, untried: daemons.untried(machine) }
+            MachineState { machine, name, kind, down, updating, dormant }
         };
         moved(daemons.machines().every().into_iter().map(state).collect(), before)
     }

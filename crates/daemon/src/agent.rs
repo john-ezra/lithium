@@ -17,12 +17,12 @@ use std::io;
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use tokio::sync::{mpsc, oneshot};
 
-pub mod item;
-pub mod reading;
+pub(crate) mod item;
+pub(crate) mod reading;
 
 /// The thread runs one turn at a time and never asks which agent it holds.
 pub trait Agent: Send + 'static {
@@ -41,8 +41,7 @@ pub trait Agent: Send + 'static {
         Box::pin(std::future::pending())
     }
 
-    /// Passed on during turns with [`Turn::limits`], after one to [`Turn::account`], or outside any turn by its
-    /// account's [`Asker`].
+    /// Passed on during or after turns to [`Turn::account`], or outside any turn by its account's [`Asker`].
     fn hears_limits(&self) -> bool {
         false
     }
@@ -241,7 +240,7 @@ pub enum Conversation {
 }
 
 impl Conversation {
-    pub fn kept(kept: Option<String>) -> Self {
+    pub(crate) fn kept(kept: Option<String>) -> Self {
         kept.map_or(Self::New, Self::Kept)
     }
 }
@@ -252,18 +251,18 @@ pub struct Fork {
     /// What the source's agent kept, and where its provider's conversation stood as the turn forked at ended, as that
     /// agent marked it with [`Turn::mark`]; no mark where the conversation ends there. `None` where that is not known,
     /// and the fork carries on from `history` instead.
-    pub native: Option<(String, Option<String>)>,
+    pub(crate) native: Option<(String, Option<String>)>,
     /// The conversation through that turn, from Lithium's own record, in words for an agent; given ahead of the fork's
     /// first message by an agent that does not carry the conversation on natively. `None` where nothing was forked.
-    pub history: Option<String>,
+    pub(crate) history: Option<String>,
     /// A side chat's, in words for an agent: what it is, and what the thread it is beside has done since that turn.
     /// Given ahead of its first message however the conversation is carried on.
-    pub note: Option<String>,
+    pub(crate) note: Option<String>,
 }
 
 impl Fork {
     /// What goes ahead of the fork's first message, by an agent that carries the conversation on natively or not.
-    pub fn preface(&self, natively: bool) -> Option<String> {
+    pub(crate) fn preface(&self, natively: bool) -> Option<String> {
         let history = self.history.as_deref().filter(|_| !natively);
         let parts: Vec<&str> = history.into_iter().chain(self.note.as_deref()).collect();
         (!parts.is_empty()).then(|| parts.join("\n\n"))
@@ -367,18 +366,18 @@ pub struct Turn {
     /// The route that ran out of usage, if the provider gave no reset time.
     limited: Option<Arc<dyn crate::accounts::Through>>,
     /// The turn's [`ItemKind::Todos`] item, once the agent has said its list, with the list as it last said it.
-    todos: Option<(ItemId, Vec<Todo>)>,
+    todos: Mutex<Option<(ItemId, Vec<Todo>)>>,
 }
 
 /// Kept with the provider's program; dropped, it tells that none runs.
-pub struct Background {
+pub(crate) struct Background {
     record: TurnRecord,
     agent: String,
 }
 
 impl Background {
     /// In place of those told before.
-    pub fn tell(&self, commands: Vec<BackgroundCommand>) {
+    pub(crate) fn tell(&self, commands: Vec<BackgroundCommand>) {
         self.record.show_commands(&self.agent, commands);
     }
 }
@@ -390,14 +389,14 @@ impl Drop for Background {
 }
 
 /// What the thread's agent used, which its provider may say after the turn, as of a subagent that outlives it.
-pub struct Meter {
+pub(crate) struct Meter {
     record: TurnRecord,
     provider: &'static str,
 }
 
 impl Meter {
     /// Added to what was counted before, so nothing may be counted twice.
-    pub fn count(&self, counts: Vec<Count>) {
+    pub(crate) fn count(&self, counts: Vec<Count>) {
         self.record.used(self.provider, counts);
     }
 }
@@ -456,7 +455,7 @@ pub(crate) enum TurnOutcome {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ItemInput {
+pub(crate) enum ItemInput {
     /// A command line, whole.
     Command(String),
     Edit(Vec<String>),
@@ -502,7 +501,7 @@ impl Turn {
             attached,
             set_aside: false,
             limited: None,
-            todos,
+            todos: Mutex::new(todos),
         };
         Some((turn, interrupted))
     }
@@ -522,7 +521,7 @@ impl Turn {
             attached: Vec::new(),
             set_aside: false,
             limited: None,
-            todos: None,
+            todos: Mutex::default(),
         })
     }
 
@@ -555,12 +554,12 @@ impl Turn {
     }
 
     /// Whole in the thread's file once this returns, or not at all.
-    pub(crate) fn record_run(&mut self, line: RunLine) -> Result<(), RecordFailure> {
+    pub(crate) fn record_run(&self, line: RunLine) -> Result<(), RecordFailure> {
         self.record.record_run(line)
     }
 
     /// Does nothing for a turn already open.
-    pub fn taken_up(&mut self) {
+    pub fn taken_up(&self) {
         self.record.take_up();
     }
 
@@ -568,7 +567,7 @@ impl Turn {
     /// turn was interrupted or the message taken up, the turn is set aside and this returns true: the thread asks
     /// [`Agent::wake`] for the program's turn, then gives the message to [`Agent::run_turn`] again, when the agent must
     /// not hand it over a second time. The agent's future should then end at once.
-    pub fn woke_first(&mut self) -> bool {
+    pub(crate) fn woke_first(&mut self) -> bool {
         self.set_aside = self.record.set_aside();
         self.set_aside
     }
@@ -585,11 +584,17 @@ impl Turn {
         }
     }
 
+    /// What [`Self::from_user`] would have returned from here on, for an agent that does several things at once in the
+    /// turn and hears the user beside them.
+    pub(crate) fn hears_user(&mut self) -> mpsc::UnboundedReceiver<FromUser> {
+        std::mem::replace(&mut self.from_user, mpsc::unbounded_channel().1)
+    }
+
     /// `text` is one line. The request stays open until the answer comes from [`Self::from_user`]; an agent that no
     /// longer needs the answer fails it, and one still open when the turn ends fails with it. A request asked after an
     /// interrupt ends at once, unanswered.
     pub async fn ask(
-        &mut self,
+        &self,
         text: &str,
         call: Option<&OpenItem>,
         input: Option<&str>,
@@ -599,7 +604,7 @@ impl Turn {
     }
 
     pub(crate) async fn ask_for(
-        &mut self,
+        &self,
         native: Option<&str>,
         text: &str,
         call: Option<&OpenItem>,
@@ -617,11 +622,11 @@ impl Turn {
     }
 
     /// They fail as a request from [`Self::ask`] does. Questions asked after an interrupt end at once, unanswered.
-    pub fn ask_questions(&mut self, questions: Vec<Question>) -> OpenItem {
+    pub fn ask_questions(&self, questions: Vec<Question>) -> OpenItem {
         self.ask_questions_for(None, questions)
     }
 
-    pub(crate) fn ask_questions_for(&mut self, native: Option<&str>, questions: Vec<Question>) -> OpenItem {
+    pub(crate) fn ask_questions_for(&self, native: Option<&str>, questions: Vec<Question>) -> OpenItem {
         self.record.take_up();
         OpenItem(self.record.ask_questions(native, questions))
     }
@@ -647,11 +652,11 @@ impl Turn {
 
     /// Ends the turn as interrupted, which [`Self::from_user`] then reports, so that `message` is answered next. For
     /// an agent whose program cannot be made to read at once what [`Self::steer`] gave it.
-    pub fn restart_with(&mut self, message: ItemId) {
+    pub(crate) fn restart_with(&mut self, message: ItemId) {
         self.record.restart_with(message);
     }
 
-    pub fn attached(&self, attachments: &[Attachment]) -> Vec<Attached> {
+    pub(crate) fn attached(&self, attachments: &[Attachment]) -> Vec<Attached> {
         attached(&self.store, attachments)
     }
 
@@ -659,7 +664,7 @@ impl Turn {
         self.chose.is_some()
     }
 
-    pub fn selection(&self) -> Selection {
+    pub(crate) fn selection(&self) -> Selection {
         self.chose.clone().or_else(|| self.record.selection()).unwrap_or_default()
     }
 
@@ -693,46 +698,47 @@ impl Turn {
     }
 
     /// Usable during this turn and after it.
-    pub fn subagents(&self) -> Subagents {
+    pub(crate) fn subagents(&self) -> Subagents {
         Subagents::of(self.record.clone())
     }
 
     /// Usable during this turn and after it.
-    pub fn background(&self) -> Background {
+    pub(crate) fn background(&self) -> Background {
         Background { record: self.record.clone(), agent: self.record.agent() }
     }
 
     /// Usable during this turn and after it. The thread may name its agent by an account of the provider's.
-    pub fn meter(&self, provider: &'static str) -> Meter {
+    pub(crate) fn meter(&self, provider: &'static str) -> Meter {
         Meter { record: self.record.clone(), provider }
     }
 
-    pub fn thread(&self) -> ThreadId {
+    pub(crate) fn thread(&self) -> ThreadId {
         self.record.id()
     }
 
-    pub fn opening(&self) -> ItemId {
+    pub(crate) fn opening(&self) -> ItemId {
         self.opening
     }
 
-    pub fn start_item(&mut self, kind: ItemKind, text: &str) -> OpenItem {
+    pub fn start_item(&self, kind: ItemKind, text: &str) -> OpenItem {
         self.record.take_up();
         let text = text.to_owned();
         OpenItem(self.record.start(|item| ThreadEvent::ItemStarted { item, kind, text, at: None }))
     }
 
     /// For an item that is whole as it starts.
-    pub fn say(&mut self, kind: ItemKind, text: &str) {
+    pub fn say(&self, kind: ItemKind, text: &str) {
         let item = self.start_item(kind, text);
         self.complete(item);
     }
 
     /// The agent's list of its own work, whole, as it now stands. The first the turn is told starts its
     /// [`ItemKind::Todos`] item, and each after that records only what changed.
-    pub fn todos(&mut self, todos: Vec<Todo>) {
+    pub(crate) fn todos(&self, todos: Vec<Todo>) {
         self.record.take_up();
-        let (item, was) = match self.todos.take() {
-            Some(held) => held,
+        let mut held = self.todos.lock().expect("the list is only ever replaced");
+        let (item, was) = match held.take() {
+            Some(said) => said,
             None => {
                 let started =
                     |item| ThreadEvent::ItemStarted { item, kind: ItemKind::Todos, text: String::new(), at: None };
@@ -742,22 +748,22 @@ impl Turn {
         if let Some(changed) = ThreadEvent::todos_changed(item, &was, &todos) {
             self.record.publish(changed);
         }
-        self.todos = Some((item, todos));
+        *held = Some((item, todos));
     }
 
-    pub fn append(&mut self, item: &OpenItem, text: &str) {
+    pub fn append(&self, item: &OpenItem, text: &str) {
         self.record.append(item.0, text);
     }
 
     /// On an error the item is left without it.
-    pub async fn attach(&mut self, item: &OpenItem, media_type: &str, content: Vec<u8>) -> io::Result<()> {
+    pub async fn attach(&self, item: &OpenItem, media_type: &str, content: Vec<u8>) -> io::Result<()> {
         let attachment = self.kept(media_type, content).await?;
         self.record.publish(ThreadEvent::AttachmentAdded { item: item.0, attachment });
         Ok(())
     }
 
     /// Whole, in place of anything said of it before. If it cannot be kept, the call says why in its place.
-    pub async fn give_input(&mut self, item: &OpenItem, given: ItemInput) {
+    pub(crate) async fn give_input(&self, item: &OpenItem, given: ItemInput) {
         const WHAT: &str = "the input this call was given";
         let input = match given {
             ItemInput::Command(command) => {
@@ -790,7 +796,7 @@ impl Turn {
 
     /// Where the provider's conversation stands at the end of this turn, in the terms an agent of the same provider
     /// forks it from, should the turn end there; each mark replaces the last. The daemon keeps it only while it runs.
-    pub fn mark(&mut self, cursor: &str) {
+    pub(crate) fn mark(&mut self, cursor: &str) {
         self.record.mark(self.opening, cursor);
     }
 
@@ -798,11 +804,6 @@ impl Turn {
     /// what the agent asked for.
     pub fn settings(&mut self, settings: Settings) {
         self.record.settle(settings);
-    }
-
-    /// Said unasked, by a program that does not say who is signed in to it. The daemon keeps them only while it runs.
-    pub fn limits(&mut self, limits: Vec<Limit>) {
-        self.account.hear(limits);
     }
 
     /// Only the provider's terminal error, never streamed text or a request it will retry. Either program can
@@ -838,32 +839,32 @@ impl Turn {
     }
 
     /// As the thread shows it, which is what an agent last said of it, kept through restarts.
-    pub fn goal(&self) -> Option<Goal> {
+    pub(crate) fn goal(&self) -> Option<Goal> {
         self.record.goal()
     }
 
     /// In place of the goal said before. It is what the program says it holds, or for a program that holds none while
     /// the goal is paused, the goal the agent holds for it.
-    pub fn set_goal(&mut self, goal: Option<Goal>) {
+    pub(crate) fn set_goal(&mut self, goal: Option<Goal>) {
         self.record.set_goal(goal);
     }
 
     /// Kept only while the daemon runs.
-    pub fn context(&mut self, context: ContextUsage) {
+    pub(crate) fn context(&mut self, context: ContextUsage) {
         self.record.show_context(context);
     }
 
     /// `None` once the program has answered. Kept only while the turn runs. Does not take up the message the turn
     /// answers.
-    pub fn starting(&mut self, starting: Option<&str>) {
+    pub(crate) fn starting(&mut self, starting: Option<&str>) {
         self.record.show_starting(starting);
     }
 
-    pub fn complete(&mut self, OpenItem(item): OpenItem) {
+    pub fn complete(&self, OpenItem(item): OpenItem) {
         self.record.end(item, ThreadEvent::ItemCompleted { item, at: None });
     }
 
-    pub fn fail(&mut self, OpenItem(item): OpenItem) {
+    pub(crate) fn fail(&self, OpenItem(item): OpenItem) {
         self.record.end(item, ThreadEvent::ItemFailed { item, at: None });
     }
 

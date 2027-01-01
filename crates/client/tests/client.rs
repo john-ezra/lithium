@@ -4,6 +4,7 @@
 
 mod served;
 
+use lithium_client::chooser;
 use lithium_client::client::{Client, Notice, Observer, Outcome, Snapshot, Ticket};
 use lithium_client::comments::{Comment, MessageContext, Point, Rows, Side};
 use lithium_client::daemons::{NotSent, Page, Shown};
@@ -343,7 +344,7 @@ fn all_that_was_typed_when_an_update_replaced_the_app_is_in_the_first_snapshot_o
     app.client.edit_next(at);
     app.client.type_into(thread, "waiting, edited".to_owned());
     let second = Selection { model: Some("second".to_owned()), ..Selection::default() };
-    app.client.choose(at, "test".to_owned(), second.clone());
+    app.client.apply_choice(Some(at), "test".to_owned(), second.clone(), chooser::Part::Model);
     // A new thread put aside with its words, and the page's own in a project not used last, as a handoff to a new
     // worktree from a chosen branch.
     app.client.open_new_thread(NewThread::named(Some("test".to_owned()), places.work("alpha")));

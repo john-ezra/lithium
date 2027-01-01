@@ -32,7 +32,7 @@ pub mod environment;
 mod frame;
 mod git;
 mod held;
-mod hex;
+pub mod hex;
 mod input;
 mod linear;
 mod listing;
@@ -58,6 +58,7 @@ mod stream;
 mod terminal;
 pub mod tools;
 mod usage;
+mod workflow;
 
 pub use account::{
     Account, AccountChange, AccountPreference, PreferenceEdit, PreferenceSource, ProviderSetting, SignIn,
@@ -97,7 +98,7 @@ pub use pull_request::{
     PullRequestAct, PullRequestActOutcome, PullRequestAddress, PullRequestCheck, PullRequestDetail, Remark, Reviewer,
     Verdict, checks_standing,
 };
-pub use reply::{Call, Commits, Failure, FailureKind, Reads, Replied, Replier, Replies, ReplyOf};
+pub use reply::{Call, Commits, Failure, FailureKind, Reads, Replied, Replier, Replies};
 pub use schedule::{
     NewSchedule, RunStatus, SHORTEST_INTERVAL, Schedule, ScheduleAct, ScheduleId, ScheduleList, ScheduledTask,
     ThreadMode,
@@ -110,6 +111,7 @@ pub use terminal::{
     TerminalId, TerminalNumber, TerminalSize,
 };
 pub use usage::{CachedUsage, Cost, ModelUsage, PeriodThreads, PeriodUsage, Tokens, UsageReport};
+pub use workflow::{SeenWorkflow, WORKFLOW_SCRIPT_MOST, Workflow, WorkflowAnswer, WorkflowAsk};
 
 use environment::{CheckoutAdded, CheckoutStep};
 use serde::{Deserialize, Serialize};
@@ -147,6 +149,7 @@ pub const ARCHIVE_SUBAGENTS: &str = "archive_subagents";
 pub const ARCHIVE_WORKTREE: &str = "archive_worktree";
 pub const PULL_REQUEST_IMAGES: &str = "pull_request_images";
 pub const KEEP_AWAKE: &str = "keep_awake";
+pub const WORKFLOWS: &str = "workflows";
 
 pub const PROXIES: &str = "proxies";
 pub const PROXY_ROUTING: &str = "proxy_routing";
@@ -159,7 +162,7 @@ pub const FILES_FOLLOW: &str = "files_follow";
 
 /// Offered by a reader, not a daemon: the whole of what a stream follows may come compressed, as may any item of the
 /// group's stream.
-pub const PACKED_WHOLES: &str = "packed_wholes";
+pub(crate) const PACKED_WHOLES: &str = "packed_wholes";
 
 /// Offered by a reader that can bring its thread listings to the next connection.
 pub const RESUME_LISTINGS: &str = "resume_listings";
@@ -188,6 +191,7 @@ impl Hello {
                 PULL_REQUEST_IMAGES.into(),
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 KEEP_AWAKE.into(),
+                WORKFLOWS.into(),
                 PROXIES.into(),
                 PROXY_ROUTING.into(),
                 PARTS.into(),
@@ -375,6 +379,7 @@ requests! {
         Switch => GitStanding,
         LeaveStream => (),
         StopCheckout => (),
+        ProjectWorkflows => WorkflowAnswer,
     }
     // Each replied to once, then the stream it opens carries the first type, and the second is what it comes to.
     streamed {
@@ -990,7 +995,7 @@ pub struct ThreadPlace {
 }
 
 impl ThreadPlace {
-    pub fn is_active(&self) -> bool {
+    fn is_active(&self) -> bool {
         *self == Self::default()
     }
 }
@@ -1012,7 +1017,7 @@ pub enum ThreadState {
 }
 
 /// In characters of the first message's opening line; a longer one is cut and ends in an ellipsis.
-pub const TITLE_LIMIT: usize = 200;
+const TITLE_LIMIT: usize = 200;
 
 /// An item of a thread's stream, numbered by the daemon's count of the thread's changes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2449,7 +2454,7 @@ impl ItemData {
     }
 
     /// An input too long to be held in the conversation is not read, and its call is not taken for a wait.
-    pub fn waits_on_a_thread(&self) -> bool {
+    pub(crate) fn waits_on_a_thread(&self) -> bool {
         match self.daemon_tool() {
             Some("thread_wait") => true,
             // Through Antigravity's `call_mcp_tool`, the call's own arguments are its input's `Arguments`.
@@ -3188,7 +3193,7 @@ impl Thread {
     }
 
     /// A handoff shares the workspace without carrying on any turn.
-    pub fn handed_off_from(&self) -> Option<ThreadId> {
+    fn handed_off_from(&self) -> Option<ThreadId> {
         self.forked_from.as_ref().filter(|from| from.is_handoff()).map(|from| from.thread)
     }
 

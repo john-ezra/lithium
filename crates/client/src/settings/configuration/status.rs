@@ -1,6 +1,6 @@
 //! The group names the expected skills. Only a complete local observation can establish a missing link.
 
-use super::{Fit, Line, shown_reason};
+use super::{Fit, Line};
 use crate::data::{Configuration, Harness, SkillAccess};
 use crate::models::provider_name;
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,7 +71,7 @@ fn label(fit: &dyn Fit, access: &SkillAccess) -> String {
         SkillAccess::Missing => "Missing".into(),
         SkillAccess::Disabled => "Disabled".into(),
         SkillAccess::Conflict => "Conflict".into(),
-        SkillAccess::Blocked(why) => format!("Blocked ({})", shown_reason(fit, why)),
+        SkillAccess::Blocked(why) => format!("Blocked ({})", fit.reason(why)),
     }
 }
 
@@ -82,7 +82,7 @@ pub(super) fn lines<A>(fit: &dyn Fit, lines: &mut Vec<Line<A>>, status: &Configu
     say(lines, &summary(status, catalogue));
     let Some(report) = &status.report else { return };
     if let Some(why) = &report.problem {
-        say(lines, &shown_reason(fit, why));
+        say(lines, &fit.reason(why));
     }
     if let Some(peers) = &status.peers {
         for name in &peers.conflicts {
@@ -102,7 +102,7 @@ pub(super) fn lines<A>(fit: &dyn Fit, lines: &mut Vec<Line<A>>, status: &Configu
             continue;
         };
         if let Some(why) = &seen.problem {
-            say(lines, &shown_reason(fit, why));
+            say(lines, &fit.reason(why));
             continue;
         }
         let names = expected.iter().copied().chain(seen.skills.keys().filter(|name| !expected.contains(name)));

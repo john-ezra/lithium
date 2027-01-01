@@ -190,13 +190,12 @@ impl Review {
                 let heading = question_heading(app, call, questions, self.core.asker(asking).as_deref(), room, theme);
                 let question = call.question(questions);
                 let line = question_line(app, room, heading, question, usize::from(rows.line), theme);
-                let answers = rows.keys > 0;
                 let mark = call.mark();
                 let shown = match question {
                     Some(question) => choices_shown(app, room, question, mark, call.picked(), theme),
                     None => review_shown(app, room, call, questions, theme),
                 };
-                for (at, choice) in shown.into_iter().filter(|_| answers) {
+                for (at, choice) in shown {
                     let choice = Text::new(app, choice).wrap(WrapMode::None);
                     if question.is_some() {
                         panel.rows.row(&choice, (asking.thread, asking.item, at));
@@ -204,16 +203,15 @@ impl Review {
                     panel.choices.add(&choice);
                 }
                 match question {
-                    Some(question) => self.draw_own(app, room, question, asking, call, answers),
+                    Some(question) => self.draw_own(app, room, question, asking, call),
                     None => _ = panel.own.visible(false),
                 }
-                let padding = if answers { QUESTION_PADDING } else { 0 };
                 let hints = if self.drafting() {
                     vec![Hint::control("tab", "answer")]
                 } else {
                     question::hints(call, questions)
                 };
-                (line, Vec::new(), hints, padding)
+                (line, Vec::new(), hints, QUESTION_PADDING)
             }
         };
         let buttons = buttons.into_iter().map(|row| row.line(|at| panel.rows.click((asking.thread, asking.item, at))));
@@ -229,15 +227,15 @@ impl Review {
         panel.choices.padding_edge(Edge::Top, apart);
         // NamedKeys measures clicks from the text's own top edge.
         panel.keys.fg(theme.muted).set_text(keys).margin_edge(Edge::Top, apart);
-        panel.answers.height(rows.keys.saturating_sub(2 * padding)).visible(rows.keys > 0);
+        panel.answers.height(rows.keys.saturating_sub(2 * padding)).visible(true);
         panel.view.visible(true);
     }
 
     /// The row of the user's own answer: the line it is written in while it is, and else what was written, or what the
     /// row is for.
-    fn draw_own(&self, app: &App, room: usize, question: &Question, asking: &Open, call: &Call, shows: bool) {
+    fn draw_own(&self, app: &App, room: usize, question: &Question, asking: &Open, call: &Call) {
         let (panel, theme) = (&self.panel, theme::in_room(app.theme(), &self.room));
-        panel.own.visible(shows);
+        panel.own.visible(true);
         let at = question.choices.len();
         let marked = call.mark() == Some(at);
         let (written, wrote) = call.words();
@@ -252,7 +250,7 @@ impl Review {
         let tick = tick.fg(if tick == TICKED { theme.foreground } else { theme.muted });
         let number = Text::new(app, vec![number, tick]).wrap(WrapMode::None).shrink(0.0);
         panel.own_label.add(&number);
-        let writing = call.writing() && shows;
+        let writing = call.writing();
         panel.own_line.in_theme(&theme).placeholder(OWN_ANSWER).visible(writing);
         if !writing {
             let written = one_line(app, written);

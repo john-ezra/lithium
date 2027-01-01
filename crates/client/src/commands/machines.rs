@@ -75,12 +75,6 @@ impl Daemons {
         self.ask_group(MachinesRequest::Approve { id, kind })
     }
 
-    /// Answered once both sides keep the machine at `address`, known by `name`.
-    pub fn pair_machine(&self, name: String, link: PairingLink) -> Ticket {
-        let PairingLink { address, alternates, code } = link;
-        self.ask_group(MachinesRequest::Pair { name, kind: None, address, alternates, code })
-    }
-
     /// The members, where this machine is dialed, and the codes still good and unused.
     pub fn list_machines(&self) -> Ticket {
         self.ask_group(MachinesRequest::List)
@@ -101,18 +95,6 @@ impl Daemons {
     /// member that can be dialed and is switched on, one attempt each.
     pub fn refresh_machines(&self) -> Ticket {
         self.ask_group(MachinesRequest::Refresh)
-    }
-
-    /// `device` is a name or address [`Daemons::list_tailnet`] lists. `port` defaults to the shared port, and `name` to
-    /// Tailscale's name for the device. A member already kept keeps its name, at the new address. Answered once both
-    /// sides keep it.
-    pub fn pair_tailnet_device(&self, device: String, name: Option<String>, port: Option<u16>) -> Ticket {
-        self.ask_group(MachinesRequest::PairTailnet { device, name, kind: None, port })
-    }
-
-    /// This machine's kind, how a machine pairs with it, and where it listens.
-    pub fn read_reachability(&self) -> Ticket {
-        self.ask_group(MachinesRequest::Reachability)
     }
 
     /// Kept across restarts, and in force at once where this machine listens. Answered once kept, or refused, changing

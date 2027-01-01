@@ -93,7 +93,7 @@ fn a_new_thread_is_titled_from_its_first_message_and_from_no_later_one() {
     let asking = asked.clone();
     let write: WriteFn = Arc::new(move |writing: WriteInput| {
         asking.lock().unwrap().push(writing.prompt);
-        Box::pin(async { Ok(json!({ "title": "\"Flaky  Test Fix\"", "needsRefinement": false })) })
+        Box::pin(async { Ok(json!({ "title": "\"Flaky  Test Fix\"" })) })
     });
     let run = Run::start(&path, agents().writing("test", write));
     let thread = run.block_on(async {

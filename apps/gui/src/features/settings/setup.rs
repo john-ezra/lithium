@@ -77,36 +77,36 @@ impl Setup {
         window.focus(&to, cx);
     }
 
-    pub fn key(
-        &mut self,
-        keystroke: &Keystroke,
-        focus: &FocusHandle,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<SetupKey> {
+    pub fn key(&mut self, keystroke: &Keystroke, focus: &FocusHandle, window: &mut Window, cx: &mut App) -> SetupKey {
         let modifiers = &keystroke.modifiers;
         if modifiers.control || modifiers.alt || modifiers.platform {
-            return Some(SetupKey::Passed);
+            return SetupKey::Passed;
         }
         match (keystroke.key.as_str(), modifiers.shift) {
-            ("escape", _) => Some(SetupKey::Back),
+            ("escape", _) => SetupKey::Back,
             ("enter", _) => {
                 let actions = setup_actions(&self.actions, &self.field.read(cx).value(), self.waits);
-                Some(SetupKey::Save(self.project, actions))
+                SetupKey::Save(self.project, actions)
             }
             ("up", _) | ("tab", true) => {
                 self.put(false, focus, window, cx);
-                Some(SetupKey::Took)
+                SetupKey::Took
             }
             ("down", _) | ("tab", false) => {
                 self.put(true, focus, window, cx);
-                Some(SetupKey::Took)
+                SetupKey::Took
             }
             ("space", _) if self.on_waits => {
                 self.waits = !self.waits;
-                Some(SetupKey::Took)
+                SetupKey::Took
             }
-            _ => Some(if self.on_waits { SetupKey::Took } else { SetupKey::Passed }),
+            _ => {
+                if self.on_waits {
+                    SetupKey::Took
+                } else {
+                    SetupKey::Passed
+                }
+            }
         }
     }
 

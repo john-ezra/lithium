@@ -141,20 +141,20 @@ impl MachinePage for Proxies {
     /// A connection's own row has a switch that says whether the connection is on, as a provider's has, with what
     /// failed at its proxy under it, and its fields are set in under it.
     fn row(&self, act: Act, name: &str, said: &str, on: Lit, _: &Window, cx: &Context<Settings>) -> (Div, Vec<Div>) {
-        let valued = |in_force| dialog::valued(on, in_force, look::one_line(name), look::one_line(said), cx);
+        let valued = dialog::valued(on, false, look::one_line(name), look::one_line(said), cx);
         match act {
             Act::Proxy(row @ Row::Connection(_)) => {
                 let connections = connections(self.machine, cx);
-                let Some(connection) = self.own(row, &connections) else { return (valued(false), Vec::new()) };
+                let Some(connection) = self.own(row, &connections) else { return (valued, Vec::new()) };
                 let error = Look::global(cx).colors.error;
                 let failed = found(connection)
                     .failed
                     .into_iter()
                     .map(|why| div().pl(UNIT * 5.).line_height(LINE).text_color(error).child(look::one_line(&why)));
-                (switched(valued(false), connection.enabled, cx), failed.collect())
+                (switched(valued, connection.enabled, cx), failed.collect())
             }
-            Act::Proxy(row) if row.field() => (valued(false).pl(UNIT * 5.), Vec::new()),
-            _ => (valued(false), Vec::new()),
+            Act::Proxy(row) if row.field() => (valued.pl(UNIT * 5.), Vec::new()),
+            _ => (valued, Vec::new()),
         }
     }
 

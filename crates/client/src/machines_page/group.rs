@@ -391,7 +391,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
             }
             (Asked::ConfirmPairing(plan), Err(reason)) if plan.code.is_none() => {
                 self.show(Stage::Review(plan));
-                self.said = Some((shown_reason(fit, &reason), true));
+                self.said = Some((fit.reason(&reason), true));
                 return;
             }
             (Asked::ConfirmPairing(_), Err(reason)) => {
@@ -406,7 +406,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         } else {
             "Check again to refresh the list."
         };
-        self.said = Some((format!("{} · {retry}", shown_reason(fit, &reason)), true));
+        self.said = Some((format!("{} · {retry}", fit.reason(&reason)), true));
     }
 
     pub(super) fn flow_hints(&self) -> Vec<Hint> {
@@ -586,7 +586,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         match &self.flow.tailnet {
             None => lines.said("Checking Tailscale on this machine…", 0),
             Some(Err(reason)) => {
-                lines.said_in(&shown_reason(fit, reason), 0, Tone::Warning);
+                lines.said_in(&fit.reason(reason), 0, Tone::Warning);
                 lines.said("Set up Tailscale on this machine to continue with Tailscale.", 0);
                 lines.said("Download it at tailscale.com/download, open it and sign in with the same account as your other machine.", 0);
             }

@@ -3,7 +3,6 @@ use crate::accounts::{LaunchSetup, Setup};
 use crate::claude::{CLIENT_APP, launch};
 use crate::git::Git;
 use crate::git::actions::Scratch;
-use lithium_protocol::Bytes;
 use serde_json::{Value, json};
 use std::fs::File;
 use std::path::Path;
@@ -150,8 +149,8 @@ impl Request<'_> {
 async fn image_blocks(writing: &WriteInput) -> Option<Vec<Value>> {
     let mut blocks = Vec::new();
     for image in writing.images.iter().filter(|image| image.is_image()) {
-        let Ok(bytes) = image.read().await else { continue };
-        let source = json!({ "type": "base64", "media_type": image.media_type, "data": Bytes(bytes).base64() });
+        let Ok(data) = image.base64().await else { continue };
+        let source = json!({ "type": "base64", "media_type": image.media_type, "data": data });
         blocks.push(json!({ "type": "image", "source": source }));
     }
     (!blocks.is_empty()).then_some(blocks)

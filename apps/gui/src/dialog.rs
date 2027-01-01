@@ -15,6 +15,21 @@ use gpui::{
     SharedString, Stateful, StatefulInteractiveElement, Styled, Svg, Window, div, px, relative,
 };
 use gpui_component::input::{Input, InputState};
+use lithium_client::settings::Fit;
+
+/// How the app sets a name or a reason in a row: on one line where it is a name, and as it is where it is a reason,
+/// which the row wraps.
+pub struct DesktopFit;
+
+impl Fit for DesktopFit {
+    fn one_line(&self, text: &str) -> String {
+        look::one_line(text)
+    }
+
+    fn wrapped(&self, text: &str) -> Vec<String> {
+        vec![self.one_line(text)]
+    }
+}
 
 /// How wide a dialog of rows is.
 pub const WIDE: Pixels = px(640.);

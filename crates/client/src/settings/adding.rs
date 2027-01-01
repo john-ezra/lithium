@@ -4,7 +4,7 @@
 //!
 //! `T` is the app's ticket, under which a daemon's answer comes back.
 
-use super::environment::{Input, InputRow, reason_shown};
+use super::environment::{Input, InputRow};
 use super::projects::{ProjectHeld, beginning};
 use super::{Fit, Line, Mark};
 use crate::data::{CheckoutAdded, CheckoutId, CheckoutStep, Project, ProjectSource, suggested_file};
@@ -181,7 +181,7 @@ impl<T: Copy + Eq> Adding<T> {
     /// A daemon's answer, or none where the link dropped first. Moves `cursor` where what shows changed whole.
     fn heard(&mut self, answer: Option<&Response>, fit: &dyn Fit, cursor: &mut Option<Add>) {
         let machine = &self.offer.targets[self.to].name;
-        let failed = |why: &str| Stage::Choosing(Some(reason_shown(fit, why)));
+        let failed = |why: &str| Stage::Choosing(Some(fit.reason(why)));
         self.stage = match (&mut self.stage, answer) {
             (Stage::Working { step, .. }, Some(Response::Project(ProjectResponse::Adding(now)))) => {
                 return step.clone_from(now);

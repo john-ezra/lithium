@@ -1,12 +1,13 @@
 //! The projects page, whose rows and rules are the client library's ([`lithium_client::settings::projects`]): each
 //! project with what its new threads start on, its setup command, its environment, its preferred machine and its
-//! checkouts. Its defaults are chosen in the chooser, which comes back here; its setup command, its environment and
-//! its preferred machine each show in the page's place until Escape; a removal or a new preferred machine is confirmed
-//! first.
+//! checkouts. Its defaults are chosen in the chooser, which comes back here; its setup command, its environment, its
+//! workflows and its preferred machine each show in the page's place until Escape; a removal or a new preferred machine
+//! is confirmed first.
 
 use super::adding::Page as AddingPage;
 use super::environment::Page as EnvironmentPage;
 use super::setup::{Setup, SetupKey};
+use super::workflows::Page as WorkflowsPage;
 use super::{Act, DesktopFit, Line, Settings};
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Confirmation, Opening, SaidIn, Word};
@@ -26,6 +27,7 @@ use lithium_client::response::project::ProjectResponse;
 use lithium_client::settings::adding::Add;
 use lithium_client::settings::environment::Edit;
 use lithium_client::settings::projects::{self, ProjectHeld, ProjectRow};
+use lithium_client::settings::workflows::WorkflowRow;
 
 /// What waits on a machine's daemon to list its projects before it can go on.
 #[derive(Clone, Copy)]
@@ -39,6 +41,7 @@ pub struct Projects {
     /// The project whose preferred checkout is being chosen, by what it is named by.
     homing: Option<ProjectAt>,
     environment: Option<EnvironmentPage>,
+    workflows: Option<WorkflowsPage>,
     adding: AddingPage,
     setup: Option<Setup>,
     /// What the confirmation shown asks.
@@ -110,6 +113,9 @@ impl Projects {
         if let Some(environment) = self.environment.take() {
             environment.put_away(cx);
         }
+        if let Some(workflows) = self.workflows.take() {
+            workflows.put_away(cx);
+        }
         self.adding.close(&mut None, cx);
         (self.setup, self.homing, self.asking, self.waiting) = (None, None, None, None);
     }
@@ -118,6 +124,7 @@ impl Projects {
     pub fn has_input(&self, cx: &App) -> bool {
         self.setup.as_ref().is_some_and(|setup| setup.has_input(cx))
             || self.environment.as_ref().is_some_and(EnvironmentPage::has_input)
+            || self.workflows.as_ref().is_some_and(WorkflowsPage::typing)
             || self.adding.has_input()
     }
 
@@ -131,6 +138,9 @@ impl Projects {
         }
         if let Some(environment) = &self.environment {
             return environment.lines(&held(cx));
+        }
+        if let Some(workflows) = &self.workflows {
+            return workflows.lines(&held(cx));
         }
         if let Some(homing) = self.homing {
             let held = held(cx);
@@ -148,6 +158,9 @@ impl Projects {
         if let Some(environment) = &self.environment {
             return Some(environment.title(&held(cx)));
         }
+        if let Some(workflows) = &self.workflows {
+            return Some(workflows.title(&held(cx)));
+        }
         if let Some(setup) = &self.setup {
             return Some(setup.title());
         }
@@ -160,6 +173,9 @@ impl Projects {
         if let Some(setup) = &self.setup {
             return Some(setup.body(cx));
         }
+        if let Some(workflows) = &self.workflows {
+            return workflows.body(cx);
+        }
         self.environment.as_ref().and_then(|environment| environment.body(cx)).or_else(|| self.adding.body(cx))
     }
 
@@ -168,12 +184,18 @@ impl Projects {
         if let Some(setup) = &self.setup {
             return Some(setup.hints());
         }
+        if let Some(workflows) = &self.workflows {
+            return Some(workflows.hints(cursor));
+        }
         self.environment.as_ref().map(|environment| environment.hints(cursor)).or_else(|| self.adding.hints(cursor))
     }
 
     pub fn field_focus(&self, cx: &App) -> Option<FocusHandle> {
         if let Some(setup) = &self.setup {
             return setup.field_focus(cx);
+        }
+        if let Some(workflows) = &self.workflows {
+            return workflows.field_focus(cx);
         }
         let environment = self.environment.as_ref().and_then(|environment| environment.field_focus(cx));
         environment.or_else(|| self.adding.field_focus(cx))
@@ -190,7 +212,7 @@ impl Projects {
         cx: &mut Context<Settings>,
     ) -> Option<(bool, Option<String>)> {
         if let Some(setup) = &mut self.setup {
-            return match setup.key(keystroke, focus, window, cx)? {
+            return match setup.key(keystroke, focus, window, cx) {
                 SetupKey::Took => Some((true, None)),
                 SetupKey::Passed => Some((false, None)),
                 SetupKey::Back => {
@@ -259,6 +281,56 @@ impl Projects {
         said
     }
 
+    /// A key while the workflows show. Says whether it took it, with the row it does; `None` leaves it to Settings.
+    pub fn workflow_key(&mut self, keystroke: &Keystroke, cx: &App) -> Option<(bool, Option<WorkflowRow>)> {
+        let workflows = self.workflows.as_mut()?;
+        match workflows.key(keystroke, cx) {
+            Some(row) => Some((true, row)),
+            // The field types it.
+            None => workflows.typing().then_some((false, None)),
+        }
+    }
+
+    /// A row of the workflows, chosen or done by a key.
+    pub fn workflow(
+        &mut self,
+        row: WorkflowRow,
+        cursor: &mut Option<Act>,
+        focus: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Settings>,
+    ) -> Option<String> {
+        let page = self.workflows.as_mut()?;
+        let (closed, said) = page.step(row, &held(cx), cursor, cx);
+        page.follow(focus, window, cx);
+        if closed && let Some(page) = self.workflows.take() {
+            *cursor = Some(Act::Project(ProjectRow::Workflows(page.project())));
+            page.put_away(cx);
+        }
+        said
+    }
+
+    /// Whether a script is being read, which the keys scroll.
+    pub fn reading(&self) -> bool {
+        self.workflows.as_ref().is_some_and(WorkflowsPage::reading)
+    }
+
+    /// The answer to what the workflows asked, where it is, with what to say of it.
+    pub fn heard_workflows(
+        &mut self,
+        ticket: Ticket,
+        outcome: &Outcome,
+        cursor: &mut Option<Act>,
+        focus: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Settings>,
+    ) -> Option<Option<String>> {
+        let page = self.workflows.as_mut()?;
+        let said = page.answered(ticket, outcome, cursor)?;
+        page.follow(focus, window, cx);
+        Some(said)
+    }
+
     /// A row of the page that adds a project, or a key on it.
     pub fn add(
         &mut self,
@@ -309,6 +381,10 @@ impl Projects {
                 let (_, said) = environment.step(Edit::Open(at), cursor, focus, window, cx);
                 self.environment = Some(environment);
                 said
+            }
+            ProjectRow::Workflows(at) => {
+                self.workflows = Some(WorkflowsPage::new(at, window, cx));
+                self.workflow(WorkflowRow::Open(at), cursor, focus, window, cx)
             }
             ProjectRow::Home(of) => {
                 (self.homing, *cursor) = (Some(of), None);
@@ -372,10 +448,18 @@ impl Projects {
 
     pub fn forget_asked(&mut self) {
         self.asking = None;
+        if let Some(workflows) = &mut self.workflows {
+            workflows.forget_asked();
+        }
     }
 
     /// The user went on with what was asked.
-    pub fn confirmed(&mut self, cx: &mut Context<Settings>) -> Option<String> {
+    pub fn confirmed(&mut self, cursor: &mut Option<Act>, cx: &mut Context<Settings>) -> Option<String> {
+        if let Some(page) = &mut self.workflows
+            && let Some(row) = page.confirming()
+        {
+            return page.step(row, &held(cx), cursor, cx).1;
+        }
         let asked = self.asking.take()?;
         let Some(client) = Daemons::global(cx).client() else {
             return Some("Not changed, as the daemon could not be reached.".to_owned());

@@ -12,7 +12,7 @@ fn here<R>(model: &Model, with: impl FnOnce(&Here) -> R) -> R {
     let new = model.unsent().new_thread();
     let folder = thread.as_ref().map_or_else(|| new.working_folder().to_owned(), |thread| thread.folder.clone());
     let listed = agent.as_deref().and_then(|agent| model.commands(&FolderAt { machine: model.on(), folder }, agent));
-    let chooses = |command| crate::chooser::can_choose(model, command);
+    let chooses = |command| lithium_client::chooser::can_choose(model, command);
     with(&Here {
         reachable: model.reachable(),
         starting: model.unsent().starting(),

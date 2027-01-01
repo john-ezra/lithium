@@ -52,7 +52,7 @@ pub struct Provider {
 }
 
 impl Provider {
-    pub fn missing_programs(&self) -> Vec<&'static str> {
+    pub(crate) fn missing_programs(&self) -> Vec<&'static str> {
         self.programs.iter().copied().filter(|name| required_program(&self.name, name).is_err()).collect()
     }
 }
@@ -296,7 +296,7 @@ impl LaunchSetup {
 
     /// What a program starts by. The error says, for the user, why none may start: one started apart from the
     /// connection the entry runs through would run on other credentials than the user chose.
-    pub async fn now(&self) -> Result<Setup, String> {
+    pub(crate) async fn now(&self) -> Result<Setup, String> {
         let Some(connection) = self.route() else { return self.kept() };
         // Requiring a different proxy must not resume a paused connection.
         if let Some(own) = &self.through {
@@ -350,9 +350,9 @@ impl LaunchSetup {
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
-pub struct Setup {
+pub(crate) struct Setup {
     /// Added to the program's command line.
-    pub arguments: Vec<String>,
+    pub(crate) arguments: Vec<String>,
     pub(crate) profile: Option<(String, PathBuf)>,
     /// What the program is to read from its environment to run through a connection.
     pub(crate) variables: Vec<(String, String)>,
@@ -394,14 +394,14 @@ pub(crate) fn inherited_login(provider: &str) -> Vec<&'static str> {
 }
 
 impl Setup {
-    pub fn home(&self) -> Option<&Path> {
+    pub(crate) fn home(&self) -> Option<&Path> {
         self.profile.as_ref().map(|(_, home)| home.as_path())
     }
 
     /// Apply after the daemon's environment, and before what Lithium sets for the launch itself. The login or endpoint
     /// an account with its own folder inherited goes first, with whatever else the program is to start without. Then
     /// come the variables a connection has it read, and the account's folder.
-    pub fn apply(&self, command: &mut tokio::process::Command) {
+    pub(crate) fn apply(&self, command: &mut tokio::process::Command) {
         let folder = self.profile.as_ref().map(|(provider, home)| (folder_variables(provider), home));
         let inherited = folder.iter().flat_map(|((_, inherited), _)| inherited.iter());
         for name in inherited.chain(&self.without) {
@@ -428,7 +428,7 @@ pub(crate) fn from_home(value: &str, home: &Path) -> OsString {
 
 /// At unquoted spaces; quotes group, and a backslash keeps the character after it, within double quotes only a `"`,
 /// `\`, `$`, or `` ` ``.
-pub fn words(arguments: &str) -> Vec<String> {
+pub(crate) fn words(arguments: &str) -> Vec<String> {
     let (mut words, mut word, mut quote, mut quoted) = (Vec::new(), String::new(), None, false);
     let mut chars = arguments.chars().peekable();
     while let Some(char) = chars.next() {

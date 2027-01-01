@@ -43,15 +43,14 @@ case "$(uname -s)-$(uname -m)" in
         ;;
 esac
 
-version=$(cargo pkgid -p lithiumd | sed 's/.*@//')
-case "$#:$platform:$version" in
-    0:windows-x64:*) package=combined ;;
-    0:*:0.0.0)
+case "$#:$platform" in
+    0:windows-x64)
+        package=combined
+        version=$(cargo pkgid -p lithiumd | sed 's/.*@//') ;;
+    0:*)
+        version=$(cargo pkgid -p lithiumd | sed 's/.*@//')
         bin/package lithiumd "$version"
         exec bin/package lithium "$version" ;;
-    # Before the first promotion the scheduled Dev job on main stamps a single version into Cargo.toml.
-    # Its installer and signing job still expect a combined archive.
-    0:*) package=combined ;;
     2:*)
         package=$1
         version=$2
@@ -82,11 +81,7 @@ else
     exe='' library_dir=lib/opentui
     export LITHIUM_OPENTUI_LIBRARY_DIR=../lib/opentui
     cflags="-ffile-prefix-map=$cargo_home=cargo"
-    if [ "$package" = combined ]; then
-        set -- --bin lithiumd --bin lithium
-    else
-        set -- --bin "$package"
-    fi
+    set -- --bin "$package"
 fi
 RUSTFLAGS="--remap-path-prefix=$cargo_home=cargo $lld" CFLAGS="$cflags" \
     cargo build --profile dist --locked "$@" \
@@ -105,8 +100,6 @@ if [ "$package" != lithium ]; then
     if [ -n "$exe" ]; then
         cp "$target/dist/lithiumdw.exe" "$root/bin/"
         cp install.ps1 "$root/"
-    elif [ "$package" = combined ]; then
-        cp bin/install-combined "$root/install.sh"
     else
         cp install.sh "$root/"
     fi

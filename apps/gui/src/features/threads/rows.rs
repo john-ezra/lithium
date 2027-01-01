@@ -199,7 +199,7 @@ impl Threads {
                         window.focus(&threads.focus, cx);
                         threads.cursor = Some(spot);
                         threads.said = None;
-                        threads.enter(window, cx);
+                        threads.enter(cx);
                         cx.notify();
                     }),
                 )
@@ -289,13 +289,11 @@ impl Threads {
             Row::Thread { machine, thread, project } => {
                 let at = ThreadAt::new(*machine, thread.id);
                 let activity = read.family().activity(read.list(), at);
-                let stands = ThreadStanding::listed(
-                    thread,
-                    &activity,
-                    read.list().activity_current(at.machine),
-                    self.deleting.contains(&at),
-                );
-                let mark = stands.marked(thread.unseen);
+                let unseen = self.listing(read, cx).unseen(at, thread);
+                let current = read.list().activity_current(at.machine);
+                let stands =
+                    ThreadStanding::listed(thread.state, unseen, &activity, current, self.deleting.contains(&at));
+                let mark = stands.marked(unseen);
                 let stood = stands.said(!narrow).then(|| parts::tag(stands.tone(), cx).child(stands.word()));
                 let named = one_line(&thread.title);
                 let named = match named.is_empty() {
@@ -303,7 +301,7 @@ impl Threads {
                     false => title(named),
                 };
                 // A reply not yet read is drawn in the full ink, as the page's own row is.
-                let named = named.when(thread.unseen && lit == Lit::No, |named| named.text_color(colors.foreground));
+                let named = named.when(unseen && lit == Lit::No, |named| named.text_color(colors.foreground));
                 let named = named.when(is_open, |named| named.font_weight(EMPHASIS));
                 let project = project.map(|project| name(one_line(project), quiet, cx).max_w(PROJECT_MOST));
                 line.child(parts::mark(mark, cx)).child(named).children(project).children(stood)

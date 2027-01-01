@@ -41,15 +41,13 @@ impl Preview {
     }
 
     pub fn scroll(&self, scroll: Scroll) {
-        let (offset, most) = (self.scroll.offset(), self.scroll.max_offset().y);
         let page = self.scroll.bounds().size.height.max(LINE);
-        let y = match scroll {
-            Scroll::Row(down) => offset.y - if down { LINE } else { -LINE },
-            Scroll::Page(down) => offset.y - if down { page } else { -page },
-            Scroll::Start => px(0.),
-            Scroll::End => -most,
-        };
-        self.scroll.set_offset(point(offset.x, y.clamp(-most, px(0.))));
+        match scroll {
+            Scroll::Row(down) => parts::scroll_by(&self.scroll, if down { LINE } else { -LINE }),
+            Scroll::Page(down) => parts::scroll_by(&self.scroll, if down { page } else { -page }),
+            Scroll::Start => self.scroll.set_offset(point(self.scroll.offset().x, px(0.))),
+            Scroll::End => self.scroll.set_offset(point(self.scroll.offset().x, -self.scroll.max_offset().y)),
+        }
     }
 
     /// Find and the editor need a line of the file: the one the text at the top of the view is on, or the file's

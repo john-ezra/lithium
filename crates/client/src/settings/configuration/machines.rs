@@ -1,4 +1,4 @@
-use super::{Action, AgentSettings, Configures, Fit, Line, Question, choice, shown_reason, status};
+use super::{Action, AgentSettings, Configures, Fit, Line, Question, choice, status};
 use crate::data::{
     Availability, Configuration, Configure, DistributionChange, LibraryReport, MemberId, SkillDistribution,
 };
@@ -263,7 +263,7 @@ impl<T: Copy + Eq> AgentSettings<T> {
         let result = match answer {
             Some(Response::Machines(MachinesResponse::Configuration(status))) => Ok(status),
             Some(Response::Refused(why) | Response::Machines(MachinesResponse::Unanswered(why))) => {
-                Err(shown_reason(fit, why))
+                Err(fit.reason(why))
             }
             _ => Err("Connection lost. Refresh to check.".to_owned()),
         };

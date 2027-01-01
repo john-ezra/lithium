@@ -1,12 +1,8 @@
 //! OSC 7501 describes programs inside a terminal. OSC 133 describes the shell around them.
 //! Only the owning relay answers discovery, even when several clients are watching or none is.
 
-use lithium_protocol::Bytes;
-use serde::Deserialize;
-use serde::de::value::{Error, StrDeserializer};
-
 use lithium_protocol::{
-    Foreground, ProgramKind as Kind, ProgramReport as Record, ProgramState as State, TerminalActivity,
+    Bytes, Foreground, ProgramKind as Kind, ProgramReport as Record, ProgramState as State, TerminalActivity,
 };
 
 #[derive(Default)]
@@ -203,7 +199,7 @@ fn text(value: &str, limit: usize) -> Option<String> {
     if !padded.contains('=') {
         padded.extend(std::iter::repeat_n('=', (4 - value.len() % 4) % 4));
     }
-    let bytes = Bytes::deserialize(StrDeserializer::<Error>::new(&padded)).ok()?;
+    let bytes = Bytes::from_base64(&padded)?;
     if bytes.0.len() > limit || bytes.base64() != padded {
         return None;
     }

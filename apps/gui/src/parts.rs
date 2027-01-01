@@ -24,9 +24,9 @@
 //! - [`counts`]: the lines a change adds and removes.
 //! - [`instead`]: what a pane says in place of what it shows.
 //! - [`pane`] and [`head`]: a pane's panel, and the row along its top.
-//! - [`field`] and [`message_field`]: the surface of where typing goes, a line's and the message box's, whose
-//!   [`Edge`] tells that it has the keys as a pane's does. [`ring`] is the soft ring about one that has them, for
-//!   what else the keys are on.
+//! - [`field`], [`message_field`] and [`comment_field`]: the surface of where typing goes, a line's, the message
+//!   box's and a titled comment's, whose [`Edge`] tells that it has the keys as a pane's does. [`ring`] is the soft
+//!   ring about one that has them, for what else the keys are on.
 //! - [`float`], [`float_head`], [`float_foot`] and [`shade`]: the surface of what floats over the window, the head
 //!   and the foot of one, and what dims the window under it.
 //! - [`mark`] and [`small_mark`]: how a thread stands.
@@ -55,8 +55,8 @@ mod well;
 
 use crate::look::{self, HAIRLINE, KEY, Look, ROW, SMALL, SMALL_ICON, SMALL_LINE, STROKE, UNIT, round};
 use gpui::{
-    App, BoxShadow, Context, Div, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, TextRun, Window, div, font, point, px, relative,
+    App, BoxShadow, Context, Div, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, ScrollHandle,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, TextRun, Window, div, font, point, px, relative,
 };
 use lithium_client::limits::filled;
 use lithium_client::palette::Tone;
@@ -64,7 +64,7 @@ use lithium_client::palette::Tone;
 pub use card::{card, card_action, card_head};
 pub use choice::{choice, choice_wide};
 pub use counts::counts;
-pub use field::{field, message_field, ring};
+pub use field::{comment_field, field, message_field, ring};
 pub use icon_button::icon_button;
 pub use icons::{Icon, Icons, icon, leading, small_icon};
 pub use instead::instead;
@@ -405,4 +405,10 @@ pub fn float_foot(cx: &App) -> Div {
 pub fn shade(id: &'static str, panel: impl IntoElement + InteractiveElement, cx: &App) -> Stateful<Div> {
     let scrim = Look::global(cx).tones.scrim;
     div().id(id).occlude().absolute().inset_0().bg(scrim).flex().justify_center().items_start().child(panel.occlude())
+}
+
+/// Scrolls `scroll` vertically by `by`: down where positive, up where negative, clamped to its range.
+pub fn scroll_by(scroll: &ScrollHandle, by: Pixels) {
+    let (offset, most) = (scroll.offset(), scroll.max_offset());
+    scroll.set_offset(point(offset.x, (offset.y - by).clamp(-most.y, px(0.))));
 }
