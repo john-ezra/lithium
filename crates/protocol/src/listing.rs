@@ -1,11 +1,61 @@
 //! What a machine lists, as the rest of its group last heard it, and what changes a copy of that: only the entries
 //! added, edited and removed, so that a change costs the same however much a machine lists.
 
-use crate::{PeriodThreads, PeriodUsage, Project, ProjectId, ProjectRepository, ThreadId, ThreadSummary};
+use crate::{
+    ContentHash, PeriodThreads, PeriodUsage, Project, ProjectId, ProjectRepository, ThreadId, ThreadSummary, encode,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
+
+/// The starting point for the next connection. Only the thread summaries may be abbreviated. Confirmation,
+/// the projects and everything else about the machine always come from the new connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListingStart {
+    /// Names the complete set of summaries after applying this update.
+    pub digest: ContentHash,
+    /// The edits are relative to the copy named in the request. Otherwise they start from an empty list.
+    pub resumed: bool,
+}
+
+/// A snapshot and the last change to each thread the reader actually received after it. What was still in
+/// flight when the connection broke is therefore missing from this copy, even if the sender finished writing it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldListing {
+    pub base: ContentHash,
+    // An internally tagged request buffers object keys as strings, so keep thread numbers in pairs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<(ThreadId, Option<ContentHash>)>,
+}
+
+impl HeldListing {
+    pub fn new(start: ListingStart) -> Self {
+        Self { base: start.digest, changes: Vec::new() }
+    }
+
+    pub fn listed(&mut self, thread: &ThreadSummary) {
+        self.change(thread.id, Some(thread.digest()));
+    }
+
+    pub fn unlisted(&mut self, id: ThreadId) {
+        self.change(id, None);
+    }
+
+    fn change(&mut self, id: ThreadId, digest: Option<ContentHash>) {
+        match self.changes.binary_search_by_key(&id, |(id, _)| *id) {
+            Ok(at) => self.changes[at].1 = digest,
+            Err(at) => self.changes.insert(at, (id, digest)),
+        }
+    }
+}
+
+impl ThreadSummary {
+    pub fn digest(&self) -> ContentHash {
+        ContentHash(Sha256::digest(encode(self)).into())
+    }
+}
 
 /// An entry of a list that holds one for each key, in the order of their keys.
 pub trait Keyed {
@@ -121,6 +171,9 @@ pub struct CachedListing {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListingChange {
     pub machine: String,
+    /// On this machine's first listing, including after removal, for a reader offering [`crate::RESUME_LISTINGS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<ListingStart>,
     pub confirmed: u64,
     pub current: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -143,6 +196,7 @@ impl CachedListing {
             before.map_or((&[][..], &[][..], &[][..]), |held| (&held.projects, &held.repositories, &held.threads));
         Some(ListingChange {
             machine: self.machine.clone(),
+            start: None,
             confirmed: self.confirmed,
             current: self.current,
             scratch: self.scratch.clone(),
