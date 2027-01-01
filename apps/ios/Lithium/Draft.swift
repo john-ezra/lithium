@@ -33,6 +33,10 @@ final class Draft {
         writer.stop()
     }
 
+    func resumeRun() {
+        writer.resumeRun()
+    }
+
     func closeUntaken() {
         writer.closeUntaken()
     }

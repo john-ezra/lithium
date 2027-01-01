@@ -153,7 +153,8 @@ impl Writer {
 
     /// Sends what the field holds, `text`, or lets the messages held go on where it holds nothing: joining the turn
     /// that runs, or `queued` for one of its own. On the new thread's page the thread starts with it, as and where the
-    /// page last said. Whether the box is now empty, as what it held is on its way.
+    /// page last said. `/resume` takes up the failed run again, as [`Self::resume_run`] does. Whether the box is now
+    /// empty, as what it held is on its way.
     pub fn send(&self, text: String, queued: bool) -> bool {
         let Some(client) = self.shared.client() else { return false };
         let drawn = match self.writes {
@@ -163,6 +164,13 @@ impl Writer {
         let Some(snapshot) = drawn else { return false };
         let stands = self.stands(&snapshot, &text);
         let sending = stands.sending(if queued { SendMode::Queued } else { SendMode::Steering });
+        if matches!(sending, Sending::Send { .. })
+            && let Some(rest) = self.asks_to_resume(&snapshot, &stands, &text)
+        {
+            self.typing().typed(&client, self.draft(), rest);
+            self.resume_run();
+            return true;
+        }
         if matches!(sending, Sending::Send { .. } | Sending::Start { .. })
             && let Some(why) = self.refuses(&snapshot, &stands, &text)
         {
@@ -241,16 +249,26 @@ impl Writer {
         snapshot.stands(self.page(snapshot), &snapshot.draft(self.draft()), text)
     }
 
-    /// Why the text cannot go, though the thread takes messages: it is one of Lithium's own commands, which a phone does
-    /// not carry out yet, or one Lithium never sends, or nothing would run it.
+    /// What follows `/resume`, where the text is that and the thread's run can be taken up again. It stays in the box, as
+    /// in the other apps.
+    fn asks_to_resume(&self, snapshot: &Snapshot, stands: &Stands, text: &str) -> Option<String> {
+        snapshot.here(self.page(snapshot), stands, |here| match slash::typed(text, here) {
+            slash::Typed::Carried(Command::ResumeRun, rest) => Some(rest.to_owned()),
+            _ => None,
+        })
+    }
+
+    /// Why the text cannot go, though the thread takes messages: it is one of Lithium's own commands, of which a phone
+    /// carries out `/resume` alone, or one Lithium never sends, or nothing would run it.
     fn refuses(&self, snapshot: &Snapshot, stands: &Stands, text: &str) -> Option<String> {
         let page = self.page(snapshot);
+        let command = text.split_whitespace().next().unwrap_or_default();
+        let resumes = command.eq_ignore_ascii_case("/resume");
         let typed = snapshot.here(page, stands, |here| match slash::typed(text, here) {
             slash::Typed::Sent => None,
             slash::Typed::Refused(name) => Some(slash::refused(name)),
-            slash::Typed::Carried(..) | slash::Typed::Unavailable(_) => {
-                Some(said::command_elsewhere(text.split_whitespace().next().unwrap_or_default()))
-            }
+            slash::Typed::Unavailable(why) if resumes => Some(sentence(why)),
+            slash::Typed::Carried(..) | slash::Typed::Unavailable(_) => Some(said::command_elsewhere(command)),
         });
         let facts = snapshot.facts(page);
         let no_agent = || chooser::needs_provider(&facts).then(|| said::no_agent(&facts.machine_name(page.machine())));
