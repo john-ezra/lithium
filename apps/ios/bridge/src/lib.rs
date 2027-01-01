@@ -7,7 +7,7 @@ use lithium_client::conversation::input::Given;
 use lithium_client::conversation::lines::{Leads, StepLine};
 use lithium_client::conversation::markdown::{Block, Cell, Cells, Marker, Side, Span, Written};
 use lithium_client::conversation::rows::{Card, Edit, ListedTask, Row, RowId, Shows, Stands, Tells};
-use lithium_client::data::{ItemId, SendId, ThreadId, TodoState};
+use lithium_client::data::{ItemId, OrganizeAction, SendId, ThreadId, TodoState};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::palette::{Hues, Mode, Palette, Rgb, Tone};
 use lithium_client::panel::{Rgba, Tones};
@@ -15,6 +15,7 @@ use lithium_client::phone::{self, said};
 use lithium_client::review::Decision;
 use lithium_client::standing::{FADE, FAINT, Mark, TURN};
 
+mod actions;
 mod conversation;
 mod message_box;
 mod new_thread;
@@ -263,6 +264,17 @@ uniffi::custom_type!(ItemId, u64, { remote, lower: |id| id.0, try_lift: |id| Ok(
 pub struct ThreadAt {
     pub machine: Machine,
     pub id: ThreadId,
+}
+
+#[uniffi::remote(Enum)]
+pub enum OrganizeAction {
+    Rename(String),
+    Pin,
+    Unpin,
+    Settle,
+    Unsettle,
+    Archive,
+    Unarchive,
 }
 
 #[uniffi::remote(Enum)]

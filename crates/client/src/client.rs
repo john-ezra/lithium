@@ -36,7 +36,7 @@ mod usage;
 
 use crate::connection_log::ConnectionLog;
 use crate::daemons::{Daemons, NotChanged, NotReopened, NotSent, Shown};
-use crate::link::{Disconnected, Outage, Route};
+use crate::link::{self, Disconnected, Outage, Route};
 use crate::machine::{Machine, ThreadAt};
 use crate::phone::{PairedDaemon, Remote};
 use crate::reopen::Typed;
@@ -181,6 +181,18 @@ pub enum Outcome {
     Dropped,
     /// Nothing more comes of it: what it followed ended with nothing to say, or a newer asking of the same overtook it.
     Ended,
+}
+
+impl Outcome {
+    /// Why nothing came of the command, where its daemon refused it or never answered it.
+    pub fn refused(&self) -> Option<&str> {
+        match self {
+            Self::Response(Response::Refused(reason)) => Some(reason),
+            Self::Dropped => Some(link::DROPPED),
+            Self::NotSent(_) => Some(link::UNREACHED),
+            _ => None,
+        }
+    }
 }
 
 /// Why the client did not start, in words for the user.

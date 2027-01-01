@@ -2,6 +2,7 @@
 //! again while the machine cannot be reached, as the desktop app tries its own daemon, and read by Swift as one page,
 //! ready to draw, each time it is told something changed.
 
+use crate::actions::{self, Acting, ActionSaid, Asks, ThreadAction};
 use crate::conversation::{Conversation, Held};
 use crate::message_box::untaken;
 use crate::new_thread::{self, NewThread};
@@ -46,7 +47,7 @@ pub trait Listener: Send + Sync {
 
 #[derive(uniffi::Object)]
 pub struct Session {
-    shared: Arc<Shared>,
+    pub(crate) shared: Arc<Shared>,
 }
 
 pub(crate) struct Shared {
@@ -55,19 +56,21 @@ pub(crate) struct Shared {
     state: Mutex<State>,
     /// Ends a wait between tries, where the app woke or let the session go.
     tried: Condvar,
-    listener: Arc<dyn Listener>,
+    pub(crate) listener: Arc<dyn Listener>,
     /// What the user began of answers they have yet to send, by thread, for as long as the session lasts.
     pub(crate) answers: Answers,
     /// What became of the connection, for as long as the session lasts.
     log: ConnectionLog,
 }
 
-struct State {
-    client: Option<Arc<Client>>,
+pub(crate) struct State {
+    pub(crate) client: Option<Arc<Client>>,
     /// Why the last try to start did not, until one does.
     failed: Option<Disconnected>,
     /// Whether the Settled shelf is open.
     settled: bool,
+    /// What the list does to its threads, and asks and says of it.
+    pub(crate) acting: Acting,
     /// The app let the session go, so nothing more is tried.
     ended: bool,
     /// The app came back to the front since the last try.
@@ -107,6 +110,7 @@ impl Session {
             client: None,
             failed: None,
             settled: false,
+            acting: Acting::default(),
             ended: false,
             woke: false,
             front: false,
@@ -214,6 +218,8 @@ impl Session {
             rows: Vec::new(),
             empty: Vec::new(),
             new_thread: None,
+            asks: None,
+            said: None,
             forget_asked: said::forget_asked(name),
             forget_says: said::forget_says(name),
             replace_says: said::replace_says(name),
@@ -225,6 +231,7 @@ impl Session {
             return page;
         };
         let settled = state.settled;
+        let (asks, acted) = (state.acting.asks(), state.acting.said());
         drop(state);
         let snapshot = client.snapshot();
         let machines = snapshot.machines();
@@ -250,6 +257,7 @@ impl Session {
             page.down.clear();
             return page;
         }
+        (page.asks, page.said) = (asks, acted);
         let (list, family) = (snapshot.list(), snapshot.family());
         let asking = listing::asking_said(listing::asking_besides(&list, &family, None));
         page.asking = asking.map(|text| Said { text, ink: ink(Tone::Warning) });
@@ -278,7 +286,7 @@ impl Drop for Session {
 }
 
 impl Shared {
-    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+    pub(crate) fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -327,6 +335,7 @@ impl Shared {
     pub(crate) fn opened_new(&self, held: Arc<new_thread::Held>) {
         let mut state = self.state();
         state.carry();
+        state.acting.leave();
         state.new = Some(held);
         state.show();
     }
@@ -347,6 +356,7 @@ impl Shared {
     /// `held` shows from now on, over what showed before it.
     pub(crate) fn opened(&self, held: Arc<Held>) {
         let mut state = self.state();
+        state.acting.leave();
         state.new = None;
         state.open.push(held);
         state.show();
@@ -532,6 +542,7 @@ impl Observer for Told {
             (state.client.clone(), state.open.clone(), state.new.clone())
         };
         let Some(client) = client else { return };
+        shared.acted(&notice, &client);
         for (of, why) in untaken(&notice, &client) {
             shared.tell_untaken(of, Some(why));
         }
@@ -576,6 +587,10 @@ pub struct Page {
     pub new_thread: Option<String>,
     /// What the list says in place of its rows where it has none: a line, and any under it.
     pub empty: Vec<String>,
+    /// What the list asks before it acts on a thread.
+    pub asks: Option<Asks>,
+    /// What came of the last it did to one.
+    pub said: Option<ActionSaid>,
     /// Asked before the phone forgets the machine, while the machine still has it.
     pub forget_asked: String,
     pub forget_says: String,
@@ -673,6 +688,8 @@ pub enum ListRow {
         mark: Mark,
         mark_ink: Ink,
         word: Option<Said>,
+        /// What a swipe on the row does, where the thread takes it. The rest is [`Session::actions`].
+        settling: Option<ThreadAction>,
     },
     /// The shelf of settled threads, which a tap opens or shuts.
     Settled { id: String, title: String, count: u32, open: bool },
@@ -722,6 +739,7 @@ impl ListRow {
                     mark: mark.icon(),
                     mark_ink: ink(mark.tone()),
                     word,
+                    settling: actions::settling(thread),
                 }
             }
         }

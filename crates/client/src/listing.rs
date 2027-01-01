@@ -10,6 +10,7 @@ use crate::group::{self, Group, GroupKey};
 use crate::keys::{Command, Hint, entry_of};
 use crate::machine::{Machine, ProjectAt, ThreadAt};
 use crate::palette::Tone;
+use crate::response::thread::RetitleOutcome;
 use crate::standing::{Status, ThreadStanding};
 use crate::thread_list::ThreadList;
 use lithium_protocol::{Action, ArchiveWorktree, OrganizeAction, ThreadPlace, ThreadState};
@@ -694,6 +695,36 @@ pub fn organized_said(change: &OrganizeAction, title: &str, worktree: Option<Arc
     })
 }
 
+/// What the list says of a change not made. Here and below, `reason` is why, as the app shows one.
+pub fn not_organized(change: &OrganizeAction, reason: &str) -> String {
+    let (verb, _) = organized_words(change);
+    format!("Cannot {verb} it: {reason}")
+}
+
+/// What the list says of a thread titled again, where it says anything, and whether it tells of a failure. `shown`
+/// gives a reason as the app shows one.
+pub fn retitled_said(retitled: &RetitleOutcome, shown: impl FnOnce(&str) -> String) -> Option<(String, bool)> {
+    match retitled {
+        RetitleOutcome::Renamed => None,
+        RetitleOutcome::Kept => Some(("Title kept: the current title already fits this thread.".to_owned(), false)),
+        RetitleOutcome::Failed { reason } => {
+            Some((format!("Failed to regenerate the thread's title: {}", shown(reason)), true))
+        }
+    }
+}
+
+pub const NOT_RETITLED: &str = "Not regenerated, as the daemon could not be reached.";
+pub const NOT_MARKED_UNREAD: &str = "Not marked unread, as the daemon could not be reached.";
+
+/// What the list says once a thread titled so, on one line, is turned into a project, which takes its title.
+pub fn turned_said(title: &str) -> String {
+    format!("Project created: {title}")
+}
+
+pub fn not_turned(reason: &str) -> String {
+    format!("Could not turn thread into a project: {reason}")
+}
+
 fn worktrees_said(outcome: ArchiveWorktree, count: Option<usize>) -> String {
     let (what, branches, subject) = match count {
         None => ("the worktree".to_owned(), "its branch", "it is"),
@@ -715,6 +746,20 @@ fn worktrees_said(outcome: ArchiveWorktree, count: Option<usize>) -> String {
 /// What deleting a thread costs, said under the question that asks it.
 pub const DELETES: &str = "Lithium permanently deletes this thread from disk. Any transcript the provider keeps is unaffected. Usage totals \
      stay the same.";
+
+/// What deleting a thread titled so, on one line, asks.
+pub fn deletion_question(title: &str) -> String {
+    match title {
+        "" => "Delete this new thread?".to_owned(),
+        title => format!("Delete “{title}”?"),
+    }
+}
+
+pub const BEING_DELETED: &str = "It is being deleted already: the daemon has yet to answer.";
+
+pub fn not_deleted(reason: &str) -> String {
+    format!("Cannot delete it: {reason}")
+}
 
 /// The threads its daemon deletes with it: its side chats and its subagents' threads, and theirs.
 pub fn deleted_with(list: &ThreadList, id: ThreadAt) -> usize {

@@ -2,7 +2,8 @@ import SwiftUI
 
 /// The projects of the machine the phone is paired with and their threads, as the desktop app's projects column lists
 /// them, under a head that names the machine and says how the link to it stands. Every row, word and mark is the
-/// library's; the page draws them. A thread's row opens its conversation.
+/// library's; the page draws them. A thread's row opens its conversation, a swipe on it settles the thread, and holding
+/// it opens the menu a right click opens on the desktop.
 struct Projects: View {
     @Environment(\.look) private var look
     @Environment(Phone.self) private var phone
@@ -31,6 +32,12 @@ struct Projects: View {
             Button(said.cancel, role: .cancel) {}
         } message: {
             Text(page.forgetSays)
+        }
+        .modifier(Asking(asks: page.asks))
+        .overlay(alignment: .bottom) {
+            if let told = page.said {
+                ActionTold(told: told, close: phone.closeSaid)
+            }
         }
     }
 
@@ -80,17 +87,26 @@ struct Projects: View {
         .padding(.bottom, Size.unit * 3)
     }
 
+    /// A list of the system's, which alone gives a row its swipe, with nothing of how it draws one.
     private var rows: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(page.rows.enumerated()), id: \.element.id) { at, row in
-                    Listed(row: row, settled: phone.showSettled, open: phone.open)
-                        .padding(.top, parted(row, at) ? Size.unit * 4 : 0)
-                }
+        List {
+            ForEach(Array(page.rows.enumerated()), id: \.element.id) { at, row in
+                Listed(row: row, settled: phone.showSettled, open: phone.open)
+                    .listRowInsets(
+                        EdgeInsets(
+                            top: parted(row, at) ? Size.unit * 4 : 0, leading: Size.margin - Size.unit * 2, bottom: 0,
+                            trailing: Size.margin - Size.unit * 2)
+                    )
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
             }
-            .padding(.horizontal, Size.margin - Size.unit * 2)
-            .padding(.bottom, Size.unit * 6)
         }
+        .listStyle(.plain)
+        .listRowSpacing(0)
+        .scrollContentBackground(.hidden)
+        .contentMargins(.bottom, Size.unit * 6, for: .scrollContent)
+        .environment(\.defaultMinListRowHeight, 0)
+        .animation(.default, value: page.rows.map(\.id))
     }
 
     /// Where the pairing still works, its user is asked first; where it does not, the phone forgets at once and goes
@@ -213,6 +229,7 @@ private struct FlowingTags: View {
 /// A row of the list.
 private struct Listed: View {
     @Environment(\.look) private var look
+    @Environment(Phone.self) private var phone
     let row: ListRow
     let settled: (Bool) -> Void
     let open: (ThreadAt) -> Void
@@ -235,7 +252,8 @@ private struct Listed: View {
             .padding(.horizontal, Size.unit * 2)
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isHeader)
-        case .thread(_, let title, let titled, let unseen, let project, let at, let mark, let markInk, let word):
+        case .thread(
+            _, let title, let titled, let unseen, let project, let at, let mark, let markInk, let word, let settling):
             Button {
                 open(at)
             } label: {
@@ -260,6 +278,13 @@ private struct Listed: View {
                 .accessibilityElement(children: .combine)
             }
             .buttonStyle(.plain)
+            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                if let settling {
+                    Button(settling.title) { phone.act(at, settling.act) }
+                        .tint(Color(look.palette.fill))
+                }
+            }
+            .contextMenu { ThreadMenu(thread: at) }
         case .settled(_, let title, let count, let open):
             Button {
                 settled(!open)
@@ -309,7 +334,7 @@ private struct Listed: View {
 extension ListRow {
     var id: String {
         switch self {
-        case .project(let id, _, _, _), .thread(let id, _, _, _, _, _, _, _, _), .settled(let id, _, _, _): id
+        case .project(let id, _, _, _), .thread(let id, _, _, _, _, _, _, _, _, _), .settled(let id, _, _, _): id
         }
     }
 }

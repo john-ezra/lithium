@@ -129,7 +129,10 @@ To pair an iPhone:
 | Start, read, steer, and stop threads across the group | Pair or remove machines and phones |
 | Work with projects, files, and terminals | Change machine roles, hub, or group settings |
 | Answer normal agent approvals and questions | Manage provider accounts, proxies, or updates |
+| Settle, pin, rename, archive, and delete threads | Restore archived threads |
 | Follow running work away from your desk | Stop `lithiumd` or answer secret and project-setup prompts |
+
+On the phone, swipe a thread to the left to settle it, and swipe it again on the **Settled** shelf to bring it back. Touch and hold a thread for the same menu that a right click opens on a computer.
 
 To see which phones are paired with a computer, open its **Connection & startup** page or run `lithium pair --phones` on that machine. To disconnect a phone, select it on **Connection & startup**, run `lithium pair --forget-phone <name>` on the machine, or tap **Forget this machine** in the iPhone app. Disconnecting ends the phone's connection right away and leaves running threads and terminals alone.
 
