@@ -91,7 +91,8 @@ impl Proxy {
     /// An account of a provider Lithium does not read, or one the proxy has disabled, is left out.
     pub(super) fn accounts(&self) -> Result<Vec<Listed>, ProxyFailure> {
         let listing: Listing =
-            serde_json::from_str(&self.get("v0/management/auth-files", None)?).map_err(|_| unreadable())?;
+            serde_json::from_str(&self.get_or("v8/management/credentials", "v0/management/auth-files")?)
+                .map_err(|_| unreadable())?;
         let listed = listing.files.into_iter().filter(|file| file.disabled != Some(true)).filter_map(|file| {
             let workspace = file.id_token.and_then(|token| token.chatgpt_account_id);
             let workspace = workspace.filter(|id| !id.is_empty() && !id.chars().any(char::is_control));
@@ -125,8 +126,9 @@ impl Proxy {
             header["Chatgpt-Account-Id"] = json!(workspace);
         }
         let asked = json!({"auth_index": account.index, "method": "GET", "url": url, "header": header});
-        let relayed =
-            self.post("v0/management/api-call", asked.to_string()).map_err(|why| PooledFailure::Proxy { why })?;
+        let relayed = self
+            .post_or("v8/management/requests/api-call", "v0/management/api-call", &asked.to_string())
+            .map_err(|why| PooledFailure::Proxy { why })?;
         let received = now();
         let relayed: Relayed =
             serde_json::from_str(&relayed).map_err(|_| PooledFailure::Proxy { why: unreadable() })?;
@@ -149,11 +151,26 @@ impl Proxy {
     /// The keys the proxy takes from its clients, in the order its configuration lists them. A program that Lithium
     /// starts through the proxy is given the first, as any other client of the proxy is given one by hand.
     pub(super) fn api_keys(&self) -> Result<Vec<String>, ProxyFailure> {
-        let listed: ApiKeys =
-            serde_json::from_str(&self.get("v0/management/api-keys", None)?).map_err(|_| unreadable())?;
+        let keys = match self.get("v8/management/config/access/api-keys", None) {
+            Ok(said) => {
+                serde_json::from_str::<Option<Vec<String>>>(&said).map_err(|_| unreadable())?.unwrap_or_default()
+            }
+            Err(ProxyFailure::Status { status: 404 }) => match self.get("v0/management/api-keys", None) {
+                Ok(said) => serde_json::from_str::<ApiKeys>(&said).map_err(|_| unreadable())?.api_keys,
+                Err(ProxyFailure::Status { status: 404 }) => {
+                    // v8 answers 404 when `access.api-keys` is absent from the configuration, as well as when nothing
+                    // answers as CLIProxyAPI. Asking for credentials tells the two apart.
+                    let _: Listing = serde_json::from_str(&self.get("v8/management/credentials", None)?)
+                        .map_err(|_| unreadable())?;
+                    Vec::new()
+                }
+                Err(why) => return Err(why),
+            },
+            Err(why) => return Err(why),
+        };
         // What a program's environment can carry, and a request's header.
         let usable = |key: &String| !key.is_empty() && !key.chars().any(char::is_control);
-        Ok(listed.api_keys.into_iter().filter(usable).collect())
+        Ok(keys.into_iter().filter(usable).collect())
     }
 
     /// The accounts the proxy has the conversation on, most recently used first: one for each model and client key it
@@ -165,11 +182,27 @@ impl Proxy {
         Ok(said.bindings)
     }
 
+    /// CLIProxyAPI 8.2.0 retired the built-in `/v0/management/*` routes in favour of `/v8/management/*`, while proxies
+    /// older than v8 answer only `/v0/management/*`.
+    fn get_or(&self, path: &str, fallback: &str) -> Result<String, ProxyFailure> {
+        match self.get(path, None) {
+            Err(ProxyFailure::Status { status: 404 }) => self.get(fallback, None),
+            other => other,
+        }
+    }
+
+    fn post_or(&self, path: &str, fallback: &str, body: &str) -> Result<String, ProxyFailure> {
+        match self.post(path, body) {
+            Err(ProxyFailure::Status { status: 404 }) => self.post(fallback, body),
+            other => other,
+        }
+    }
+
     fn get(&self, path: &str, query: Option<(&str, &str)>) -> Result<String, ProxyFailure> {
         answer(self.agent.get(self.address.at(path)).query_pairs(query).header("authorization", self.bearer()).call())
     }
 
-    fn post(&self, path: &str, body: String) -> Result<String, ProxyFailure> {
+    fn post(&self, path: &str, body: &str) -> Result<String, ProxyFailure> {
         let asked = self.agent.post(self.address.at(path)).header("authorization", self.bearer());
         answer(asked.header("content-type", "application/json").send(body))
     }
@@ -211,8 +244,8 @@ fn line(said: Option<String>, longest: usize) -> Option<String> {
     fits.then_some(said)
 }
 
-/// The answer to `auth-files`. An account that lacks its name, its index or its provider fails the listing, since the
-/// answer is then not the list this reads.
+/// The answer to `credentials` (or v0 `auth-files`). An account that lacks its name, its index or its provider fails
+/// the listing, since the answer is then not the list this reads.
 #[derive(Deserialize)]
 struct Listing {
     files: Vec<AuthFile>,
@@ -242,14 +275,14 @@ struct IdToken {
     chatgpt_account_id: Option<String>,
 }
 
-/// The answer to `api-keys`.
+/// The answer to v0 `api-keys`.
 #[derive(Deserialize)]
 struct ApiKeys {
     #[serde(rename = "api-keys")]
     api_keys: Vec<String>,
 }
 
-/// The answer to `api-call`: the provider's status, and its answer as text.
+/// The answer to `requests/api-call` (or v0 `api-call`): the provider's status, and its answer as text.
 #[derive(Deserialize)]
 struct Relayed {
     status_code: i64,
