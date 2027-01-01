@@ -18,6 +18,8 @@ struct Talk: View {
     /// The part of a point by which the conversation's room is higher than whole points, as larger text in the head can
     /// leave it. iOS 27 loses the end as a reply grows where what scrolls has such a height.
     @State private var spare: CGFloat = 0
+    /// The steps of the workflow it runs are listed.
+    @State private var listed = false
     /// How much of the conversation's room its foot covers, and the keyboard with it.
     private var covered: CGFloat { max(0, ends - footed) }
 
@@ -154,9 +156,18 @@ struct Talk: View {
     /// The line of what the agent is doing keeps its room where it has nothing to say, so that nothing moves as it does.
     private var foot: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if listed, let steps = showing.around?.steps {
+                // What asks, and the message box, take the room they need before the steps do.
+                InRoom(atMost: 172) {
+                    Tasks(tasks: steps.tasks)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, Size.unit * 3)
+                }
+                .layoutPriority(-1)
+            }
             Activity(
-                doing: showing.around?.activity, steps: showing.around?.steps, stops: showing.draft?.box?.stop,
-                stop: showing.stop
+                doing: showing.around?.activity, steps: showing.around?.steps, listed: $listed,
+                stops: showing.draft?.box?.stop, stop: showing.stop
             )
             .layoutPriority(1)
             if showing.around?.writes == true, let draft = showing.draft {
@@ -181,14 +192,14 @@ struct Talk: View {
 /// What the agent is doing: its mark, in words where the mark does not say it, and how long the turn has run. What stops
 /// it stands at the end of the line, where it is in reach whatever the message box holds.
 ///
-/// Of a workflow the line says the step at hand, and a tap lists every step over it, so that the line stays under the
-/// finger that shuts them again.
+/// Of a workflow the line says the step at hand, and a tap anywhere on it but on what stops it lists every step over it,
+/// so that the line stays under the finger that shuts them again.
 private struct Activity: View {
     @Environment(\.look) private var look
     @Environment(\.dynamicTypeSize) private var typeSize
-    @State private var listed = false
     let doing: Doing?
     let steps: Steps?
+    @Binding var listed: Bool
     /// What the button that stops it says, where it can be stopped.
     let stops: String?
     let stop: () -> Void
@@ -198,27 +209,26 @@ private struct Activity: View {
             if let preview = doing?.preview, !preview.isEmpty {
                 Text(preview).lineLimit(2).padding(.top, Size.unit * 2)
             }
-            if listed, let steps {
-                InRoom(atMost: 160) { Tasks(tasks: steps.tasks).frame(maxWidth: .infinity, alignment: .leading) }
-                    .padding(.top, Size.unit * 3)
-            }
             HStack(spacing: Size.unit * 2) {
                 if steps != nil {
                     Button {
                         listed.toggle()
                     } label: {
-                        line.contentShape(.rect.inset(by: -Size.unit * 2.5))
+                        line
+                            .padding(.vertical, Size.unit)
+                            .frame(maxWidth: .infinity, minHeight: Size.row, alignment: .leading)
+                            .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
                 } else {
                     line
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
                 if let stops {
                     Press(word: stops, icon: "Stop", tint: Color(look.palette.error), look: .outlined, does: stop)
+                        .padding(.vertical, Size.unit)
                 }
             }
-            .padding(.vertical, stops == nil ? 0 : Size.unit)
             .frame(minHeight: Size.row)
         }
         .font(.sans(Size.step, relativeTo: .subheadline))
@@ -227,7 +237,10 @@ private struct Activity: View {
 
     private var line: some View {
         HStack(spacing: Size.unit * 2) {
-            if let doing {
+            // At the largest text sizes the count and the step need its room, and the page's head has the mark.
+            if steps != nil, typeSize.isAccessibilitySize {
+                EmptyView()
+            } else if let doing {
                 ThreadMark(mark: doing.mark, ink: doing.ink)
             } else if steps != nil {
                 Icon(name: "Tasks", color: Color(look.palette.muted))
@@ -244,17 +257,18 @@ private struct Activity: View {
         .accessibilityElement(children: .combine)
     }
 
-    /// At the largest text sizes the count and the step stand one over the other, and are all the line has room for.
+    /// At the largest text sizes the count and the step stand one over the other, and are all the line has room for. What
+    /// asks needs the step's room there, and a question says the step itself.
     @ViewBuilder private func words(_ line: StepLine) -> some View {
         if typeSize.isAccessibilitySize {
             VStack(alignment: .leading, spacing: 0) {
                 Text(verbatim: line.said)
-                if !line.aside.isEmpty {
+                if !line.aside.isEmpty, doing?.mark != .asking {
                     Text(verbatim: line.aside)
                 }
             }
             .lineLimit(1)
-            .minimumScaleFactor(0.7)
+            .minimumScaleFactor(0.6)
         } else {
             Text(verbatim: line.said).lineLimit(1).layoutPriority(1)
             if !line.aside.isEmpty {
