@@ -37,9 +37,14 @@ fn drawn(stands: ThreadStanding, side: Pixels, cx: &App) -> Div {
     match stands {
         ThreadStanding::In(ThreadState::Idle) => slot(),
         ThreadStanding::In(ThreadState::Working) => {
+            // GPUI's filter can pick up neighboring glyphs at the edges of a rotated SVG in the atlas.
+            // Keep those edges outside the slot even when the square turns through 45 degrees.
             let turning = paced(TimedTransformation::rotation(TURN, Transformation::default()));
-            let arc = icon(Icon::Arc, look.colors.accent).with_timed_transformation(turning);
-            slot().child(icon(Icon::Ring, look.tones.edge).absolute().size(side)).child(arc.absolute().size(side))
+            let arc = icon(Icon::PaddedArc, look.colors.accent).with_timed_transformation(turning);
+            slot()
+                .overflow_hidden()
+                .child(icon(Icon::Ring, look.tones.edge).absolute().size(side))
+                .child(arc.absolute().inset(-side / 2.).size(side * 2.))
         }
         ThreadStanding::Running | ThreadStanding::In(ThreadState::Waiting) => {
             let fading = TimedTransformation::new(FADE)
