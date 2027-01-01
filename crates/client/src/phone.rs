@@ -116,6 +116,7 @@ pub mod said {
 /// What the connection log says, so that every entry of a kind reads alike.
 pub mod logged {
     use super::sentence;
+    use lithium_remote::dial::DialTimes;
     use std::io;
     use std::net::SocketAddr;
     use std::time::Duration;
@@ -127,13 +128,13 @@ pub mod logged {
         format!("Dialing {name}.")
     }
 
-    pub fn connected(name: &str, at: SocketAddr, took: Duration) -> String {
-        format!("Connected to {name} at {at} after {}.", seconds(took))
+    pub fn connected(name: &str, at: SocketAddr, times: &DialTimes) -> String {
+        format!("Connected to {name} at {at} after {}.", elapsed(times))
     }
 
     /// `why` is what came of the dial, without what the page advises.
-    pub fn not_connected(took: Duration, why: &str) -> String {
-        format!("Not connected after {}. {}", seconds(took), sentence(why))
+    pub fn not_connected(times: &DialTimes, why: &str) -> String {
+        format!("Not connected after {}. {}", elapsed(times), sentence(why))
     }
 
     /// Of a connection that ended with nothing of the phone's asking it to: what the network said of it.
@@ -166,8 +167,23 @@ pub mod logged {
         format!("Not started. {}", sentence(reason))
     }
 
-    fn seconds(took: Duration) -> String {
-        format!("{:.1} seconds", took.as_secs_f32())
+    fn elapsed(times: &DialTimes) -> String {
+        let tcp = duration(times.tcp);
+        let handshakes = match times.handshake_count {
+            0 => return format!("{tcp} (TCP only, no handshake)"),
+            1 => "encrypted handshake".to_owned(),
+            count => format!("{count} encrypted handshakes"),
+        };
+        let total = duration(times.tcp + times.handshake);
+        format!("{total} (TCP {tcp}, {handshakes} {})", duration(times.handshake))
+    }
+
+    fn duration(took: Duration) -> String {
+        match took.as_millis() {
+            0 => "<1 ms".to_owned(),
+            ms if ms < 1000 => format!("{ms} ms"),
+            _ => format!("{:.2} s", took.as_secs_f64()),
+        }
     }
 }
 
@@ -352,7 +368,8 @@ impl Remote {
             return Err(ConnectFailure { outage: *outage, error: io::Error::other(reason.clone()) });
         }
         self.log.note(logged::dialing(&self.name));
-        let dialed = match phone::connect(&self.own, &self.daemon, &self.addresses, connection.last).await {
+        let (dialed, times) = phone::connect(&self.own, &self.daemon, &self.addresses, connection.last).await;
+        let dialed = match dialed {
             Ok((address, Connected::Taken(secured))) => Ok((address, secured)),
             Ok((_, Connected::Removed)) => {
                 let reason = format!("This phone was removed from {}. Pair it again to use it", self.name);
@@ -361,11 +378,11 @@ impl Remote {
             Err(tried) => Err((Outage::Retrying, self.not_connected(&tried), why(&tried))),
         };
         let (address, secured) = dialed.map_err(|(outage, reason, why)| {
-            self.log.note(logged::not_connected(asked.elapsed(), &why));
+            self.log.note(logged::not_connected(&times, &why));
             connection.failed = Some((Instant::now(), outage, reason.clone()));
             ConnectFailure { outage, error: io::Error::other(reason) }
         })?;
-        self.log.note(logged::connected(&self.name, address, asked.elapsed()));
+        self.log.note(logged::connected(&self.name, address, &times));
         connection.last = Some(address);
         let (streams, driver) = Streams::pair(true);
         // The daemon opens none.
