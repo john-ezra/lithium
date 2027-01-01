@@ -14,7 +14,7 @@ workflow("Fix and review", {steps = {"Fix", "Test", "Review"}}, function(task)
     agent{thread = fixer.thread, brief = "The tests fail. Fix the cause.\n\n" .. tests.output}
     tests = run("cargo test")
   end
-  if not tests.ok then stop("The tests still fail after three attempts.") end
+  if not tests.ok then error("The tests still fail after three attempts.") end
 
   step("Review")
   local review = agent{title = "Reviewer", brief = "Review the uncommitted changes. They should do this:\n\n" .. task}
@@ -37,7 +37,8 @@ end)
 - `run(command)` runs a command line in the user's shell, in the run's folder, and waits for it. It returns `{ok, code, output}`. `output` is what it printed to both outputs, its last 64 KB, without the final newline. A command that exits with another code than 0 is not an error: look at `ok`. Unless the run has full access, the user is asked before each command.
 - `ask{title = "Ship it?", choices = {"Yes", "No"}}` asks the user and waits. It returns `{choice, text}`, where both are the choice. The user may write an answer instead: `choice` is then nil and `text` is what they wrote, so test for the choice that lets the run go on.
 - `say(text)` shows the user a message, in Markdown.
-- `stop(reason)` ends the run at once and shows the reason. Use it where going on makes no sense. Nothing can catch it.
+- `stop(reason)` ends the run at once and shows the reason. Nothing can catch it. A stopped run ends as done, so use it only for an ending the user chose, or where there is nothing to do.
+- `error(reason)` is how a script fails its run, and shows the reason. Use it where the work did not succeed, so that the run shows as failed.
 
 An agent that fails, a command the user does not allow, and any Lua error end the run as failed, with the message shown. To go on instead, use `local ok, result = pcall(agent, {brief = ...})`.
 
