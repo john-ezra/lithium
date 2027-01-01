@@ -10,7 +10,10 @@ use lithium_protocol::machines::{GRANTED, HANDSHAKE_FRAME, PHONE, PHONE_LEAVING,
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::net::SocketAddr;
+use std::pin::pin;
+use std::time::Duration;
 use tokio::net::TcpStream;
+use tokio::time::{Instant, timeout};
 
 /// What a phone that has proved the code sends.
 #[derive(Serialize, Deserialize)]
@@ -92,13 +95,25 @@ pub async fn pair(link: &PairingLink, name: String) -> Result<Paired, Unpaired> 
     }
 }
 
-/// Tries `last` before the other `addresses`. The handshake includes the daemon's answer about this phone.
+/// A fresh socket can get through while the first waits for a lost packet to be sent again.
+const SECOND_AFTER: Duration = Duration::from_millis(300);
+
+pub struct ConnectionTimes {
+    /// From the start of the first attempt. The two waits overlap.
+    pub elapsed: Duration,
+    pub first: DialTimes,
+    pub second: Option<DialTimes>,
+    pub result_from_second: bool,
+}
+
+/// Tries `last` before the other `addresses`. Only an already paired phone can try twice. The first authenticated
+/// answer, including a removal, settles it. Both attempts end before the caller can open a stream.
 pub async fn connect(
     own: &PrivateKey,
     daemon: &PublicKey,
     addresses: &[SocketAddr],
     last: Option<SocketAddr>,
-) -> (Result<(SocketAddr, Connected), Tried>, DialTimes) {
+) -> (Result<(SocketAddr, Connected), Tried>, ConnectionTimes) {
     let greet = |stream| async {
         let (mut stream, mut transport) = handshake(PHONE, stream, own, daemon).await?;
         let said = read_transport(&mut stream, &mut transport, HANDSHAKE_FRAME).await.map_err(Fault::Failed)?;
@@ -108,9 +123,23 @@ pub async fn connect(
             _ => Err(Fault::Failed(io::Error::other("its answer could not be read"))),
         }
     };
-    let mut times = DialTimes::default();
-    let result = dial(addresses, last, greet, Some(&mut times)).await;
-    (result, times)
+    let start = Instant::now();
+    let mut first = DialTimes::default();
+    let mut second = None;
+    let (result, result_from_second) = {
+        let mut one = pin!(dial(addresses, last, greet, Some(&mut first)));
+        if let Ok(result) = timeout(SECOND_AFTER, &mut one).await {
+            (result, false)
+        } else {
+            let mut two = pin!(dial(addresses, last, greet, Some(second.insert(DialTimes::default()))));
+            tokio::select! {
+                biased;
+                done = &mut one => if done.is_ok() { (done, false) } else { (two.await, true) },
+                done = &mut two => if done.is_ok() { (done, true) } else { (one.await, false) },
+            }
+        }
+    };
+    (result, ConnectionTimes { elapsed: start.elapsed(), first, second, result_from_second })
 }
 
 /// Has the daemon remove this phone, which the handshake alone names. `Ok` once it has.

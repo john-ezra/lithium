@@ -119,6 +119,7 @@ pub mod said {
 pub mod logged {
     use super::sentence;
     use lithium_remote::dial::DialTimes;
+    use lithium_remote::phone::ConnectionTimes;
     use std::io;
     use std::net::SocketAddr;
     use std::time::Duration;
@@ -130,12 +131,12 @@ pub mod logged {
         format!("Dialing {name}.")
     }
 
-    pub fn connected(name: &str, at: SocketAddr, times: &DialTimes) -> String {
+    pub fn connected(name: &str, at: SocketAddr, times: &ConnectionTimes) -> String {
         format!("Connected to {name} at {at} after {}.", elapsed(times))
     }
 
     /// `why` is what came of the dial, without what the page advises.
-    pub fn not_connected(times: &DialTimes, why: &str) -> String {
+    pub fn not_connected(times: &ConnectionTimes, why: &str) -> String {
         format!("Not connected after {}. {}", elapsed(times), sentence(why))
     }
 
@@ -169,7 +170,15 @@ pub mod logged {
         format!("Not started. {}", sentence(reason))
     }
 
-    fn elapsed(times: &DialTimes) -> String {
+    fn elapsed(times: &ConnectionTimes) -> String {
+        let first = attempt(&times.first);
+        let Some(second) = &times.second else { return first };
+        let total = duration(times.elapsed);
+        let which = if times.result_from_second { "second" } else { "first" };
+        format!("{total} on the {which} attempt. The first ran for {first}. The second ran for {}", attempt(second))
+    }
+
+    fn attempt(times: &DialTimes) -> String {
         let tcp = duration(times.tcp);
         let handshakes = match times.handshake_count {
             0 => return format!("{tcp} (TCP only, no handshake)"),

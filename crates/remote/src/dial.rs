@@ -56,10 +56,15 @@ pub struct DialTimes {
 
 async fn measured<T>(total: Option<&mut Duration>, work: impl Future<Output = T>) -> T {
     let Some(total) = total else { return work.await };
-    let start = Instant::now();
-    let result = work.await;
-    *total += start.elapsed();
-    result
+    // Count the unfinished wait too when another attempt answers first.
+    struct Wait<'a>(&'a mut Duration, Instant);
+    impl Drop for Wait<'_> {
+        fn drop(&mut self) {
+            *self.0 += self.1.elapsed();
+        }
+    }
+    let _wait = Wait(total, Instant::now());
+    work.await
 }
 
 pub(crate) async fn dial<T, F: Future<Output = Result<T, Fault>>>(
