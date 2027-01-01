@@ -84,10 +84,14 @@ impl Daemons {
         &self.snapshot
     }
 
-    /// Whether that machine's daemon can be reached now.
+    /// Remote workspace links reconnect independently of the link to this machine's daemon.
+    pub fn target_up(&self, machine: Machine) -> bool {
+        self.snapshot.machines().iter().any(|state| state.machine == machine && state.down.is_none())
+    }
+
+    /// Whether both this machine's daemon and the chosen one can be reached now.
     pub fn reaches(&self, machine: Machine) -> bool {
-        let up = self.snapshot.machines().into_iter().find(|state| state.machine == machine);
-        self.link() == Link::Linked && up.is_some_and(|state| state.down.is_none())
+        self.link() == Link::Linked && self.target_up(machine)
     }
 
     pub fn link(&self) -> Link {

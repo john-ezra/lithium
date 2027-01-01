@@ -19,6 +19,7 @@ use gpui::{
     WindowAppearance, div, px,
 };
 use gpui_base::{TextViewDefaults, TextViewStyle};
+use gpui_component::highlighter::Language;
 use lithium_client::palette::{Mode, Palette, Rgb, Tone, code_style};
 use lithium_client::panel::{self, Rgba};
 use lithium_client::theme::{self, ThemeChoice};
@@ -404,33 +405,19 @@ pub fn tone(tone: Tone, cx: &App) -> Hsla {
     hsla(Look::global(cx).palette.tone(tone))
 }
 
-/// The name the kit's grammars know a file's language by, from its name, as the terminal's toolkit reads one. A
-/// language no grammar knows shows in one color.
+/// The kit knows its grammar names and most extensions. Add the file names and aliases it misses.
 pub fn language(path: &str) -> &'static str {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_lowercase();
-    let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
+    let extension = name.rsplit_once('.').map_or(name.as_str(), |(_, extension)| extension);
     match (name.as_str(), extension) {
-        (".bashrc" | ".bash_profile" | ".profile" | ".zshrc" | ".zprofile", _) => "bash",
-        (_, "sh" | "bash" | "zsh") => "bash",
-        (_, "c" | "h") => "c",
-        (_, "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx") => "cpp",
-        (_, "css" | "scss") => "css",
-        (_, "go") => "go",
-        (_, "html" | "htm") => "html",
-        (_, "java") => "java",
-        (_, "js" | "mjs" | "cjs" | "jsx") => "javascript",
-        (_, "json" | "jsonc") => "json",
-        (_, "lua") => "lua",
-        (_, "md" | "markdown" | "mdown" | "mkd" | "mdx") => "markdown",
-        (_, "py" | "pyi") => "python",
-        (_, "rb") => "ruby",
-        (_, "rs") => "rust",
-        (_, "swift") => "swift",
-        (_, "toml") => "toml",
-        (_, "tsx") => "tsx",
-        (_, "ts" | "mts" | "cts") => "typescript",
-        (_, "yaml" | "yml") => "yaml",
-        (_, "zig") => "zig",
-        _ => "text",
+        (".bashrc" | ".bash_profile" | ".profile" | ".zshrc" | ".zprofile", _) | (_, "zsh") => "bash",
+        (_, "h") => "c",
+        (_, "cc" | "cxx" | "hh" | "hpp" | "hxx") => "cpp",
+        (_, "htm") => "html",
+        (_, "mjs" | "cjs" | "jsx") => "javascript",
+        (_, "mdown" | "mkd") => "markdown",
+        (_, "pyi") => "python",
+        (_, "mts" | "cts") => "typescript",
+        _ => Language::from_str(extension).name(),
     }
 }

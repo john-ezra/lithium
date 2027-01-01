@@ -126,7 +126,7 @@ impl Accounts {
 
     fn change(&mut self, change: AccountChange, cx: &App) {
         let daemons = Daemons::global(cx);
-        match daemons.client().filter(|_| daemons.reaches(self.machine)) {
+        match daemons.client().filter(|_| daemons.target_up(self.machine)) {
             Some(client) => self.changing.push(client.change_account(self.machine, change)),
             None => self.said = Some(UNREACHED.to_owned()),
         }

@@ -83,7 +83,7 @@ impl Asked {
                 let account = snapshot
                     .offer(machine)
                     .and_then(|offer| offer.accounts.into_iter().filter(Account::is_first).nth(index))
-                    .filter(|_| daemons.reaches(machine));
+                    .filter(|_| daemons.target_up(machine));
                 let Some(account) = account else { return Some("Cannot reach this machine.".to_owned()) };
                 let change =
                     AccountChange::SetProviderEnabled { provider: account.provider, enabled: !account.enabled };
