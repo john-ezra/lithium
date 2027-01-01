@@ -95,6 +95,20 @@ impl Settings {
         self.reveal(lines, mark, down < 0, cx);
     }
 
+    /// Leave Left to the page's Back action at the start of a row.
+    pub(super) fn step_across(&mut self, by: isize, cx: &App) -> bool {
+        if self.page != Some(Section::Updates) {
+            return false;
+        }
+        let lines = self.lines(cx);
+        let marked = self.marked(&lines);
+        let Some(row) = super::layout::button_row(&lines, marked) else { return false };
+        let Some(mark @ Mark::Act(act)) = settings::stepped(&Line::stops(row), marked, by) else { return false };
+        self.cursor = Some(act);
+        self.reveal(&lines, mark, false, cx);
+        true
+    }
+
     pub(super) fn leave_page(&mut self, cx: &App) {
         self.asked.sign_ins.hide();
         self.logins.close(&mut SigningIn::new(cx));
