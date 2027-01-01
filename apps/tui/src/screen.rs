@@ -979,7 +979,7 @@ impl Screen {
                 self.dialogs.borrow_mut().agents.show_whole(group);
                 self.marks.over(app);
             }
-            details::DetailsAction::Parent(thread) => self.open(app, thread),
+            details::DetailsAction::Thread(thread) => self.open(app, thread),
             details::DetailsAction::Child(thread) => self.open_beside(app, thread),
         }
     }
@@ -1779,6 +1779,8 @@ impl Screen {
         let runs_on = self.page.runs_on(app, &self.model());
         let facts = lithium_client::details::Facts {
             thread: thread.as_deref(),
+            on: self.on,
+            listed: self.list.read(),
             current: self.model().reachable(),
             runs_on,
             offer: self.offered(self.on),

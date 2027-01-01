@@ -101,7 +101,7 @@ impl Details {
             Choice::Issue(address) => cx.open_url(&address),
             Choice::PullRequest(id) => cx.emit(Ask::OpenPane(PaneOf::PullRequest(id))),
             Choice::Skill(id) => cx.emit(Ask::OpenPane(PaneOf::File(id))),
-            Choice::Parent(at) => cx.emit(Ask::Open(at)),
+            Choice::Thread(at) => cx.emit(Ask::Open(at)),
             Choice::Child(at) => cx.emit(Ask::OpenPane(PaneOf::Child(at))),
             Choice::MoreAgents(group) => cx.emit(Ask::PutUp(Opening::Agents(group))),
         }
@@ -134,6 +134,8 @@ impl Details {
         let workspace = showing.views(cx).then(|| Workspace { panes: showing.panes(), changes: showing.changes(cx) });
         Facts {
             thread,
+            on: showing.machine(),
+            listed: snapshot.list(),
             current,
             runs_on,
             offer: snapshot.offer(showing.machine()),
@@ -344,6 +346,8 @@ const METER: f32 = 12.;
 enum Gap {
     #[default]
     None,
+    /// Between the title, including its links, and the thread's facts.
+    Title,
     /// It heads another section of its group.
     Part,
     /// It heads a group, which a rule sets off.
@@ -374,12 +378,18 @@ impl Pen<'_, '_> {
     fn section(&mut self, section: Section) {
         let before = self.count();
         let heading = section.heading().map(SharedString::from);
-        let titles = matches!(section, Section::Title(_));
+        let gap = if matches!(section, Section::Title { .. }) { Gap::Title } else { Gap::Part };
         match section {
-            Section::Title(title) => {
+            Section::Title { title, links } => {
                 let title =
                     clamped(title, details::TITLE_ROWS).font_weight(EMPHASIS).text_color(self.colors().foreground);
-                self.row(self.still().pt(UNIT).pb(UNIT * 1.5).child(title), None);
+                self.row(self.still().pt(UNIT).child(title), None);
+                for link in links {
+                    let lit = self.lit(Some(&link.choice));
+                    let ink = if lit == Lit::Marked { lit.ink(self.cx) } else { self.colors().muted };
+                    let text = parts::aside(one_line(&link.text), self.cx).truncate().text_color(ink);
+                    self.row(parts::entry(lit, self.cx).py(UNIT / 2.).child(text), Some(link.choice));
+                }
             }
             Section::Panes(rows) => {
                 self.head(heading, None);
@@ -445,15 +455,13 @@ impl Pen<'_, '_> {
                 self.skills(skills);
             }
         }
-        // The thread's facts stand right under its title; any other section stands apart from what its group has
-        // over it.
-        if self.count() > before && !titles {
-            self.gap = Gap::Part;
+        if self.count() > before {
+            self.gap = gap;
         }
     }
 
     /// As the terminal's column lists them: under a heading that counts those running and stands while the thread has
-    /// any agent, the threads delegated or forked from and those delegated to that still run, then the previous agents
+    /// any agent, the parent and side chats, then those delegated to that still run, then the previous agents
     /// behind a row that shows them.
     fn agents(&mut self) {
         let Some((lineage, previous_open)) = self.agents else { return };
@@ -545,6 +553,7 @@ impl Pen<'_, '_> {
     fn row(&mut self, row: Div, choice: Option<Choice>) {
         let over = match std::mem::take(&mut self.gap) {
             Gap::None => px(0.),
+            Gap::Title => UNIT * 1.5,
             Gap::Part => UNIT * PART,
             Gap::Group => {
                 self.put(self.still().py(UNIT * GROUP).child(parts::rule(self.cx)).into_any_element());

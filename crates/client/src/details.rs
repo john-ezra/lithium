@@ -7,7 +7,7 @@
 //! app that has none of it yet draws nothing there.
 
 use crate::addresses;
-use crate::agents::{Agent, AgentGroup, thread_title};
+use crate::agents::{Agent, AgentGroup, listed_title, thread_title};
 use crate::amounts::dollars;
 use crate::conversation::skills::Loaded;
 use crate::conversation::todos;
@@ -16,13 +16,15 @@ use crate::data::{BackgroundCommand, ContextUsage, IssueLink, PullRequestLink};
 use crate::data::{PullRequestStanding, TerminalHint, Thread, Todo};
 use crate::keys::Command;
 use crate::limits::{Fill, NOT_YET_KNOWN, fill};
-use crate::machine::ThreadAt;
+use crate::machine::{Machine, ThreadAt};
 use crate::message_box::{Chosen, RunSettings};
 use crate::meters::{self, Meter, Source};
 use crate::palette::Tone;
 use crate::panes::{Companion, FileId, Panes, PullRequestId};
 use crate::terminal_pane;
+use crate::thread_list::ThreadList;
 use lithium_protocol::WORKFLOW_AGENT;
+use std::sync::Arc;
 
 /// Named in place of the title of a thread yet to start.
 pub const NEW: &str = "New thread";
@@ -48,6 +50,8 @@ pub const WATCHED: &str = "watched";
 pub struct Facts<'a> {
     /// `None` for a thread yet to start.
     pub thread: Option<&'a Thread>,
+    pub on: Machine,
+    pub listed: Arc<ThreadList>,
     /// Whether the daemon of the thread can be told of it, without which what runs beside it now is not known.
     pub current: bool,
     /// What its next message runs on, as the line under the message box says it.
@@ -100,8 +104,11 @@ impl Fact {
 
 /// A section of the column, in the order shown.
 pub enum Section<'a> {
-    /// The thread's title, or [`NEW`], in up to [`TITLE_ROWS`].
-    Title(String),
+    /// The thread's title, or [`NEW`], in up to [`TITLE_ROWS`], with fork and handoff links underneath.
+    Title {
+        title: String,
+        links: Vec<ThreadLink>,
+    },
     /// What a command opens beside the thread; each app says its key beside it.
     Panes(Vec<PaneRow>),
     /// Newest first.
@@ -121,7 +128,7 @@ pub enum Section<'a> {
     },
     PullRequests(Listed<PullRequest>),
     Skills(Vec<Skill>),
-    /// The threads delegated or forked from, those delegated to, and the previous agents: the app's own.
+    /// The parent, side chats and active and previous agents: the app's own.
     Agents,
     /// The agent's list of its own work, as it last said it.
     Tasks(&'a [Todo]),
@@ -131,7 +138,7 @@ impl Section<'_> {
     /// Over the section, where it has one.
     pub fn heading(&self) -> Option<&'static str> {
         Some(match self {
-            Section::Title(_) | Section::Thread(_) | Section::Limits { .. } | Section::Agents => return None,
+            Section::Title { .. } | Section::Thread(_) | Section::Limits { .. } | Section::Agents => return None,
             Section::Panes(_) => "Panes",
             Section::Issues(_) => "Linear issues",
             Section::Commands(_) => "Commands",
@@ -173,8 +180,8 @@ pub enum Choice {
     /// The skill's file opens beside the thread, by its path on the thread's machine, spelled as
     /// [`addresses::file`] spells it.
     Skill(FileId),
-    /// The thread delegated or forked from shows on the page.
-    Parent(ThreadAt),
+    /// The linked thread opens on the page.
+    Thread(ThreadAt),
     /// The agent's conversation opens beside the thread.
     Child(ThreadAt),
     /// The agents' view shows the group whole.
@@ -182,11 +189,15 @@ pub enum Choice {
 }
 
 impl Choice {
-    /// Of an agent's entry, by whether it is the thread delegated or forked from. One on a machine the app does not
-    /// reach opens nothing.
+    /// Only a delegated child opens in a subagent pane.
     pub fn agent(agent: &Agent, related: bool) -> Option<Self> {
-        agent.thread.map(if related { Choice::Parent } else { Choice::Child })
+        agent.thread.map(if related { Choice::Thread } else { Choice::Child })
     }
+}
+
+pub struct ThreadLink {
+    pub text: String,
+    pub choice: Choice,
 }
 
 pub struct Issue {
@@ -278,7 +289,7 @@ pub fn sections<'a>(facts: &Facts<'a>) -> Column<'a> {
     let thread = facts.thread;
     let current = thread.filter(|_| facts.current);
     let groups = [
-        vec![Some(Section::Title(title(thread))), own(facts)],
+        vec![Some(Section::Title { title: title(thread), links: thread_links(facts) }), own(facts)],
         vec![limits(facts)],
         vec![
             thread.and_then(todos::latest).map(Section::Tasks),
@@ -319,6 +330,31 @@ fn panes(Workspace { panes, changes }: &Workspace, thread: Option<&Thread>) -> S
 fn title(thread: Option<&Thread>) -> String {
     let title = thread.map(thread_title).filter(|title| !title.trim().is_empty());
     title.unwrap_or_else(|| NEW.to_owned())
+}
+
+fn thread_links(facts: &Facts) -> Vec<ThreadLink> {
+    let Some(thread) = facts.thread else { return Vec::new() };
+    let threads = &facts.listed.threads;
+    let mut links = Vec::new();
+    if let Some(from) = &thread.forked_from
+        && !from.side_chat
+    {
+        let at = ThreadAt::new(facts.on, from.thread);
+        if let Some(source) = threads.get(&at) {
+            let label = if from.is_handoff() { "Handoff from" } else { "Forked from" };
+            links.push(ThreadLink { text: format!("{label} {}", listed_title(source)), choice: Choice::Thread(at) });
+        }
+    }
+    let mut handoffs: Vec<_> = threads
+        .iter()
+        .filter(|(at, summary)| at.machine == facts.on && summary.handed_off_from == Some(thread.id))
+        .collect();
+    handoffs.sort_by_key(|(at, _)| std::cmp::Reverse(at.id.0));
+    links.extend(handoffs.into_iter().map(|(at, summary)| ThreadLink {
+        text: format!("Handoff to {}", listed_title(summary)),
+        choice: Choice::Thread(*at),
+    }));
+    links
 }
 
 fn issues(thread: &Thread) -> Option<Section<'static>> {
