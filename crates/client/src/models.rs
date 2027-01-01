@@ -3,7 +3,7 @@
 use crate::daemons::{DaemonOffer, Offers};
 use crate::machine::Machine;
 use crate::revision::Revision;
-use lithium_protocol::{Account, Favorites, ModelList};
+use lithium_protocol::{Account, Favorites, ModelList, WORKFLOW_AGENT};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -92,7 +92,7 @@ impl Catalog {
     /// The id itself for a model the agent does not list, and until its models are listed.
     pub fn name(&self, machine: Machine, agent: &str, id: &str) -> String {
         let held = self.0.borrow();
-        name_in(held.lists.get(&(machine, agent.to_owned())).and_then(Option::as_ref), id)
+        name_in(held.lists.get(&(machine, agent.to_owned())).and_then(Option::as_ref), agent, id)
     }
 
     /// Every list answered, by machine and agent, as it stands.
@@ -123,8 +123,14 @@ impl Catalog {
 }
 
 /// As [`Catalog::name`], of the list the agent's models are in, if any.
-pub(crate) fn name_in(list: Option<&ModelList>, id: &str) -> String {
-    list.and_then(|list| list.model(id)).map_or(id, |model| &model.name).to_owned()
+pub(crate) fn name_in(list: Option<&ModelList>, agent: &str, id: &str) -> String {
+    let Some(list) = list else { return id.to_owned() };
+    match list.model(id) {
+        Some(model) => model.name.clone(),
+        // Its id means nothing to the user.
+        None if agent == WORKFLOW_AGENT => "Removed workflow".to_owned(),
+        None => id.to_owned(),
+    }
 }
 
 /// As [`Catalog::favorite`], of what the agent's machine offers, if anything is known of it: a favorite is the

@@ -676,6 +676,14 @@ pub struct ProjectFromThread {
     pub thread: ThreadId,
 }
 
+/// The workflows the daemon's machine keeps of the project. A change is carried out whether or not the client stays. Only
+/// of a daemon that offers [`crate::WORKFLOWS`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectWorkflows {
+    pub project: ProjectId,
+    pub ask: crate::WorkflowAsk,
+}
+
 /// Only this and an agent's own issue tools may make the daemon reach Linear.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Linear {

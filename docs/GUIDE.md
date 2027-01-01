@@ -267,10 +267,19 @@ If the daemon restarts in the middle, the run goes on without being asked. What 
 
 In a [group](MACHINES.md), a project's workflows are on every Controller and Both machine, and each keeps its own copy. You can run or change one while the other machines are out of reach. The change reaches them when the machines reconnect. Lithium matches projects by their Git remote, so the workflows of a folder without one stay on that machine. A workflow never starts by arriving: it runs when you or a scheduled task starts it.
 
-- **Changed on two machines while apart.** Both versions stay. The later one keeps its place and the other is listed beside it with a number after its name, as in "Fix and review 2". Ask an agent to combine them or remove one.
+- **Changed on two machines while apart.** Both versions stay. The later one keeps its place and the other is listed beside it with a number after its name, as in "Fix and review 2". Ask an agent to combine them, or remove one in **Settings > Projects > Workflows**, where the earlier one says what it is an earlier version of.
 - **Removed on one machine and changed on another while apart.** The changed workflow stays.
 - **Changed during a run.** The run finishes with the script it started with.
 - **Project removed from one machine.** Its workflows stay with the project on the others, and come back if you add it again.
+
+To see a project's workflows, open **Settings > Projects > Workflows**. Each one shows its steps, and **Read script** shows exactly what it does. **Remove** takes it out of the project and leaves runs already started alone.
+
+To use a workflow in another project, or give it to someone:
+
+1. Choose **Export** and say where to save it. The file holds the workflow's script and nothing else.
+2. In the other project, choose **Import a workflow** and enter the file's path. You see its name and steps, and can read its script, before it is added. Importing starts nothing, but once added it can start agents and run commands, so read a script you did not write.
+
+If the project already has a workflow of that name, you choose whether to replace it. To keep both, change the name in the file first. Files are read and saved on the machine you are looking at, even when the project is on another one.
 
 Agents in a workflow get the permissions you gave its thread. Unless that is **Full access**, you are asked before each command. A workflow reads files in the thread's folder without asking, and none outside it, so ask for one that uses `read` rather than a command to look at a file.
 

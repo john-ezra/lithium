@@ -1,5 +1,5 @@
 //! The projects page as every app shows it: each project of the group under its name, with what its new threads start
-//! on, its setup command, the way into its environment, its preferred machine where there is a choice, and each of its
+//! on, its setup command, the ways into its environment and its workflows, its preferred machine where there is a choice, and each of its
 //! checkouts with the way to remove it; and the page that chooses the preferred machine. What the projects are is read
 //! from the list as [`held`] gathers it; an app draws the rows and does what a chosen row says.
 
@@ -20,6 +20,8 @@ pub struct ProjectHeld {
     pub name: String,
     /// None if no checkout can run new conversations.
     pub home: Option<(ProjectAt, Project)>,
+    /// The checkout whose machine is asked for its workflows, a reachable one where there is one.
+    pub workflows: Option<(ProjectAt, Sharing)>,
     pub checkouts: Vec<CheckoutHeld>,
     /// An empty list means there is no choice to make.
     pub homes: Vec<HomeOffered>,
@@ -52,6 +54,16 @@ impl ProjectHeld {
     }
 }
 
+/// Which machines keep a project's workflows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Sharing {
+    /// There is no other machine.
+    Alone,
+    /// The machine named, as the group knows a project by its repository and this one has none.
+    Only(String),
+    Group,
+}
+
 /// A checkout that can be preferred.
 pub struct HomeOffered {
     pub at: ProjectAt,
@@ -81,6 +93,8 @@ pub enum ProjectRow {
     Setup(ProjectAt),
     /// Open the checkout's private files and secrets.
     Environment(ProjectAt),
+    /// Open the project's workflows, which that checkout's machine is asked for.
+    Workflows(ProjectAt),
     /// Choose the preferred checkout for new threads, on a page of its own.
     Home(ProjectAt),
     /// Add the project to another machine, on a page of its own.
@@ -99,6 +113,7 @@ impl ProjectRow {
             ProjectRow::Defaults(_)
             | ProjectRow::Setup(_)
             | ProjectRow::Environment(_)
+            | ProjectRow::Workflows(_)
             | ProjectRow::Home(_)
             | ProjectRow::Add(_) => "open",
             ProjectRow::Remove(_) => "remove",
@@ -130,8 +145,10 @@ pub fn held(
         .iter()
         .map(|group| {
             let preferred = group.homes().first().map(|(at, _)| *at);
-            let mut places = group.members().filter(|(at, _)| roster.hosts_projects(at.machine));
-            let home_held = places.next().map(|(at, project)| (at, project.clone()));
+            let places: Vec<_> = group.members().filter(|(at, _)| roster.hosts_projects(at.machine)).collect();
+            let keeps = places.iter().find(|(at, _)| up(at.machine)).or(places.first());
+            let workflows = keeps.map(|(at, _)| (*at, sharing(group, *at, roster, fit)));
+            let home_held = places.first().map(|(at, project)| (*at, (*project).clone()));
             let checkouts = group
                 .members()
                 .map(|(at, project)| CheckoutHeld {
@@ -143,9 +160,25 @@ pub fn held(
                 .collect();
             let homes = homes_offered(group, preferred, roster, home, up, fit);
             let offer = adding::offer(group, roster, up, fit);
-            ProjectHeld { name: fit.one_line(group.title()), home: home_held, checkouts, homes, offer, adding: None }
+            ProjectHeld {
+                name: fit.one_line(group.title()),
+                home: home_held,
+                workflows,
+                checkouts,
+                homes,
+                offer,
+                adding: None,
+            }
         })
         .collect()
+}
+
+fn sharing(group: &Group, at: ProjectAt, roster: &Roster, fit: &dyn Fit) -> Sharing {
+    match group.key {
+        _ if roster.all().len() < 2 => Sharing::Alone,
+        GroupKey::Repository(_) => Sharing::Group,
+        GroupKey::Own(_) | GroupKey::NoProject => Sharing::Only(fit.one_line(&roster.name(at.machine))),
+    }
 }
 
 fn homes_offered(
@@ -224,6 +257,9 @@ impl ProjectHeld {
         }
         if let Some(at) = self.anchor() {
             lines.push(row(ProjectRow::Environment(at), "Environment", "Private files and secrets".into(), false));
+        }
+        if let Some((at, _)) = self.workflows {
+            lines.push(row(ProjectRow::Workflows(at), "Workflows", "Read, import, export and remove".into(), false));
         }
         if let Some(of) = self.chosen_by().filter(|_| !self.homes.is_empty()) {
             let on: Vec<&str> =

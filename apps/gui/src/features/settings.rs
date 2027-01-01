@@ -14,6 +14,7 @@ mod projects;
 mod proxies;
 mod setup;
 mod updates;
+mod workflows;
 
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, SaidIn, View, Word};
@@ -38,6 +39,7 @@ use lithium_client::settings::adding::Add;
 use lithium_client::settings::configuration::Action as ConfigAction;
 use lithium_client::settings::environment::Edit;
 use lithium_client::settings::projects::ProjectRow;
+use lithium_client::settings::workflows::WorkflowRow;
 use lithium_client::settings::{
     self, Choice, Fit, General, Host, Manage, Providers, SEARCH_ASKS, STARTUP_CHECK_AFTER, Section,
 };
@@ -60,6 +62,8 @@ pub enum Act {
     Project(ProjectRow),
     /// A row of a checkout's environment.
     Environment(Edit),
+    /// A row of a project's workflows.
+    Workflow(WorkflowRow),
     /// A row of the page that adds a project to another machine.
     Adding(Add),
 }
@@ -79,6 +83,12 @@ impl From<ProjectRow> for Act {
 impl From<Edit> for Act {
     fn from(edit: Edit) -> Self {
         Act::Environment(edit)
+    }
+}
+
+impl From<WorkflowRow> for Act {
+    fn from(row: WorkflowRow) -> Self {
+        Act::Workflow(row)
     }
 }
 
@@ -102,6 +112,7 @@ impl Act {
             Act::Updates(act) => act.does(),
             Act::Notify(_) | Act::Configure(_) => "choose",
             Act::Project(row) => row.does(),
+            Act::Workflow(row) => row.does(),
             Act::Environment(_) | Act::Adding(_) => "open",
         }
     }
@@ -354,6 +365,11 @@ impl Settings {
                 let focus = self.focus.clone();
                 self.said = self.projects.edit(edit, &mut self.cursor, &focus, window, cx);
             }
+            Act::Workflow(row) => {
+                let focus = self.focus.clone();
+                self.said = self.projects.workflow(row, &mut self.cursor, &focus, window, cx);
+                self.scroll.scroll_to_item(0);
+            }
             Act::Adding(add) => {
                 let focus = self.focus.clone();
                 self.said = self.projects.add(add, &mut self.cursor, &focus, window, cx);
@@ -556,6 +572,10 @@ impl View for Settings {
             return true;
         }
         if self.page == Some(Section::Projects) {
+            if self.projects.reading() && self.scrolled(keystroke) {
+                cx.notify();
+                return true;
+            }
             let focus = self.focus.clone();
             if let Some((taken, said)) = self.projects.key(keystroke, &mut self.cursor, &focus, window, cx) {
                 self.said = said;
@@ -686,7 +706,7 @@ impl View for Settings {
             return page.hints(act, cx);
         }
         if self.page == Some(Section::Projects)
-            && let Some(hints) = self.projects.hints(self.cursor)
+            && let Some(hints) = self.projects.hints(act)
         {
             return hints;
         }
@@ -751,11 +771,17 @@ impl View for Settings {
         self.updates.not_updated()
     }
 
-    fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {
+    fn heard(&mut self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {
         match heard {
             Heard::Notice(Notice::Answered { ticket, outcome, .. }) => {
                 self.login_answer(*ticket, outcome, cx);
-                if self.projects.heard_adding(*ticket, outcome, &mut self.cursor, cx) {
+                let focus = self.focus.clone();
+                if let Some(said) =
+                    self.projects.heard_workflows(*ticket, outcome, &mut self.cursor, &focus, window, cx)
+                {
+                    self.said = said;
+                    self.scroll.scroll_to_item(0);
+                } else if self.projects.heard_adding(*ticket, outcome, &mut self.cursor, cx) {
                 } else if let Some(said) = self.projects.answered(*ticket, outcome, cx) {
                     self.said = Some(said);
                 } else if let Some(said) = self.asked.answered(*ticket, outcome, &mut self.refreshed, cx) {
@@ -812,7 +838,7 @@ impl View for Settings {
                 for ask in self.configuration.confirmed(cx) {
                     cx.emit(ask);
                 }
-                if let Some(said) = self.projects.confirmed(cx) {
+                if let Some(said) = self.projects.confirmed(&mut self.cursor, cx) {
                     self.said = Some(said);
                 }
                 if let Some(page) = &mut self.within {
