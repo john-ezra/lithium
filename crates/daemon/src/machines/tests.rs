@@ -716,6 +716,7 @@ async fn a_worker_cannot_use_a_full_members_sync_requests_or_reclaim_its_former_
         manage(Management::Configure(lithium_protocol::configuration::Configure::Inspect)),
         Request::Library { packet: Box::new(publishing) },
         Request::Linear(Default::default()),
+        Request::Workflows(Default::default()),
         Request::Hub {
             operation: Box::new(hub::Operation::Change {
                 group,
