@@ -127,3 +127,56 @@ pub fn typed(keystroke: &Keystroke, repeat: bool) -> Option<Press> {
         _ => press(keystroke, repeat),
     }
 }
+
+/// The terminal encoder and Chromium use the same names for keys and separately need the text the key types.
+pub struct KeyParts {
+    pub code: String,
+    pub text: String,
+    pub unshifted: Option<char>,
+}
+
+pub fn key_parts(keystroke: &Keystroke) -> KeyParts {
+    let key = keystroke.key.as_str();
+    let single = {
+        let mut characters = key.chars();
+        match (characters.next(), characters.next()) {
+            (Some(character), None) => Some(character),
+            _ => None,
+        }
+    };
+    let code = match key {
+        "space" => "Space".to_owned(),
+        "enter" => "Enter".to_owned(),
+        "tab" => "Tab".to_owned(),
+        "backspace" => "Backspace".to_owned(),
+        "escape" => "Escape".to_owned(),
+        "up" => "ArrowUp".to_owned(),
+        "down" => "ArrowDown".to_owned(),
+        "left" => "ArrowLeft".to_owned(),
+        "right" => "ArrowRight".to_owned(),
+        "home" => "Home".to_owned(),
+        "end" => "End".to_owned(),
+        "pageup" => "PageUp".to_owned(),
+        "pagedown" => "PageDown".to_owned(),
+        "insert" => "Insert".to_owned(),
+        "delete" => "Delete".to_owned(),
+        _ => match single {
+            Some(character) if character.is_ascii_alphabetic() => format!("Key{}", character.to_ascii_uppercase()),
+            Some(character) if character.is_ascii_digit() => format!("Digit{character}"),
+            _ => match key.strip_prefix('f').and_then(|number| number.parse::<u8>().ok()) {
+                Some(number @ 1..=25) => format!("F{number}"),
+                _ => String::new(),
+            },
+        },
+    };
+    let typed = match key {
+        "space" => Some(" ".to_owned()),
+        _ => keystroke.key_char.clone().or_else(|| single.map(String::from)),
+    };
+    let text = typed.filter(|text| !text.chars().any(char::is_control)).unwrap_or_default();
+    let unshifted = match key {
+        "space" => Some(' '),
+        _ => single.map(|character| character.to_lowercase().next().unwrap_or(character)),
+    };
+    KeyParts { code, text, unshifted }
+}

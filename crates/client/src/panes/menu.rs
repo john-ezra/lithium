@@ -38,7 +38,7 @@ pub enum Action {
     Keep(Companion, Companion),
     /// As [`Action::Replace`], once the user says the terminal replaced is to end.
     End(Companion, Companion),
-    /// The terminal's pane closes, its shell running on.
+    /// The pane closes, leaving its shell or browser running.
     Hide(Companion),
 }
 
@@ -154,7 +154,7 @@ pub struct Facts<'a> {
 
 /// The menu for the pane with the keys: splitting it and opening in it, where the thread can show views; moving,
 /// swapping, resizing, rotating, equalizing and zooming, where there are panes to arrange; undo, where there is
-/// something to undo; and changing what the pane shows, hiding a terminal or closing the pane.
+/// something to undo; and changing what the pane shows, hiding a terminal or browser, or closing the pane.
 pub fn pane_menu(facts: &Facts) -> Menu {
     let Facts { panes, views, resize, command, .. } = *facts;
     let mut rows = Vec::new();
@@ -180,8 +180,10 @@ pub fn pane_menu(facts: &Facts) -> Menu {
         if views && !matches!(old, Companion::Launcher(_)) {
             rows.push(Row::of("Change contents…", Action::Destination(old)));
         }
-        if matches!(old, Companion::Terminal(_)) {
-            rows.push(Row::of("Hide terminal", Action::Hide(old)));
+        match old {
+            Companion::Terminal(_) => rows.push(Row::of("Hide terminal", Action::Hide(old))),
+            Companion::Browser => rows.push(Row::of("Hide browser", Action::Hide(old))),
+            _ => {}
         }
         rows.push(command(Command::ClosePane));
     }

@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 pub enum Companion<Child = ThreadAt> {
     Changes,
     Terminal(TerminalNumber),
+    Browser,
     /// A thread delegated from the one shown, to read, or a side chat of its, to write to.
     Child(Child),
     /// One of the thread's pull requests.
@@ -57,6 +58,7 @@ impl<Child> Companion<Child> {
     pub fn map_child<Other>(self, name: impl FnOnce(Child) -> Option<Other>) -> Option<Companion<Other>> {
         Some(match self {
             Companion::Changes => Companion::Changes,
+            Companion::Browser => Companion::Browser,
             Companion::Terminal(number) => Companion::Terminal(number),
             Companion::Launcher(slot) => Companion::Launcher(slot),
             Companion::Child(child) => Companion::Child(name(child)?),
@@ -102,6 +104,7 @@ impl Pane {
             Pane::Thread => "Conversation".into(),
             Pane::Companion(companion) => match companion {
                 Companion::Changes => "Changes".into(),
+                Companion::Browser => "Browser".into(),
                 Companion::Terminal(n) => format!("Terminal {}", n.0),
                 Companion::Launcher(_) => "Empty pane".into(),
                 Companion::File(id) => id.path(),

@@ -17,6 +17,7 @@
 //! arguments, `usize`, `SocketAddr` and `BTreeMap` appear in a few reads, commands and the responses they carry.
 
 mod agent;
+mod browser;
 mod drafts;
 mod files;
 mod git;

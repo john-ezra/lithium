@@ -9,7 +9,7 @@ Nine crates share the root Cargo workspace. `apps/gui` and `apps/ios` live in se
 
 | Path | Package | Role |
 | --- | --- | --- |
-| `crates/daemon` | `lithiumd` | Daemon binary: `claude`, `codex`, `antigravity`, MCP tools, storage, terminals, Git, Linear, pairing, and services |
+| `crates/daemon` | `lithiumd` | Daemon binary: `claude`, `codex`, `antigravity`, MCP tools, storage, terminals, browser sessions, Git, Linear, pairing, and services |
 | `crates/protocol` | `lithium-protocol` | Line-delimited JSON protocol types with no I/O |
 | `crates/local` | `lithium-local` | Local socket resolution, connection setup, and OS peer credentials |
 | `crates/remote` | `lithium-remote` | Encrypted peer and phone transport, handshakes, and streams |
@@ -88,6 +88,8 @@ bin/check
 
 > [!NOTE]
 > File and network reach checks run on Linux only. On Linux, `bin/check` runs `lithium-reach` with the allowlist in [`crates/reach/src/allowed.rs`](../crates/reach/src/allowed.rs) against the `test` agent and a fake `claude` binary. On macOS, `bin/check` runs every other check and prints that file and network reach was not observed.
+
+With Chromium or Google Chrome available on Linux or macOS, run `cargo test --locked -p lithiumd --test daemon the_agent_can_inspect_the_live_tab -- --ignored` to verify that an agent can inspect a tab only while the user shares it. This opt-in check uses a temporary profile and a blank tab.
 
 GitHub runs `bin/check` in [`.github/workflows/check.yml`](../.github/workflows/check.yml) on every pull request and push to `dev` and `main`. Root `bin/check` does not build `apps/gui` or `apps/ios`; run `bin/check-gui` and `bin/check-ios` when touching those apps or the crates they depend on.
 

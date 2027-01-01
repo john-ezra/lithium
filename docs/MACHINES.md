@@ -8,12 +8,12 @@ Linking your computers puts them in a **group** connected over direct, encrypted
 
 ### How a group works
 
-Every computer in the group runs its own `lithiumd` daemon. Repositories, thread history, files, and terminals stay on the machine that runs them. One always-on full member is the **hub**. It tracks group membership, roles, shared preferences, and project metadata, passes each project's [workflows](GUIDE.md#workflows) between full members, and introduces machines when they connect. If the hub goes offline, open direct links between machines keep working until a machine reconnects or membership changes.
+Every computer in the group runs its own `lithiumd` daemon. Repositories, thread history, files, terminals, and browser sessions stay on the machine that runs them. One always-on full member is the **hub**. It tracks group membership, roles, shared preferences, and project metadata, passes each project's [workflows](GUIDE.md#workflows) between full members, and introduces machines when they connect. If the hub goes offline, open direct links between machines keep working until a machine reconnects or membership changes.
 
 ![Single-machine and multi-machine Lithium architecture](ARCHITECTURE.svg)
 
 > [!WARNING]
-> **Pair only your own machines.** Full members can open conversations, files, and terminals on other machines in the group and run agents under the provider accounts signed in there. [Anthropic's terms](https://www.anthropic.com/legal/consumer-terms) prohibit sharing your account with other people.
+> **Pair only your own machines.** Full members can open conversations, files, terminals, and browser sessions on other machines in the group and run agents under the provider accounts signed in there. [Anthropic's terms](https://www.anthropic.com/legal/consumer-terms) prohibit sharing your account with other people.
 
 ### Machine roles
 
@@ -110,6 +110,10 @@ Before sending the first message in a new thread, press `Leader p m` or open the
 ### Cloning a project to another machine
 
 To put an existing Git project onto another computer in your group, select the project and press `Leader p a`, or open **Settings > Projects** and choose **Add to another machine**. Lithium clones the repository and its submodules from its Git remote. If an SSH remote fails, it tries HTTPS, and on GitHub it also falls back from HTTPS to SSH. It then joins the project's private file sync and runs its setup command. Existing checkouts and modified local files stay untouched.
+
+### Test a site on another machine
+
+Start the server in the thread's terminal. On your workstation, [open Browser](GUIDE.md#browser) in the desktop app and enter the address the server printed. A loopback address such as `localhost:5173` reaches the machine running the thread. You can leave its port closed to the network.
 
 ### Delegating across machines
 

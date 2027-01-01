@@ -1131,6 +1131,28 @@ impl View for MessageBox {
                 self.goal(text.clone(), cx);
                 false
             }
+            Heard::Word(Word::Picked(at, description, png))
+                if self.thread.is_none() && page.thread() == Some(*at) && self.of == DraftOf::Thread(*at) =>
+            {
+                if self.draft.edit.is_some() {
+                    return cx.emit(Ask::Note("Finish editing the waiting message before picking an element".into()));
+                }
+                let image = match attach::image("image/png".into(), png.clone(), &self.draft.files) {
+                    Ok(image) => image,
+                    Err(why) => return cx.emit(Ask::Note(why)),
+                };
+                let mut text = self.typed_now(cx);
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(description);
+                text.push(' ');
+                let end = text.len();
+                self.hold(text, end, window, cx);
+                self.attach(Ok(vec![image]), cx);
+                window.focus(&self.input.focus_handle(cx), cx);
+                false
+            }
             Heard::Word(Word::Dropped(of, paths)) if *of == page => {
                 self.attach(attach::files(paths, &self.draft.files), cx);
                 window.focus(&self.input.focus_handle(cx), cx);

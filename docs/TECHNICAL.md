@@ -6,7 +6,7 @@ Look up [keyboard shortcuts](#keyboard-shortcuts), [command-line options](#comma
 
 Lithium supports Linux x86-64, Linux ARM64, and Apple silicon Macs. [Windows x86-64](#windows) is experimental. You don't need a compiler, Node.js, npm, or any provider SDK.
 
-`lithiumd`, `lithium`, and `lithium-gui` ship as separate packages with independent versions. On Linux, the terminal script and the desktop download share one installation and one daemon. On macOS, `Lithium.app` bundles all three packages together. Opening either app starts `lithiumd` automatically, and closing it leaves running agents and terminals alive.
+`lithiumd`, `lithium`, and `lithium-gui` ship as separate packages with independent versions. On Linux, the terminal script and the desktop download share one installation and one daemon. On macOS, `Lithium.app` bundles all three packages together. Opening either app starts `lithiumd` automatically, and closing it leaves agents, terminals, and browser sessions running.
 
 | Situation | Recommended path | Section |
 | --- | --- | --- |
@@ -28,12 +28,13 @@ A controller-only machine needs nothing beyond Lithium. Machines that run agents
 | `agy` | [Antigravity](https://antigravity.google/download) via `agy acp` |
 | `git` | Checkouts, diffs, and worktrees; run `xcode-select --install` on macOS |
 | `gh` | GitHub pull requests and CI checks, signed in on the machine that runs the thread |
+| Chromium or Google Chrome | The optional [thread browser](#the-thread-browser) in the desktop app |
 
 A built-in `test` agent is always available for local checks without an account. On Linux and macOS, `lithiumd` reads `PATH` from your login shell at startup and appends `~/.local/bin`.
 
 ### The desktop download
 
-- **macOS on Apple silicon.** Download `lithium-desktop-macos-arm64.dmg` from the [latest Stable release](https://github.com/john-ezra/lithium/releases/latest) or a [dated Dev release](https://github.com/john-ezra/lithium/releases), drag **Lithium** into **Applications**, and open it from there. On launch, it starts its bundled daemon, registers login startup if you haven't set one yet, and symlinks `lithium` into `~/.local/bin`. If a script or `mise` install already exists, the app offers to take over and asks first if switching would stop active turns or terminals.
+- **macOS on Apple silicon.** Download `lithium-desktop-macos-arm64.dmg` from the [latest Stable release](https://github.com/john-ezra/lithium/releases/latest) or a [dated Dev release](https://github.com/john-ezra/lithium/releases), drag **Lithium** into **Applications**, and open it from there. On launch, it starts its bundled daemon, registers login startup if you haven't set one yet, and symlinks `lithium` into `~/.local/bin`. If a script or `mise` install already exists, the app offers to take over and asks first if switching would stop active turns, terminals, or browsers.
 - **Linux x64 and ARM64.** Requires glibc 2.35 or newer. Download `lithium-desktop-linux-x64.tar.gz` or `lithium-desktop-linux-arm64.tar.gz`, extract the full archive so `.install/` stays next to **Install Lithium**, and open **Install Lithium**. Existing installations keep their running daemon, release channel, login-startup setting, and `mise` owner.
 
 ### The install script
@@ -128,7 +129,7 @@ Stable uses `version_prefix = "stable-"` and `prerelease = false`. To replicate 
 
 ### From the older combined package
 
-Finish active turns and terminals, close all Lithium apps, and run the install command from your channel's [dated release](https://github.com/john-ezra/lithium/releases). Pass `--migrate` when unattended.
+Finish active turns and close terminals, browser sessions, and all Lithium apps. Run the install command from your channel's [dated release](https://github.com/john-ezra/lithium/releases). Pass `--migrate` when unattended.
 
 - **Old script install.** Installs the split packages and keeps your login service. Run `lithium service restart` once idle, or rerun with `--mise` to switch owners.
 - **Old mise tool, staying on mise.** Installs the split tools, runs `mise unuse github:john-ezra/lithium`, and updates the service with `lithium service install --keep-settings`. Once no old daemon is running, clean up with `mise uninstall --all github:john-ezra/lithium`.
@@ -177,15 +178,15 @@ Open **Settings > Updates** (`Leader s u`) to set release channels per machine o
 lithium update [--yes]
 ```
 
-- Both apps check for updates on launch. Choose **This machine** or **All machines**. The apps ask before installing. On the command line, `--yes` skips confirmation even if a restart will end active turns and terminals.
+- Both apps check for updates on launch. Choose **This machine** or **All machines**. The apps ask before installing. On the command line, `--yes` skips confirmation even if a restart will end active turns, terminals, and browser sessions.
 - Remote updates require the hub online. Each machine downloads its own packages, with the hub and your local machine restarting last.
-- Interface updates leave running turns and terminals alone and carry drafts across via `userdata/left-<pid>.json`, recoverable with `--resume <file>`. Restarting the daemon ends active turns and terminals.
+- Interface updates leave running turns, terminals, and browser sessions alone and carry drafts across via `userdata/left-<pid>.json`, recoverable with `--resume <file>`. Restarting the daemon ends active turns, terminals, and browser sessions.
 - On macOS, updates download a full `Lithium.app`, verify its SHA-256 checksum, signature, and notarization, and swap it in place. The previous copy stays in `~/.lithium/replaced/` until idle and is deleted on the next launch.
 
 ### Uninstalling
 
 > [!WARNING]
-> Run a full uninstall from your own shell, never from a thread terminal or agent, because stopping the daemon ends running turns and thread terminals. On a hub machine, transfer the hub to another full member first.
+> Run a full uninstall from your own shell, never from a thread terminal or agent, because stopping the daemon ends running turns, thread terminals, and browser sessions. On a hub machine, transfer the hub to another full member first.
 
 ```sh
 lithium uninstall [--tui | --desktop] [--dry-run | --yes]
@@ -205,7 +206,7 @@ Run `lithiumd uninstall` with the same options [without the terminal app](#witho
 
 A full uninstall removes the login service, command symlinks, desktop launcher entry, and installed binaries or `mise` tools, then asks the hub to drop the machine. Local data stays intact unless you pass `--purge` or delete it in the interactive cleanup prompt, which can also export your agent library to `~/Lithium-Config/`.
 
-On macOS, quit the desktop app and drag `Lithium.app` to the Trash. Within seconds its daemon, terminals, login service, and `lithium` symlink stop and clear, while `~/.lithium` and group membership stay intact. Run `lithium uninstall` beforehand if you also want data cleanup. `--tui` and `--desktop` do nothing on the bundled Mac app.
+On macOS, quit the desktop app and drag `Lithium.app` to the Trash. Within seconds its daemon, terminals, browser sessions, login service, and `lithium` symlink stop and clear, while `~/.lithium` and group membership stay intact. Run `lithium uninstall` beforehand if you also want data cleanup. `--tui` and `--desktop` do nothing on the bundled Mac app.
 
 ## Provider settings
 
@@ -511,6 +512,16 @@ Lithium counts only work it runs, including Claude and Codex subagents, and excl
 | `cached` | Other group machines included, with `machine` name and `confirmed` Unix timestamp of the last report. |
 | `missing` | Other group machines with no cached figures on this daemon, including all peers on a Worker. |
 
+## The thread browser
+
+[Open Browser](GUIDE.md#browser) in the desktop app to start or rejoin one tab per thread. The Linux or macOS daemon looks for `chromium`, `chromium-browser`, `google-chrome`, or `google-chrome-stable` on its `PATH`. On macOS it first looks for Google Chrome or Chromium in `/Applications` and `~/Applications`. The viewer needs no browser installation.
+
+The daemon starts the browser headless, with its own temporary profile and a private debugging pipe. Page requests use the thread machine’s network directly and bypass system web proxies. The pane accepts HTTP and HTTPS addresses. Downloads are disabled, popups are closed, and page dialogs are dismissed. Use a regular browser for workflows that require them.
+
+The thread connection carries pictures and input. Pictures stop while nobody is watching. The tab survives a dropped connection while the daemon runs. A fresh app launch leaves the browser pane closed until you open it again.
+
+After you grant control, the thread’s agent can use `thread_browser` to read page text and the positions of visible controls, navigate, click, hover, scroll, type, send keys, or release control. The viewport keeps its size until the user has control again. The tool cannot grant itself access, start a browser, or choose a different thread.
+
 ## Keeping a machine awake
 
 **Keep awake while agents work** is on by default under **Thread defaults** on every Linux and macOS machine. It applies on both battery and external power, even when both apps are closed. Turning it off releases the sleep hold immediately.
@@ -540,7 +551,7 @@ The OS can refuse the request, and if the system helper isn't available, work co
 Both apps share one keymap rooted at the leader key: `Ctrl+Space` on Linux and Windows, or `Ctrl+X` on macOS. If a Linux input method such as `fcitx5` claims `Ctrl+Space`, unbind it there or pick another leader in [custom keybindings](#custom-keybindings). See [Finding your way](GETTING-STARTED.md#finding-your-way) for how menus and embedded terminals behave.
 
 - **Resize mode.** `Leader w r` enters arrow-key resize mode. `Shift` moves 5 steps, `Enter` keeps the size, and `Esc` restores it.
-- **Side chats.** Conversation commands act on the side chat, while diffs, pull requests, terminals, Git actions, and issues stay on the main thread.
+- **Side chats.** Conversation commands act on the side chat, while diffs, pull requests, terminals, browsers, Git actions, and issues stay on the main thread.
 - **Drag and drop.** In the desktop app, dropping files onto a conversation attaches them to its message, and dropping files onto a side chat attaches them to that side chat. In the terminal app, a drop arrives as pasted file paths and attaches them to the active message box, so pasting bare file paths attaches them too.
 
 ### Message box prefixes
@@ -668,8 +679,8 @@ In the message box, press `Enter` to send, and `Shift+Enter` on desktop or `Ctrl
 | Undo pane arrangement | `Leader w u` | After pane change | `pane.undo` |
 | Change pane contents | `Leader w c`, `/` in empty pane | Side pane | `pane.choose` |
 | Open in a pane | `Leader w o` | Workspace | `pane.openIn` |
-| Close pane or terminal | `Leader w x` | Side pane; confirms for terminals | `rightPanel.close` |
-| Hide terminal | `Leader w h` | Terminal | `pane.hide` |
+| Close pane | `Leader w x` | Side pane, with confirmation for terminals and browsers | `rightPanel.close` |
+| Hide terminal or browser | `Leader w h` | Terminal or browser | `pane.hide` |
 | Focus next / previous pane | `Leader w j`, `Leader w k` | Page, panes, list | `workspace.focusNext`, `workspace.focusPrevious` |
 | Focus pane or column | `Leader w Arrow`, `Alt+Arrow` | Page, panes, list, details | `workspace.focusLeft`, `workspace.focusRight`, `workspace.focusUp`, `workspace.focusDown` |
 | Scroll terminal a page | `Shift+PageUp` / `Shift+PageDown` | Terminal | `terminal.scrollPageUp`, `terminal.scrollPageDown` |
@@ -886,7 +897,7 @@ Toggle **Start server at login** under **Settings > This machine > Connection & 
 | --- | --- |
 | `lithium service install [--kind (controller \| worker \| both)]` | Start the daemon now and at login. Captures `LITHIUM_LISTEN`, `LITHIUM_HOME`, `LITHIUM_SOCKET`, and `LITHIUM_SERVICE` from your current shell and drops any that aren't set. Passing `--kind` on a fresh machine with Tailscale installed enables Tailscale pairing requests. |
 | `lithium service install --keep-settings [--keep-work]` | Take over an existing service while keeping its saved `LITHIUM_*` values and login-startup state. Add `--keep-work` to abort if turns or terminals are running. |
-| `lithium service restart` | Restart the installed service. Ends active turns and thread terminals. |
+| `lithium service restart` | Restart the installed service. Ends active turns, thread terminals, and browser sessions. |
 | `lithium service uninstall` | Stop and remove the login service. |
 
 ### Service files and logs
@@ -897,7 +908,7 @@ Toggle **Start server at login** under **Settings > This machine > Connection & 
 | macOS | `~/Library/LaunchAgents/lithiumd.plist` | `~/Library/Logs/lithiumd.log` |
 
 - The service runs `lithiumd --login` so it inherits your login shell's `PATH`, and restarts 5 seconds after an unexpected exit.
-- Running `install` again restarts the service and ends active turns and thread terminals.
+- Running `install` again restarts the service and ends active turns, thread terminals, and browser sessions.
 - Set `LITHIUM_SERVICE` to install or manage an isolated trial service under a name other than `lithiumd`.
 - On macOS, run `lithium service install` from your own terminal, not through an agent.
 
@@ -906,9 +917,9 @@ Toggle **Start server at login** under **Settings > This machine > Connection & 
 Use `lithium pair` to connect computers and phones. To use the app instead, see [Pairing machines](MACHINES.md#pairing-machines).
 
 > [!WARNING]
-> Pair only your own machines and phones. Full members, **Controller** or **Both**, can open conversations, files, and terminals on other machines and run agents under those machines' provider logins.
+> Pair only your own machines and phones. Full members, **Controller** or **Both**, can open conversations, files, terminals, and browser sessions on other machines and run agents under those machines' provider logins.
 
-One full member is the **hub**. It manages group membership, machine roles, shared preferences, and metadata, and introduces peers so they connect directly over encrypted links. Conversations, files, worktrees, and terminals stay on their owning machine. Open links survive a hub outage, while new connections and reconnections need the hub online.
+One full member is the **hub**. It manages group membership, machine roles, shared preferences, and metadata, and introduces peers so they connect directly over encrypted links. Conversations, files, worktrees, terminals, and browser sessions stay on their owning machine. Open links survive a hub outage, while new connections and reconnections need the hub online.
 
 ### What a machine is for
 

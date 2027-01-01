@@ -103,6 +103,8 @@ pub struct UpdateOffer {
     pub offer: u64,
     pub turns: usize,
     pub terminals: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub browsers: usize,
     pub threads: Vec<String>,
     /// Only changed packages. Empty on peers that still update the combined archive.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -130,7 +132,13 @@ pub struct StopOffer {
     pub program: String,
     pub turns: usize,
     pub terminals: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub browsers: usize,
     pub threads: Vec<String>,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,7 +1,7 @@
 //! Which view draws each kind of pane. This is the one place a kind of pane meets its view: the shell asks [`view_of`]
 //! for the view of a pane as the pane opens, and nothing else in the app names a pane's view.
 //!
-//! A pane is known by what it shows, a [`PaneOf`]: `Changes`, `Terminal(number)`, `Child(thread)` for a subagent or a
+//! A pane is known by what it shows, a [`PaneOf`]: `Changes`, `Browser`, `Terminal(number)`, `Child(thread)` for a subagent or a
 //! side chat, `PullRequest(id)`, `File(id)`, and `Launcher(slot)` for a new pane that offers what it can show. Two
 //! panes never show the same thing, so opening what already shows gives that pane the keys instead. The `id` of a file
 //! or a pull request is a handle into a table kept on the app's thread, and is neither `Send` nor `Sync`: to read a file
@@ -90,6 +90,7 @@
 
 mod launcher;
 
+use crate::browser::Browser;
 use crate::changes::Changes;
 use crate::child::ChildPane;
 use crate::feature::{Asked, Registered, View};
@@ -108,6 +109,7 @@ pub use launcher::offered_in_place;
 pub fn view_of<S: Asked>(of: PaneOf, window: &mut Window, cx: &mut Context<S>) -> Registered {
     match of {
         PaneOf::Launcher(_) => pane(cx.new(Launcher::new), window, cx),
+        PaneOf::Browser => pane(cx.new(|cx| Browser::new(window, cx)), window, cx),
         PaneOf::Changes => pane(cx.new(|cx| Changes::new(window, cx)), window, cx),
         PaneOf::Terminal(number) => pane(cx.new(|cx| Terminal::new(number, window, cx)), window, cx),
         PaneOf::Child(at) => pane(cx.new(|cx| ChildPane::new(at, window, cx)), window, cx),
@@ -119,6 +121,7 @@ pub fn view_of<S: Asked>(of: PaneOf, window: &mut Window, cx: &mut Context<S>) -
 /// The drawing that stands for what a pane shows, in the pane's head and where a new pane offers it.
 pub fn icon(of: PaneOf) -> Icon {
     match of {
+        PaneOf::Browser => Icon::Browser,
         PaneOf::Changes => Icon::Changes,
         PaneOf::Terminal(_) => Icon::Terminal,
         PaneOf::Launcher(_) => Icon::Empty,

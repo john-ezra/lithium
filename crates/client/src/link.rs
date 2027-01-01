@@ -977,7 +977,14 @@ impl Link {
 fn unsupported(hello: &Hello, line: &ClientLine) -> Option<Replied> {
     let login = || hello.capabilities.iter().any(|name| name == lithium_protocol::PROVIDER_LOGIN);
     let update = || Failure::refused("Update this machine's daemon to manage sign-ins.");
+    let browser = || Failure::refused("The browser needs an up-to-date Linux or macOS daemon on the thread’s machine.");
     match &line.message {
+        ClientMessage::OpenBrowser(ask) if !hello.offers(lithium_protocol::BROWSER) => {
+            Some(ask.replier(line.id).reply(Err(browser())))
+        }
+        ClientMessage::BrowserInput(ask) if !hello.offers(lithium_protocol::BROWSER) => {
+            Some(ask.replier(line.id).reply(Err(browser())))
+        }
         ClientMessage::PullRequestImage(ask) if !hello.offers(lithium_protocol::PULL_REQUEST_IMAGES) => {
             let reason = Failure::refused("Update this machine’s daemon to see pull request images.");
             Some(ask.replier(line.id).reply(Err(reason)))

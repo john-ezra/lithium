@@ -124,7 +124,7 @@ To start a second task in the same project, click **+** next to **Projects** in 
 
 ## Finding your way
 
-The desktop and terminal apps share the same projects, conversations, and shortcuts. You can start a task in one app and pick it up in the other.
+The desktop and terminal apps share the same projects, conversations, and most shortcuts. You can start a task in one app and pick it up in the other.
 
 ### The workspace at a glance
 
@@ -174,5 +174,7 @@ The app connects to a background program called `lithiumd` on your computer. It 
 ![How Lithium connects apps, the local daemon, agents, and linked machines](ARCHITECTURE.svg)
 
 ### Where to go next
+
+In the desktop app, choose **New pane** and press `b` to [test a local site beside the conversation](GUIDE.md#browser). The thread’s machine needs Chromium or Google Chrome.
 
 To work in parallel, [give each thread its own Git worktree](GUIDE.md#worktrees) or [delegate part of a task](GUIDE.md#subagents). You can also [link a Linear issue](GUIDE.md#linear-issues), [open a pull request](GUIDE.md#github-pull-requests), or [pair your iPhone](MACHINES.md#pairing-a-phone).

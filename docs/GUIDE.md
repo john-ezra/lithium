@@ -68,7 +68,7 @@ Press `Leader t` to open the thread menu.
 
 - **Pin (`Leader t p`).** Keeps an active thread at the top of the list.
 - **Settle (`Leader t s`).** Moves finished work to the **Settled** shelf at the bottom. Sending a new message brings the thread back up.
-- **Archive (`Leader t a` / `Leader t e`).** Hides a thread from Projects and search and ends its terminals. `Leader t e` archives every settled thread at once. Restore archived threads under **Settings > Archive**.
+- **Archive (`Leader t a` / `Leader t e`).** Hides a thread from Projects and search and ends its terminals and browser session. `Leader t e` archives every settled thread at once. Restore archived threads under **Settings > Archive**.
 - **Delete (`Leader t d`).** Permanently deletes the thread, its side chats, and its local subagent threads. Any transcript stored separately by the provider stays where the provider keeps it.
 
 ### Continue a long conversation
@@ -110,7 +110,7 @@ Ask a separate question beside a busy thread without interrupting its agent. The
 
 ### Ask a question
 
-Press `Leader c n` or type `/side` to open a side chat. You can also type `/btw` followed by your question. Conversation commands act on the chat that has the keyboard. Changes, terminals, Git actions, pull requests, and issues stay with the main thread.
+Press `Leader c n` or type `/side` to open a side chat. You can also type `/btw` followed by your question. Conversation commands act on the chat that has the keyboard. Changes, terminals, the browser, Git actions, pull requests, and issues stay with the main thread.
 
 ### Bring an answer back
 
@@ -162,7 +162,7 @@ Open a terminal, a file, or a second conversation beside the thread. Each thread
 
 ### Split a pane
 
-Split panes with `Leader w s` plus an arrow key, or click **New pane** in **Details**, then press `/` in an empty pane (or `Leader w c`) to pick what it shows. Press `Leader w x` to close a side pane. If it's a [terminal](#terminals), Lithium asks before ending the shell.
+Split panes with `Leader w s` plus an arrow key, or click **New pane** in **Details**, then press `/` in an empty pane (or `Leader w c`) to pick what it shows. Press `Leader w x` to close a side pane. Lithium asks before ending a [terminal](#terminals) or [browser](#browser) session.
 
 ### Move and resize panes
 
@@ -170,6 +170,32 @@ Split panes with `Leader w s` plus an arrow key, or click **New pane** in **Deta
 - Move a pane to an edge with `Leader w m` followed by an arrow.
 - Resize with `Ctrl+Alt+Arrow` or press `Leader w r` to enter resize mode.
 - Zoom with `Leader w z`, equalize sizes with `Leader w e`, and undo a layout change with `Leader w u`.
+
+## Browser
+
+In the desktop app, click **New pane** in **Details**, then press `b` for **Browser**. The machine running your thread needs [Chromium or Google Chrome](TECHNICAL.md#the-thread-browser). If you start a development server in the thread’s terminal, enter its address, for example `localhost:5173`, in the pane. The browser runs next to the server, even on a machine with no display. You can leave the server bound to localhost.
+
+![The Browser pane shows a local dashboard on the thread’s machine. A picture of the selected button and its CSS selector are in the unsent draft.](THREAD-BROWSER.png)
+
+### Navigate
+
+To open a web address from a reply, press `Leader m l`, select the link, and press `b`. Clicking the link or pressing `Enter` still opens your usual browser.
+
+Press `Ctrl+L` for the address, `Ctrl+R` to reload, and `Ctrl+[` or `Ctrl+]` for back and forward. Use `Cmd` in place of `Ctrl` on macOS.
+
+### Point something out
+
+Click the picker beside the address and then an element on the page, or tab to the element and press `Ctrl+Shift+C`. Lithium adds a cropped picture, the page path, a CSS selector, dimensions and styling to your draft. Add a note and check the attachment before sending. Picking gives the agent no control over the tab.
+
+### Share control with the agent
+
+Choose **Allow agent** and confirm. The agent in this thread can read page content and operate the page, including sites you sign in to. Ask it to use the shared browser. Choose **Take control** to stop access. `Ctrl+Shift+A` operates the same button. The agent can also hand control back.
+
+### Hide or end a session
+
+**Hide** (`Leader w h`), switching threads, and disconnecting leave the tab and any agent access in place. Open **Browser** again to rejoin. Take control first if you want the agent to stop.
+
+**Close** (`Leader w x`) asks before ending the browser for everyone viewing the thread. Archiving or deleting the thread and stopping its daemon also end the session. Save your work first. Sign-ins and unsaved page state go away with the tab.
 
 ## Files and images
 

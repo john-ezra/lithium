@@ -39,6 +39,7 @@ pub use lithium_protocol::{
     WORKFLOW_AGENT, WORKFLOW_SCRIPT_MOST, WaitingMessage, Workflow, WorkflowAnswer, WorkflowAsk, Writer,
     checks_standing, folded,
 };
+pub use lithium_protocol::{BrowserAction, BrowserEvent, BrowserPointer, BrowserSize};
 pub use lithium_protocol::{Foreground, ProgramKind, ProgramReport, ProgramState, TerminalActivity, TerminalHint};
 pub use lithium_protocol::{LoginScreen, LoginStatus, SignIn};
 pub use lithium_protocol::{

@@ -54,6 +54,7 @@ pub fn offered(cx: &App) -> Vec<Offer> {
         panes: showing.panes(),
         changes: showing.changes(cx),
         terminals: showing.views(cx),
+        browser: showing.views(cx),
         next_terminal: panes::new_terminal(thread.terminals.iter().copied().chain(open)),
         machine: &machine,
         child_of: &|task| snapshot.child(at.machine, task.clone()),

@@ -3,8 +3,8 @@
 //! [`NOT_ACTIVE`] unless its thread runs a turn as it starts.
 
 use super::{
-    Caller, answer, background, capabilities, delegate, environments, issues, launch, links, project_environment,
-    pull_requests, queue, schedule, send, threads, watching, workflow,
+    Caller, answer, background, browser, capabilities, delegate, environments, issues, launch, links,
+    project_environment, pull_requests, queue, schedule, send, threads, watching, workflow,
 };
 use crate::jsonrpc::{self, Message};
 use serde::{Deserialize, Serialize};
@@ -86,6 +86,7 @@ const TOOLS: &[Tool] = &[
     threads::WAIT_TOOL,
     threads::INTERRUPT,
     background::TOOL,
+    browser::TOOL,
     queue::QUEUE,
     queue::PENDING_REQUEST,
     schedule::SCHEDULE,

@@ -16,6 +16,7 @@ Even on a single laptop, Lithium puts your agents, diffs, files, and terminals s
 - Inspect diffs for one turn or the whole thread, mark lines to attach inline comments to your next message, and review linked GitHub pull requests, CI checks, and comments in the same pane.
 - Open persistent terminals beside the chat in the same folder your agent uses, and open linked files at the exact line, Markdown previews, or images in companion panes.
 - Keep parallel coding tasks out of each other's way with Git worktrees, project setup commands, synced Git-ignored files, and masked project secrets.
+- Open a [browser beside the conversation](docs/GUIDE.md#browser) in the desktop app. Test a site on the thread’s machine, attach a picture of an element to a message, or let the agent use the same tab.
 - Track live provider limits, loaded skills, token totals, and estimated API cost with `/usage`. Add extra Claude or Codex logins, or route requests through a subscription-pooling proxy you run yourself.
 - Close the app without stopping running agents or terminals. Fork from any reply, open a side chat while a turn runs, link Linear issues, schedule recurring prompts, and run workflows that start agents and commands in a fixed order.
 

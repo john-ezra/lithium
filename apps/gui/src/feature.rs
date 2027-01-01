@@ -258,6 +258,10 @@ pub enum Word {
     /// The files at these paths were dropped on the pane of the chat, whose message box attaches them and takes the
     /// keys.
     Dropped(Page, Vec<PathBuf>),
+    /// The user chose to open a link in this thread's browser.
+    Browse(ThreadAt, String),
+    /// The element the user picked, for the thread's draft.
+    Picked(ThreadAt, String, Vec<u8>),
 }
 
 /// Said of the key or click just made, where the user is, until the next one.

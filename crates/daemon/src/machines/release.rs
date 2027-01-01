@@ -29,6 +29,7 @@ struct Plan {
 struct Work {
     thread: ThreadId,
     turn: Option<ItemId>,
+    browser: Option<u64>,
     terminals: usize,
     starts: u64,
 }
@@ -38,6 +39,7 @@ pub(super) struct Ending {
     work: Vec<Work>,
     pub(super) turns: usize,
     pub(super) terminals: usize,
+    pub(super) browsers: usize,
     pub(super) threads: Vec<String>,
 }
 
@@ -186,13 +188,15 @@ impl Updates {
             .values()
             .filter_map(|served| {
                 let starts = served.thread.terminals().starts();
+                let browser = served.thread.browser.session();
                 served.thread.glance(|thread| {
-                    if thread.running_turn.is_none() && thread.terminals.is_empty() {
+                    if thread.running_turn.is_none() && thread.terminals.is_empty() && browser.is_none() {
                         return None;
                     }
                     let work = Work {
                         thread: thread.id,
                         turn: thread.running_turn,
+                        browser,
                         terminals: thread.terminals.len(),
                         starts,
                     };
@@ -206,7 +210,9 @@ impl Updates {
         let (work, mut threads): (Vec<_>, Vec<_>) = self.work()?.into_iter().unzip();
         threads.truncate(4);
         let turns = work.iter().filter(|work| work.turn.is_some()).count();
-        Ok(Ending { turns, terminals: work.iter().map(|work| work.terminals).sum(), threads, work })
+        let terminals = work.iter().map(|work| work.terminals).sum();
+        let browsers = work.iter().filter(|work| work.browser.is_some()).count();
+        Ok(Ending { turns, terminals, browsers, threads, work })
     }
 
     fn check(
@@ -261,14 +267,15 @@ impl Updates {
                 as u64,
             turns: 0,
             terminals: 0,
+            browsers: 0,
             threads: Vec::new(),
         };
         let mut work = Vec::new();
         if offer.restarts() {
             crate::service::require_restartable()?;
             let ending = self.ending()?;
-            (work, offer.turns, offer.terminals, offer.threads) =
-                (ending.work, ending.turns, ending.terminals, ending.threads);
+            (work, offer.turns, offer.terminals, offer.browsers, offer.threads) =
+                (ending.work, ending.turns, ending.terminals, ending.browsers, ending.threads);
         }
         Ok(Some(Plan { offer, channel, installed, proposed, installer, launcher, work }))
     }
@@ -334,6 +341,7 @@ fn covered(before: &[Work], work: &Work) -> bool {
     before.iter().any(|before| {
         before.thread == work.thread
             && (work.turn.is_none() || work.turn == before.turn)
+            && (work.browser.is_none() || work.browser == before.browser)
             && (work.terminals == 0 || work.starts == before.starts)
     })
 }

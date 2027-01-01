@@ -1083,6 +1083,7 @@ impl Daemon {
         let scheduled = self.schedules.enabled_threads();
         let idle = |thread: &Thread| {
             !scheduled.contains(&thread.id())
+                && thread.browser.session().is_none()
                 && thread.glance(|t| {
                     t.settled()
                         && t.waiting.is_empty()

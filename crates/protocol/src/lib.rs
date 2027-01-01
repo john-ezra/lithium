@@ -25,6 +25,7 @@ pub mod activity;
 mod allows;
 mod attachment;
 mod browse;
+mod browser;
 mod choice;
 pub mod configuration;
 mod diff;
@@ -66,6 +67,7 @@ pub use account::{
 pub use allows::{ARCHIVING_WHILE_RUNNING, Action, SETTLING_WHILE_RUNNING};
 pub use attachment::{Attachment, ContentHash, Following, SentFile, Upload, image_marker, image_markers};
 pub use browse::{Folder, FolderListing};
+pub use browser::{BrowserAction, BrowserEvent, BrowserPointer, BrowserSize};
 pub use choice::{Favorites, ModelOption, OptionValue, Options, RememberedChoice, Writer};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
 pub use frame::{DecodeError, Incoming, Outgoing, PART, decode, encode};
@@ -150,6 +152,7 @@ pub const ARCHIVE_WORKTREE: &str = "archive_worktree";
 pub const PULL_REQUEST_IMAGES: &str = "pull_request_images";
 pub const KEEP_AWAKE: &str = "keep_awake";
 pub const WORKFLOWS: &str = "workflows";
+pub const BROWSER: &str = "browser";
 
 /// Takes a new scheduled task that runs a workflow.
 pub const SCHEDULED_WORKFLOWS: &str = "scheduled_workflows";
@@ -198,6 +201,8 @@ impl Hello {
                 PULL_REQUEST_IMAGES.into(),
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 KEEP_AWAKE.into(),
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                BROWSER.into(),
                 WORKFLOWS.into(),
                 SCHEDULED_WORKFLOWS.into(),
                 RESUME_RUNS.into(),
@@ -381,6 +386,7 @@ requests! {
         File => String,
         Picture => Bytes,
         CloseTerminal => (),
+        BrowserInput => (),
         TerminalInput => (),
         ResizeTerminal => (),
         Browse => FolderListing,
@@ -402,6 +408,7 @@ requests! {
         Fork => (ThreadUpdate, ()),
         SideChat => (ThreadUpdate, ()),
         ProviderLogin => (LoginScreen, LoginStatus),
+        OpenBrowser => (BrowserEvent, ()),
         OpenTerminal => (TerminalEvent, ()),
         FollowTerminal => (TerminalEvent, ()),
         GitStatus => (GitStatus, ()),

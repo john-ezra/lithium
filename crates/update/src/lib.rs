@@ -394,6 +394,23 @@ pub fn command_name() -> &'static str {
     }
 }
 
+/// What stopping the daemon for an update or removal would interrupt.
+pub fn interrupted_work(turns: usize, terminals: usize, browsers: usize) -> Option<String> {
+    let counted = |n: usize, what: &str| match n {
+        0 => None,
+        1 => Some(format!("1 {what}")),
+        n => Some(format!("{n} {what}s")),
+    };
+    let work = [
+        counted(turns, "active turn"),
+        counted(terminals, "terminal").map(|terminals| format!("all processes in {terminals}")),
+        counted(browsers, "browser session"),
+    ];
+    let mut work: Vec<String> = work.into_iter().flatten().collect();
+    let last = work.pop()?;
+    Some(if work.is_empty() { last } else { format!("{} and {last}", work.join(", ")) })
+}
+
 /// Keeps the set this program started from, for as long as what is returned is held: a shared lock on the set's
 /// [`IN_USE`] file, which [`Installer::remove_unused`] finds taken. Every program holds it until it ends. The lock
 /// ends with the program, and passes neither to the programs it starts nor to one that takes its place. The Mac app's

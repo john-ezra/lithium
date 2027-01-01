@@ -268,6 +268,7 @@ impl Screen {
             Companion::Child(id) => self.open_beside(app, id),
             Companion::PullRequest(id) => self.open_pull_request(app, id),
             Companion::File(id) => self.open_file(app, id, None),
+            Companion::Browser => {}
             // Opened by splitting a pane, which it then fills.
             Companion::Launcher(_) => {}
         }
@@ -672,6 +673,7 @@ impl Screen {
             panes: &self.panes,
             changes: self.works(app, Command::Changes),
             terminals: self.works(app, Command::Terminal),
+            browser: false,
             next_terminal: self.next_terminal(),
             machine: &machine,
             child_of: &|task| reached.of(task),

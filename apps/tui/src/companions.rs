@@ -236,6 +236,7 @@ impl Companions {
 
     pub fn get(&self, companion: Companion) -> Option<&dyn CompanionPane> {
         match companion {
+            Companion::Browser => None,
             Companion::Changes => Some(&self.changes),
             Companion::Launcher(slot) => self.launchers.get(&slot).map(|pane| pane as &dyn CompanionPane),
             Companion::Terminal(number) => self.terminals.get(&number).map(|page| page as &dyn CompanionPane),
@@ -247,6 +248,7 @@ impl Companions {
 
     pub fn get_mut(&mut self, companion: Companion) -> Option<&mut dyn CompanionPane> {
         match companion {
+            Companion::Browser => None,
             Companion::Changes => Some(&mut self.changes),
             Companion::Launcher(slot) => self.launchers.get_mut(&slot).map(|pane| pane as &mut dyn CompanionPane),
             Companion::Terminal(number) => self.terminals.get_mut(&number).map(|page| page as &mut dyn CompanionPane),
@@ -327,7 +329,7 @@ impl Companions {
         });
         self.opened.insert(companion, serial);
         let view = match companion {
-            Companion::Changes => None,
+            Companion::Browser | Companion::Changes => None,
             Companion::Launcher(slot) => {
                 let pane = Launcher::new(app, &Room::default(), &self.clicks);
                 let view = pane.view.clone();
@@ -382,7 +384,7 @@ impl Companions {
                 self.pull_requests_closed.insert(id, pane);
                 view
             }),
-            Companion::Changes => None,
+            Companion::Browser | Companion::Changes => None,
             Companion::Launcher(slot) => self.launchers.remove(&slot).map(|pane| pane.view),
         };
         if let Some(view) = gone {

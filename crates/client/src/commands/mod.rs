@@ -2,6 +2,7 @@
 //! request so that the app never does.
 
 pub mod agent;
+pub mod browser;
 pub mod files;
 pub mod git;
 pub mod linear;

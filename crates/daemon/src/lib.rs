@@ -11,6 +11,7 @@ mod antigravity;
 mod attachments;
 mod awake;
 mod browse;
+mod browser;
 mod checkpoint;
 mod child;
 mod claude;

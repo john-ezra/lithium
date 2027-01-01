@@ -49,8 +49,8 @@ from where it runs, and drops any not set there. --keep-settings keeps the
 ones the installed service has, for an installation that takes it over. A
 service turned off at login stays off, and is not started.
 
-Installing again restarts the service. A restart ends running turns and
-processes in thread terminals."
+Installing again restarts the service. A restart ends running turns,
+processes in thread terminals and browser sessions."
     )
 }
 
@@ -450,17 +450,7 @@ impl Service {
             Ok(Err(why)) => return Err(unasked(why)),
             Err(_) => return Err(unasked(format!("no answer in {} seconds", ANSWERED_WITHIN.as_secs()))),
         };
-        let counted = |count: usize, one: &str, many: &str| match count {
-            0 => None,
-            1 => Some(format!("1 {one}")),
-            count => Some(format!("{count} {many}")),
-        };
-        let work = [
-            counted(offer.turns, "active turn", "active turns"),
-            counted(offer.terminals, "terminal's processes", "terminals' processes"),
-        ];
-        let work: Vec<String> = work.into_iter().flatten().collect();
-        Ok((!work.is_empty()).then(|| work.join(" and ")))
+        Ok(lithium_update::interrupted_work(offer.turns, offer.terminals, offer.browsers))
     }
 
     /// No service's settings are read back on Windows yet, so nothing there comes to ask.
