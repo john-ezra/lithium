@@ -217,9 +217,19 @@ impl Screen {
         self.reveal(app);
     }
 
+    /// The files go with the chat's draft, and each image among them is placed in its text where the cursor is, by the
+    /// number it has among the draft's images now that it is the last of them.
     pub(super) fn attach(&mut self, app: &App, chat: Chat, files: Result<Vec<Upload>, String>) {
         match files {
-            Ok(files) => self.daemons.attach_files(self.draft_of(chat), files),
+            Ok(files) => {
+                let of = self.draft_of(chat);
+                let held = self.daemons.unsent().draft(of).images();
+                self.daemons.attach_files(of, files);
+                let images = self.daemons.unsent().draft(of).images();
+                if self.page_of(chat).message_box.place(held + 1..=images) {
+                    self.page_acts(app, chat, |page, around| page.typed(false, around));
+                }
+            }
             Err(why) => self.page_of_mut(chat).note(why),
         }
         self.mark_chat(app, chat);

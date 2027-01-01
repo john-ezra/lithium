@@ -1,6 +1,7 @@
 //! Input belongs to its thread for the life of this client. A pending start holds its first message until the daemon answers.
 
 use crate::comments::{self, Comment, MessageContext, ThreadReference};
+use crate::data::Thread;
 use crate::listing::DraftId;
 use crate::machine::{Machine, ThreadAt};
 use crate::message_box::placing;
@@ -50,8 +51,16 @@ impl Draft {
     }
 
     /// How many of its files the markers of its text number.
-    fn images(&self) -> usize {
+    pub fn images(&self) -> usize {
         placing::images(self.files.iter().map(|file| file.media_type.as_str()))
+    }
+
+    /// How many images the markers of what the box shows number: those of the waiting message of `thread` it edits,
+    /// which stay as they were sent, or else its own.
+    pub fn images_named(&self, thread: Option<&Thread>) -> usize {
+        let Some(edit) = &self.edit else { return self.images() };
+        let edited = thread.and_then(|thread| thread.waiting.iter().find(|held| held.id == edit.message));
+        edited.map_or(0, |edited| placing::images(edited.attachments.iter().map(|held| held.media_type())))
     }
 
     /// What was in the box stays, after what is put in. `text` is one message's, whose markers name the images among
