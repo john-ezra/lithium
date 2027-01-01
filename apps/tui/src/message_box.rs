@@ -1,6 +1,11 @@
 //! A page's message box: the box itself and what shows with it, the `/` and `@` menu that completes it, and the
 //! prompts it recalls. What is typed in it, and in every other box, is the client library's: the box tells the library
 //! of each change, and shows what the library holds as a box comes on screen or as the library changes it.
+//!
+//! An image attached is placed in the text where the cursor is, as the marker that names it by its number among the
+//! message's images, which its thumbnail over the text then carries too. The text is all that says where an image
+//! is: each marker that names one is [marked](MessageBox::mark) from it as the box is laid out, and the library keeps
+//! the text right as the draft's files change.
 
 use crate::attach;
 use crate::click::{Clicks, RowClick};
@@ -11,6 +16,7 @@ use crate::fit::{cut_end, shown_reason};
 use crate::frame::Room;
 use crate::menu::{self, Menu, Then};
 use crate::page::{self, Note};
+use crate::picture;
 use crate::slash::{self, Typed};
 use crate::theme::{self, Themed};
 use crate::tray::Tray;
@@ -22,7 +28,7 @@ use lithium_client::machine::{FolderAt, Machine, ThreadAt};
 use lithium_client::message_box::menu::MenuKeyOutcome;
 use lithium_client::message_box::recall::{self, Direction};
 pub use lithium_client::message_box::{PLACEHOLDER, SendMode};
-use lithium_client::message_box::{Sending, Stands};
+use lithium_client::message_box::{Sending, Stands, placing};
 use lithium_client::panes::Companion;
 use lithium_client::pictures;
 use lithium_client::response::Response;
@@ -33,8 +39,10 @@ use lithium_client::unsent::{Draft, DraftOf, EditEnd};
 use opentui::input::KeyEvent;
 use opentui::native::EditorQuery;
 use opentui::prelude::*;
+use opentui::widget::Extmark;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ops::Range;
 
 pub const MESSAGE_LINES: u16 = 8;
 
@@ -112,6 +120,49 @@ impl MessageBox {
     pub fn show(&self, text: &str) {
         if self.message.text() != text {
             self.message.set_text(text);
+        }
+    }
+
+    /// Those of its message's images numbered `numbers` are placed in the text where the cursor is, as the library
+    /// writes them. Whether anything was written, which whoever attached the images tells the library of, as the
+    /// box's change handler reports only what the user typed.
+    pub fn place(&self, numbers: impl IntoIterator<Item = usize>) -> bool {
+        let text = self.message.text();
+        let cursor = self.message.buffer().cell_offset_to_byte_index(self.message.cursor_offset());
+        let written = placing::written(&text, cursor.unwrap_or(text.len()), numbers);
+        if written.is_empty() {
+            return false;
+        }
+        // At the cursor, whatever is selected, so that attaching takes none of what was typed.
+        let view = self.message.view();
+        view.clear_selection().and_then(|()| view.replace_selection(&written)).is_ok()
+    }
+
+    /// Each marker of the text that names one of its message's `images` is one thing to the cursor and to Backspace,
+    /// and set apart from the words around it. The marks are worked out from the text, and never kept beside it: a
+    /// marker typed by hand is marked once it names an image, and no longer once its image is gone.
+    pub fn mark(&self, theme: &Theme, images: usize) {
+        let text = self.message.text();
+        let cell = |byte| self.message.buffer().byte_index_to_cell_offset(byte).ok();
+        let named = placing::placed(&text, images).into_iter();
+        let named: Vec<Range<u32>> =
+            named.filter_map(|(marker, _)| Some(cell(marker.start)?..cell(marker.end)?)).collect();
+        let marker = ExtmarkOptions::default().atomic().style(picture::placed(theme));
+        let marked = self.message.extmarks();
+        if marked.iter().map(Extmark::range).eq(named.iter().cloned())
+            && marked.iter().all(|mark| mark.options == marker)
+        {
+            return;
+        }
+        self.message.clear_extmarks();
+        for range in &named {
+            self.message.add_extmark(range.clone(), marker);
+        }
+        // A marker finished from inside it has the cursor within what is now one thing, which it leaves by the nearer
+        // end.
+        let cursor = self.message.cursor_offset();
+        if named.iter().any(|named| named.start < cursor && cursor < named.end) {
+            self.message.set_cursor_offset(cursor);
         }
     }
 

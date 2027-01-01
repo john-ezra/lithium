@@ -190,7 +190,8 @@ impl Snapshot {
         };
         // As its row in the list of threads tells it, by what its family is doing.
         let stands = listed.map(|thread| {
-            ThreadStanding::listed(thread, &family.activity(&list, at), list.activity_current(at.machine), false)
+            let (activity, current) = (family.activity(&list, at), list.activity_current(at.machine));
+            ThreadStanding::listed(thread.state, thread.unseen, &activity, current, false)
         });
         PageHead {
             title: one_line(&list.titled(at.machine, &thread)),

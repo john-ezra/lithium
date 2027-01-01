@@ -1,7 +1,7 @@
 //! How a phone pairs with a daemon and connects to it. The phone's half is here whole. The daemon's is its own, since
 //! it decides which phones it takes.
 
-use crate::dial::{Fault, dial_any, handshake};
+use crate::dial::{DialTimes, Fault, dial, dial_any, handshake};
 use crate::noise::{
     self, PrivateKey, PublicKey, pre_shared_key, read_handshake, read_transport, receive, remote, send,
     write_handshake, write_transport,
@@ -92,13 +92,13 @@ pub async fn pair(link: &PairingLink, name: String) -> Result<Paired, Unpaired> 
     }
 }
 
-/// Tries `last` before the other `addresses`, and gives the one that answered.
+/// Tries `last` before the other `addresses`. The handshake includes the daemon's answer about this phone.
 pub async fn connect(
     own: &PrivateKey,
     daemon: &PublicKey,
     addresses: &[SocketAddr],
     last: Option<SocketAddr>,
-) -> Result<(SocketAddr, Connected), Tried> {
+) -> (Result<(SocketAddr, Connected), Tried>, DialTimes) {
     let greet = |stream| async {
         let (mut stream, mut transport) = handshake(PHONE, stream, own, daemon).await?;
         let said = read_transport(&mut stream, &mut transport, HANDSHAKE_FRAME).await.map_err(Fault::Failed)?;
@@ -108,7 +108,9 @@ pub async fn connect(
             _ => Err(Fault::Failed(io::Error::other("its answer could not be read"))),
         }
     };
-    dial_any(addresses, last, greet).await
+    let mut times = DialTimes::default();
+    let result = dial(addresses, last, greet, Some(&mut times)).await;
+    (result, times)
 }
 
 /// Has the daemon remove this phone, which the handshake alone names. `Ok` once it has.

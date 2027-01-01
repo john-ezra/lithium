@@ -6,7 +6,7 @@ Lithium links your own computers into a private group so you can start threads, 
 
 Linking your computers puts them in a **group** connected over direct, encrypted links on Tailscale or your local network. There is no Lithium account and no central relay server.
 
-Every computer in the group runs its own `lithiumd` daemon. Repositories, thread history, files, and terminals stay on the machine that runs them. One always-on full member is the **hub**. It tracks group membership, roles, shared preferences, and project metadata, and introduces machines when they connect. If the hub goes offline, open direct links between machines keep working until a machine reconnects or membership changes.
+Every computer in the group runs its own `lithiumd` daemon. Repositories, thread history, files, and terminals stay on the machine that runs them. One always-on full member is the **hub**. It tracks group membership, roles, shared preferences, and project metadata, passes each project's [workflows](GUIDE.md#workflows) between full members, and introduces machines when they connect. If the hub goes offline, open direct links between machines keep working until a machine reconnects or membership changes.
 
 ![Single-machine and multi-machine Lithium architecture](ARCHITECTURE.svg)
 
@@ -27,7 +27,7 @@ A **full member** is any machine with the **Controller** or **Both** role. A lap
 
 In the CLI, `--kind` sets or changes a machine's role using `worker`, `controller`, or `both`. From any full member, change a machine's role under **Settings > Group > Members & roles**. Transfer the hub to another full member before changing the hub itself to a **Worker**.
 
-Demoting a machine drops its active work connections once the hub notifies peers. Because full members share the group Linear API key and Workers don't, revoke and replace your Linear key after demoting a machine you no longer want holding full access.
+Demoting a machine drops its active work connections once the hub notifies peers. Its copies of the group's workflows are removed, except a change it had not sent yet. Because full members share the group Linear API key and Workers don't, revoke and replace your Linear key after demoting a machine you no longer want holding full access.
 
 ## Pairing machines
 

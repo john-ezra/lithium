@@ -30,7 +30,7 @@ use lithium_client::data::{
 };
 use lithium_client::keys::{Command, Hint, entry_of};
 use lithium_client::machine::{ChildLocator, Machine, ThreadAt};
-use lithium_client::message_box;
+use lithium_client::message_box::{self, placing};
 use lithium_client::panes::Companion;
 use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
@@ -521,9 +521,8 @@ impl Conversation {
                 }
                 block.child(&text)
             };
-            let mut gallery = None;
+            let (mut gallery, mut lines) = (None, Vec::new());
             for attachment in &message.attachments {
-                let line = attachment_text(attachment);
                 match picture::pictured(attachment) {
                     Some(kept) => {
                         let gallery = gallery.get_or_insert_with(|| {
@@ -531,15 +530,20 @@ impl Conversation {
                             block.add(&gallery.view);
                             gallery
                         });
-                        gallery.add(app, &mut self.pictures, kept, &line, picture_room);
+                        gallery.add(app, &mut self.pictures, kept, &attachment_text(attachment), picture_room);
                     }
-                    None => _ = block.add(&Text::new(app, line).fg(muted)),
+                    None => {
+                        let line = Text::new(app, "").fg(muted);
+                        block.add(&line);
+                        lines.push(line);
+                    }
                 }
             }
             let view = View::new(app).column().child(&block).child(&label);
             self.waiting.add(&view);
             let hung = 0..gallery.as_ref().map_or(0, Gallery::len);
-            self.waiting_messages.push(WaitingRow { id: message.id, view, block, text, label, gallery, shown: None });
+            let row = WaitingRow { id: message.id, view, block, text, label, gallery, lines, shown: None };
+            self.waiting_messages.push(row);
             self.choosable(app, Hangs::Waiting(message.id), hung);
         }
         self.waiting.visible(!shown.is_empty());
@@ -547,7 +551,16 @@ impl Conversation {
             let drawn = (waiting.said, waiting.edited, waiting.word);
             if row.shown.as_ref() != Some(&drawn) {
                 let color = if waiting.edited { theme.accent } else { muted };
-                row.text.set_text(drawn.0.clone());
+                // An edit can change which of the message's images its words place, and so what each carries.
+                let attachments = &waiting.message.attachments;
+                let carried = Carried::of(&drawn.0, attachments);
+                if let Some(gallery) = &row.gallery {
+                    gallery.number(&theme, carried.pictures());
+                }
+                for (line, said) in row.lines.iter().zip(carried.lines()) {
+                    line.set_text(said);
+                }
+                row.text.set_text(placing_words(drawn.0.clone(), attachments, &theme));
                 row.label.set_text(waiting.word).visible(!waiting.word.is_empty());
                 row.block.border_color(color);
                 row.shown = Some(drawn);
@@ -1305,6 +1318,39 @@ fn shown_text(item: &Item) -> Cow<'_, str> {
     }
 }
 
+/// A message's words as the conversation sets them, those that place one of the images among its `attachments` set
+/// apart.
+fn placing_words(text: String, attachments: &[Attachment], theme: &Theme) -> Vec<Span<'static>> {
+    picture::placing(text, placing::images(attachments.iter().map(Attachment::media_type)), theme)
+}
+
+/// What a message carries, each with the number the message's words name it by, where they place any of its images.
+struct Carried<'a>(Vec<(&'a Attachment, Option<usize>)>);
+
+impl<'a> Carried<'a> {
+    /// Of the message whose words, as the conversation shows them, are `text`.
+    fn of(text: &str, attachments: &'a [Attachment]) -> Self {
+        let numbers = placing::numbers(text, attachments.iter().map(Attachment::media_type));
+        Self(attachments.iter().zip(numbers).collect())
+    }
+
+    /// The number of each that shows as a picture, in the order they hang.
+    fn pictures(&self) -> impl Iterator<Item = Option<usize>> {
+        self.0.iter().filter(|(attachment, _)| picture::pictured(attachment).is_some()).map(|(_, number)| *number)
+    }
+
+    /// The line of each that shows as words.
+    fn lines(&self) -> impl Iterator<Item = String> {
+        let worded = self.0.iter().filter(|(attachment, _)| picture::pictured(attachment).is_none());
+        worded.map(|(attachment, number)| carried_line(attachment, *number))
+    }
+}
+
+/// The line of an attachment that shows as words, after the number its message's words name it by.
+fn carried_line(attachment: &Attachment, number: Option<usize>) -> String {
+    placing::named(number, &attachment_text(attachment))
+}
+
 fn attachment_text(attachment: &Attachment) -> String {
     match attachment {
         Attachment::Inline { text, .. } => printable(text),
@@ -1387,6 +1433,8 @@ struct WaitingRow {
     label: Text,
     /// Its images, where it has any.
     gallery: Option<Gallery>,
+    /// Its other files, a line each.
+    lines: Vec<Text>,
     /// What it shows, whether as edited, and the label under it; none until it shows anything.
     shown: Option<(String, bool, &'static str)>,
 }

@@ -7,6 +7,7 @@
 
 use crate::family::{ActivityKind, Family};
 use crate::group::{self, Group, GroupKey};
+use crate::history::Found;
 use crate::keys::{Command, Hint, entry_of};
 use crate::machine::{Machine, ProjectAt, ThreadAt};
 use crate::palette::Tone;
@@ -147,7 +148,7 @@ pub enum By {
     #[default]
     Project,
     /// Each under how it stands, as [`ThreadStanding::status`] says of the standing its mark is drawn for, with its
-    /// project named on its row.
+    /// project named on its row. The mark is drawn for a reply as [`Listing::unseen`] takes it.
     Status,
 }
 
@@ -177,14 +178,40 @@ impl By {
     }
 }
 
+/// The thread with a row of its own that had a reply read while the page showed it, until the page shows a thread of
+/// another row or a later turn of it ends with nothing to read. A list by status goes on taking that reply as unread,
+/// as [`Listing::unseen`] says, so that reading a reply moves no row until its user moves on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadHere(Option<ThreadAt>);
+
+impl ReadHere {
+    /// What a visit found of the page's thread, at `at`. A thread shown under another's row, as a subagent's is, keeps
+    /// nothing, since its reply is not what that row is listed by.
+    pub fn visited(&mut self, family: &Family, at: ThreadAt, found: Found) {
+        match found {
+            Found::Reply if family.top(at) == at => self.0 = Some(at),
+            Found::NoReply if self.0 == Some(at) => self.0 = None,
+            Found::Reply | Found::NoReply | Found::Nothing => {}
+        }
+    }
+
+    /// The page shows the thread at `page`, or none. Its row is told by its family alone, so that a page that shows
+    /// before the threads are listed loses nothing.
+    pub fn shows(&mut self, family: &Family, page: Option<ThreadAt>) {
+        let row = page.map(|page| family.top(page));
+        self.0 = self.0.filter(|read| Some(*read) == row);
+    }
+}
+
 /// Which threads the list shows. A shut shelf still counts every settled thread, and the page's thread keeps its row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Listing {
     Archive,
-    /// `here` is the row of the thread the page shows, as [`row_shown`] gives it, `open` whether the shelf is, and `by`
-    /// what the threads are under.
+    /// `here` is the row of the thread the page shows, as [`row_shown`] gives it, `read` what was read there, `open`
+    /// whether the shelf is, and `by` what the threads are under.
     Projects {
         here: Option<ThreadAt>,
+        read: ReadHere,
         open: bool,
         by: By,
     },
@@ -224,6 +251,14 @@ impl Listing {
             (member && list.projects.contains_key(&ProjectAt::new(at.machine, thread.project)))
                 .then_some((at, &**thread))
         })
+    }
+
+    /// Whether the list takes the thread to hold a reply not yet read, which its row is marked by and, by status,
+    /// listed under. By status a reply read on the page stays unread to the list while the page shows its row, for as
+    /// long as the thread is settled, as one with a reply unread is: work it takes up again shows at once.
+    pub fn unseen(self, at: ThreadAt, thread: &ThreadSummary) -> bool {
+        let read_here = matches!(self, Self::Projects { read, by: By::Status, .. } if read.0 == Some(at));
+        thread.unseen || (read_here && matches!(thread.state, ThreadState::Idle | ThreadState::Failed))
     }
 
     /// Whether a member has a row: a settled thread only while the shelf is open, or while the page shows it.
@@ -321,9 +356,11 @@ pub fn ordered<'a>(
         if by == By::Status {
             unstarted.extend(in_group.map(|id| Row::Draft { id, project: Some(title) }));
             standing.extend(active.into_iter().map(|(machine, thread)| {
-                let activity = family.activity(list, ThreadAt::new(machine, thread.id));
-                let stands = ThreadStanding::listed(thread, &activity, list.activity_current(machine), false);
-                (stands.marked(thread.unseen).status(), machine, thread, title)
+                let at = ThreadAt::new(machine, thread.id);
+                let (activity, unseen) = (family.activity(list, at), listing.unseen(at, thread));
+                let current = list.activity_current(machine);
+                let stands = ThreadStanding::listed(thread.state, unseen, &activity, current, false);
+                (stands.marked(unseen).status(), machine, thread, title)
             }));
             continue;
         }

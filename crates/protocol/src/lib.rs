@@ -58,6 +58,7 @@ mod stream;
 mod terminal;
 pub mod tools;
 mod usage;
+mod workflow;
 
 pub use account::{
     Account, AccountChange, AccountPreference, PreferenceEdit, PreferenceSource, ProviderSetting, SignIn,
@@ -110,6 +111,7 @@ pub use terminal::{
     TerminalId, TerminalNumber, TerminalSize,
 };
 pub use usage::{CachedUsage, Cost, ModelUsage, PeriodThreads, PeriodUsage, Tokens, UsageReport};
+pub use workflow::{SeenWorkflow, WORKFLOW_SCRIPT_MOST, Workflow, WorkflowAnswer, WorkflowAsk};
 
 use environment::{CheckoutAdded, CheckoutStep};
 use serde::{Deserialize, Serialize};
@@ -147,6 +149,7 @@ pub const ARCHIVE_SUBAGENTS: &str = "archive_subagents";
 pub const ARCHIVE_WORKTREE: &str = "archive_worktree";
 pub const PULL_REQUEST_IMAGES: &str = "pull_request_images";
 pub const KEEP_AWAKE: &str = "keep_awake";
+pub const WORKFLOWS: &str = "workflows";
 
 pub const PROXIES: &str = "proxies";
 pub const PROXY_ROUTING: &str = "proxy_routing";
@@ -188,6 +191,7 @@ impl Hello {
                 PULL_REQUEST_IMAGES.into(),
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 KEEP_AWAKE.into(),
+                WORKFLOWS.into(),
                 PROXIES.into(),
                 PROXY_ROUTING.into(),
                 PARTS.into(),
@@ -375,6 +379,7 @@ requests! {
         Switch => GitStanding,
         LeaveStream => (),
         StopCheckout => (),
+        ProjectWorkflows => WorkflowAnswer,
     }
     // Each replied to once, then the stream it opens carries the first type, and the second is what it comes to.
     streamed {

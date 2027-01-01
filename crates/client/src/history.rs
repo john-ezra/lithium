@@ -10,6 +10,17 @@ use lithium_protocol::ItemId;
 #[derive(Debug, Default)]
 pub struct Visited(Option<ItemId>);
 
+/// What a visit found of the page's thread, which a list by status follows, as [`crate::listing::ReadHere`] has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Found {
+    /// No turn ended since the last visit, or the page came to a thread with nothing to read.
+    Nothing,
+    /// A reply, read just now.
+    Reply,
+    /// A turn that ended while the page showed the thread and left nothing to read, as one its user stopped does.
+    NoReply,
+}
+
 impl Visited {
     /// The page shows another thread, or none.
     pub fn left(&mut self) {
@@ -18,16 +29,21 @@ impl Visited {
 
     /// The user sees the page's thread, whose last turn ended at `ended`, and which is `unseen`. Where that turn is
     /// yet to be marked seen, `mark_seen` sends it and says whether it was sent.
-    pub fn visit(&mut self, ended: Option<ItemId>, unseen: bool, mark_seen: impl FnOnce(ItemId) -> bool) {
+    pub fn visit(&mut self, ended: Option<ItemId>, unseen: bool, mark_seen: impl FnOnce(ItemId) -> bool) -> Found {
         if self.0 == ended {
-            return;
+            return Found::Nothing;
         }
-        if let Some(turn) = ended.filter(|_| unseen)
+        let read = ended.filter(|_| unseen);
+        if let Some(turn) = read
             && !mark_seen(turn)
         {
-            return;
+            return Found::Nothing;
         }
-        self.0 = ended;
+        match (read, std::mem::replace(&mut self.0, ended)) {
+            (Some(_), _) => Found::Reply,
+            (None, Some(_)) => Found::NoReply,
+            (None, None) => Found::Nothing,
+        }
     }
 }
 

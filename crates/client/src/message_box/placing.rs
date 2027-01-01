@@ -42,6 +42,15 @@ pub fn numbers<'a>(text: &str, media_types: impl IntoIterator<Item = &'a str>) -
     }
 }
 
+/// What says which file an attachment is, where it stands as words: its `label`, after the `number` its message's
+/// text names it by, where it names it.
+pub fn named(number: Option<usize>, label: &str) -> String {
+    match number {
+        Some(number) => format!("{number} · {label}"),
+        None => label.to_owned(),
+    }
+}
+
 /// `text` once the image numbered `gone` of its message's `images` is taken off it: the markers that placed it go,
 /// each with the space that set it apart, and those of the images after it name them by their new numbers.
 pub fn without(text: &str, gone: usize, images: usize) -> String {
