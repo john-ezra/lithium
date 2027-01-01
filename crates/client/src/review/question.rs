@@ -1,6 +1,7 @@
 //! A call of questions as the user answers them: the answers stay together until the user submits them, and moving to
 //! an answer never sends it.
 
+use super::{REVIEW, SUBMIT, Tap};
 use crate::data::{Question, Reply};
 use crate::keys::{Hint, Key, KeyCode, Modifiers, Press};
 
@@ -50,6 +51,13 @@ pub fn single(questions: &[Question]) -> bool {
     matches!(questions, [question] if !question.several)
 }
 
+/// A question or the final review, as shown above a group of questions.
+pub struct Tab {
+    pub name: String,
+    pub answered: bool,
+    pub target: Tap,
+}
+
 /// What a key does to the call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
@@ -94,6 +102,19 @@ impl Call {
 
     pub fn tab(&self) -> usize {
         self.tab
+    }
+
+    /// The last tab opens the review. Only a click made with the answers in view can submit them.
+    pub fn tabs(&self, questions: &[Question], one_line: impl Fn(&str) -> String) -> impl Iterator<Item = Tab> {
+        let jump = |to| Tap::Tab { tab: self.tab, to };
+        let tabs = questions.iter().enumerate().map(move |(at, question)| Tab {
+            name: tab_name(at, &one_line(&question.header)),
+            answered: self.reply(at).is_some(),
+            target: jump(at),
+        });
+        let (label, target) =
+            if self.tab == questions.len() { (SUBMIT, Tap::Submit) } else { (REVIEW, jump(questions.len())) };
+        tabs.chain([Tab { name: label.to_owned(), answered: false, target }])
     }
 
     pub fn mark(&self) -> Option<usize> {

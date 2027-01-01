@@ -323,14 +323,14 @@ impl Review {
     }
 
     fn point(&mut self, app: &App, requests: &Requests, row: RowClick) -> Option<Did> {
-        let (_, _, at) = self.panel.rows.pointed(row)?;
+        let (number, target) = self.panel.rows.pointed(row)?;
         if !requests.reachable || self.given.keys == 0 {
             return Some(Did::Taken);
         }
         if self.drafting() {
             app.blur();
         }
-        let reviewed = self.core.point(&requests.thread, at, &self.panel.own_line.value());
+        let reviewed = self.core.point(&requests.thread, number, target, &self.panel.own_line.value());
         Some(self.carry(app, requests, reviewed))
     }
 }

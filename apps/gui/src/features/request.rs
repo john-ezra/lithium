@@ -18,7 +18,9 @@ use gpui::{
 use gpui_component::input::InputState;
 use lithium_client::client::{Notice, OfThread, Part};
 use lithium_client::machine::ThreadAt;
-use lithium_client::review::{self, Answering, Answers, OWN_ANSWER, Open, Review, ReviewTarget, Reviewed, WHY_DENY};
+use lithium_client::review::{
+    self, Answering, Answers, OWN_ANSWER, Open, Review, ReviewTarget, Reviewed, Tap, WHY_DENY,
+};
 use std::sync::Arc;
 
 pub struct Request {
@@ -198,12 +200,11 @@ impl Request {
         true
     }
 
-    /// A click on an approval's button or a question's row, as the client library takes it.
-    fn point(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn point(&mut self, number: u64, target: Tap, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(of), true) = (self.thread(cx), self.reachable(cx)) else { return };
         let written = self.written(cx);
         let Some((_, review)) = &mut self.review else { return };
-        let reviewed = review.point(&of.thread(), at, &written);
+        let reviewed = review.point(&of.thread(), number, target, &written);
         self.carry(reviewed, window, cx);
     }
 
