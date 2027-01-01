@@ -76,7 +76,8 @@ impl Part {
             (Self::String, Value::String(_)) | (Self::Number, Value::Number(_)) | (Self::Boolean, Value::Bool(_)) => {}
             (Self::OneOf(choices), Value::String(chosen)) if choices.contains(chosen) => {}
             (Self::List(each), Value::Array(values)) => {
-                for (number, value) in (1..).zip(values) {
+                // Numbered from 0, as the JSON the agent wrote is.
+                for (number, value) in values.iter().enumerate() {
                     each.check(value, &format!("{at}[{number}]"), wrong);
                 }
             }
