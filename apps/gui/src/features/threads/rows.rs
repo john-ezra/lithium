@@ -12,9 +12,9 @@ use crate::parts::{self, Icon, Lit};
 use crate::shown::Showing;
 use gpui::{
     AnyElement, App, Context, Div, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Stateful,
-    Styled, Window, div, prelude::*, px,
+    Styled, Window, canvas, div, prelude::*, px,
 };
-use lithium_client::listing::{self, DRAFT, NEW_THREAD, NO_THREADS, PROJECTS, Row, SETTLED, Spot, UNTITLED};
+use lithium_client::listing::{self, DRAFT, NEW_THREAD, NO_THREADS, PROJECTS, Row, Spot, UNTITLED};
 use lithium_client::machine::ThreadAt;
 use lithium_client::palette::Tone;
 use lithium_client::standing::ThreadStanding;
@@ -32,7 +32,7 @@ const APART: Pixels = px(14.);
 /// Whether a row, the `nth`, starts a group that stands apart from the rows before it.
 fn parted(row: &Row, nth: usize) -> bool {
     match row {
-        Row::Settled { .. } => true,
+        Row::Shelf { .. } => true,
         Row::Project(_) | Row::Status(_) => nth > 0,
         Row::Draft { .. } | Row::Thread { .. } => false,
     }
@@ -114,7 +114,8 @@ impl Threads {
     /// The rows, of which only those that can be in sight are built, with room left for the rest: a list may hold
     /// thousands, and each costs a frame its share.
     pub(super) fn rows(&mut self, read: &Listed, keyed: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let rows = self.ordered(read, self.listing(read, cx), cx);
+        let listing = self.listing(read, cx);
+        let rows = self.ordered(read, listing, cx);
         let empty: Option<&[&str]> = match () {
             () if read.list().projects.is_empty() => {
                 Some(listing::empty_projects(read.snapshot().machines_listed().as_ref()))
@@ -131,7 +132,7 @@ impl Threads {
             });
             return div().px(UNIT * 2.).children(lines).into_any_element();
         }
-        let narrow = self.wide < WORDS_FROM;
+        let narrow = self.size.width < WORDS_FROM;
         let page = Showing::global(cx).page();
         let open = listing::row_shown(read.list(), read.family(), page.thread())
             .map(Spot::Thread)
@@ -140,8 +141,10 @@ impl Threads {
         // Where each row starts, counting what parts it from the one before, in the whole device pixels it is laid in.
         let (high, apart) = (window.pixel_snap(ROW), window.pixel_snap(APART));
         let mut all = px(0.);
-        let mut tops: Vec<Pixels> = Vec::with_capacity(rows.len());
-        for (at, row) in rows.iter().enumerate() {
+        let reach = window.viewport_size().height;
+        let footer = listing.footer(&rows, ((self.size.height - apart) / high) as usize);
+        let mut tops: Vec<Pixels> = Vec::with_capacity(footer);
+        for (at, row) in rows[..footer].iter().enumerate() {
             tops.push(all);
             all += if parted(row, at) { apart + high } else { high };
         }
@@ -149,9 +152,8 @@ impl Threads {
         // the window. So it builds what a list that high could show: about the row to bring into view, or from where
         // it was scrolled to, held to the list's start and end, which a turn of the wheel may have gone past.
         let followed = std::mem::take(&mut self.follow)
-            .then(|| self.cursor.and_then(|cursor| rows.iter().position(|row| row.spot() == Some(cursor))))
+            .then(|| self.cursor.and_then(|cursor| rows[..footer].iter().position(|row| row.spot() == Some(cursor))))
             .flatten();
-        let reach = window.viewport_size().height;
         let (from, to) = match followed {
             Some(at) => (tops[at] - reach, tops[at] + reach),
             None => {
@@ -160,13 +162,14 @@ impl Threads {
             }
         };
         let mut drawn: Vec<AnyElement> = Vec::new();
+        let mut fixed = Vec::new();
         let mut skipped = px(0.);
         for (at, row) in rows.iter().enumerate() {
             let spot = row.spot();
             let ends = tops.get(at + 1).copied().unwrap_or(all);
             // The row a menu is open on holds the menu, which stays in the window wherever the row is scrolled to.
             let holds = matches!(self.asking, Some(Asking::Actions(on, _)) if Some(on) == spot);
-            if !holds && (ends < from || tops[at] > to) {
+            if at < footer && !holds && (ends < from || tops[at] > to) {
                 skipped += ends - tops[at];
                 continue;
             }
@@ -196,6 +199,10 @@ impl Threads {
                     MouseButton::Left,
                     cx.listener(move |threads, _, window, cx| {
                         threads.asking = None;
+                        // The click has chosen a row before the focus callback picks a default.
+                        if matches!(spot, Spot::Shelf(_)) {
+                            threads.keyed = true;
+                        }
                         window.focus(&threads.focus, cx);
                         threads.cursor = Some(spot);
                         threads.said = None;
@@ -209,9 +216,15 @@ impl Threads {
                 )
                 .child(said)
                 .children(self.menu(spot, cx));
+            if at >= footer {
+                fixed.push(line);
+                continue;
+            }
             let line = match row {
                 // The shelf and the rows after it sit at the foot of the column where there is room.
-                Row::Settled { .. } => div().flex_none().mt_auto().pt(APART).child(line).into_any_element(),
+                Row::Shelf { .. } if !rows[..at].iter().any(|r| matches!(r, Row::Shelf { .. })) => {
+                    div().flex_none().mt_auto().pt(APART).child(line).into_any_element()
+                }
                 _ if parted(row, at) => line.mt(APART).into_any_element(),
                 _ => line.into_any_element(),
             };
@@ -225,7 +238,11 @@ impl Threads {
                 Some(Row::Status(_)) => drawn.pop(),
                 _ => None,
             };
-            self.scroll.scroll_to_item(drawn.len());
+            if matches!(row, Row::Shelf { open: true, .. }) {
+                self.scroll.scroll_to_top_of_item(drawn.len());
+            } else {
+                self.scroll.scroll_to_item(drawn.len());
+            }
             drawn.push(match heading {
                 Some(heading) => div().flex_none().flex().flex_col().child(heading).child(line).into_any_element(),
                 None => line,
@@ -234,7 +251,7 @@ impl Threads {
         if skipped > px(0.) {
             drawn.push(room(skipped));
         }
-        div()
+        let scrolling = div()
             .id("rows")
             .flex_1()
             .min_h_0()
@@ -242,7 +259,31 @@ impl Threads {
             .flex_col()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .children(drawn)
+            .children(drawn);
+        let measured = cx.entity().downgrade();
+        // GPUI does not hear a notice to draw again while it draws, so the rows are drawn again once it is done.
+        let measure = canvas(
+            move |bounds, window, cx| {
+                _ = measured.update(cx, |threads, cx| {
+                    if threads.size != bounds.size {
+                        threads.size = bounds.size;
+                        cx.defer_in(window, |_, _, cx| cx.notify());
+                    }
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(measure)
+            .child(scrolling)
+            .when(!fixed.is_empty(), |list| list.child(div().flex_none().pt(APART).children(fixed)))
             .into_any_element()
     }
 
@@ -280,11 +321,11 @@ impl Threads {
                     .when(!on.is_empty(), |line| line.child(name(one_line(&on), quiet, cx)))
                     .when_some(says, |line, (says, tone)| line.child(parts::tag(tone, cx).child(says)))
             }
-            Row::Settled { count, open } => {
+            Row::Shelf { shelf, count, open } => {
                 let fold = if *open { Icon::Unfolded } else { Icon::Folded };
                 let count =
                     parts::aside(count.to_string(), cx).flex_none().text_color(quiet).font_features(look::tabular());
-                line.child(parts::icon(fold, quiet)).child(label(SETTLED.to_owned())).child(count)
+                line.child(parts::icon(fold, quiet)).child(label(shelf.title().to_owned())).child(count)
             }
             Row::Thread { machine, thread, project } => {
                 let at = ThreadAt::new(*machine, thread.id);

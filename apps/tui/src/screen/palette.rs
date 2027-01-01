@@ -1,6 +1,6 @@
 //! Search resolves commands before covering the current view. Check the target again after uncovering it.
 use super::*;
-use lithium_client::listing::NEW_THREAD;
+use lithium_client::listing::{NEW_THREAD, Shelf};
 use lithium_client::search::{self as searching, Here, KeysOrigin, Offered, Standing};
 
 pub(super) fn listen(screen: &Rc<RefCell<Screen>>) {
@@ -31,7 +31,7 @@ impl Origin {
                 "Project actions",
                 &[NewThread, RenameProject, LocateProject, ProjectSettings, AddToMachine, RemoveProject],
             ),
-            (_, Some(Spot::Settled)) => ("Settled threads", &[ArchiveSettled]),
+            (_, Some(Spot::Shelf(Shelf::Settled))) => ("Settled threads", &[ArchiveSettled]),
             (_, Some(Spot::Draft(_))) => ("Draft actions", &[NewThread, Delete]),
             (Layer::Pane(Companion::Terminal(_)), _) => (
                 "Terminal actions",

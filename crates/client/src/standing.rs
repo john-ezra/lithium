@@ -74,11 +74,9 @@ impl ThreadStanding {
         }
     }
 
-    /// The mark a list draws for a thread that stands so, with a reply its user has `unseen`: the reply takes the mark
-    /// from work that goes on and from a terminal left open, until it is read, and then the ongoing activity shows
-    /// again.
+    /// An unread reply takes the mark from ongoing work, including a child's last known activity after a disconnect.
     pub fn marked(self, unseen: bool) -> Self {
-        match unseen && (self.turns() || self == Self::TerminalOpen) {
+        match unseen && (self.turns() || matches!(self, Self::TerminalOpen | Self::Unconfirmed)) {
             true => Self::Done,
             false => self,
         }
@@ -88,9 +86,8 @@ impl ThreadStanding {
     /// with the idle, so that a link that drops puts none of its machine's threads among those that wait on their user.
     pub fn status(self) -> Status {
         match self {
-            Self::In(ThreadState::Asking | ThreadState::Failed) | Self::TerminalBlocked | Self::Done => {
-                Status::NeedsYou
-            }
+            Self::In(ThreadState::Asking) | Self::TerminalBlocked => Status::NeedsYou,
+            Self::In(ThreadState::Failed) | Self::Done => Status::Unread,
             Self::Running | Self::In(ThreadState::Working | ThreadState::Waiting) => Status::Working,
             Self::Deleting | Self::Unconfirmed | Self::TerminalOpen | Self::In(ThreadState::Idle) => Status::Idle,
         }
@@ -131,9 +128,9 @@ impl ThreadStanding {
             _ if deleting => Self::Deleting,
             Some(ActivityKind::Asking) => Self::In(ThreadState::Asking),
             Some(ActivityKind::TerminalBlocked) => Self::TerminalBlocked,
+            _ if state == ThreadState::Failed && unseen => Self::In(ThreadState::Failed),
             _ if !current && unseen => Self::Done,
             _ if !current => Self::Unconfirmed,
-            _ if state == ThreadState::Failed && unseen => Self::In(ThreadState::Failed),
             _ if state == ThreadState::Working => Self::In(ThreadState::Working),
             Some(ActivityKind::Unconfirmed) => Self::Unconfirmed,
             Some(ActivityKind::Waiting) => Self::In(ThreadState::Waiting),
@@ -174,22 +171,23 @@ impl ThreadStanding {
     }
 }
 
-/// What a list that groups its threads by status lists a thread under, in the order it lists the groups: those that
-/// wait on their user, those at work, and the rest.
+/// What the user can do next, in the order the list shows the groups.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     NeedsYou,
-    Working,
+    Unread,
     Idle,
+    Working,
 }
 
 impl Status {
-    pub const ALL: [Self; 3] = [Self::NeedsYou, Self::Working, Self::Idle];
+    pub const HEADINGS: [Self; 3] = [Self::NeedsYou, Self::Unread, Self::Idle];
 
     /// The group's heading.
     pub fn title(self) -> &'static str {
         match self {
             Self::NeedsYou => "Needs you",
+            Self::Unread => "Unread",
             Self::Working => "Working",
             Self::Idle => "Idle",
         }

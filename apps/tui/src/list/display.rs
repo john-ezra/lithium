@@ -5,7 +5,7 @@ use crate::fit::{columns, cut_end, one_line, span_columns, wrapped};
 use crate::theme::toned;
 use lithium_client::data::ThreadSummary;
 use lithium_client::family::Activity;
-use lithium_client::listing::{self, By, DRAFT, NEW_THREAD, NO_THREADS, Row, SETTLED, UNTITLED};
+use lithium_client::listing::{self, By, DRAFT, NEW_THREAD, NO_THREADS, Row, UNTITLED};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::palette::Tone;
 use lithium_client::standing::ThreadStanding;
@@ -127,9 +127,12 @@ impl List {
             }
             return None;
         }
+        let (rows, fixed) = rows.split_at(listing.footer(&rows, room));
+        let gap = self.column && !fixed.is_empty() && room > fixed.len() + 2;
+        let available = room - fixed.len() - usize::from(gap);
         let mut lines: Vec<Option<&Row>> = Vec::new();
-        for row in &rows {
-            let heads = matches!(row, Row::Project(..) | Row::Status(_) | Row::Settled { .. });
+        for row in rows {
+            let heads = matches!(row, Row::Project(..) | Row::Status(_) | Row::Shelf { .. });
             if self.column && heads && !lines.is_empty() {
                 lines.push(None);
             }
@@ -142,18 +145,23 @@ impl List {
                 (Some(Row::Project(..) | Row::Status(_)), Some(Row::Thread { .. } | Row::Draft { .. })) => at - 1,
                 _ => at,
             };
-            (kept, from..at + 1)
+            let end = match lines[at] {
+                Some(Row::Shelf { open: true, count, .. }) => at + (count + 1).min(available),
+                _ => at + 1,
+            };
+            (kept, from..end)
         });
-        let first = self.window.show(lines.len(), room, kept).start;
+        let first = self.window.show(lines.len(), available, kept).start;
         let from = first + usize::from(lines.get(first).is_some_and(Option::is_none));
+        let shown = &lines[from..lines.len().min(from + available)];
         let mut spinning = Vec::new();
-        let (drawn, mut shelf, mut marked) = (lines.len().saturating_sub(from).min(room), None, None);
-        for (at, line) in lines.iter().skip(from).take(room).enumerate() {
+        let (drawn, mut shelf, mut marked) = (shown.len() + fixed.len(), None, None);
+        for (at, line) in shown.iter().copied().chain(fixed.iter().map(Some)).enumerate() {
             let Some(row) = line else {
                 self.body.add(&View::new(app).height(1).shrink(0.0));
                 continue;
             };
-            if let Row::Settled { .. } = row {
+            if shelf.is_none() && matches!(row, Row::Shelf { .. }) {
                 self.body.add(&View::new(app).grow(1.0));
                 shelf = Some(at);
             }
@@ -209,8 +217,8 @@ impl List {
                     view.add(&Text::new(app, on).fg(theme.muted).wrap(WrapMode::None));
                     view.add(&Text::new(app, says).fg(toned(&theme, tone)).wrap(WrapMode::None));
                 }
-                Row::Settled { count, open, .. } => {
-                    let shelf = format!("{} {SETTLED} {count}", if *open { "▾" } else { "▸" });
+                Row::Shelf { shelf, count, open } => {
+                    let shelf = format!("{} {} {count}", if *open { "▾" } else { "▸" }, shelf.title());
                     let shelf = cut_end(app, &shelf, across);
                     view.add(&Text::new(app, shelf).fg(theme.muted).grow(1.0).wrap(WrapMode::None));
                 }
@@ -218,7 +226,7 @@ impl List {
                     // Reading a reply reveals whatever still runs. The dot itself never joins the spinner.
                     let at = ThreadAt::new(*machine, thread.id);
                     let unseen = listing.unseen(at, thread);
-                    let stands = if narrow && unseen {
+                    let stands = if self.listed_by() == By::Project && narrow && unseen {
                         ThreadStanding::Done
                     } else {
                         let stands = self.row_stands(&list, family.activity(&list, at), *machine, thread, unseen);
