@@ -259,11 +259,18 @@ Create recurring prompts under **Settings > Scheduled tasks**. Choose **New task
 
 A workflow runs a job whose order is fixed: which agents start and with what brief, which files it reads and commands it runs between them, and where you are asked. Lithium follows the order itself, so no agent has to remember it. You can start one from the terminal app or the desktop app.
 
-1. Ask an agent in the project to write one, such as "Make a workflow that fixes the bug I describe, runs the tests, sends failures back to the same agent up to three times, and asks me before it commits." The agent saves it with the project, on that machine. Ask the same way to list, change, or remove workflows.
+1. Ask an agent in the project to write one, such as "Make a workflow that fixes the bug I describe, runs the tests, sends failures back to the same agent up to three times, and asks me before it commits." The agent saves it with the project. Ask the same way to list, change, or remove workflows.
 2. Start a new thread in the project, press `Leader a m`, and choose the workflow under **Workflow**. Your message is its task.
 3. Follow it like any other thread. **Details** shows its steps under **Tasks** and each agent it started as a subagent.
 
 If the daemon restarts in the middle, the run goes on without being asked. What had finished is not done again; an agent or a command that was at work is started again. To run the workflow once more, send another message in the thread.
+
+In a [group](MACHINES.md), a project's workflows are on every Controller and Both machine, and each keeps its own copy. You can run or change one while the other machines are out of reach. The change reaches them when the machines reconnect. Lithium matches projects by their Git remote, so the workflows of a folder without one stay on that machine. A workflow never starts by arriving: it runs when you or a scheduled task starts it.
+
+- **Changed on two machines while apart.** Both versions stay. The later one keeps its place and the other is listed beside it with a number after its name, as in "Fix and review 2". Ask an agent to combine them or remove one.
+- **Removed on one machine and changed on another while apart.** The changed workflow stays.
+- **Changed during a run.** The run finishes with the script it started with.
+- **Project removed from one machine.** Its workflows stay with the project on the others, and come back if you add it again.
 
 Agents in a workflow get the permissions you gave its thread. Unless that is **Full access**, you are asked before each command. A workflow reads files in the thread's folder without asking, and none outside it, so ask for one that uses `read` rather than a command to look at a file.
 
