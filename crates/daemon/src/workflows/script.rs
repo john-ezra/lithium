@@ -58,12 +58,16 @@ pub(crate) struct Declared {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Call {
-    Step(String),
     Agent(AgentCall),
     Run { command: String },
     Read { path: String },
     Ask { title: String, choices: Vec<String> },
     Say(String),
+}
+
+enum Requested {
+    Step(String),
+    Call(Call),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -115,6 +119,7 @@ pub(crate) enum Ending {
 }
 
 pub(crate) enum Said {
+    Step(String, oneshot::Sender<Answer>),
     Called(Call, oneshot::Sender<Answer>),
     Ended(Ending),
 }
@@ -265,7 +270,7 @@ impl Engine {
                         let steps = declaration.borrow();
                         let declared = steps.as_ref().map_or(&[][..], |declaration| &declaration.declared.steps);
                         match &call {
-                            Call::Step(step) if !declared.contains(step) => {
+                            Requested::Step(step) if !declared.contains(step) => {
                                 Err(format!("step \"{step}\" is not among the steps the workflow declares"))
                             }
                             _ => Ok(call),
@@ -285,7 +290,10 @@ impl Engine {
                         tighten(&lua, &limits)?;
                     }
                     let (answering, answer) = oneshot::channel();
-                    let _ = saying.send(Said::Called(call, answering));
+                    let _ = saying.send(match call {
+                        Requested::Step(step) => Said::Step(step, answering),
+                        Requested::Call(call) => Said::Called(call, answering),
+                    });
                     // Never answered, as once the run is over, it waits until the thread ends.
                     let Ok(answer) = answer.await else { return std::future::pending().await };
                     limits.since.set(Instant::now());
@@ -412,7 +420,7 @@ fn read_declaration(name: Value, declared: Value, body: Value) -> Result<Declara
     Ok(Declaration { declared: Declared { name, steps }, body })
 }
 
-fn read_call(name: &str, first: Value, second: Value) -> Result<Call, String> {
+fn read_call(name: &str, first: Value, second: Value) -> Result<Requested, String> {
     let text = |value: Value, what: &str| match value {
         Value::String(text) => Ok(text.to_string_lossy()),
         other => Err(format!("{name} takes {what}, as text, not a {}", other.type_name())),
@@ -421,8 +429,10 @@ fn read_call(name: &str, first: Value, second: Value) -> Result<Call, String> {
         Value::Table(table) => Ok(table),
         other => Err(format!("{name} takes a table, not a {}", other.type_name())),
     };
-    Ok(match name {
-        "step" => Call::Step(text(first, "a step's name")?),
+    if name == "step" {
+        return Ok(Requested::Step(text(first, "a step's name")?));
+    }
+    Ok(Requested::Call(match name {
         "say" => Call::Say(text(first, "what to say")?),
         "run" => {
             let command = text(first, "a command")?;
@@ -473,7 +483,7 @@ fn read_call(name: &str, first: Value, second: Value) -> Result<Call, String> {
             }
             Call::Agent(call)
         }
-    })
+    }))
 }
 
 /// A table of named fields. One it does not take is refused by name, since a misspelled one would otherwise do nothing

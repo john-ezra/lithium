@@ -142,7 +142,7 @@ impl OutputTail {
 
 /// Takes out escape sequences, one cut off at the end included, and every control character but a tab and the ends of
 /// lines.
-fn without_terminal_control(text: &str) -> String {
+pub(crate) fn without_terminal_control(text: &str) -> String {
     let (mut kept, mut chars) = (String::with_capacity(text.len()), text.chars().peekable());
     while let Some(char) = chars.next() {
         match char {

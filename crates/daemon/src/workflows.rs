@@ -17,7 +17,7 @@ use crate::thread::{ListChange, ListSender};
 use lithium_protocol::{Model, ModelList, ProjectId, SendId, WORKFLOW_AGENT};
 use runner::Runner;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -178,9 +178,9 @@ fn listed(held: &WorkflowsFile) -> ModelList {
     };
     ModelList::Listed {
         models: held.workflows.iter().map(model).collect(),
-        options: HashMap::new().into_iter().collect(),
+        options: BTreeMap::new(),
         default: None,
-        resolved: HashMap::new().into_iter().collect(),
+        resolved: BTreeMap::new(),
     }
 }
 

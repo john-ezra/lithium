@@ -176,60 +176,40 @@ impl Journal {
         true
     }
 
-    /// Must be called inside a Tokio runtime.
-    pub(crate) fn keep(&self, kept: &str) -> bool {
+    fn append(&self, change: Change) -> bool {
         let mut open = lock(&self.0);
         if open.closed {
             return false;
         }
         open.end_run();
-        open.pending.extend(encode(&Change::Kept(AgentSessionState { kept: kept.to_owned() })));
+        open.pending.extend(encode(&change));
         let _ = open.catch_up();
         true
+    }
+
+    /// Must be called inside a Tokio runtime.
+    pub(crate) fn keep(&self, kept: &str) {
+        self.append(Change::Kept(AgentSessionState { kept: kept.to_owned() }));
     }
 
     /// Records nothing once the store has closed. Must be called inside a Tokio runtime.
     pub(crate) fn activity(&self, activity: Activity) {
-        let mut open = lock(&self.0);
-        if open.closed {
-            return;
-        }
-        open.end_run();
-        open.pending.extend(encode(&Change::Activity(activity)));
-        let _ = open.catch_up();
+        self.append(Change::Activity(activity));
     }
 
     /// Must be called inside a Tokio runtime.
     pub(crate) fn used(&self, used: &Used) -> bool {
-        let mut open = lock(&self.0);
-        if open.closed {
-            return false;
-        }
-        open.end_run();
-        open.pending.extend(encode(&Change::Used(used.clone())));
-        let _ = open.catch_up();
-        true
+        self.append(Change::Used(used.clone()))
     }
 
     /// Must be called inside a Tokio runtime.
     pub(crate) fn hand_over(&self, message: ItemId) -> Result<(), String> {
-        self.write_whole(&Change::HandedOver(HandedOver { message, stopped: false })).map_err(|unrecorded| {
-            match unrecorded {
-                RecordFailure::Closed => "the daemon is stopping".to_owned(),
-                RecordFailure::Failed(why) => why,
-            }
-        })
+        self.write_whole(&Change::HandedOver(HandedOver { message, stopped: false })).map_err(String::from)
     }
 
     /// That the turn `opening` opened ended only because the daemon stopped. Must be called inside a Tokio runtime.
     pub(crate) fn stopped(&self, opening: ItemId) {
-        let mut open = lock(&self.0);
-        if open.closed {
-            return;
-        }
-        open.end_run();
-        open.pending.extend(encode(&Change::HandedOver(HandedOver { message: opening, stopped: true })));
-        let _ = open.catch_up();
+        self.append(Change::HandedOver(HandedOver { message: opening, stopped: true }));
     }
 
     /// As [`Self::record_whole`], of what a workflow's run goes on from after a restart.

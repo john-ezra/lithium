@@ -2,7 +2,7 @@
 //! acts on either through here, so that the same rules hold for both.
 
 use super::Caller;
-use super::mcp::{Failure, NOT_ACTIVE};
+use super::mcp::Failure;
 use crate::delegation::remote::Reached;
 use crate::delegation::{self, Author};
 use crate::thread::{SentMessage, Thread};
@@ -248,9 +248,7 @@ impl Target {
                 (Delivered { item: taken.message, joined: taken.joined }, taken.task)
             }
             Self::There(far) => {
-                let not_active =
-                    || Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() };
-                let parent = caller.daemon.thread(caller.thread).ok_or_else(not_active)?;
+                let parent = caller.own()?;
                 far.send(&caller.daemon, &parent, text, steer, restart).await?.ok_or(gone)?
             }
         };

@@ -9,6 +9,7 @@ async fn said_by(body: &str) -> Vec<String> {
                 said.push(text);
                 let _ = answering.send(Answer::Done);
             }
+            Said::Step(step, _) => panic!("it entered step {step:?}"),
             Said::Called(call, _) => panic!("it asked for {call:?}"),
             Said::Ended(ending) => {
                 assert_eq!(ending, Ending::Finished);

@@ -70,7 +70,6 @@ fn input() -> Value {
 
 fn launch(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
-        let refused = |refusal: delegation::Refusal| Failure { code: refusal.code, message: refusal.message };
         let model = object(&arguments, "modelSelection")?;
         let strategy = object(&arguments, "workspaceStrategy")?;
         let message = text(&arguments, "message", MESSAGE_LIMIT)?.filter(|message| !message.trim().is_empty());
@@ -107,12 +106,11 @@ fn launch(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         }
         let mode = runtime_mode(&arguments)?.unwrap_or(held.mode);
         let plan = interaction_mode(&arguments)?.unwrap_or(held.plan);
-        delegation::within(&held, mode, plan).map_err(refused)?;
+        delegation::within(&held, mode, plan)?;
         let asked_by = AskedBy::agent(&held);
         let asked = ModelRequest { model: text(&model, "model", usize::MAX)?, options: options(&model)? };
         let same_agent = (agent == caller_agent).then_some(&held);
-        let settled = asked.settle_here(&caller.daemon, &agent, same_agent).await;
-        let (model, options) = settled.map_err(refused)?;
+        let (model, options) = asked.settle_here(&caller.daemon, &agent, same_agent).await?;
         let selection = caller.daemon.agents().chooses(&agent).then_some(Selection { model, mode, plan, options });
         let unnamed = |error: std::io::Error| Failure {
             code: "internal_error",

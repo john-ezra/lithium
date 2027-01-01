@@ -260,7 +260,7 @@ pub(crate) async fn revalidate(
     if let Some(validator) = &validator {
         args.extend(["--header", validator]);
     }
-    let ran = git.program_keeping("gh", folder, &args, None, quiet, LIMIT, PRINTED).await?;
+    let ran = gh_ran(git, folder, &args, None, PRINTED).await?;
     let printed = String::from_utf8_lossy(&ran.stdout);
     // `gh` fails on any answer but a success, a 304 included, which it still prints the head of.
     let (head, body) = printed.split_once("\r\n\r\n").unwrap_or((&printed, ""));
@@ -275,10 +275,7 @@ pub(crate) async fn revalidate(
             });
             Ok(Revalidation::Changed { etag, body: body.to_owned() })
         }
-        _ => Err(match String::from_utf8_lossy(&ran.stderr).trim() {
-            "" => format!("GitHub CLI failed with code {}.", ran.status.code().unwrap_or(-1)),
-            said => format!("GitHub CLI failed: {said}"),
-        }),
+        _ => Err(failed(&ran)),
     }
 }
 

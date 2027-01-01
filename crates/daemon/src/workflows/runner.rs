@@ -139,25 +139,26 @@ impl<'a> Run<'a> {
                 said = playing.next() => said,
                 () = interrupted(self.turn) => return Ok(None),
             };
-            let (call, answering) = match said {
-                Said::Called(call, answering) => (call, answering),
+            match said {
+                Said::Step(step, answering) => {
+                    made += 1;
+                    self.enter(&step);
+                    let _ = answering.send(Answer::Done);
+                }
+                Said::Called(call, answering) => {
+                    made += 1;
+                    let Some(answer) = self.answer(&call, vec![made]).await? else { return Ok(None) };
+                    // Heard by a script that has ended by itself, whose ending comes next.
+                    let _ = answering.send(answer);
+                }
                 Said::Ended(_) if !self.past.is_empty() => return Err(TurnFailed(CHANGED.to_owned())),
                 Said::Ended(ending) => return Ok(Some(ending)),
-            };
-            made += 1;
-            let at = vec![made];
-            let Some(answer) = self.answer(&call, at).await? else { return Ok(None) };
-            // Heard by a script that has ended by itself, whose ending comes next.
-            let _ = answering.send(answer);
+            }
         }
     }
 
     /// `None` once the user has interrupted.
     async fn answer(&mut self, call: &Call, at: Vec<u32>) -> Result<Option<Answer>, TurnFailed> {
-        if let Call::Step(step) = call {
-            self.enter(step);
-            return Ok(Some(Answer::Done));
-        }
         let asked = digest(call);
         if let Some(past) = self.past.pop_front() {
             if past.at != at || past.asked != asked {
@@ -178,7 +179,6 @@ impl<'a> Run<'a> {
             Call::Run { command } => self.run(command).await,
             Call::Read { path } => Ok(self.read(path).await),
             Call::Agent(call) => self.agent(call, &at).await,
-            Call::Step(_) => Ok(Answer::Done),
         };
         let Ok(answer) = carried_out else { return Ok(None) };
         on_file(self.turn.record_run(RunLine::Answered(Answered { at, asked, answer: answer.clone() }))).await?;
@@ -354,16 +354,11 @@ impl<'a> Run<'a> {
         };
         let item = self.turn.start_item(ItemKind::ToolCall, &format!("Agent {named}"));
         self.turn.give_input(&item, ItemInput::Tool(json!({"brief": call.brief}).to_string())).await;
-        let answer = match self.agent_reply(call, at).await? {
-            Ok((reply, thread)) => Answer::Agent { reply, thread },
-            Err(why) => Answer::Refused(why),
+        let (said, failed, answer) = match self.agent_reply(call, at).await? {
+            Ok((reply, thread)) => (reply.as_bytes().to_vec(), false, Answer::Agent { reply, thread }),
+            Err(why) => (why.as_bytes().to_vec(), true, Answer::Refused(why)),
         };
-        let (said, failed) = match &answer {
-            Answer::Agent { reply, .. } => (reply, false),
-            Answer::Refused(why) => (why, true),
-            _ => return Ok(answer),
-        };
-        let _ = self.turn.attach(&item, "text/markdown", said.clone().into_bytes()).await;
+        let _ = self.turn.attach(&item, "text/markdown", said).await;
         match failed {
             true => self.turn.fail(item),
             false => self.turn.complete(item),

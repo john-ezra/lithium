@@ -11,12 +11,12 @@ use std::time::Duration;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attached {
     pub name: String,
-    pub media_type: String,
+    pub(crate) media_type: String,
     /// On the daemon's machine.
     pub path: PathBuf,
     /// In bytes.
-    pub size: u64,
-    pub pasted: bool,
+    pub(crate) size: u64,
+    pub(crate) pasted: bool,
 }
 
 impl Attached {
@@ -28,16 +28,16 @@ impl Attached {
     }
 
     /// As the user's client said.
-    pub fn is_image(&self) -> bool {
+    pub(crate) fn is_image(&self) -> bool {
         self.media_type.starts_with("image/")
     }
 
     /// Without parameters, in lower case, as `text/plain` of `text/plain; charset=utf-8`.
-    pub fn essence(&self) -> String {
+    pub(crate) fn essence(&self) -> String {
         self.media_type.split(';').next().unwrap_or_default().trim().to_lowercase()
     }
 
-    pub fn is_native_image(&self) -> bool {
+    pub(crate) fn is_native_image(&self) -> bool {
         self.is_image() && NATIVE_IMAGES.contains(&self.essence().as_str())
     }
 
@@ -49,7 +49,7 @@ impl Attached {
         })
     }
 
-    pub async fn base64(&self) -> Result<String, String> {
+    pub(crate) async fn base64(&self) -> Result<String, String> {
         Ok(Bytes(self.read().await?).base64())
     }
 
@@ -133,7 +133,7 @@ pub(crate) async fn kept_to_name(store: &Store, attachments: &[Attachment]) -> V
 
 /// Each file is pointed to, whatever else the agent is handed of it, and an image the text places by the words that
 /// place it.
-pub fn with_paths(text: &str, attached: &[Attached]) -> String {
+pub(crate) fn with_paths(text: &str, attached: &[Attached]) -> String {
     let named: Vec<usize> = lithium_protocol::image_markers(text).into_iter().map(|(_, number)| number).collect();
     let (mut with, mut images) = (text.to_owned(), 0);
     for file in attached {
@@ -150,18 +150,18 @@ pub fn with_paths(text: &str, attached: &[Attached]) -> String {
 
 /// A piece of a message's text, or the file at a place among those attached to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Piece<'a> {
+pub(crate) enum Piece<'a> {
     Text(&'a str),
     Image(usize),
 }
 
 /// A message's text as an agent is handed it.
-pub struct Placed<'a> {
+pub(crate) struct Placed<'a> {
     /// In the order read, and the text pieces together are the text.
-    pub pieces: Vec<Piece<'a>>,
+    pub(crate) pieces: Vec<Piece<'a>>,
     /// Those the text does not place, which the agent is handed after the ones it does, or where it takes a message's
     /// images when none is placed.
-    pub unplaced: Vec<usize>,
+    pub(crate) unplaced: Vec<usize>,
 }
 
 /// `text` in pieces about the images it places, of those at `inline` among `attached`, which are the ones the agent
@@ -172,7 +172,7 @@ pub struct Placed<'a> {
 /// An agent may tell a message's images apart by counting them, as Antigravity does, whatever stands beside each. So
 /// the text places them only where that hands them over in the order of their numbers, those it does not place last,
 /// and otherwise places none.
-pub fn placed<'a>(text: &'a str, attached: &[Attached], inline: &[usize]) -> Placed<'a> {
+pub(crate) fn placed<'a>(text: &'a str, attached: &[Attached], inline: &[usize]) -> Placed<'a> {
     let images: Vec<usize> = (0..attached.len()).filter(|&at| attached[at].is_image()).collect();
     // Where the text first names each, in the order read.
     let mut named: Vec<(usize, usize)> = Vec::new();
