@@ -61,6 +61,7 @@ pub(crate) enum Call {
     Step(String),
     Agent(AgentCall),
     Run { command: String },
+    Read { path: String },
     Ask { title: String, choices: Vec<String> },
     Say(String),
 }
@@ -92,6 +93,10 @@ pub(crate) enum Answer {
         /// Whether the user allowed the command for the rest of the run.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         allowed: bool,
+    },
+    Read {
+        /// None where there was no such file.
+        text: Option<String>,
     },
     Asked {
         /// None where the user wrote an answer of their own.
@@ -371,6 +376,7 @@ fn answered(lua: &Lua, answer: Answer) -> mlua::Result<MultiValue> {
     match answer {
         Answer::Done => return true.into_lua_multi(lua),
         Answer::Refused(why) => return (false, why).into_lua_multi(lua),
+        Answer::Read { text } => return (true, text).into_lua_multi(lua),
         Answer::Agent { reply, thread } => {
             told.set("reply", reply)?;
             told.set("thread", thread.0.to_string())?;
@@ -428,6 +434,7 @@ fn read_call(name: &str, first: Value, second: Value) -> Result<Call, String> {
             }
             Call::Run { command }
         }
+        "read" => Call::Read { path: text(first, "a file's path")? },
         "ask" => {
             let asked = Fields::new("ask", table(first)?, &["title", "choices"])?;
             let title = asked.text("title")?.ok_or("ask needs a title, which is the question")?;
