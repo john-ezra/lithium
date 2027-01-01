@@ -36,7 +36,7 @@ end)
   - `thread = earlier.thread` sends the brief to an agent this workflow started before, which remembers the conversation. Give only `brief` with it.
   - `title` names it for the user.
   - `agent`, `model` and `options` (such as `{effort = "high"}`) choose what it runs on, by the ids the `orchestrator_capabilities` tool lists. Leave them out to use the project's own choice.
-- `run_workflow{name = ..., task = ...}` runs another workflow of this project and waits for it, as [below](#running-another-workflow). It returns `{result, stopped, thread}`.
+- `run_workflow{name = ..., task = ...}` runs another workflow of this project and waits for it, as [below](#running-another-workflow). It returns `{result, stopped}`.
 - `run(command)` runs a command line in the user's shell, in the run's folder, and waits for it. It returns `{ok, code, output}`. `output` is what it printed to both outputs, its last 64 KB, without the final newline. A command that exits with another code than 0 is not an error: look at `ok`. Unless the run has full access, the user is asked before each command.
 - `read(path)` returns the text of a file in the run's folder, or nil where there is no such file, and never asks the user. An empty file gives `""`, which Lua takes as true. `path` is from the run's folder, such as `"stages/01/CONTRACT.md"`, and one that leads outside it, by `..` or a link too, is an error. So is a folder, a file that is not text, and one over 256 KB: use `run` for those.
 - `ask{title = "Ship it?", choices = {"Yes", "No"}}` asks the user and waits. It returns `{choice, text}`, where both are the choice. The user may write an answer instead: `choice` is then nil and `text` is what they wrote, so test for the choice that lets the run go on.
@@ -49,18 +49,21 @@ An agent or a workflow that fails, a command the user does not allow, a file tha
 
 ## The result
 
-What the function given to `workflow` returns is the run's result: text or a number, shown to the user as the run's last message. Whoever started the run is given it, whether another workflow or an agent. Where the function returns nothing, the last message of `say` is the result. Return whatever a reader needs to go on, since they see none of the run's other messages. Returning anything else, such as a table, fails the run.
+What the function given to `workflow` returns is the run's result: text or a number, shown to the user as the run's last message. Returning anything else, such as a table, fails the run.
+
+- A workflow that runs this one is given exactly what was returned, and nothing where nothing was. It never sees what `say` showed, so return what it needs to go on.
+- An agent that runs this one is told the result too. Where nothing was returned, it is told the last thing the run said, as with any subagent.
 
 ## Running another workflow
 
 ```lua
 local checked = run_workflow{name = "Check", task = "Check the module billing."}
 if checked.stopped then stop("Nothing to release: " .. checked.stopped) end
-say(checked.result or "The check said nothing.")
+if (checked.result or "") ~= "" then error("The check found problems:\n\n" .. checked.result) end
 ```
 
 - `name` is the workflow's name as the project lists it, and `task` is the text its function is given. `title` names the run for the user, who sees it as a subagent of this one.
-- `result` is the run's [result](#the-result), or nil where it had none. `stopped` is the reason where the run ended itself with `stop`, and nil otherwise; `result` is then nil.
+- `result` is what the other workflow's function returned, as text: nil where it returned nothing, and `""`, which Lua takes as true, where it returned empty text, as a command that printed nothing gives. What it said with `say` is never in it. `stopped` is the reason where the run ended itself with `stop`, and nil otherwise; `result` is then nil.
 - A run that fails, or that the user stops, raises an error here with the reason, as an agent that fails does. So does a name the project does not have.
 - It works in the same folder and with the same permissions as this run. Ending this run ends it too.
 - A workflow cannot run itself, whether directly or through another one it runs. Use a loop.
@@ -70,7 +73,7 @@ say(checked.result or "The check said nothing.")
 ## Starting a workflow
 
 - On a schedule: `schedule_task` with `workflowId`, and the task as its `prompt`. Each run is a new thread. Nobody may be there to answer `ask`, so leave it out of a workflow meant for a schedule.
-- From an agent: `delegate_task` with `agent` set to `workflow` and `model` to the workflow's id under `target`. `task` is its task, and the run's [result](#the-result) comes back as any subagent's does.
+- From an agent: `delegate_task` with `agent` set to `workflow` and `model` to the workflow's id under `target`. `task` is its task, and the run's [result](#the-result), or that it stopped and why, comes back as any subagent's reply does.
 
 ## Several at once
 

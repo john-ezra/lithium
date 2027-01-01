@@ -19,6 +19,7 @@ use crate::daemon::Daemon;
 use crate::machines::Machines;
 use crate::store::Store;
 use crate::thread::{Changes, TaskStart, Thread};
+use crate::workflows;
 use lithium_protocol::{
     At, Attachment, Ended, Item, ItemId, ItemKind, ModelList, NewWorktree, RuntimeMode, Selection, SendId, Streamed,
     Task, TaskOutcome, TaskStatus, Thread as Snapshot, ThreadId, ThreadOutline, ThreadState, WORKFLOW_AGENT, Workflow,
@@ -33,9 +34,6 @@ use tokio::sync::broadcast::error::RecvError;
 const WAKE_BUDGET: usize = 16_000;
 
 const STOPPED_BEFORE_STARTING: &str = "The daemon stopped before this task's child thread was made.";
-
-/// The reply of a child that said nothing.
-pub(crate) const NO_RESULT: &str = "Child task completed without an assistant result.";
 
 pub(crate) struct DelegationRequest {
     pub task: String,
@@ -358,8 +356,9 @@ fn part(thread: &Snapshot, message: Option<SendId>) -> Option<&[Item]> {
 }
 
 /// Read from the task's [`part`] of `thread` alone, which has settled. A program's stderr is told only to the child's
-/// user, so a failure holding it is told as the program having stopped.
-fn outcome(thread: &Snapshot, message: Option<SendId>) -> TaskOutcome {
+/// user, so a failure holding it is told as the program having stopped. `ended` is how a workflow's run last ended in
+/// the thread, and the item that opened that run's turn.
+fn outcome(thread: &Snapshot, message: Option<SendId>, ended: Option<(ItemId, workflows::RunEnd)>) -> TaskOutcome {
     let interrupted = || "Child task ended with status interrupted.".to_owned();
     let Some(items) = part(thread, message) else {
         return TaskOutcome { status: TaskStatus::Interrupted, text: interrupted(), ran: None };
@@ -387,7 +386,19 @@ fn outcome(thread: &Snapshot, message: Option<SendId>) -> TaskOutcome {
         Some(last) if matches!(last.kind, ItemKind::Interruption | ItemKind::Setup) => {
             (TaskStatus::Interrupted, replied(items).unwrap_or_else(interrupted))
         }
-        _ => (TaskStatus::Completed, replied(items).unwrap_or_else(|| NO_RESULT.to_owned())),
+        _ => {
+            let of_this =
+                |(turn, _): &(ItemId, workflows::RunEnd)| items.first().is_some_and(|first| turn.0 >= first.id.0);
+            let text = ended.filter(of_this).and_then(|(_, ended)| match ended.told() {
+                None if ended.result.is_some() => Some("The workflow returned an empty text.".to_owned()),
+                told => told,
+            });
+            let text = text.or_else(|| replied(items));
+            (
+                TaskStatus::Completed,
+                text.unwrap_or_else(|| "Child task completed without an assistant result.".to_owned()),
+            )
+        }
     };
     TaskOutcome { status, text, ran: thread.settings.model.as_deref().map(str::to_owned) }
 }

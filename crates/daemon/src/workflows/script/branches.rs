@@ -3,6 +3,7 @@
 //! second branch of its third call is at `[3, 2]`, so a call's place, and with it its answer on record, never depends
 //! on which branch got there first.
 
+use super::super::record::RunEnd;
 use super::{Answer, Called, Declaration, Ending, Engine, Moved, Said, read_call, said};
 use mlua::thread::ThreadStatus;
 use mlua::{Function, IntoLuaMulti, Lua, MultiValue, Table, Thread, Value};
@@ -199,18 +200,15 @@ impl<'a> Branches<'a> {
 
 /// What the script's function returned, as the result of its run.
 fn result(returned: Value) -> Result<Option<String>, String> {
-    let text = match returned {
-        Value::Nil => return Ok(None),
-        Value::String(text) => text.to_string_lossy(),
-        Value::Integer(_) | Value::Number(_) => returned.to_string().map_err(|error| said(&error))?,
-        other => {
-            return Err(format!(
-                "The workflow returned a {}. What a workflow returns is its result, which is text.",
-                other.type_name()
-            ));
-        }
-    };
-    Ok(Some(text).filter(|text| !text.trim().is_empty()))
+    match returned {
+        Value::Nil => Ok(None),
+        Value::String(text) => Ok(Some(text.to_string_lossy())),
+        Value::Integer(_) | Value::Number(_) => returned.to_string().map(Some).map_err(|error| said(&error)),
+        other => Err(format!(
+            "The workflow returned a {}. What a workflow returns is its result, which is text.",
+            other.type_name()
+        )),
+    }
 }
 
 fn told(all: usize, failed: &BTreeMap<u32, String>) -> String {
@@ -249,10 +247,9 @@ fn answered(lua: &Lua, answer: Answer) -> mlua::Result<MultiValue> {
             told.set("reply", reply)?;
             told.set("thread", thread.0.to_string())?;
         }
-        Answer::Workflow { result, stopped, thread } => {
+        Answer::Workflow(RunEnd { result, stopped }) => {
             told.set("result", result)?;
             told.set("stopped", stopped)?;
-            told.set("thread", thread.0.to_string())?;
         }
         Answer::Ran { code, output, .. } => {
             told.set("ok", code == Some(0))?;

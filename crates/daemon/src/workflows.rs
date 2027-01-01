@@ -7,7 +7,7 @@ mod runner;
 mod script;
 mod shared;
 
-pub(crate) use record::{RecordedRun, RunLine};
+pub(crate) use record::{RecordedRun, RunEnd, RunLine};
 pub(crate) use script::Declared;
 pub(crate) use shared::Packet;
 

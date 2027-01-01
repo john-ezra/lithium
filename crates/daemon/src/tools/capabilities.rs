@@ -33,7 +33,7 @@ const UNLISTED: &str = "Lithium has not listed this agent's models yet: name one
                         the agent's own default. An option the model does not take is refused, naming those it does.";
 
 const RUNS_A_WORKFLOW: &str = "Not an agent: runs one of this project's workflows, each listed as a model, on this \
-                               machine alone. `task` is its input, and the result is what it returned.";
+                               machine alone. `task` is its input, and you are told what it returned.";
 
 fn call(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {

@@ -14,6 +14,8 @@ pub(crate) enum RunLine {
     Begun(Begun),
     #[serde(rename = "workflow_answered")]
     Answered(Answered),
+    #[serde(rename = "workflow_ended")]
+    Ended(RunEnd),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +36,28 @@ pub(crate) struct Answered {
     /// Tells whether the script asks for the same thing again.
     pub(crate) asked: String,
     pub(crate) answer: Answer,
+}
+
+/// How a run that did not fail ended, written before its turn ends. Whoever started the run goes by this, and never by
+/// what the run said.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RunEnd {
+    /// What the script's function returned, as it returned it. None where it returned nothing, or stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) result: Option<String>,
+    /// The reason the script gave for stopping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stopped: Option<String>,
+}
+
+impl RunEnd {
+    /// In words, where there are any: its result, or that it stopped and why.
+    pub(crate) fn told(&self) -> Option<String> {
+        match &self.stopped {
+            Some(reason) => Some(format!("The workflow stopped: {reason}")),
+            None => self.result.clone().filter(|result| !result.trim().is_empty()),
+        }
+    }
 }
 
 /// A run the daemon stopped in the middle of.

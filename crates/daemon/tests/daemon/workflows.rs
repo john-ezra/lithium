@@ -65,6 +65,8 @@ end)
 
 const OTHER: &str = r#"
 workflow("Other", {steps = {"Agents"}}, function(task)
+  say("Checking...")
+  if task == "find nothing" then return end
   agent{agent = "holding", brief = "quick"}
   run("echo quick >> ran")
   return agent{agent = "holding", brief = "hold " .. task}.reply
@@ -76,7 +78,7 @@ workflow("Holds", {steps = {"Agents"}}, function(task)
   run("echo before >> ran")
   local other = run_workflow{name = "Other", task = task}
   run("echo after >> ran")
-  return "It gave: " .. other.result
+  return "It gave: " .. tostring(other.result)
 end)
 "#;
 
@@ -254,6 +256,15 @@ fn a_workflow_another_started_goes_on_after_a_restart_and_gives_its_result_to_th
     assert_eq!(std::fs::read_to_string(folder.join("ran")).unwrap(), "before\nquick\nafter\n");
     assert_eq!(last_said(&ended), Some("It gave: hold one, answered"));
     assert_eq!(ended.tasks.len(), 1);
+}
+
+#[test]
+fn what_a_workflow_said_is_never_taken_for_its_result_by_the_one_that_started_it() {
+    let (path, briefs) = (SocketPath::new(), Briefs::default());
+    let (run, folder) = holds(&path, &briefs, &["Agents"], STARTS_OTHER);
+    let ended = run.block_on(async { ended(&path, begin(&path, &folder, "find nothing").await).await });
+    assert!(run.stop());
+    assert_eq!(last_said(&ended), Some("It gave: nil"));
 }
 
 #[test]

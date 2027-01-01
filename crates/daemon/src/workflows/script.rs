@@ -5,6 +5,7 @@
 
 mod branches;
 
+use super::record::RunEnd;
 use crate::agent;
 use branches::{Asked, Branches, bodies};
 use lithium_protocol::{ThreadId, WORKFLOW_AGENT};
@@ -106,13 +107,7 @@ pub(crate) enum Answer {
         reply: String,
         thread: ThreadId,
     },
-    Workflow {
-        /// None where it stopped, or ended with nothing said.
-        result: Option<String>,
-        /// The reason it gave.
-        stopped: Option<String>,
-        thread: ThreadId,
-    },
+    Workflow(RunEnd),
     Ran {
         /// None where a signal ended it.
         code: Option<i32>,

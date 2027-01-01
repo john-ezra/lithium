@@ -2,7 +2,7 @@
 //! of it in the conversation, and keeps each answer in the thread's file before the script sees it.
 
 use super::Workflows;
-use super::record::{Answered, Begun, RecordedRun, RunLine, digest};
+use super::record::{Answered, Begun, RecordedRun, RunEnd, RunLine, digest};
 use super::script::{AgentCall, Answer, Call, Called, Ending, Playing, Said};
 use crate::agent::{
     Agent, FromUser, ItemInput, OpenItem, Turn, TurnFailed, TurnFuture, TurnStart, first_line, unsaved,
@@ -10,7 +10,7 @@ use crate::agent::{
 use crate::attachments::with_paths;
 use crate::child::watched::{Stopping, failure, watched};
 use crate::daemon::Daemon;
-use crate::delegation::{self, Author, DelegationRequest, ModelRequest, NO_RESULT, Taken, held_speed, option_ids};
+use crate::delegation::{self, Author, DelegationRequest, ModelRequest, Taken, held_speed, option_ids};
 use crate::setup::shell_command;
 use crate::store::RecordFailure;
 use crate::thread::{SentMessage, Thread};
@@ -35,10 +35,6 @@ const OUTPUT_GIVEN: usize = 64 << 10;
 const WAITING_NAMED: usize = 3;
 
 pub(super) const NAMED: &str = "a workflow's command";
-
-/// What a run that stopped says last, ahead of the reason. Whoever started the run is given that as its result, and a
-/// script that did is told of the stop by it.
-const STOPPED: &str = "The workflow stopped: ";
 
 const CHANGED: &str = "The daemon restarted during this run, and the workflow's script then asked for something else than \
                        it had before, so the run cannot go on. Nothing it had finished was done again.";
@@ -120,18 +116,17 @@ async fn play(
         todo.state = state;
     }
     turn.todos(run.steps);
-    match ended? {
-        None | Some(Ending::Finished(None)) => Ok(()),
-        Some(Ending::Finished(Some(result))) => {
-            turn.say(ItemKind::AssistantText, &result);
-            Ok(())
-        }
-        Some(Ending::Stopped(reason)) => {
-            turn.say(ItemKind::AssistantText, &format!("{STOPPED}{reason}"));
-            Ok(())
-        }
-        Some(Ending::Failed(why)) => Err(TurnFailed(why)),
+    let ended = match ended? {
+        None => return Ok(()),
+        Some(Ending::Finished(result)) => RunEnd { result, stopped: None },
+        Some(Ending::Stopped(reason)) => RunEnd { result: None, stopped: Some(reason) },
+        Some(Ending::Failed(why)) => return Err(TurnFailed(why)),
+    };
+    on_file(turn.record_run(RunLine::Ended(ended.clone()))).await?;
+    if let Some(told) = ended.told() {
+        turn.say(ItemKind::AssistantText, &told);
     }
+    Ok(())
 }
 
 struct Run<'a> {
@@ -361,7 +356,7 @@ impl Hands<'_> {
             Call::Run { command } => self.run(command).await,
             Call::Read { path } => Ok(self.read(path).await),
             Call::Agent(call) => self.agent(call, at).await,
-            Call::Workflow(call) => self.agent(call, at).await.map(of_a_workflow),
+            Call::Workflow(call) => self.agent(call, at).await.map(|answer| self.of_a_workflow(answer)),
         }
     }
 
@@ -561,6 +556,15 @@ impl Hands<'_> {
         })
     }
 
+    /// The thread was made for this one run, so the run that ended in it last is the one asked for.
+    fn of_a_workflow(&self, answer: Answer) -> Answer {
+        let Answer::Agent { thread, .. } = answer else { return answer };
+        match self.daemon.thread(thread).and_then(|child| child.ended_run()) {
+            Some((_, ended)) => Answer::Workflow(ended),
+            None => Answer::Refused("The workflow ended, but Lithium has no record of its result.".to_owned()),
+        }
+    }
+
     /// What the agent replied, and its thread, or why there is no reply. An agent cut off by the daemon's stopping is
     /// given the brief again in the same thread, where it finds what it had done, until one of them ends by itself.
     async fn agent_reply(&self, call: &AgentCall, at: &[u32]) -> Result<Result<(String, ThreadId), String>, Stopped> {
@@ -702,14 +706,6 @@ impl Hands<'_> {
         let ours = child.delegated_from().is_some_and(|from| from.thread == self.turn.thread());
         ours.then_some(child).ok_or_else(|| "That thread is not one this workflow started.".to_owned())
     }
-}
-
-/// A run is over with what it said last, as an agent is.
-fn of_a_workflow(answer: Answer) -> Answer {
-    let Answer::Agent { reply, thread } = answer else { return answer };
-    let stopped = reply.strip_prefix(STOPPED).map(str::to_owned);
-    let result = (stopped.is_none() && reply != NO_RESULT).then_some(reply);
-    Answer::Workflow { result, stopped, thread }
 }
 
 async fn heard(user: &mut mpsc::UnboundedReceiver<FromUser>) -> FromUser {
