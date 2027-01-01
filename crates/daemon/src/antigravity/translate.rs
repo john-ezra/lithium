@@ -645,6 +645,7 @@ impl Configurable {
                                 name: name.unwrap_or_else(|| value.clone()),
                                 id: value,
                                 description: description.unwrap_or_default(),
+                                project: None,
                             })
                             .collect();
                     }

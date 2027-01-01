@@ -16,8 +16,8 @@ use crate::page::Note;
 use lithium_client::changes::Mutations;
 use lithium_client::daemons::{DaemonOffer, Daemons, MachinesListed, NextMessage, Ticket};
 use lithium_client::data::{
-    BranchList, CommandList, GitStanding, ItemId, ModelList, OrganizeAction, PrivateRequest, Project, Selection,
-    SendId, Thread,
+    BranchList, CommandList, GitStanding, ItemId, ModelList, OrganizeAction, PrivateRequest, Project, ProjectId,
+    Selection, SendId, Thread,
 };
 use lithium_client::down;
 use lithium_client::group::GroupKey;
@@ -266,6 +266,14 @@ impl<'a> Model<'a> {
             return Vec::new();
         }
         self.daemons.run_on(self.on)
+    }
+
+    /// The project of the page's thread, or the one its new thread would start in, on the page's machine.
+    pub fn project_shown(&self) -> Option<ProjectId> {
+        match self.shown {
+            Some(at) => Some(self.thread(at)?.project),
+            None => self.daemons.new_project(self.on),
+        }
     }
 
     /// The new thread's project, where another machine could be given it; nothing for a thread.

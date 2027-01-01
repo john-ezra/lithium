@@ -17,7 +17,7 @@ use crate::new_thread::NewThread;
 use crate::revision::Revision;
 use lithium_protocol::{
     Account, Action, BranchList, DefaultModel, Defaults, GitStanding, Head, Model, ModelList, ModelOption, OptionValue,
-    Options, RememberedChoice, RuntimeMode, Selection, Thread,
+    Options, ProjectId, RememberedChoice, RuntimeMode, Selection, Thread, WORKFLOW_AGENT,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -111,6 +111,8 @@ pub trait Facts {
     /// What that next message would run on, where its agent takes a choice.
     fn selection(&self) -> Option<Selection>;
     fn offered(&self, machine: Machine) -> Option<DaemonOffer>;
+    /// The project of the thread shown, or the one the new thread would start in, on the page's machine.
+    fn project(&self) -> Option<ProjectId>;
     /// The user's choices for the new thread.
     fn new_thread(&self) -> Arc<NewThread>;
     fn thread_shown(&self) -> Option<Arc<Thread>>;
@@ -384,6 +386,8 @@ pub struct Chooser {
     defaults: Option<ProjectAt>,
     /// The thread chosen for, where it is not the page's new thread: the page's own, or a side chat's.
     thread: Option<ThreadAt>,
+    /// The project chosen for, whose workflows are listed.
+    project: Option<ProjectId>,
 }
 
 impl Default for Chooser {
@@ -403,6 +407,7 @@ impl Default for Chooser {
             typed: String::new(),
             defaults: None,
             thread: None,
+            project: None,
         }
     }
 }
@@ -430,7 +435,12 @@ impl Chooser {
             (_, Some((selection, agent))) => {
                 let effort = command == Command::Effort;
                 let agents = match &offered {
-                    Some(offered) if !effort => offered.offered_to_choose(Some(&agent)),
+                    Some(offered) if !effort => match facts.shown() {
+                        None => offered.offered_to_start(Some(&agent)),
+                        // What a thread of it runs next is another workflow, and never an agent.
+                        Some(_) if agent == WORKFLOW_AGENT => vec![agent.clone()],
+                        Some(_) => offered.offered_to_choose(Some(&agent)),
+                    },
                     _ => vec![agent.clone()],
                 };
                 let shown = facts.thread_shown().filter(|thread| thread.agent == agent);
@@ -439,6 +449,7 @@ impl Chooser {
             }
         };
         self.thread = thread;
+        self.project = facts.project();
         self.show(models, on, None, subject, offered.as_ref());
         true
     }
@@ -698,7 +709,11 @@ impl Chooser {
     /// `None` until the agent's models are listed since the chooser showed.
     fn list(&self, models: &impl Models, agent: &str) -> Option<ModelList> {
         let listed = models.listed_at(self.on, agent).is_some_and(|at| at > self.shown_at);
-        listed.then(|| models.list(self.on, agent)).flatten()
+        let mut list = listed.then(|| models.list(self.on, agent)).flatten()?;
+        if let ModelList::Listed { models, .. } = &mut list {
+            models.retain(|model| model.project.is_none() || model.project == self.project);
+        }
+        Some(list)
     }
 
     fn listed_models(&self, models: &impl Models, agent: &str) -> Vec<Model> {
@@ -813,6 +828,8 @@ impl Chooser {
                 Some(ModelList::Unavailable { reason }) => Some(reason),
                 Some(ModelList::Listed { .. }) => Some("The agent lists none.".to_owned()),
             };
+            // Most projects have no workflow, which is nothing to say to one who came to choose a model.
+            let said = said.filter(|_| agent != WORKFLOW_AGENT || self.agent.as_deref() == Some(WORKFLOW_AGENT));
             if self.show_agent() && (said.is_some() || !listed.is_empty()) {
                 others.push(Row::Agent(name.clone()));
             }

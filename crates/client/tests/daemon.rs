@@ -178,7 +178,7 @@ fn refreshing_providers_replaces_the_previous_logins_models_and_limits() {
                 commander: Arc::new(|_| Box::pin(async { CommandList::Listed { commands: vec![], skills: vec![] } })),
                 lister: Arc::new(move || {
                     let id = models.borrow().0.to_owned();
-                    let model = Model { name: id.clone(), id, description: String::new() };
+                    let model = Model { name: id.clone(), id, description: String::new(), project: None };
                     Box::pin(async {
                         ModelList::Listed {
                             models: vec![model],

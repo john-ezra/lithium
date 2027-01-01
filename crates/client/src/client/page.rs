@@ -9,7 +9,7 @@ use crate::message_box::slash::Here;
 use crate::message_box::{self, RunSettings, Stands, Stopping};
 use crate::new_thread::NewThread;
 use crate::unsent::Draft;
-use lithium_protocol::{BranchList, GitStanding, Selection, Thread};
+use lithium_protocol::{BranchList, GitStanding, ProjectId, Selection, Thread};
 use std::sync::Arc;
 
 /// What the chooser and the message box read of a page.
@@ -144,6 +144,10 @@ impl Facts for PageFacts<'_> {
 
     fn offered(&self, machine: Machine) -> Option<DaemonOffer> {
         self.snapshot.offer(machine)
+    }
+
+    fn project(&self) -> Option<ProjectId> {
+        self.snapshot.page_project(self.page).map(|at| at.id)
     }
 
     fn new_thread(&self) -> Arc<NewThread> {

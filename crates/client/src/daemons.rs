@@ -30,7 +30,7 @@ use lithium_protocol::{
     Account, BranchList, Call, ClientLine, ClientMessage, CommandList, DaemonLine, Defaults, Failure, Favorites,
     GitStanding, ItemId, ModelList, Project, ProjectId, ProjectRepository, ProxyConnection, ProxyRouting,
     RememberedChoice, Replied, RequestId, RuntimeMode, ScheduledTask, Selection, SendId, Thread, ThreadEvent, ThreadId,
-    Upload, Writer, request,
+    Upload, WORKFLOW_AGENT, Writer, request,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
@@ -560,6 +560,9 @@ impl WriterOffer {
     }
 }
 
+/// What the user knows [`WORKFLOW_AGENT`] by.
+const WORKFLOW: &str = "Workflow";
+
 impl DaemonOffer {
     /// Whether its daemon runs `agent`: one of its providers or, as the built-in test agent, one that takes the user's
     /// choice.
@@ -568,6 +571,9 @@ impl DaemonOffer {
     }
 
     pub fn name_of(&self, agent: &str) -> String {
+        if agent == WORKFLOW_AGENT {
+            return WORKFLOW.to_owned();
+        }
         let Some(account) = self.accounts.iter().find(|account| account.id == agent) else {
             return Account::label_from_id(agent).unwrap_or(agent).to_owned();
         };
@@ -615,8 +621,19 @@ impl DaemonOffer {
         self.choosing.iter().filter(offered).cloned().collect()
     }
 
+    /// As [`Self::offered_to_choose`], for a thread yet to start, which may run a workflow instead of an agent.
+    pub fn offered_to_start(&self, own: Option<&str>) -> Vec<String> {
+        let mut offered = self.offered_to_choose(own);
+        let runs_workflows = self.choosing.iter().any(|agent| agent == WORKFLOW_AGENT);
+        if runs_workflows && !offered.iter().any(|agent| agent == WORKFLOW_AGENT) {
+            offered.push(WORKFLOW_AGENT.to_owned());
+        }
+        offered
+    }
+
     pub fn names(&self) -> BTreeMap<String, String> {
-        self.accounts.iter().map(|account| (account.id.clone(), self.account_name(account))).collect()
+        let accounts = self.accounts.iter().map(|account| (account.id.clone(), self.account_name(account)));
+        accounts.chain([(WORKFLOW_AGENT.to_owned(), WORKFLOW.to_owned())]).collect()
     }
 }
 
@@ -1501,6 +1518,12 @@ impl Daemons {
         let name = |machine: Machine| self.machines.name(machine).to_lowercase();
         machines.sort_by_key(|at| (at.machine != Machine::HERE, name(at.machine)));
         machines
+    }
+
+    /// The project the page's new thread would start in on `machine`.
+    pub fn new_project(&self, machine: Machine) -> Option<ProjectId> {
+        let new = self.unsent.new_thread();
+        self.list.read().project_in(machine, &new.folder).map(|project| project.id)
     }
 
     /// The project of the new thread on `machine`, where another machine could be given it as [`Self::can_add`] says.

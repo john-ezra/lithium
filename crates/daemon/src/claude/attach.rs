@@ -5,9 +5,10 @@ use std::collections::HashMap;
 /// Across a session's requests. Base64 adds a third to an image, and the Messages API takes requests of up to 32 MB.
 pub const INLINE_BYTES: u64 = 28 * 1024 * 1024;
 
-/// An image the text places goes there, and each other one before the last block, since Claude Code runs a skill only
-/// where it starts the last block. The last of the blocks a skill made is so left whole, and an image it alone places
-/// goes before it. `used` counts what the session has been sent.
+/// An image the text places goes there, as [`placed`] says, and each other one before the last block, since Claude
+/// Code runs a skill only where it starts the last block, or after that block where it is the one that places images.
+/// The last of the blocks a skill made is left whole, and an image it alone places goes before it. `used` counts what
+/// the session has been sent.
 pub async fn content(text: Value, attached: &[Attached], used: &mut u64) -> Result<Value, String> {
     if attached.is_empty() {
         *used += json_size(&text);
@@ -55,8 +56,10 @@ pub async fn content(text: Value, attached: &[Attached], used: &mut u64) -> Resu
         Some(last) => part(last, &mut ends),
         None => {}
     }
-    parted.extend(unplaced.iter().filter_map(|at| images.remove(at)));
-    parted.extend(ends);
+    // After the images the last block places, as their numbers are.
+    let follow = ends.iter().any(|block| block["type"] == "image");
+    let rest: Vec<Value> = unplaced.iter().filter_map(|at| images.remove(at)).collect();
+    parted.extend(if follow { ends.into_iter().chain(rest) } else { rest.into_iter().chain(ends) });
     *used = used_now;
     Ok(Value::Array(parted))
 }
@@ -89,16 +92,16 @@ mod tests {
     async fn an_image_the_text_places_goes_to_claude_there_and_the_block_a_skill_starts_stays_whole() {
         let directory = TestDirectory::new();
         let image = image(&directory);
-        let attached = std::slice::from_ref(&image);
+        let attached = [image.clone(), image];
         let skill = json!([{"type": "text", "text": "/review [Image 1] closely"}]);
 
-        let placed = content(json!("See [Image 1] closely"), attached, &mut 0).await.unwrap();
-        let whole = content(skill.clone(), attached, &mut 0).await.unwrap();
+        let placed = content(json!("See [Image 1] closely"), &attached, &mut 0).await.unwrap();
+        let whole = content(skill.clone(), &attached, &mut 0).await.unwrap();
 
         let source = json!({"type": "base64", "media_type": "image/png", "data": Bytes(PIXELS.to_vec()).base64()});
         let image = json!({"type": "image", "source": source});
         let text = |text: &str| json!({"type": "text", "text": text});
-        assert_eq!(placed, json!([text("See "), image, text("[Image 1] closely")]));
-        assert_eq!(whole, json!([image, skill[0]]));
+        assert_eq!(placed, json!([text("See "), image, text("[Image 1] closely"), image]));
+        assert_eq!(whole, json!([image, image, skill[0]]));
     }
 }

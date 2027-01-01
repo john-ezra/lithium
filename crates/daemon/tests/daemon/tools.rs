@@ -153,7 +153,8 @@ fn agents(path: &SocketPath, piece: Duration) -> (Agents, Claude) {
     let listed: lithiumd::Lister = Arc::new(|| {
         let values = vec![effort("low"), effort("high")];
         let offered = ModelOption { id: "effort".to_owned(), label: "Reasoning".to_owned(), values };
-        let model = Model { id: LISTED_AS.to_owned(), name: LISTED_AS.to_owned(), description: String::new() };
+        let model =
+            Model { id: LISTED_AS.to_owned(), name: LISTED_AS.to_owned(), description: String::new(), project: None };
         Box::pin(std::future::ready(ModelList::Listed {
             models: vec![model],
             options: [(LISTED_AS.to_owned(), vec![offered])].into(),

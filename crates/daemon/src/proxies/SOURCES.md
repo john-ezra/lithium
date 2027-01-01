@@ -22,7 +22,13 @@
 
 The shapes of the answers to `GET /v0/management/auth-files`, `POST /v0/management/api-call` and `GET /v0/management/api-keys`, and that a wrong management key is answered 401, were observed from CLIProxyAPI 8.1.37. Nothing is taken from its source.
 
-`api-keys` answers `{"api-keys": [...]}`: the keys the proxy takes from its clients, as its configuration lists them.
+CLIProxyAPI 8.2.0 (observed on 2026-12-31 from Prxy 8.2.0 and its `docs/management-api-v8.md`) retired the built-in `/v0/management/*` endpoints so they answer 404 without authentication, replacing them with:
+
+- `GET /v8/management/credentials` with the same `{"files": [...]}` answer as `auth-files`.
+- `POST /v8/management/requests/api-call` with the same request and `{"status_code", "body"}` answer as `api-call`.
+- `GET /v8/management/config/access/api-keys`, which answers the client key list `[...]` directly (or `null` when empty, or 404 when `access.api-keys` is absent from the configuration), where v0 `api-keys` answered `{"api-keys": [...]}`.
+
+Lithium tries the `/v8/management/*` routes first and falls back to `/v0/management/*` on 404 so proxies older than v8 keep working.
 
 ## Prxy
 

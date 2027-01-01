@@ -7,7 +7,7 @@ use crate::daemon::Daemon;
 use crate::thread::{ListChange, ListSender, WeakListSender};
 use crate::tools::Tools;
 use crate::writer::{WriteFn, Writer};
-use lithium_protocol::{Account, CommandList, ModelList, SignIn};
+use lithium_protocol::{Account, CommandList, ModelList, SignIn, WORKFLOW_AGENT};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
@@ -175,6 +175,14 @@ impl Agents {
                 writer: writer.map(|write| (kind.to_owned(), write)),
             },
         );
+    }
+
+    /// Not one of the agents a start that names none falls back on.
+    pub(crate) fn run_workflows(&self, constructor: Constructor, lister: Lister) {
+        let entry =
+            RegisteredAgent { constructor: Some(constructor), lister: Some(lister), live: true, ..Default::default() };
+        let mut registry = self.registry.write().expect("the agents are consistent");
+        registry.agents.insert(WORKFLOW_AGENT.to_owned(), entry);
     }
 
     pub(crate) fn remove(&self, id: &str) {
@@ -383,6 +391,7 @@ impl Agents {
     /// The built-in test agent is available by explicit request only. Never default to it when every provider is off.
     pub(crate) fn offered(&self) -> Vec<String> {
         let mut names = self.names();
+        names.retain(|name| name != WORKFLOW_AGENT);
         if !self.providers.is_empty() {
             let registry = self.read();
             names.retain(|name| registry.agents.get(name).is_some_and(|entry| entry.launching.is_some()));

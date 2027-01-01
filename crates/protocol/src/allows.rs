@@ -2,7 +2,10 @@
 //! that the two cannot disagree: a client reads [`Thread::allows`], or for the list [`ThreadSummary::allows`], and
 //! decides nothing of its own.
 
-use crate::{Item, ItemId, ItemKind, ItemState, OrganizeAction, Thread, ThreadState, ThreadSummary, since_cleared};
+use crate::{
+    Item, ItemId, ItemKind, ItemState, OrganizeAction, Thread, ThreadState, ThreadSummary, WORKFLOW_AGENT,
+    since_cleared,
+};
 use serde::{Deserialize, Serialize};
 
 /// A request a client may make of a thread, named for the [`crate::ClientMessage`] that makes it.
@@ -88,6 +91,9 @@ impl Thread {
             Action::Send if native => "This subagent runs on its own and takes no messages.",
             Action::Fork | Action::SideChat if native => {
                 "a subagent's conversation is its provider's own, and cannot be forked"
+            }
+            Action::Fork | Action::SideChat if self.agent == WORKFLOW_AGENT => {
+                "what is sent in a workflow's thread runs the workflow, so it has no fork or side chat"
             }
             Action::Interrupt | Action::Stop | Action::Rewind if native => "This subagent runs as its provider has it.",
             Action::Send if archived => "this thread is archived, and takes no message until it is unarchived",

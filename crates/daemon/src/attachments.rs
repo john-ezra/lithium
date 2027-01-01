@@ -159,25 +159,41 @@ pub enum Piece<'a> {
 pub struct Placed<'a> {
     /// In the order read, and the text pieces together are the text.
     pub pieces: Vec<Piece<'a>>,
-    /// Those the text places nowhere, which the agent is handed where it takes a message's images.
+    /// Those the text does not place, which the agent is handed after the ones it does, or where it takes a message's
+    /// images when none is placed.
     pub unplaced: Vec<usize>,
 }
 
 /// `text` in pieces about the images it places, of those at `inline` among `attached`, which are the ones the agent
-/// is handed: each stands before the first marker that names it, so that the agent sees it beside the words about it.
-/// Every piece after an image so begins with a marker, and none with words from the middle of a sentence, which an
-/// agent's program could take for a command.
+/// is handed, in their order: each stands before the first marker that names it, so that the agent sees it beside the
+/// words about it. Every piece after an image so begins with a marker, and none with words from the middle of a
+/// sentence, which an agent's program could take for a command.
+///
+/// An agent may tell a message's images apart by counting them, as Antigravity does, whatever stands beside each. So
+/// the text places them only where that hands them over in the order of their numbers, those it does not place last,
+/// and otherwise places none.
 pub fn placed<'a>(text: &'a str, attached: &[Attached], inline: &[usize]) -> Placed<'a> {
     let images: Vec<usize> = (0..attached.len()).filter(|&at| attached[at].is_image()).collect();
-    let (mut pieces, mut unplaced, mut from) = (Vec::new(), inline.to_vec(), 0);
+    // Where the text first names each, in the order read.
+    let mut named: Vec<(usize, usize)> = Vec::new();
     for (marker, number) in lithium_protocol::image_markers(text) {
         let image = number.checked_sub(1).and_then(|image| images.get(image));
-        let Some(waiting) = image.and_then(|at| unplaced.iter().position(|unplaced| unplaced == at)) else { continue };
-        if marker.start > from {
-            pieces.push(Piece::Text(&text[from..marker.start]));
+        if let Some(&at) = image.filter(|at| inline.contains(at) && named.iter().all(|(_, named)| named != *at)) {
+            named.push((marker.start, at));
         }
-        pieces.push(Piece::Image(unplaced.remove(waiting)));
-        from = marker.start;
+    }
+    let mut unplaced: Vec<usize> =
+        inline.iter().copied().filter(|at| named.iter().all(|(_, named)| named != at)).collect();
+    if !named.iter().map(|(_, at)| at).chain(&unplaced).is_sorted() {
+        (named, unplaced) = (Vec::new(), inline.to_vec());
+    }
+    let (mut pieces, mut from) = (Vec::new(), 0);
+    for (start, at) in named {
+        if start > from {
+            pieces.push(Piece::Text(&text[from..start]));
+        }
+        pieces.push(Piece::Image(at));
+        from = start;
     }
     if from < text.len() {
         pieces.push(Piece::Text(&text[from..]));
@@ -212,26 +228,35 @@ pub(crate) mod tests {
             size: 1,
             pasted: false,
         };
-        let attached = [file("a.png", "image/png"), file("notes.txt", "text/plain"), file("b.png", "image/png")];
+        let attached = [
+            file("a.png", "image/png"),
+            file("notes.txt", "text/plain"),
+            file("b.png", "image/png"),
+            file("c.png", "image/png"),
+        ];
         let (first, second) = (lithium_protocol::image_marker(1), lithium_protocol::image_marker(2));
-        let text = format!("Compare {second} with {first}, then {second} again, not [Image 0] or [Image 3].");
+        let text = format!("Compare {first} with {second}, then {first} again, not [Image 0] or [Image 4].");
+        let out_of_order = format!("Compare {second} with {first}.");
 
-        let placed = placed(&text, &attached, &[0, 2]);
+        let placed = placed(&text, &attached, &[0, 2, 3]);
+        let counted = super::placed(&out_of_order, &attached, &[0, 2, 3]);
         let pointed = with_paths(&text, &attached);
 
-        let after = "[Image 1], then [Image 2] again, not [Image 0] or [Image 3].";
+        let after = "[Image 2], then [Image 1] again, not [Image 0] or [Image 4].";
         let pieces = [
             Piece::Text("Compare "),
-            Piece::Image(2),
-            Piece::Text("[Image 2] with "),
             Piece::Image(0),
+            Piece::Text("[Image 1] with "),
+            Piece::Image(2),
             Piece::Text(after),
         ];
-        assert_eq!((placed.pieces.as_slice(), placed.unplaced.as_slice()), (pieces.as_slice(), [].as_slice()));
-        let [a, notes, b] = attached.each_ref().map(|file| file.path.display());
+        assert_eq!((placed.pieces.as_slice(), placed.unplaced.as_slice()), (pieces.as_slice(), [3].as_slice()));
+        let whole = [Piece::Text(out_of_order.as_str())];
+        assert_eq!((counted.pieces.as_slice(), counted.unplaced.as_slice()), (whole.as_slice(), [0, 2, 3].as_slice()));
+        let [a, notes, b, c] = attached.each_ref().map(|file| file.path.display());
         let lines = format!(
             "[Image 1 \"a.png\" is saved at: {a}]\n\n[Attached file \"notes.txt\" is saved at: {notes}]\n\n[Image 2 \
-             \"b.png\" is saved at: {b}]"
+             \"b.png\" is saved at: {b}]\n\n[Attached image \"c.png\" is saved at: {c}]"
         );
         assert_eq!(pointed, format!("{text}\n\n{lines}"));
     }

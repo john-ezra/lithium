@@ -29,7 +29,7 @@ fn a_delegated_task_shows_as_a_card_where_it_started_that_says_how_it_ended_and_
     let result = inline("First line\nSecond line\nThird line\nFourth line");
     let wake = "Delegated task 1 (Review the diff) in child thread 7 [completed]:\nFirst line";
     for message in [
-        event(ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Completed, result, at: None }),
+        event(ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Completed, result, at: None, unmade: false }),
         event(ThreadEvent::WakeWaiting {
             item: ItemId(4),
             text: wake.to_owned(),

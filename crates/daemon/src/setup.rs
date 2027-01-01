@@ -123,10 +123,16 @@ impl SetupRun {
 
 /// The project's setup command, to run in `folder`, which is the project's own folder `root` or a worktree of it.
 pub(crate) fn command(git: &Git, line: &str, root: &str, folder: &str) -> Command {
+    let mut command = shell_command(git, line, folder);
+    command.env(PROJECT_ROOT, root).env(WORKTREE_PATH, folder);
+    command
+}
+
+/// A command line the daemon runs itself, in the user's login shell, to show what it prints.
+pub(crate) fn shell_command(git: &Git, line: &str, folder: &str) -> Command {
     let shell = login_shell();
     let mut command = git.own_program(&shell);
-    runs(&mut command, &shell, line).current_dir(folder);
-    command.env(PROJECT_ROOT, root).env(WORKTREE_PATH, folder).envs(PLAIN);
+    runs(&mut command, &shell, line).current_dir(folder).envs(PLAIN);
     command
 }
 

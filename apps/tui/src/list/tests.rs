@@ -36,7 +36,7 @@ fn a_thread_whose_subagent_still_runs_stands_waiting_until_it_ends() {
     crate::testing::shortcut(&app, "v l");
     let held = settled(&app);
     let status = lithium_protocol::TaskStatus::Completed;
-    thread.apply(&ThreadEvent::TaskEnded { task: 1, status, result: inline("Surveyed"), at: None });
+    thread.apply(&ThreadEvent::TaskEnded { task: 1, status, result: inline("Surveyed"), at: None, unmade: false });
     app.proxy().send(listed(thread.summary())).unwrap();
     let ended = settled(&app);
 

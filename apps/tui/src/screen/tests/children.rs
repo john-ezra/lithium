@@ -202,7 +202,7 @@ fn delegating_many() -> (TestApp, impl Fn(&[u32], &[u32])) {
         }
         for id in ends {
             let (task, status, result) = (*id, lithium_protocol::TaskStatus::Completed, inline("Done."));
-            machine.send(event(ThreadEvent::TaskEnded { task, status, result, at: None })).unwrap();
+            machine.send(event(ThreadEvent::TaskEnded { task, status, result, at: None, unmade: false })).unwrap();
         }
     };
     (app, change)
