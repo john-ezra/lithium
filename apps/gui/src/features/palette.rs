@@ -69,8 +69,7 @@ impl Palette {
         let Some(query) = self.palette.to_ask() else { return cx.notify() };
         let machine = Showing::global(cx).machine();
         let daemons = Daemons::global(cx);
-        let up = daemons.snapshot().machines().iter().any(|state| state.machine == machine && state.down.is_none());
-        match daemons.client().filter(|_| up) {
+        match daemons.client().filter(|_| daemons.target_up(machine)) {
             Some(client) => self.asked = Some(client.search(machine, query)),
             None => self.palette.not_searched(false),
         }

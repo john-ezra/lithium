@@ -13,7 +13,7 @@ use crate::shown::PaneOf;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Context, Div, EntityId, InteractiveElement, IntoElement, Keystroke, ParentElement, ScrollHandle,
-    StatefulInteractiveElement, Styled, Window, div, point, px,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 use lithium_client::confirm::Choosing;
 use lithium_client::keys::{KeyCode, Modifiers};
@@ -86,11 +86,9 @@ impl Shell {
             && press.modifiers == Modifiers::NONE
             && matches!(press.code, KeyCode::PageUp | KeyCode::PageDown)
         {
-            let scroll = &confirming.scroll;
-            let offset = scroll.offset();
-            let page = (scroll.bounds().size.height - LINE).max(LINE);
-            let by = if press.code == KeyCode::PageUp { page } else { -page };
-            scroll.set_offset(point(offset.x, (offset.y + by).clamp(-scroll.max_offset().y, px(0.))));
+            let page = (confirming.scroll.bounds().size.height - LINE).max(LINE);
+            let by = if press.code == KeyCode::PageUp { -page } else { page };
+            parts::scroll_by(&confirming.scroll, by);
             cx.notify();
             return;
         }

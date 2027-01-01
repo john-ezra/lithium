@@ -689,8 +689,7 @@ impl ListRow {
     ) -> Self {
         let id = row.spot().map(|spot| format!("{spot:?}")).unwrap_or_default();
         match row {
-            Row::Draft { .. } => Self::Project { id, title: NEW_THREAD.to_owned(), on: None, removing: None },
-            Row::Status(_) => unreachable!("the phone lists its threads by project"),
+            Row::Draft { .. } | Row::Status(_) => unreachable!("the phone lists its threads by project with no drafts"),
             Row::Project(group) => {
                 let removing = group.members().any(|(at, _)| snapshot.removing(at));
                 Self::Project {

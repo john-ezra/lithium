@@ -21,7 +21,7 @@ impl Client {
         self.change(move |daemons| daemons.ask_branches(machine, folder));
     }
 
-    /// The folder shows as [`Snapshot::switching`] until the daemon answers.
+    /// The folder shows as switching until the daemon answers.
     pub fn switch(&self, machine: Machine, folder: String, branch: String, create: bool) -> Ticket {
         self.ask(move |daemons| daemons.switch(machine, folder, branch, create))
     }
@@ -56,7 +56,7 @@ impl Snapshot {
     }
 
     /// The branch the folder is moving to, until the daemon answers: of a remote branch, the local one it takes.
-    pub fn switching(&self, at: FolderAt) -> Option<String> {
+    pub(super) fn switching(&self, at: FolderAt) -> Option<String> {
         self.git.switching.get(&at).cloned()
     }
 }

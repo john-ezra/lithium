@@ -2064,7 +2064,7 @@ impl Screen {
     }
 
     fn finish_handoffs(&mut self, app: &App) {
-        use crate::handoff::Briefing;
+        use lithium_client::handoff::{self, Briefing};
         for (id, request) in self.handoffs.clone() {
             let Some(thread) = self.daemons.thread(id) else {
                 self.handoffs.remove(&id);
@@ -2073,13 +2073,13 @@ impl Screen {
             if self.daemons.unsettled(id) || thread.waiting.iter().any(|item| item.send_id == Some(request)) {
                 continue;
             }
-            let result = crate::handoff::briefing(&thread, request);
+            let result = handoff::briefing(&thread, request);
             if matches!(result, Briefing::Waiting) {
                 continue;
             }
             self.handoffs.remove(&id);
             let Briefing::Ready(text) = result else {
-                self.tell(app, id, lithium_client::handoff::FAILED);
+                self.tell(app, id, handoff::FAILED);
                 continue;
             };
             let project = self
@@ -2087,16 +2087,16 @@ impl Screen {
                 .on(id.machine)
                 .project(thread.project)
                 .map_or_else(|| thread.folder.clone(), |project| project.folder.clone());
-            let (new, input) = crate::handoff::draft(&thread, project, text);
+            let (new, input) = handoff::draft(&thread, project, text);
             let draft = self.daemons.park(Parked { machine: id.machine, new: Arc::new(new), input: Arc::new(input) });
             if self.chat_with_keys().and_then(|chat| self.thread_of(chat)) == Some(id)
                 && !self.stack().covered()
                 && !self.daemons.unsent().holds(id)
             {
                 self.open_draft(app, draft);
-                self.note(lithium_client::handoff::REVIEW.to_owned());
+                self.note(handoff::REVIEW.to_owned());
             } else {
-                self.tell(app, id, lithium_client::handoff::READY);
+                self.tell(app, id, handoff::READY);
                 self.list_changed(app);
             }
         }

@@ -6,7 +6,7 @@
 //! colors, as a reply's code is, each side of the change read as one text so that a line inside a comment or a string
 //! that began lines before is colored as one.
 
-use crate::look::{HAIRLINE, LINE, Look, MARGIN, SMALL_CODE, SMALL_LINE, STROKE, TEXT, UNIT, round};
+use crate::look::{self, HAIRLINE, LINE, Look, MARGIN, SMALL_CODE, SMALL_LINE, STROKE, TEXT, UNIT, round};
 use crate::parts::{self, Icon, Lit};
 use crate::selecting::Selecting;
 use gpui::{
@@ -375,16 +375,16 @@ pub fn one_line(text: &str) -> String {
 
 /// Each language's highlighter, once made. Making one compiles the language's grammar queries, which takes longer than
 /// coloring most changes does.
-static HIGHLIGHTERS: LazyLock<Mutex<HashMap<String, SyntaxHighlighter>>> = LazyLock::new(Mutex::default);
+static HIGHLIGHTERS: LazyLock<Mutex<HashMap<&'static str, SyntaxHighlighter>>> = LazyLock::new(Mutex::default);
 
 /// Each side's lines, as they show, read as one text in the language the path names, and its colors given back
 /// to each line.
 fn color(hunked: &[diff::HunkLine], path: &str, code: &HighlightTheme) -> Vec<LineColors> {
     let mut colored: Vec<LineColors> = hunked.iter().map(|_| LineColors::default()).collect();
-    let language = language(path);
+    let language = look::language(path);
     let highlighters = || HIGHLIGHTERS.lock().unwrap_or_else(PoisonError::into_inner);
-    let made = highlighters().remove(&language);
-    let mut highlighter = made.unwrap_or_else(|| SyntaxHighlighter::new(&language));
+    let made = highlighters().remove(language);
+    let mut highlighter = made.unwrap_or_else(|| SyntaxHighlighter::new(language));
     for old in [true, false] {
         let (at, lines): (Vec<usize>, Vec<String>) =
             diff::side(hunked, old).map(|(at, text)| (at, shown(text))).unzip();
@@ -488,21 +488,4 @@ fn under(
     }
     cover(at..changed.end.max(at), HighlightStyle::default());
     colored
-}
-
-/// The kit's name for the language of a file, from its extension or else its name, with the few names its own table
-/// lacks.
-fn language(path: &str) -> String {
-    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
-    let extension = name.rsplit_once('.').map_or(name.as_str(), |(_, extension)| extension);
-    match extension {
-        "h" => "c",
-        "hpp" | "hh" | "cc" | "cxx" => "cpp",
-        "jsx" | "mjs" | "cjs" => "javascript",
-        "mts" | "cts" => "typescript",
-        "zsh" => "bash",
-        "htm" => "html",
-        extension => extension,
-    }
-    .to_owned()
 }

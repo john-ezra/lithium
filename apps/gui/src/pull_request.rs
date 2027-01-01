@@ -16,16 +16,16 @@ use crate::diff_view::{self, DiffView, ShowsDiff};
 use crate::feature::{Ask, BarPart, Confirmation, Enlarged, Heard, KeyState, Opening, PaneBar, View};
 use crate::keys::{self, Hint};
 use crate::look::{HAIRLINE, LINE, Look, MARGIN, UNIT, one_line, tone};
-use crate::parts::{self, Edge, Lit};
+use crate::parts::{self, Lit};
 use crate::pictures::Pictures;
 use crate::selecting;
 use crate::shown::Showing;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, Keystroke,
-    MouseButton, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Task, Window, div, point, prelude::FluentBuilder, px,
+    MouseButton, ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Task, Window,
+    div, point, prelude::FluentBuilder, px,
 };
-use gpui_component::input::{Copy, InputEvent, Textarea, TextareaState};
+use gpui_component::input::{Copy, InputEvent, TextareaState};
 use gpui_component::text::TextViewState;
 use lithium_client::client::{Notice, Outcome, Ticket};
 use lithium_client::data::PullRequestAct;
@@ -40,7 +40,7 @@ use lithium_client::pull_request::{
 };
 use lithium_client::response::Response;
 use lithium_client::response::pull_request::{DiffPage, PullRequestResponse};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// How often it looks whether it is due to be read again.
 const LOOK_EVERY: Duration = Duration::from_secs(5);
@@ -77,18 +77,9 @@ struct Prose {
 
 impl EventEmitter<Ask> for PullRequest {}
 
-/// Seconds since the Unix epoch.
-fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
-}
-
 /// The page's thread, whose pull request it is.
 fn shown(cx: &App) -> Option<ThreadAt> {
     Showing::global(cx).page().thread()
-}
-
-fn line(text: &str) -> String {
-    one_line(text)
 }
 
 impl PullRequest {
@@ -101,7 +92,7 @@ impl PullRequest {
         });
         // What was read a while before is read again as the user comes back to the window.
         let returning = cx.observe_window_activation(window, |pane: &mut Self, window, cx| {
-            if window.is_window_active() && pane.state.stale(now()) {
+            if window.is_window_active() && pane.state.stale(crate::now_secs()) {
                 pane.read(cx);
             }
         });
@@ -109,7 +100,7 @@ impl PullRequest {
             loop {
                 cx.background_executor().timer(LOOK_EVERY).await;
                 let looked = pane.update_in(cx, |pane, window, cx| {
-                    if window.is_window_active() && pane.state.due(now()) {
+                    if window.is_window_active() && pane.state.due(crate::now_secs()) {
                         pane.read(cx);
                     }
                 });
@@ -158,11 +149,11 @@ impl PullRequest {
     /// Only where its daemon can be reached; what was read stays until the answer takes its place.
     fn read(&mut self, cx: &mut Context<Self>) {
         let Some(thread) = shown(cx).filter(|thread| Daemons::global(cx).reaches(thread.machine)) else { return };
-        self.state.asked(now());
+        self.state.asked(crate::now_secs());
         let at = self.state.id().at(thread);
         self.asked = Daemons::global(cx).client().map(|client| client.read_pull_request(at));
         if self.asked.is_none() {
-            self.state.unanswered(DROPPED, &line);
+            self.state.unanswered(DROPPED, &one_line);
         }
         cx.notify();
     }
@@ -214,7 +205,7 @@ impl PullRequest {
         let at = self.state.id().at(thread);
         let client = daemons.client().filter(|_| daemons.reaches(thread.machine));
         self.acting = client.map(|client| client.act_on_pull_request(at, act.clone()));
-        self.state.acting(act, self.acting.is_some(), &line);
+        self.state.acting(act, self.acting.is_some(), &one_line);
         cx.notify();
     }
 
@@ -239,11 +230,11 @@ impl PullRequest {
             self.asked = None;
             match response {
                 Some(PullRequestResponse::Detail(read)) => {
-                    if self.state.answered(read.as_deref().map_err(String::as_str), &line) {
+                    if self.state.answered(read.as_deref().map_err(String::as_str), &one_line) {
                         self.read_changes(None, cx);
                     }
                 }
-                _ => self.state.unanswered(DROPPED, &line),
+                _ => self.state.unanswered(DROPPED, &one_line),
             }
         } else if let Some(read) = [(self.changes_asked, ChangesRead::First), (self.more_asked, ChangesRead::More)]
             .into_iter()
@@ -263,12 +254,12 @@ impl PullRequest {
             self.acting = None;
             match response {
                 Some(PullRequestResponse::Acted(acted)) => {
-                    if self.state.acted(acted.as_ref().map_err(String::as_str), &line) {
+                    if self.state.acted(acted.as_ref().map_err(String::as_str), &one_line) {
                         self.stop_writing(window, cx);
                     }
                     self.read(cx);
                 }
-                _ => self.state.act_unanswered(DROPPED, &line),
+                _ => self.state.act_unanswered(DROPPED, &one_line),
             }
         } else {
             return;
@@ -304,7 +295,7 @@ impl PullRequest {
     /// Asked of the shell, which names the way of merging where the terminal lists the ways beside its buttons. What
     /// the pane asked goes as the shell asks it, and the shell's answer comes back as [`Heard::Confirmed`].
     fn confirm(&mut self, cx: &mut Context<Self>) {
-        let Some(asked) = self.state.confirming(&line) else { return };
+        let Some(asked) = self.state.confirming(&one_line) else { return };
         self.state.confirmed(None);
         self.confirming = Some(asked.act);
         cx.emit(Ask::Confirm(Confirmation::new(asked.question, asked.says, asked.choices)));
@@ -318,17 +309,15 @@ impl PullRequest {
     }
 
     fn scroll_by(&self, scrolled: Scrolled) {
-        let (offset, most) = (self.scroll.offset(), self.scroll.max_offset());
         let page = (self.scroll.bounds().size.height - LINE * 2.).max(LINE);
-        let to = match scrolled {
-            Scrolled::Up => offset.y + LINE,
-            Scrolled::Down => offset.y - LINE,
-            Scrolled::PageUp => offset.y + page,
-            Scrolled::PageDown => offset.y - page,
-            Scrolled::Top => px(0.),
-            Scrolled::Bottom => -most.y,
-        };
-        self.scroll.set_offset(point(offset.x, to.clamp(-most.y, px(0.))));
+        match scrolled {
+            Scrolled::Up => parts::scroll_by(&self.scroll, -LINE),
+            Scrolled::Down => parts::scroll_by(&self.scroll, LINE),
+            Scrolled::PageUp => parts::scroll_by(&self.scroll, -page),
+            Scrolled::PageDown => parts::scroll_by(&self.scroll, page),
+            Scrolled::Top => self.scroll.set_offset(point(self.scroll.offset().x, px(0.))),
+            Scrolled::Bottom => self.scroll.set_offset(point(self.scroll.offset().x, -self.scroll.max_offset().y)),
+        }
     }
 
     /// The review thread marked, which the summary draws as a child of its own, is brought into sight.
@@ -441,7 +430,7 @@ impl View for PullRequest {
         let linked = thread.as_deref().and_then(|thread| id.in_thread(thread));
         let synced = linked.and_then(|link| link.snapshot.as_ref());
         let title = self.state.title().or_else(|| synced.map(|snapshot| snapshot.title.as_str()));
-        let title = words::bar_title(id.number(), title, &line);
+        let title = words::bar_title(id.number(), title, &one_line);
         let standing = self.state.standing().or(linked.and_then(|link| link.standing()));
         let down = Daemons::global(cx).down_word(Showing::global(cx).machine(), cx).map(|(word, _)| word);
         let status = words::bar_status(down, self.state.changes_status(), standing);
@@ -520,7 +509,10 @@ impl Render for PullRequest {
             .child(div().flex_1().min_h_0().flex().flex_col().child(body))
             .children(said)
             .children(self.asking(cx))
-            .when(self.state.writes(), |pane| pane.child(self.writing(window, cx)))
+            .when(self.state.writes(), |pane| {
+                let on = self.state.writing_title(&one_line).unwrap_or_default();
+                pane.child(parts::comment_field(on, &self.writing, window, cx))
+            })
     }
 }
 
@@ -545,23 +537,8 @@ impl PullRequest {
                 .p(UNIT * 1.5)
                 .border_t(HAIRLINE)
                 .border_color(tones.line)
-                .child(question.child(words::merge_question(read, &line)))
+                .child(question.child(words::merge_question(read, &one_line)))
                 .children(ways.collect::<Vec<_>>()),
         )
-    }
-
-    /// The field a comment or reply is written in, titled with what it replies on.
-    fn writing(&self, window: &Window, cx: &App) -> impl IntoElement {
-        let on: SharedString = self.state.writing_title(&line).unwrap_or_default().into();
-        let keyed = self.writing.focus_handle(cx).is_focused(window);
-        let field = parts::field(if keyed { Edge::Keyed } else { Edge::Rest }, cx)
-            .px(UNIT / 2.)
-            .pt(UNIT * 2.)
-            .pb(UNIT / 2.)
-            .flex()
-            .flex_col()
-            .child(parts::aside(on, cx).px(UNIT * 2.5).truncate())
-            .child(Textarea::new(&self.writing).appearance(false));
-        div().flex_none().p(UNIT * 3.).child(field)
     }
 }

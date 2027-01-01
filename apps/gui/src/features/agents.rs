@@ -5,7 +5,6 @@
 //! in what order, how each stands and what each key does are the client library's, in [`lithium_client::agents`]; this
 //! draws them and sends what they ask.
 
-use crate::conversation::now_ms;
 use crate::daemons::Daemons;
 use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View};
@@ -48,7 +47,7 @@ impl Agents {
         let at = Self::thread(cx)?;
         let snapshot = Daemons::global(cx).snapshot();
         let title = agents::thread_title(&snapshot.thread(at)?.thread());
-        Some((title, snapshot.lineage(at, now_ms() / 1000)?))
+        Some((title, snapshot.lineage(at, crate::now_secs())?))
     }
 
     /// What a key or a click chose, carried out.

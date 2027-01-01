@@ -5,10 +5,11 @@ use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::feature::{Answer, Context, Feature, Model};
-use crate::fit::{columns, cut_end, one_line, wrapped};
+use crate::fit::{columns, cut_end};
 use crate::frame::Room;
 use crate::keys::{key_named, press};
 use crate::keys_line::KeysLine;
+use crate::settings::TerminalFit;
 use crate::theme::toned;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
@@ -18,7 +19,6 @@ use lithium_client::keys::{Command, DialogKind, Hint};
 use lithium_client::machine::Machine;
 use lithium_client::response::Response;
 use lithium_client::response::linear::LinearResponse;
-use lithium_client::settings::Fit;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -34,22 +34,6 @@ pub struct Issues {
     room: Room,
     state: issues::Issues<Ticket>,
     window: Window<usize>,
-}
-
-/// How the terminal sets a name on one line, and a reason over the lines `inside` holds.
-struct TerminalFit<'a> {
-    app: &'a App,
-    inside: usize,
-}
-
-impl Fit for TerminalFit<'_> {
-    fn one_line(&self, text: &str) -> String {
-        one_line(self.app, text)
-    }
-
-    fn wrapped(&self, text: &str) -> Vec<String> {
-        wrapped(self.app, text, self.inside)
-    }
 }
 
 impl Issues {

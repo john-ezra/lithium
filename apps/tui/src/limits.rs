@@ -1,7 +1,7 @@
 //! The client library's limits, drawn in a terminal: its forms as spans, a meter as a line of cells, and a window as a
 //! row, or over a meter of its own.
 
-use crate::fit::columns;
+use crate::fit::{columns, span_columns};
 use crate::theme::toned;
 use lithium_client::limits::{Form, Gauge, filled};
 use lithium_client::palette::Tone;
@@ -61,7 +61,8 @@ impl Grid {
         let theme = app.theme();
         let mut line = self.figure(app, &gauge, &theme);
         let meter = gauge.used.map(|(used, tone)| meter(self.inside, used, tone, &theme));
-        let reset = gauge.reset.map(|reset| (self.inside.checked_sub(width(app, &line) + columns(app, &reset)), reset));
+        let reset =
+            gauge.reset.map(|reset| (self.inside.checked_sub(span_columns(app, &line) + columns(app, &reset)), reset));
         match reset {
             Some((Some(gap), reset)) if gap >= GAP => {
                 line.extend([" ".repeat(gap).into(), reset.fg(theme.muted)]);
@@ -88,7 +89,7 @@ impl Grid {
         match gauge.reset {
             Some(reset) if below => vec![line, vec![reset.fg(theme.muted)]],
             Some(reset) => {
-                let gap = self.inside.saturating_sub(width(app, &line) + columns(app, &reset));
+                let gap = self.inside.saturating_sub(span_columns(app, &line) + columns(app, &reset));
                 line.extend([" ".repeat(gap).into(), reset.fg(theme.muted)]);
                 vec![line]
             }
@@ -102,8 +103,4 @@ impl Grid {
         let (figure, tone) = gauge.figure().unwrap_or((String::new(), Tone::Muted));
         vec![name.fg(theme.muted), " ".repeat(GAP).into(), format!("{figure:>PERCENT$}").fg(toned(theme, tone))]
     }
-}
-
-fn width(app: &App, line: &[Span<'_>]) -> usize {
-    line.iter().map(|span| columns(app, &span.content)).sum()
 }

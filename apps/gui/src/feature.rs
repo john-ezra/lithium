@@ -219,7 +219,6 @@ pub enum Heard<'a> {
 /// What a view says for other views, carried by the shell to every one of them as [`Heard::Word`], as the terminal
 /// interface's features say them to each other through its screen.
 #[derive(Clone, Debug, PartialEq)]
-#[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
 pub enum Word {
     /// The thread goes on the page's message box as a reference to read.
     Refer { thread: ThreadAt, title: String },
@@ -228,8 +227,6 @@ pub enum Word {
     Typed,
     /// The projects list asks the thread's daemon for the change, and tells of the answer as of its own rows'.
     Organize(ThreadAt, OrganizeAction),
-    /// The projects list says the project, by the name it showed by, is removed.
-    Removed(String),
     /// The box of the chat the goal dialog acted on sends the `/goal` command it made, to the chat's thread or as the
     /// first message of its new thread, where it still can.
     Goal(Page, String),

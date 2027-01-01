@@ -2,8 +2,9 @@
 //! given no ground or edge of its own; this is what is around it, and what tells that it has the keys.
 
 use super::Edge;
-use crate::look::{HAIRLINE, Look, STROKE, round};
-use gpui::{App, Div, Hsla, ParentElement, Pixels, Styled, div};
+use crate::look::{HAIRLINE, Look, STROKE, UNIT, round};
+use gpui::{App, Div, Entity, Focusable, Hsla, ParentElement, Pixels, SharedString, Styled, Window, div};
+use gpui_component::input::{Textarea, TextareaState};
 
 /// The surface of a text field, as large as the input added to it: the field tone within a hairline that shows on any
 /// ground, as round as a row. With the keys, its edge is the one that tells where they are, with a soft ring about it.
@@ -18,6 +19,20 @@ pub fn field(edge: Edge, cx: &App) -> Div {
 /// round as the pane it stands in, and in a tone of its own.
 pub fn message_field(edge: Edge, cx: &App) -> Div {
     surface(round::PANE, Look::global(cx).tones.message_box, edge, cx)
+}
+
+/// A titled comment field at a pane's foot, lit while it has focus.
+pub fn comment_field(title: impl Into<SharedString>, input: &Entity<TextareaState>, window: &Window, cx: &App) -> Div {
+    let keyed = input.focus_handle(cx).is_focused(window);
+    let box_field = field(if keyed { Edge::Keyed } else { Edge::Rest }, cx)
+        .px(UNIT / 2.)
+        .pt(UNIT * 2.)
+        .pb(UNIT / 2.)
+        .flex()
+        .flex_col()
+        .child(super::aside(title, cx).px(UNIT * 2.5).truncate())
+        .child(Textarea::new(input).appearance(false));
+    div().flex_none().p(UNIT * 3.).font_family(Look::global(cx).sans.clone()).child(box_field)
 }
 
 /// The soft ring about the edge of what has the keys, for what stands in a hairline and is `round` at its corners: a

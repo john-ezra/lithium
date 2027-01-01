@@ -1,10 +1,18 @@
 //! Lowercase only, the one form the protocol writes bytes in.
 
-pub(crate) fn write(bytes: &[u8], formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+use std::fmt::Write;
+
+pub fn write(bytes: &[u8], formatter: &mut impl Write) -> std::fmt::Result {
     bytes.iter().try_for_each(|byte| write!(formatter, "{byte:02x}"))
 }
 
-pub(crate) fn parse<const N: usize>(text: &str) -> Option<[u8; N]> {
+pub fn encode(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len() * 2);
+    let _ = write(bytes, &mut text);
+    text
+}
+
+pub fn parse<const N: usize>(text: &str) -> Option<[u8; N]> {
     let nibble = |digit: u8| match digit {
         b'0'..=b'9' => Some(digit - b'0'),
         b'a'..=b'f' => Some(digit - b'a' + 10),

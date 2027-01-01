@@ -17,6 +17,7 @@ mod updates;
 mod workflows;
 
 use crate::daemons::Daemons;
+use crate::dialog::DesktopFit;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, SaidIn, View, Word};
 use crate::keys::{Command, DialogKind, Hint, Owner, entry_of};
 use crate::listing::Listed;
@@ -41,7 +42,7 @@ use lithium_client::settings::environment::Edit;
 use lithium_client::settings::projects::ProjectRow;
 use lithium_client::settings::workflows::WorkflowRow;
 use lithium_client::settings::{
-    self, Choice, Fit, General, Host, Manage, Providers, SEARCH_ASKS, STARTUP_CHECK_AFTER, Section,
+    self, Choice, General, Host, Manage, Providers, SEARCH_ASKS, STARTUP_CHECK_AFTER, Section,
 };
 use logins::SigningIn;
 use machine_page::MachinePage;
@@ -154,20 +155,6 @@ pub struct Settings {
 }
 
 impl EventEmitter<Ask> for Settings {}
-
-/// How the app sets a name or a reason in a row: on one line where it is a name, and as it is where it is a reason,
-/// which the row wraps.
-struct DesktopFit;
-
-impl Fit for DesktopFit {
-    fn one_line(&self, text: &str) -> String {
-        crate::look::one_line(text)
-    }
-
-    fn wrapped(&self, text: &str) -> Vec<String> {
-        vec![self.one_line(text)]
-    }
-}
 
 impl Settings {
     fn machine(&self) -> Machine {

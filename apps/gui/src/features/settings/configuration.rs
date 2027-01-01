@@ -7,11 +7,12 @@
 mod reaching;
 
 use super::{Act, DesktopFit, Line, Settings};
-use crate::daemons::Daemons;
+use crate::daemons::{self, Daemons};
 use crate::feature::{Ask, Confirmation, Word};
 use crate::keys::Hint;
 use crate::look::LINE;
-use gpui::{App, AppContext, Context, Entity, FocusHandle, Focusable, Keystroke, Window, point, px};
+use crate::parts;
+use gpui::{App, AppContext, Context, Entity, FocusHandle, Focusable, Keystroke, Window};
 use gpui_component::input::InputState;
 use lithium_client::client::{Outcome, Ticket};
 use lithium_client::settings::Host;
@@ -133,11 +134,7 @@ impl Configuration {
     }
 
     pub fn answered(&mut self, ticket: Ticket, outcome: &Outcome, cx: &mut Context<Settings>) {
-        let response = match outcome {
-            Outcome::Response(response) => Some(response),
-            Outcome::Dropped | Outcome::NotSent(_) | Outcome::Ended => None,
-            Outcome::Taken | Outcome::Sent(_) | Outcome::Draft(_) => return,
-        };
+        let Some(response) = daemons::finished(outcome) else { return };
         self.with(cx, |model, reaching| _ = model.heard(&DesktopFit, ticket, response, reaching));
     }
 
@@ -244,8 +241,7 @@ impl Settings {
             "pagedown" => page,
             _ => return false,
         };
-        let (offset, most) = (self.scroll.offset(), self.scroll.max_offset());
-        self.scroll.set_offset(point(offset.x, (offset.y - by).clamp(-most.y, px(0.))));
+        parts::scroll_by(&self.scroll, by);
         true
     }
 }

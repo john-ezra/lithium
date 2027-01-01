@@ -1,7 +1,7 @@
 use super::rows::Visible;
 use super::{GUTTER, List, Presentation, TITLE_LEAST};
 use crate::feature::Model;
-use crate::fit::{columns, cut_end, one_line, wrapped};
+use crate::fit::{columns, cut_end, one_line, span_columns, wrapped};
 use crate::theme::toned;
 use lithium_client::data::ThreadSummary;
 use lithium_client::family::Activity;
@@ -101,7 +101,7 @@ impl List {
             status.push(said);
         }
         let title = cut_end(app, "Projects", inside);
-        let wide: usize = status.iter().map(|said| columns(app, &said.content)).sum();
+        let wide = span_columns(app, &status);
         if columns(app, &title) + 1 + wide > inside {
             status.clear();
         }

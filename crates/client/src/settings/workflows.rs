@@ -5,7 +5,7 @@
 //!
 //! `T` is the app's ticket, under which the daemon's answer comes back.
 
-use super::environment::{Input, InputRow, reason_shown};
+use super::environment::{Input, InputRow};
 use super::projects::{ProjectHeld, Sharing};
 use super::{Fit, Line, Mark};
 use crate::data::{SeenWorkflow, WORKFLOW_SCRIPT_MOST, Workflow, WorkflowAnswer, WorkflowAsk};
@@ -363,7 +363,7 @@ impl<T: Copy + Eq> Workflows<T> {
         let answer = match answer {
             Some(Response::Project(ProjectResponse::Workflows(answer))) => answer,
             Some(Response::Refused(why)) => {
-                let why = reason_shown(fit, why);
+                let why = fit.reason(why);
                 return Some(match waiting {
                     Waiting::List => why,
                     Waiting::Check(_) => format!("Not imported, as the file does not load as a workflow: {why}"),

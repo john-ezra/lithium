@@ -54,9 +54,7 @@ fn checkout(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
             .ok_or_else(|| invalid("Choose an environmentId from environment_links.".into()))?;
         let folder = text(&arguments, "folder", usize::MAX)?;
         let parent = caller.thread(caller.thread)?;
-        let found = remote::project_checkout(&caller.daemon, &parent, &machine, folder)
-            .await
-            .map_err(|why| Failure { code: why.code, message: why.message })?;
+        let found = remote::project_checkout(&caller.daemon, &parent, &machine, folder).await?;
         let checkouts: Vec<_> =
             found.into_iter().map(|entry| json!({"projectId": entry.project.0, "folder": entry.folder})).collect();
         Ok(json!({"environmentId": machine, "checkouts": checkouts}))

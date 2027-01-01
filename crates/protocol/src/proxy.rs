@@ -204,7 +204,7 @@ const FORM: &str =
     "Enter the proxy's address as http:// or https://, a host and any port, such as http://127.0.0.1:8317.";
 
 impl ProxyAddress {
-    pub const LONGEST: usize = 2048;
+    const LONGEST: usize = 2048;
 
     /// Where CLIProxyAPI listens on the machine it runs on, unless it is set up otherwise.
     pub const USUAL: &str = "http://127.0.0.1:8317";

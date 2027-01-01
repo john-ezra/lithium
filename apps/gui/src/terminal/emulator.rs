@@ -94,10 +94,9 @@ pub enum PointerButton {
     Right,
 }
 
-/// Where the view sits in the screen's rows: `offset` rows back from the live screen, of `total`, `visible` at once.
+/// The screen's rows: `total` kept in history and on screen, `visible` at once.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Viewport {
-    pub offset: u32,
     pub total: u32,
     pub visible: u32,
 }
@@ -175,7 +174,7 @@ impl Emulator {
 
     pub fn viewport(&self) -> Viewport {
         let viewport = self.terminal.viewport().unwrap_or_default();
-        Viewport { offset: viewport.offset, total: viewport.total, visible: viewport.visible }
+        Viewport { total: viewport.total, visible: viewport.visible }
     }
 
     /// Back through the history where `rows` is negative; `None` goes back to the live screen.

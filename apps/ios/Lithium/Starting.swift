@@ -3,7 +3,7 @@ import SwiftUI
 /// The new thread's page while it is open: its message box, with what the page says around it, and the chooser that shows
 /// over it. Where the thread starts, on what, and what each chooser lists are the library's.
 @MainActor @Observable
-final class Starting: Identifiable {
+final class Starting {
     private(set) var draft: Draft?
     /// The chooser that shows, if one does.
     var picking: Picking?
@@ -42,18 +42,13 @@ extension Starting: Hashable {
 /// tap changes, and the message box, with what the thread would run on and where, each of which a tap changes too.
 struct NewThreadPage: View {
     @Environment(\.look) private var look
-    @Environment(Phone.self) private var phone
     @Bindable var starting: Starting
 
     var body: some View {
         VStack(spacing: 0) {
             if let draft = starting.draft, let starts = draft.box?.starts {
                 Head(title: starts.title, titled: true, on: starts.on) {}
-                if let page = phone.page, page.connection.said {
-                    LinkStanding(connection: page.connection).padding(.top, Size.unit * 3)
-                } else if let away = starts.away {
-                    AwayStanding(away: away).padding(.top, Size.unit * 3)
-                }
+                PageStanding(away: starts.away)
                 asks(starts).frame(maxWidth: .infinity, maxHeight: .infinity)
                 VStack(spacing: 0) {
                     Writing(draft: draft, send: { _ = draft.send(queued: $0) }, choose: { starting.choose($0) })

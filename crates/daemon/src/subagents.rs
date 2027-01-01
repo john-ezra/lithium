@@ -74,7 +74,7 @@ const CANNOT_STOP: &str = "This subagent's provider offers no way to stop it.";
 const NOT_CONFIRMED: &str = "The subagent's provider did not confirm it stopped.";
 
 /// Carries the provider's own name for the subagent, and reaches its session only while that session is live.
-pub type StopSender = mpsc::UnboundedSender<String>;
+pub(crate) type StopSender = mpsc::UnboundedSender<String>;
 
 pub(crate) enum SubagentEvent {
     Started { at: Place, key: u64, started: NewSubagent },
@@ -94,18 +94,18 @@ pub(crate) enum Place {
     Within(u64),
 }
 
-pub struct NewSubagent {
-    pub call: String,
-    pub native: String,
-    pub title: String,
-    pub prompt: String,
+pub(crate) struct NewSubagent {
+    pub(crate) call: String,
+    pub(crate) native: String,
+    pub(crate) title: String,
+    pub(crate) prompt: String,
     /// The provider's id for it. `None` runs on the thread's.
-    pub model: Option<String>,
-    pub stops: Option<StopSender>,
+    pub(crate) model: Option<String>,
+    pub(crate) stops: Option<StopSender>,
 }
 
 #[derive(Clone)]
-pub struct Subagents {
+pub(crate) struct Subagents {
     record: TurnRecord,
 }
 
@@ -117,15 +117,15 @@ impl Subagents {
         Self { record }
     }
 
-    pub fn start(&self, started: NewSubagent) -> Subagent {
+    pub(crate) fn start(&self, started: NewSubagent) -> Subagent {
         told(&self.record, None, started)
     }
 
-    pub fn launched(&self, native: &str) -> Option<String> {
+    pub(crate) fn launched(&self, native: &str) -> Option<String> {
         self.record.runs_of(native).into_iter().next().and_then(|first| first.request)
     }
 
-    pub fn revive(&self, native: String, call: String, prompt: String, stops: Option<StopSender>) -> Subagent {
+    pub(crate) fn revive(&self, native: String, call: String, prompt: String, stops: Option<StopSender>) -> Subagent {
         let subagent =
             Subagent { key: KEYS.fetch_add(1, Ordering::Relaxed), record: self.record.clone(), within: None };
         let at = subagent.place();
@@ -141,7 +141,7 @@ fn told(record: &TurnRecord, within: Option<u64>, started: NewSubagent) -> Subag
 }
 
 /// Dropping it says the agent tells of the subagent no more.
-pub struct Subagent {
+pub(crate) struct Subagent {
     key: u64,
     record: TurnRecord,
     within: Option<u64>,
@@ -159,28 +159,28 @@ impl Subagent {
         }
     }
 
-    pub fn start(&self, started: NewSubagent) -> Subagent {
+    pub(crate) fn start(&self, started: NewSubagent) -> Subagent {
         told(&self.record, Some(self.key), started)
     }
 
-    pub fn show(&self, step: Step) {
+    pub(crate) fn show(&self, step: Step) {
         self.say(SubagentEvent::Shown { key: self.key, step });
     }
 
-    pub fn progress(&self, progress: String) {
+    pub(crate) fn progress(&self, progress: String) {
         self.say(SubagentEvent::Progressed { key: self.key, progress });
     }
 
-    pub fn ran_on(&self, model: String) {
+    pub(crate) fn ran_on(&self, model: String) {
         self.say(SubagentEvent::RanOn { key: self.key, model });
     }
 
     /// Where its provider leaves its end `unread` by the agent, the agent is told of it as of a delegated task's.
-    pub fn end(&self, status: TaskStatus, result: String, unread: bool) {
+    pub(crate) fn end(&self, status: TaskStatus, result: String, unread: bool) {
         self.say(SubagentEvent::Ended { key: self.key, status, result, unread });
     }
 
-    pub fn resume(&self, call: String, prompt: String) {
+    pub(crate) fn resume(&self, call: String, prompt: String) {
         self.say(SubagentEvent::Resumed { key: self.key, at: self.place(), call, prompt });
     }
 }
@@ -192,7 +192,7 @@ impl Drop for Subagent {
 }
 
 /// Items are named by the agent's own numbers for them.
-pub type Step = item::Step<u64>;
+pub(crate) type Step = item::Step<u64>;
 
 enum RelayMessage {
     Step(Step),

@@ -25,7 +25,6 @@ use lithium_client::palette::Tone;
 use lithium_client::response::Response;
 use lithium_client::response::usage::UsageResponse;
 use lithium_client::usage::{Asked, Breakdown, Came, Chart, Chosen, Measure, Past, Spent, Tab};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The chart's height, the terminal's eight rows.
 const PLOT: Pixels = px(160.);
@@ -47,11 +46,6 @@ pub struct Usage {
     asked: Option<Asked<Ticket>>,
 }
 
-/// Seconds since the Unix epoch.
-fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
-}
-
 impl Usage {
     /// Every machine of the group, as the terminal asks it.
     fn ask(cx: &App) -> Asked<Ticket> {
@@ -60,7 +54,7 @@ impl Usage {
         let roster = snapshot.roster();
         let machines = roster.all().into_iter().map(|machine| (machine, roster.paired_name(machine))).collect();
         let listed = snapshot.list().listed.clone();
-        Asked::now(now(), machines, &listed, |machine, starts| match daemons.client() {
+        Asked::now(crate::now_secs(), machines, &listed, |machine, starts| match daemons.client() {
             Some(client) => Ok(client.usage(machine, starts)),
             None => Err(lithium_client::daemons::NotSent::Down.to_string()),
         })
@@ -71,12 +65,6 @@ impl Usage {
             self.chosen.tab = tab;
             self.scroll.set_offset(point(px(0.), px(0.)));
         }
-    }
-
-    /// `by` lines down, or up where negative, within what there is.
-    fn scroll_by(&self, by: Pixels) {
-        let (offset, most) = (self.scroll.offset(), self.scroll.max_offset());
-        self.scroll.set_offset(point(offset.x, (offset.y - by).clamp(-most.y, px(0.))));
     }
 
     /// `None` until a machine has answered; else what it used, or why nothing shows.
@@ -360,7 +348,7 @@ fn chart(chart: &Chart, measure: Measure, cx: &App) -> Option<AnyElement> {
 /// same columns for them all, with a hairline between one source and the next.
 fn limits(window: &Window, cx: &App) -> Vec<AnyElement> {
     let offer = Daemons::global(cx).snapshot().offer(Showing::global(cx).machine());
-    let shown = offer.map(|offer| meters::all(&offer, now())).unwrap_or_default();
+    let shown = offer.map(|offer| meters::all(&offer, crate::now_secs())).unwrap_or_default();
     if shown.is_empty() {
         return vec![said(NO_LIMITS_HERE, cx).into_any_element()];
     }
@@ -420,10 +408,10 @@ impl View for Usage {
             "left" if counts => self.chosen.step_past(-1),
             "right" if counts => self.chosen.step_past(1),
             "b" if counts && !modifiers.modified() => self.chosen.turn_breakdown(),
-            "up" => self.scroll_by(-LINE),
-            "down" => self.scroll_by(LINE),
+            "up" => parts::scroll_by(&self.scroll, -LINE),
+            "down" => parts::scroll_by(&self.scroll, LINE),
             "home" => self.scroll.set_offset(point(px(0.), px(0.))),
-            "end" => self.scroll_by(self.scroll.max_offset().y),
+            "end" => parts::scroll_by(&self.scroll, self.scroll.max_offset().y),
             _ => return false,
         }
         cx.notify();
