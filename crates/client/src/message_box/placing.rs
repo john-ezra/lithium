@@ -1,8 +1,8 @@
 //! Where a message's text places its images. A marker, as [`lithium_protocol::image_marker`] writes it, names one of
 //! the message's images by its number among them, and the text is all that says so. So the text has to follow its
 //! images: a marker goes with the image it names, and the markers of the images after one that comes or goes take
-//! their new numbers. Every app writes and reads its markers by these, and the library keeps a draft's text by them
-//! as its files change.
+//! their new numbers. An app writes and reads its markers by these, and the library keeps a draft's text by them as
+//! its files change.
 
 use lithium_protocol::{image_marker, image_markers};
 use std::ops::Range;
