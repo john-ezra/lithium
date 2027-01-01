@@ -10,7 +10,7 @@ use crate::agent::{
 use crate::attachments::with_paths;
 use crate::child::watched::{Stopping, failure, watched};
 use crate::daemon::Daemon;
-use crate::delegation::{self, Author, DelegationRequest, ModelRequest, Taken, held_speed, option_ids};
+use crate::delegation::{self, Author, DelegationRequest, ModelRequest, NO_RESULT, Taken, held_speed, option_ids};
 use crate::setup::shell_command;
 use crate::store::RecordFailure;
 use crate::thread::{SentMessage, Thread};
@@ -707,10 +707,9 @@ impl Hands<'_> {
 /// A run is over with what it said last, as an agent is.
 fn of_a_workflow(answer: Answer) -> Answer {
     let Answer::Agent { reply, thread } = answer else { return answer };
-    match reply.strip_prefix(STOPPED) {
-        Some(reason) => Answer::Workflow { result: None, stopped: Some(reason.to_owned()), thread },
-        None => Answer::Workflow { result: Some(reply), stopped: None, thread },
-    }
+    let stopped = reply.strip_prefix(STOPPED).map(str::to_owned);
+    let result = (stopped.is_none() && reply != NO_RESULT).then_some(reply);
+    Answer::Workflow { result, stopped, thread }
 }
 
 async fn heard(user: &mut mpsc::UnboundedReceiver<FromUser>) -> FromUser {

@@ -1,6 +1,6 @@
 # Writing a workflow
 
-A workflow is one Lua 5.4 script. Lithium runs it as a thread: the script decides what happens next, and each agent sees only the brief the script gives it. The user starts one by choosing it where they choose the model of a new thread in this project, and typing the task.
+A workflow is one Lua 5.4 script. Lithium runs it as a thread: the script decides what happens next, and each agent sees only the brief the script gives it. The user starts one by choosing it where they choose the model of a new thread in this project, and typing the task. A scheduled task, another workflow of the project, and an agent can [start one](#starting-a-workflow) too.
 
 ```lua
 workflow("Fix and review", {steps = {"Fix", "Test", "Review"}}, function(task)
@@ -28,23 +28,49 @@ end)
 
 ## The functions
 
-- `workflow(name, {steps = {...}}, function(task) ... end)` is called once, and everything below only inside its function. `task` is the message the user typed. The steps are shown from the start, before any has begun. Beside `steps` may stand:
-  - `agents_at_once = 2`, how many agents may work at the same time in a run, which is 4 where it is left out.
+- `workflow(name, {steps = {...}}, function(task) ... end)` is called once, and everything below only inside its function. `task` is the message the user typed, or the text it was started with. What the function returns is the run's [result](#the-result). The steps are shown from the start, before any has begun. Beside `steps` may stand:
+  - `agents_at_once = 2`, how many agents and workflows started by a run may work at the same time, which is 4 where it is left out.
   - `max_calls = 2000`, how many calls of these functions a run may make before Lithium ends it as failed, so that a loop by mistake does not spend without limit. It is 500 where it is left out. Every call counts, `step` and `say` too.
 - `step(name)` begins one of the declared steps and marks the one before it done. A loop may begin a step again.
 - `agent{brief = ...}` gives an agent a brief and waits for its reply. It returns `{reply, thread}`. The agent works in the run's folder, which is the project's own or the worktree the user chose, and knows nothing of the workflow or of other agents. It has the permission mode the user chose for the run. Also:
   - `thread = earlier.thread` sends the brief to an agent this workflow started before, which remembers the conversation. Give only `brief` with it.
   - `title` names it for the user.
   - `agent`, `model` and `options` (such as `{effort = "high"}`) choose what it runs on, by the ids the `orchestrator_capabilities` tool lists. Leave them out to use the project's own choice.
+- `run_workflow{name = ..., task = ...}` runs another workflow of this project and waits for it, as [below](#running-another-workflow). It returns `{result, stopped, thread}`.
 - `run(command)` runs a command line in the user's shell, in the run's folder, and waits for it. It returns `{ok, code, output}`. `output` is what it printed to both outputs, its last 64 KB, without the final newline. A command that exits with another code than 0 is not an error: look at `ok`. Unless the run has full access, the user is asked before each command.
 - `read(path)` returns the text of a file in the run's folder, or nil where there is no such file, and never asks the user. An empty file gives `""`, which Lua takes as true. `path` is from the run's folder, such as `"stages/01/CONTRACT.md"`, and one that leads outside it, by `..` or a link too, is an error. So is a folder, a file that is not text, and one over 256 KB: use `run` for those.
 - `ask{title = "Ship it?", choices = {"Yes", "No"}}` asks the user and waits. It returns `{choice, text}`, where both are the choice. The user may write an answer instead: `choice` is then nil and `text` is what they wrote, so test for the choice that lets the run go on.
 - `say(text)` shows the user a message, in Markdown.
 - `parallel({function() ... end, function() ... end})` does several pieces of work at once and waits for all of them, as [below](#several-at-once).
-- `stop(reason)` ends the run at once and shows the reason. Nothing can catch it. A stopped run ends as done, so use it only for an ending the user chose, or where there is nothing to do.
+- `stop(reason)` ends the run at once and shows the reason. Nothing can catch it, except that a workflow that runs this one goes on. A stopped run ends as done, so use it only for an ending the user chose, or where there is nothing to do.
 - `error(reason)` is how a script fails its run, and shows the reason. Use it where the work did not succeed, so that the run shows as failed.
 
-An agent that fails, a command the user does not allow, a file that cannot be read, and any Lua error end the run as failed, with the message shown. To go on instead, use `local ok, result = pcall(agent, {brief = ...})`, or `pcall` with a function of your own around several calls. Where `ok` is false, `result` is the reason, as text.
+An agent or a workflow that fails, a command the user does not allow, a file that cannot be read, and any Lua error end the run as failed, with the message shown. To go on instead, use `local ok, result = pcall(agent, {brief = ...})`, or `pcall` with a function of your own around several calls. Where `ok` is false, `result` is the reason, as text.
+
+## The result
+
+What the function given to `workflow` returns is the run's result: text or a number, shown to the user as the run's last message. Whoever started the run is given it, whether another workflow or an agent. Where the function returns nothing, the last message of `say` is the result. Return whatever a reader needs to go on, since they see none of the run's other messages. Returning anything else, such as a table, fails the run.
+
+## Running another workflow
+
+```lua
+local checked = run_workflow{name = "Check", task = "Check the module billing."}
+if checked.stopped then stop("Nothing to release: " .. checked.stopped) end
+say(checked.result or "The check said nothing.")
+```
+
+- `name` is the workflow's name as the project lists it, and `task` is the text its function is given. `title` names the run for the user, who sees it as a subagent of this one.
+- `result` is the run's [result](#the-result), or nil where it had none. `stopped` is the reason where the run ended itself with `stop`, and nil otherwise; `result` is then nil.
+- A run that fails, or that the user stops, raises an error here with the reason, as an agent that fails does. So does a name the project does not have.
+- It works in the same folder and with the same permissions as this run. Ending this run ends it too.
+- A workflow cannot run itself, whether directly or through another one it runs. Use a loop.
+- Each `run_workflow` counts as one call toward this run's `max_calls` and holds one of its `agents_at_once` places until it ends. The other run has limits of its own, so four at once that each start four agents are sixteen agents.
+- It runs the version saved when it starts.
+
+## Starting a workflow
+
+- On a schedule: `schedule_task` with `workflowId`, and the task as its `prompt`. Each run is a new thread. Nobody may be there to answer `ask`, so leave it out of a workflow meant for a schedule.
+- From an agent: `delegate_task` with `agent` set to `workflow` and `model` to the workflow's id under `target`. `task` is its task, and the run's [result](#the-result) comes back as any subagent's does.
 
 ## Several at once
 
@@ -72,7 +98,7 @@ end)
 ```
 
 - Give `parallel` functions, not calls: `parallel{function() return agent{brief = "..."} end}`. `parallel{agent{brief = "..."}}` would run the agent first, and is an error.
-- Start as many branches as there is work. Only `agents_at_once` agents work at a time, and the next agent asked for begins when one of them replies. The user sees which wait. An agent that waits for the user to allow something keeps its place. Commands do not count toward it.
+- Start as many branches as there is work. Only `agents_at_once` agents and workflows work at a time, and the next one asked for begins when one of them ends. The user sees which wait. An agent that waits for the user to allow something keeps its place. Commands do not count toward it.
 - One agent does one thing at a time. If two branches send to the same one, the second brief waits for the reply to the first.
 - All agents work in the same folder, so give each files of its own.
 - If a branch fails, the others still run to their end, and then `parallel` raises an error that says which failed and why, which fails the run. To keep what the others returned, catch the failure inside the branch: `function() local ok, result = pcall(agent, {brief = "..."}) return ok and result.reply or "Failed: " .. result end`.
@@ -85,8 +111,8 @@ end)
 - Check an agent's work with `read` or `run`, not by its reply: `if (read("report.md") or "") == "" then error("There is no report.") end`. Use `read`, not a command such as `cat` or `test`, which the user may be asked about. To write a file, use `run` or have an agent do it.
 - A file can be there from an earlier run. Where that matters, have `run` remove it before the agent starts.
 - Put text into a command only through a quoting function, since a brief or a file name may hold anything: `local function quoted(text) return "'" .. text:gsub("'", "'\\''") .. "'" end`.
-- The script has `string`, `table`, `math` and `utf8`, and the basics such as `pairs`, `pcall` and `tostring`. It has no `os`, `io`, `require`, `load`, `print`, `coroutine` or random numbers: whatever it needs from outside comes from `read`, `run`, `agent` or `ask`. `pairs` goes over keys in order.
-- Lithium can restart in the middle. It runs the script again from the top and gives it every answer it had, so nothing that finished is done twice. An agent or a command that was at work is given its brief or started again, so write commands that can be run twice.
+- The script has `string`, `table`, `math` and `utf8`, and the basics such as `pairs`, `pcall` and `tostring`. It has no `os`, `io`, `require`, `load`, `print`, `coroutine` or random numbers: whatever it needs from outside comes from `read`, `run`, `agent`, `run_workflow` or `ask`. `pairs` goes over keys in order.
+- Lithium can restart in the middle. It runs the script again from the top and gives it every answer it had, so nothing that finished is done twice. A workflow this one runs goes on in the same way, and its result is waited for. An agent or a command that was at work is given its brief or started again, so write commands that can be run twice.
 - A script that works for 10 seconds without calling one of these functions, or uses more than 64 MB, is stopped.
 - In a group, the project's other full machines receive each workflow saved here. Do not write in a folder or program that only this machine has. Where two machines changed one while apart, both are kept, and the earlier is listed with `copyOf`. Combine the two with the user, then delete it.
 - Saving checks the script and refuses one that does not load, saying why. It runs only what stands outside the function given to `workflow`, where plain Lua such as tables and helper functions may stand.

@@ -34,6 +34,9 @@ const WAKE_BUDGET: usize = 16_000;
 
 const STOPPED_BEFORE_STARTING: &str = "The daemon stopped before this task's child thread was made.";
 
+/// The reply of a child that said nothing.
+pub(crate) const NO_RESULT: &str = "Child task completed without an assistant result.";
+
 pub(crate) struct DelegationRequest {
     pub task: String,
     pub title: Option<String>,
@@ -384,10 +387,7 @@ fn outcome(thread: &Snapshot, message: Option<SendId>) -> TaskOutcome {
         Some(last) if matches!(last.kind, ItemKind::Interruption | ItemKind::Setup) => {
             (TaskStatus::Interrupted, replied(items).unwrap_or_else(interrupted))
         }
-        _ => (
-            TaskStatus::Completed,
-            replied(items).unwrap_or_else(|| "Child task completed without an assistant result.".to_owned()),
-        ),
+        _ => (TaskStatus::Completed, replied(items).unwrap_or_else(|| NO_RESULT.to_owned())),
     };
     TaskOutcome { status, text, ran: thread.settings.model.as_deref().map(str::to_owned) }
 }

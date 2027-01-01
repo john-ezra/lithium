@@ -63,6 +63,30 @@ workflow("Holds", {steps = {"Agents"}, agents_at_once = 2}, function()
 end)
 "#;
 
+const OTHER: &str = r#"
+workflow("Other", {steps = {"Agents"}}, function(task)
+  agent{agent = "holding", brief = "quick"}
+  run("echo quick >> ran")
+  return agent{agent = "holding", brief = "hold " .. task}.reply
+end)
+"#;
+
+const STARTS_OTHER: &str = r#"
+workflow("Holds", {steps = {"Agents"}}, function(task)
+  run("echo before >> ran")
+  local other = run_workflow{name = "Other", task = task}
+  run("echo after >> ran")
+  return "It gave: " .. other.result
+end)
+"#;
+
+const STARTS_ITSELF: &str = r#"
+workflow("Holds", {steps = {"Agents"}}, function(task)
+  agent{agent = "holding", brief = task}
+  run_workflow{name = "Holds", task = task}
+end)
+"#;
+
 async fn thread(path: &SocketPath, id: ThreadId) -> Thread {
     Client::join(&path.0).await.open(id).await
 }
@@ -80,7 +104,7 @@ fn agents(briefs: &Briefs) -> Agents {
     Agents::new().register_choosing("holding", move |_, _| Box::new(Holding(given.clone())), lister)
 }
 
-/// A daemon with the workflow in a project of its own, at the folder returned.
+/// A daemon with the workflow, and [`OTHER`], in a project of its own, at the folder returned.
 fn holds(path: &SocketPath, briefs: &Briefs, steps: &[&str], script: &str) -> (Run, PathBuf) {
     let folder = path.folder().join("project");
     std::fs::create_dir_all(&folder).unwrap();
@@ -92,6 +116,7 @@ fn holds(path: &SocketPath, briefs: &Briefs, steps: &[&str], script: &str) -> (R
     assert!(run.stop());
     let kept = serde_json::json!({"version": 1, "workflows": [
         {"id": ID, "project": project, "name": "Holds", "steps": steps, "script": script},
+        {"id": ID.replace('0', "f"), "project": project, "name": "Other", "steps": ["Agents"], "script": OTHER},
     ]});
     std::fs::write(path.state().join("workflows.json"), kept.to_string()).unwrap();
     (Run::start(path, agents(briefs)), folder)
@@ -209,4 +234,31 @@ fn branches_that_send_to_one_agent_are_each_given_the_reply_to_their_own_brief()
     );
     assert_eq!(last_said(&ended), Some("this, answered; that, answered"));
     assert_eq!(briefs, ["first", "that", "this"]);
+}
+
+#[test]
+fn a_workflow_another_started_goes_on_after_a_restart_and_gives_its_result_to_the_one_that_waits() {
+    let (path, briefs) = (SocketPath::new(), Briefs::default());
+    let (run, folder) = holds(&path, &briefs, &["Agents"], STARTS_OTHER);
+    let id = run.block_on(async {
+        let id = begin(&path, &folder, "one").await;
+        until("the brief the other holds", async || (briefs.lock().unwrap().len() == 2).then_some(())).await;
+        id
+    });
+    run.kill();
+    let run = Run::start(&path, agents(&briefs));
+    let ended = run.block_on(ended(&path, id));
+    assert!(run.stop());
+
+    assert_eq!(*briefs.lock().unwrap(), ["quick", "hold one", "hold one"]);
+    assert_eq!(std::fs::read_to_string(folder.join("ran")).unwrap(), "before\nquick\nafter\n");
+    assert_eq!(last_said(&ended), Some("It gave: hold one, answered"));
+    assert_eq!(ended.tasks.len(), 1);
+}
+
+#[test]
+fn a_workflow_that_starts_itself_runs_once() {
+    let (ended, briefs) = ran_through(STARTS_ITSELF);
+    assert_eq!(briefs, ["go"]);
+    assert_eq!(ended.items.last().unwrap().kind, ItemKind::Failure);
 }
