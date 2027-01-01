@@ -181,9 +181,11 @@ final class Phone {
         session?.showSettled(open: open)
     }
 
-    /// The menu of a thread's row, as the thread stands.
+    /// The menu of a thread's row, as the thread stands. It is worked out from the page, as far as SwiftUI can tell: it
+    /// makes a menu anew only as something the menu read changes, and it cannot see what the library reads.
     func actions(_ thread: ThreadAt) -> [ThreadAction] {
-        session?.actions(thread: thread) ?? []
+        guard page != nil else { return [] }
+        return session?.actions(thread: thread) ?? []
     }
 
     func act(_ thread: ThreadAt, _ act: Act) {
