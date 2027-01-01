@@ -5,7 +5,7 @@ use crate::git_actions::branch_fragment;
 use crate::rereads::Rereads;
 use crate::store::Store;
 use crate::thread::{FirstMessage, Thread};
-use crate::writer::{Kind, WriteRequest, Writer, Writers, limited};
+use crate::writer::{WriteRequest, Writer, Writers, limited};
 use lithium_protocol::{At, Attachment, Failure, Retitled, SendId};
 use std::path::Path;
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use tokio::sync::oneshot;
 /// The title a provider gives a thread it finds nothing to title by, taken as no title.
 const NEW_THREAD: &str = "New thread";
 
-const TITLE_KEYS: &[(&str, Kind)] = &[("title", Kind::Text), ("needsRefinement", Kind::Flag)];
+const TITLE_KEYS: &[&str] = &["title"];
 
 /// Each retry waits twice as long as the one before. A title the user asks for is not tried again.
 const TITLE_RETRIES: u32 = 2;
@@ -28,7 +28,7 @@ const MOST_MESSAGE: usize = 2_000;
 const OMITTED: &str = "[Earlier content truncated]\n\n";
 const TRUNCATED: &str = "\n[Content truncated]\n";
 
-const BRANCH_KEYS: &[(&str, Kind)] = &[("branch", Kind::Text)];
+const BRANCH_KEYS: &[&str] = &["branch"];
 
 const BRANCH_LIMIT: Duration = Duration::from_secs(20);
 
@@ -171,8 +171,7 @@ fn avoid_rule(project: &str, others: &str) -> String {
 fn first_title_prompt(project: &str) -> String {
     format!(
         r#"Generate a title that will help the user recognize this Lithium thread weeks later.
-Return JSON with keys title and needsRefinement.
-Set needsRefinement to true only if the subject is still unknown, such as an unresolved link, "fix this", or an unexplained attachment. Otherwise set it to false.
+Return JSON with key title.
 
 Before answering, silently reduce the request to:
 - Subject: What system, feature, or problem is this really about?
@@ -205,7 +204,7 @@ fn title_again_prompt(previous: &str, project: &str) -> String {
     format!(
         r#"Regenerate the title for an existing Lithium thread so the user can recognize it weeks later.
 The previous title was {}.
-Return JSON with keys title and needsRefinement. Set needsRefinement to false.
+Return JSON with key title.
 
 Determine the title in this order:
 1. Read the USER messages first. Identify the latest explicit durable goal. The original subject remains the subject until the user clearly changes what the thread is about.

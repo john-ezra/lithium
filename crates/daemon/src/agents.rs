@@ -376,11 +376,6 @@ impl Agents {
         self
     }
 
-    pub fn listing_live(mut self, name: impl Into<String>) -> Self {
-        self.entry_mut(name.into()).live = true;
-        self
-    }
-
     pub fn writing(mut self, name: impl Into<String>, write: WriteFn) -> Self {
         let name = name.into();
         let entry = self.entry_mut(name.clone());

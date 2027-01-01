@@ -1,4 +1,4 @@
-use crate::writer::{Kind, WriteRequest, limited};
+use crate::writer::{WriteRequest, limited};
 use serde_json::json;
 use std::path::Path;
 
@@ -29,14 +29,13 @@ pub(crate) struct CommitAsked<'a> {
 }
 
 pub(crate) fn commit_message(asked: &CommitAsked) -> WriteRequest {
-    let keys: &'static [(&'static str, Kind)] = match asked.with_branch {
-        true => &[("subject", Kind::Text), ("body", Kind::Text), ("branch", Kind::Text)],
-        false => &[("subject", Kind::Text), ("body", Kind::Text)],
+    let keys: &'static [&'static str] = match asked.with_branch {
+        true => &["subject", "body", "branch"],
+        false => &["subject", "body"],
     };
-    let named: Vec<&str> = keys.iter().map(|(key, _)| *key).collect();
     let mut lines = vec![
         "You write concise git commit messages.".to_owned(),
-        format!("Return a JSON object with keys: {}.", named.join(", ")),
+        format!("Return a JSON object with keys: {}.", keys.join(", ")),
         "Rules:".to_owned(),
         "- subject must be imperative, <= 72 chars, and no trailing period".to_owned(),
         "- body can be empty string or short bullet points".to_owned(),
@@ -143,7 +142,7 @@ pub(crate) fn pull_request(asked: &PrAsked) -> WriteRequest {
          not the subject of the title or body."
             .to_owned(),
     ]);
-    WriteRequest::texts(lines.join("\n"), &[("title", Kind::Text), ("body", Kind::Text)])
+    WriteRequest::texts(lines.join("\n"), &["title", "body"])
 }
 
 /// Only a file within the repository once its path is resolved.

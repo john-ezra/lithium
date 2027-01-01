@@ -245,7 +245,6 @@ pub(crate) struct Comment {
     pub(crate) author: Option<String>,
     pub(crate) body: String,
     pub(crate) created_at: String,
-    pub(crate) path: Option<String>,
     pub(crate) review_state: Option<String>,
     #[serde(skip)]
     pub(crate) bot: bool,
@@ -349,7 +348,6 @@ pub(crate) async fn detail(git: &Git, folder: &Path, target: &Target) -> Result<
             author: text(&comment["author"]["login"]),
             body: text(&comment["body"]).unwrap_or_default(),
             created_at: text(&comment["createdAt"]).unwrap_or_default(),
-            path: None,
             review_state: None,
             bot: comment["author"]["__typename"] == "Bot",
             commit: None,
@@ -367,7 +365,6 @@ pub(crate) async fn detail(git: &Git, folder: &Path, target: &Target) -> Result<
                 author: text(&review["author"]["login"]),
                 body: text(&review["body"]).unwrap_or_default(),
                 created_at: text(&review["submittedAt"]).or_else(|| text(&review["createdAt"])).unwrap_or_default(),
-                path: None,
                 review_state: text(&review["state"]),
                 bot: review["author"]["__typename"] == "Bot",
                 commit: text(&review["commit"]["oid"]),
