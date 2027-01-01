@@ -368,7 +368,7 @@ fn hostname(part: &str, positioned: bool) -> bool {
 }
 
 /// Percent escapes read as UTF-8, or the text as written where they do not make it.
-fn decoded(text: &str) -> String {
+pub(crate) fn decoded(text: &str) -> String {
     if !text.contains('%') {
         return text.to_owned();
     }

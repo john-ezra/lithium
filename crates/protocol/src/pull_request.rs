@@ -1,6 +1,15 @@
 use crate::{Diff, PullRequestLink, PullRequestStanding, PullRequestState, Thread};
 use serde::{Deserialize, Serialize};
 
+/// An embedded image on GitHub. The thread's daemon constructs the request itself, so a review cannot
+/// direct the user's signed-in CLI to an arbitrary address.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitHubImage {
+    File { repository: String, revision: String, path: String },
+    Upload(String),
+}
+
 /// A pull request as GitHub has it when read. Times are in milliseconds since the Unix epoch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullRequestDetail {

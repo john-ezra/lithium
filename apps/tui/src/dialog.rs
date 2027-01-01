@@ -60,8 +60,6 @@ pub struct Layer {
     panel: View,
     room: Room,
     width: Cell<u16>,
-    /// Whether its panel is the whole screen, which leaves nothing of the page to dim.
-    fills: Cell<bool>,
     dims: Cell<bool>,
 }
 
@@ -81,14 +79,7 @@ impl Layer {
         // What the dialog dims is no longer what the user works on, so a click there puts the dialog away, as escape
         // does.
         clicks.around(&view, &panel, put_away());
-        Self {
-            view,
-            panel,
-            room: Room::default(),
-            width: Cell::new(width),
-            fills: Cell::new(false),
-            dims: Cell::new(false),
-        }
+        Self { view, panel, room: Room::default(), width: Cell::new(width), dims: Cell::new(false) }
     }
 
     /// The widest its panel is from the next [`Layer::fit`], for one sized to what it shows.
@@ -99,9 +90,8 @@ impl Layer {
     /// Shown, it dims the page, which the pictures there are told as [`picture::dim`] says.
     pub fn show(&self, shown: bool) {
         self.view.visible(shown);
-        let dims = shown && !self.fills.get();
-        if self.dims.replace(dims) != dims {
-            picture::dim(dims);
+        if self.dims.replace(shown) != shown {
+            picture::dim(shown);
         }
     }
 
@@ -124,7 +114,6 @@ impl Layer {
         self.view.bg(theme.background.with_alpha(theme::SCRIM_ALPHA)).padding_edge(Edge::Top, above).justify(justify);
         fill(&theme, &self.panel);
         let fills = placement == Placement::FullScreen;
-        self.fills.set(fills);
         let sides = if fills { 0 } else { SIDES };
         let left = if let Placement::Fixed { left, .. } = placement { left } else { 0 };
         // A physical edge overrides horizontal padding even after the next dialog opens.

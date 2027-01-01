@@ -439,6 +439,13 @@ pub struct PullRequestDiff {
     pub page: Option<u32>,
 }
 
+/// A picture in a pull request or one of its comments, read only when displayed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestImage {
+    pub thread: ThreadId,
+    pub image: crate::GitHubImage,
+}
+
 /// Done through the user's own `gh` in the thread's folder, by the steps the agent's tool for it takes. Runs on if the
 /// connection drops.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

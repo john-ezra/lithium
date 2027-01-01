@@ -2,11 +2,25 @@
 
 use crate::daemons::{Daemons, NotSent, Ticket};
 use crate::machine::{FolderAt, Machine, ThreadAt};
+use crate::pictures::Source;
 use crate::response::files::FilesResponse;
 use crate::response::{self, Response};
 use lithium_protocol::{ContentHash, FileMatches, request};
 
 impl Daemons {
+    /// A picture from the thread's daemon, wherever it keeps or reads it.
+    pub fn read_image(&self, at: ThreadAt, source: Source) -> Result<Ticket, NotSent> {
+        match source {
+            Source::Kept(hash) => self.read_attachment(at.machine, hash),
+            Source::File { path, .. } => self.read_picture(at, path),
+            Source::GitHub(image) => {
+                self.call(at.machine, request::PullRequestImage { thread: at.id, image }, |_, _, read| {
+                    Some(Response::Files(FilesResponse::Picture(read.map_err(|failure| failure.message))))
+                })
+            }
+        }
+    }
+
     /// The folder's files that match `query`, best first, without what Git ignores.
     pub fn find_files(&self, at: FolderAt, query: String) -> Result<Ticket, NotSent> {
         self.call(at.machine, request::Files { folder: at.folder, query }, |_, _, found| {

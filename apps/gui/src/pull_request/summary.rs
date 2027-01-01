@@ -7,17 +7,20 @@
 //! how it went, the one that runs turning; and each discussion is a block, whose edge is lit while it is the one
 //! marked.
 
-use super::{Prose, PullRequest, line};
+use super::{PullRequest, line};
 use crate::look::{
     EMPHASIS, HAIRLINE, Look, MARGIN, READING, READING_LINE, SMALL, SMALL_CODE, UNIT, heading, round, tone,
 };
 use crate::parts::{self, Icon};
+use crate::pictures;
 use gpui::{
     AnyElement, App, Context, Div, HighlightStyle, InteractiveElement, IntoElement, ParentElement, Pixels,
     StatefulInteractiveElement, Styled, StyledText, div, prelude::FluentBuilder, px,
 };
 use gpui_component::text::TextView;
 use lithium_client::data::{CheckStatus, Discussion, PullRequestDetail, PullRequestStanding, ThreadState};
+use lithium_client::pictures::Hung;
+use lithium_client::pull_request::prose::Block;
 use lithium_client::pull_request::words::{self, Run};
 use lithium_client::pull_request::{self as shared, PullRequestState};
 use lithium_client::standing::ThreadStanding;
@@ -42,6 +45,9 @@ pub(super) fn draw(pane: &PullRequest, cx: &mut Context<PullRequest>) -> impl In
     let look = Look::global(cx);
     let (colors, tones) = (look.colors, look.tones);
     let state = &pane.state;
+    let scroll = pane.scroll.clone();
+    let width = scroll.bounds().size.width;
+    let room = (width - MARGIN * 2.).max(UNIT);
     let mut children: Vec<AnyElement> = Vec::new();
     // What is said in place of the summary, or over one read before, stands at the margin the summary keeps.
     let instead = |said: &str, fault: bool, cx: &App| parts::instead(said.to_owned(), fault, cx).p_0();
@@ -57,7 +63,7 @@ pub(super) fn draw(pane: &PullRequest, cx: &mut Context<PullRequest>) -> impl In
             children.push(facts(read, cx).into_any_element());
             children.push(
                 section(words::DESCRIPTION, None, cx)
-                    .children(prose(pane.prose.description.as_ref()))
+                    .child(prose(pane, &state.prose.description, room, cx))
                     .into_any_element(),
             );
             children.push(section(words::CHECKS, None, cx).child(checks(read, cx)).into_any_element());
@@ -70,15 +76,20 @@ pub(super) fn draw(pane: &PullRequest, cx: &mut Context<PullRequest>) -> impl In
                 children.push(cut.into_any_element());
             }
             debug_assert_eq!(children.len(), before_discussions(state, read));
-            let held =
-                |shown: &Discussion| read.discussions.iter().position(|discussion| std::ptr::eq(discussion, shown));
-            for discussion in shared::shown(read, state.all()) {
-                let at = held(discussion).unwrap_or_default();
-                children.push(self::discussion(discussion, at, &pane.prose, state, now, cx));
+            for (at, discussion) in shared::shown(read, state.all()).enumerate() {
+                children.push(self::discussion(discussion, at, pane, room, now, cx));
             }
         }
     }
     div()
+        .when(!state.prose.images.is_empty(), |summary| {
+            // Only layout knows the new width after the pane is resized or zoomed.
+            summary.on_children_prepainted(move |_, window, _| {
+                if width != scroll.bounds().size.width {
+                    window.request_animation_frame();
+                }
+            })
+        })
         .id("summary")
         .flex_1()
         .min_h_0()
@@ -193,15 +204,62 @@ fn section(name: &str, right: Option<String>, cx: &App) -> Div {
     div().flex().flex_col().gap(UNIT * 2.).child(parts::rule(cx)).child(top.pt(UNIT))
 }
 
-/// Prose at the size a reply is read at.
-fn prose(parsed: Option<&gpui::Entity<gpui_component::text::TextViewState>>) -> Option<Div> {
-    parsed.map(|parsed| {
-        div()
-            .font_weight(gpui::FontWeight::NORMAL)
-            .text_size(READING)
-            .line_height(READING_LINE)
-            .child(TextView::new(parsed))
-    })
+/// Only the cells of a comparison table share a line. Every other picture has the width of the prose.
+fn prose(pane: &PullRequest, blocks: &[Block], room: Pixels, cx: &mut Context<PullRequest>) -> Div {
+    let mut view = div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .min_w_0()
+        .gap(UNIT * 2.)
+        .font_weight(gpui::FontWeight::NORMAL)
+        .text_size(READING)
+        .line_height(READING_LINE);
+    for block in blocks {
+        view = match block {
+            Block::Markdown(at) => view.child(TextView::new(&pane.prose.parsed[*at]).image_source(pictures::no_source)),
+            Block::Image(at) => view.child(embedded(pane, *at, room, cx)),
+            Block::Row(cells) => {
+                let gap = UNIT * 2.;
+                let width = ((room + gap) / cells.len().max(1) as f32 - gap).max(UNIT);
+                let mut row = div().flex().flex_none().items_start().gap(gap);
+                for cell in cells {
+                    row = row.child(div().flex_1().min_w_0().child(prose(pane, cell, width, cx)));
+                }
+                view.child(row)
+            }
+        };
+    }
+    view
+}
+
+fn embedded(pane: &PullRequest, at: usize, room: Pixels, cx: &mut Context<PullRequest>) -> AnyElement {
+    let (source, label) = &pane.state.prose.images[at];
+    let standing = pane.pictures.read(cx).peek(source);
+    let drawing = pictures::drawn(standing, Hung::Said.shape(1), room, &line(label), false, cx);
+    let (cache, source) = (pane.pictures.clone(), source.clone());
+    div()
+        .flex()
+        .flex_none()
+        .child(drawing)
+        .on_children_prepainted(move |children, window, cx| {
+            if children.first().is_some_and(|bounds| bounds.intersects(&window.content_mask().bounds))
+                && let Some(thread) = super::shown(cx)
+            {
+                let cache = cache.read(cx);
+                cache.standing(&source);
+                if cache.wants() {
+                    cache.ask(thread, cx);
+                }
+            }
+        })
+        .id(("pr-image", at))
+        .cursor_pointer()
+        .on_click(cx.listener(move |pane, _, _, cx| {
+            cx.stop_propagation();
+            pane.enlarge(at, cx);
+        }))
+        .into_any_element()
 }
 
 /// Each check by its mark and name, with its word at the right, in its tone.
@@ -240,20 +298,26 @@ fn checks(read: &PullRequestDetail, cx: &App) -> Div {
 fn discussion(
     discussion: &Discussion,
     held_at: usize,
-    prose: &Prose,
-    state: &PullRequestState,
+    pane: &PullRequest,
+    room: Pixels,
     now: u64,
     cx: &mut Context<PullRequest>,
 ) -> AnyElement {
     let tones = Look::global(cx).tones;
-    let marked = discussion.id.as_deref().is_some_and(|id| state.marked() == Some(id));
+    let marked = discussion.id.as_deref().is_some_and(|id| pane.state.marked() == Some(id));
     let remarks = discussion.remarks.iter().enumerate().map(|(at, _)| {
         // The block gathers a remark's words under who said them, so only a reply steps in.
         div()
             .when(at > 0, |remark| remark.pl(UNIT * 4.))
             .child(runs(words::remark_head(discussion, at, now, &line), cx))
-            .children(self::prose(prose.remarks.get(&(held_at, at))))
+            .child(prose(
+                pane,
+                &pane.state.prose.remarks[&(held_at, at)],
+                room - HAIRLINE * 2. - UNIT * if at > 0 { 10. } else { 6. },
+                cx,
+            ))
     });
+    let remarks = remarks.collect::<Vec<_>>();
     let more = discussion.more.then(|| parts::aside(words::MORE_REPLIES, cx).pl(UNIT * 4.));
     // Rounded, it clips nothing, and what it holds keeps inside its padding.
     let view = div()
@@ -265,7 +329,7 @@ fn discussion(
         .flex()
         .flex_col()
         .gap(UNIT * 2.)
-        .children(remarks.collect::<Vec<_>>())
+        .children(remarks)
         .children(more);
     match discussion.id.clone() {
         Some(id) => view

@@ -6,6 +6,10 @@ use lithium_protocol::ContentHash;
 
 /// The commands, each as [`crate::daemons::Daemons`]' own says.
 impl Client {
+    pub fn read_image(&self, at: ThreadAt, source: crate::pictures::Source) -> Ticket {
+        self.ask(move |daemons| daemons.read_image(at, source))
+    }
+
     pub fn find_files(&self, at: FolderAt, query: String) -> Ticket {
         self.ask(move |daemons| daemons.find_files(at, query))
     }

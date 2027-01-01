@@ -2,7 +2,7 @@
 //! key away, as the terminal's large view shows one. It covers the whole window, its title the picture's line of words,
 //! and closes on Escape, on the key that opened it, or on a click beside the picture. A draft's image is taken off the
 //! draft from here. What it shows and how its keys move through the set are the client library's, in
-//! [`lithium_client::pictures::Large`]; it shows the pictures it is handed, as they were handed.
+//! [`lithium_client::pictures::Large`]. A review shares its cache with the pane below it.
 
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Enlarged, Feature, Heard, KeyState, Opening, Place, View, Word};
@@ -12,14 +12,15 @@ use crate::parts;
 use crate::shown::Showing;
 use gpui::{
     App, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke, ObjectFit, ParentElement,
-    Render, StatefulInteractiveElement, Styled, StyledImage as _, Window, div, img, relative,
+    Render, StatefulInteractiveElement, Styled, StyledImage as _, Subscription, Window, div, img, relative,
 };
 use lithium_client::daemons::Page;
 use lithium_client::pictures::{self, LargeDid, NEXT, PREVIOUS};
 
 pub struct Large {
     focus: FocusHandle,
-    shown: Enlarged,
+    shown: Option<Enlarged>,
+    watching: Option<Subscription>,
     large: pictures::Large,
     /// The page it was opened over: once that page is left, the picture closes too.
     over: Option<Page>,
@@ -41,7 +42,7 @@ impl Large {
 
     /// Takes the draft's image off it, found in the draft as it is now, which may have changed since it was opened.
     fn remove(&self, at: usize, cx: &mut Context<Self>) {
-        let Some((of, files)) = &self.shown.draft else { return };
+        let Some(Enlarged::Ready { draft: Some((of, files)), .. }) = &self.shown else { return };
         let (daemons, Some(file)) = (Daemons::global(cx), files.get(at)) else { return };
         let Some(client) = daemons.client() else { return };
         if let Some(index) = daemons.snapshot().draft(*of).files.iter().position(|held| held == file) {
@@ -117,10 +118,22 @@ impl View for Large {
 
     fn opened(&mut self, opening: &Opening, _window: &mut Window, cx: &mut Context<Self>) {
         let Opening::Large(shown) = opening else { return };
-        self.large = pictures::Large::new(shown.pictures.len(), shown.at, shown.draft.is_some());
-        self.shown = shown.clone();
+        self.large = match shown {
+            Enlarged::Ready { pictures, at, draft } => pictures::Large::new(pictures.len(), *at, draft.is_some()),
+            Enlarged::Review { pictures, at, cache, .. } => {
+                self.watching = Some(cx.observe(cache, |_, _, cx| cx.notify()));
+                pictures::Large::new(pictures.len(), *at, false)
+            }
+        };
+        self.shown = Some(shown.clone());
         self.over = Some(Showing::global(cx).page());
         cx.notify();
+    }
+
+    fn put_away(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.shown = None;
+        self.watching = None;
+        self.over = None;
     }
 }
 
@@ -128,15 +141,33 @@ impl Feature for Large {
     const PLACE: Place = Place::Dialog;
 
     fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let shown = Enlarged { pictures: Vec::new(), at: 0, draft: None };
-        Self { focus: cx.focus_handle(), shown, large: pictures::Large::new(0, 0, false), over: None }
+        Self {
+            focus: cx.focus_handle(),
+            shown: None,
+            watching: None,
+            large: pictures::Large::new(0, 0, false),
+            over: None,
+        }
     }
 }
 
 impl Render for Large {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (rest, muted) = (Look::global(cx).tones.rest, Look::global(cx).colors.muted);
-        let (label, image) = self.shown.pictures.get(self.large.at()).cloned().unwrap_or_default();
+        let at = self.large.at();
+        let (label, image) = match &self.shown {
+            Some(Enlarged::Ready { pictures, .. }) => pictures.get(at).cloned(),
+            Some(Enlarged::Review { pictures, thread, cache, .. }) => pictures.get(at).map(|(source, label)| {
+                let cache = cache.read(cx);
+                let image = cache.standing(source).image();
+                if cache.wants() {
+                    cache.ask(*thread, cx);
+                }
+                (label.clone(), image)
+            }),
+            None => None,
+        }
+        .unwrap_or_default();
         let bar = div()
             .flex()
             .flex_none()
