@@ -92,7 +92,7 @@ impl<'a> Branches<'a> {
                 let ended = resumed.map(|returned| returned.into_iter().next().unwrap_or(Value::Nil));
                 let ended = ended.map_err(|error| super::said(&error));
                 if at.is_empty() {
-                    return Ok(Some(ended.map_or_else(Ending::Failed, |_| Ending::Finished)));
+                    return Ok(Some(ended.and_then(result).map_or_else(Ending::Failed, Ending::Finished)));
                 }
                 ready.extend(self.end(&at, ended)?);
                 self.tell_steps(said);
@@ -197,6 +197,22 @@ impl<'a> Branches<'a> {
     }
 }
 
+/// What the script's function returned, as the result of its run.
+fn result(returned: Value) -> Result<Option<String>, String> {
+    let text = match returned {
+        Value::Nil => return Ok(None),
+        Value::String(text) => text.to_string_lossy(),
+        Value::Integer(_) | Value::Number(_) => returned.to_string().map_err(|error| said(&error))?,
+        other => {
+            return Err(format!(
+                "The workflow returned a {}. What a workflow returns is its result, which is text.",
+                other.type_name()
+            ));
+        }
+    };
+    Ok(Some(text).filter(|text| !text.trim().is_empty()))
+}
+
 fn told(all: usize, failed: &BTreeMap<u32, String>) -> String {
     let each: Vec<String> = failed.iter().map(|(number, why)| format!("Branch {number}: {why}")).collect();
     format!("{} of {all} parallel branches failed. {}", failed.len(), each.join("\n"))
@@ -231,6 +247,11 @@ fn answered(lua: &Lua, answer: Answer) -> mlua::Result<MultiValue> {
         Answer::Read { text } => return (true, text).into_lua_multi(lua),
         Answer::Agent { reply, thread } => {
             told.set("reply", reply)?;
+            told.set("thread", thread.0.to_string())?;
+        }
+        Answer::Workflow { result, stopped, thread } => {
+            told.set("result", result)?;
+            told.set("stopped", stopped)?;
             told.set("thread", thread.0.to_string())?;
         }
         Answer::Ran { code, output, .. } => {

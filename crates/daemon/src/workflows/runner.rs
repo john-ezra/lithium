@@ -17,7 +17,7 @@ use crate::thread::{SentMessage, Thread};
 use crate::viewer;
 use lithium_protocol::{
     AcceptedAnswers, Answer as Allowed, Choice, ItemKind, Question, Reply, RuntimeMode, SendId, Task, TaskEnd,
-    TaskStatus, ThreadEvent, ThreadId, Todo, TodoState, WORKFLOW_AGENT,
+    TaskStatus, ThreadEvent, ThreadId, Todo, TodoState,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -35,6 +35,10 @@ const OUTPUT_GIVEN: usize = 64 << 10;
 const WAITING_NAMED: usize = 3;
 
 pub(super) const NAMED: &str = "a workflow's command";
+
+/// What a run that stopped says last, ahead of the reason. Whoever started the run is given that as its result, and a
+/// script that did is told of the stop by it.
+const STOPPED: &str = "The workflow stopped: ";
 
 const CHANGED: &str = "The daemon restarted during this run, and the workflow's script then asked for something else than \
                        it had before, so the run cannot go on. Nothing it had finished was done again.";
@@ -75,11 +79,10 @@ impl Agent for Runner {
 /// The workflow the message chose, as it is now, of the thread's own project.
 fn chosen(daemon: &Arc<Daemon>, turn: &Turn, task: &str) -> Result<Begun, TurnFailed> {
     let thread = daemon.thread(turn.thread()).ok_or_else(|| TurnFailed("This thread is gone.".to_owned()))?;
-    let chosen = turn.selection().model.and_then(|model| model.parse().ok());
-    let Some(id) = chosen else {
+    let Some(chosen) = turn.selection().model else {
         return Err(TurnFailed("No workflow is chosen. Choose one where you choose a model.".to_owned()));
     };
-    let workflow = daemon.workflows().get(thread.project(), id).ok_or_else(|| {
+    let workflow = daemon.workflows().chosen(thread.project(), Some(&chosen)).ok_or_else(|| {
         TurnFailed("This project no longer has the workflow this message was for. Choose another.".to_owned())
     })?;
     let task = with_paths(task, turn.attachments());
@@ -112,15 +115,19 @@ async fn play(
     let steps = begun.steps.iter().map(|step| Todo { text: step.clone(), state: TodoState::Pending }).collect();
     let mut run = Run { hands: &hands, user: User { from_user, to_asking }, past: answers, steps, waiting: Vec::new() };
     let ended = run.follow(&begun, &stop).await;
-    let state = if matches!(ended, Ok(Some(Ending::Finished))) { TodoState::Done } else { TodoState::Pending };
+    let state = if matches!(ended, Ok(Some(Ending::Finished(_)))) { TodoState::Done } else { TodoState::Pending };
     for todo in run.steps.iter_mut().filter(|todo| todo.state == TodoState::InProgress) {
         todo.state = state;
     }
     turn.todos(run.steps);
     match ended? {
-        None | Some(Ending::Finished) => Ok(()),
+        None | Some(Ending::Finished(None)) => Ok(()),
+        Some(Ending::Finished(Some(result))) => {
+            turn.say(ItemKind::AssistantText, &result);
+            Ok(())
+        }
         Some(Ending::Stopped(reason)) => {
-            turn.say(ItemKind::AssistantText, &format!("The workflow stopped: {reason}"));
+            turn.say(ItemKind::AssistantText, &format!("{STOPPED}{reason}"));
             Ok(())
         }
         Some(Ending::Failed(why)) => Err(TurnFailed(why)),
@@ -243,7 +250,7 @@ impl<'a> Run<'a> {
         let (mut agents, mut waiting, mut busy) = (0, Vec::new(), HashSet::new());
         for open in open {
             let agent = match &open.called.call {
-                Call::Agent(call) => Some(call),
+                Call::Agent(call) | Call::Workflow(call) => Some(call),
                 _ => None,
             };
             let sent_to = agent.and_then(|call| call.thread);
@@ -354,6 +361,7 @@ impl Hands<'_> {
             Call::Run { command } => self.run(command).await,
             Call::Read { path } => Ok(self.read(path).await),
             Call::Agent(call) => self.agent(call, at).await,
+            Call::Workflow(call) => self.agent(call, at).await.map(of_a_workflow),
         }
     }
 
@@ -516,6 +524,7 @@ impl Hands<'_> {
     fn named(&self, call: &AgentCall) -> Result<String, String> {
         match call.thread {
             Some(child) => Ok(self.child(child)?.title()),
+            None if call.runs_a_workflow() => Ok(call.title.clone().or(call.model.clone()).unwrap_or_default()),
             None => Ok(delegation::title(call.title.as_deref(), &call.brief)),
         }
     }
@@ -525,8 +534,9 @@ impl Hands<'_> {
             Ok(named) => named,
             Err(why) => return Ok(Answer::Refused(why)),
         };
-        let item = self.turn.start_item(ItemKind::ToolCall, &format!("Agent {named}"));
-        self.turn.give_input(&item, ItemInput::Tool(json!({"brief": call.brief}).to_string())).await;
+        let (what, given) = if call.runs_a_workflow() { ("Workflow", "task") } else { ("Agent", "brief") };
+        let item = self.turn.start_item(ItemKind::ToolCall, &format!("{what} {named}"));
+        self.turn.give_input(&item, ItemInput::Tool(json!({given: call.brief}).to_string())).await;
         let replied = match self.agent_reply(call, at).await {
             Ok(replied) => replied,
             Err(Stopped) => {
@@ -591,7 +601,11 @@ impl Hands<'_> {
             }
             return Ok(match end.status {
                 TaskStatus::Completed => Ok((said, task.child)),
-                status => Err(format!("The agent {}: {said}", delegation::status_name(status))),
+                status => {
+                    let named = call.model.as_deref().filter(|_| call.runs_a_workflow());
+                    let who = named.map_or("agent".to_owned(), |name| format!("workflow \"{name}\""));
+                    Err(format!("The {who} {}: {said}", delegation::status_name(status)))
+                }
             });
         }
         unreachable!("the attempts end only by returning")
@@ -611,11 +625,16 @@ impl Hands<'_> {
     }
 
     async fn delegate(&self, call: &AgentCall, request: String) -> Result<Task, String> {
-        if call.agent.as_deref() == Some(WORKFLOW_AGENT) {
-            return Err("A workflow cannot start another workflow yet.".to_owned());
-        }
         let own = self.daemon.thread(self.turn.thread()).ok_or("The run's thread is gone.")?;
+        // Whatever was renamed or removed since a restart, what was started before it is what the call stands for.
+        if let Some(task) = own.tasks().asked_as(&request) {
+            return Ok(task);
+        }
         let (agent, model) = match &call.agent {
+            Some(agent) if call.runs_a_workflow() => {
+                let id = self.daemon.workflows().named(own.project(), call.model.as_deref().unwrap_or_default())?;
+                (agent.clone(), ModelRequest { model: Some(id.to_string()), options: None })
+            }
             Some(agent) => (agent.clone(), ModelRequest { model: call.model.clone(), options: call.options.clone() }),
             // Lithium starts the agent here, so it runs on what a thread of the project would.
             None => {
@@ -682,6 +701,15 @@ impl Hands<'_> {
         let child = self.daemon.thread(id).ok_or("The agent's thread was deleted.")?;
         let ours = child.delegated_from().is_some_and(|from| from.thread == self.turn.thread());
         ours.then_some(child).ok_or_else(|| "That thread is not one this workflow started.".to_owned())
+    }
+}
+
+/// A run is over with what it said last, as an agent is.
+fn of_a_workflow(answer: Answer) -> Answer {
+    let Answer::Agent { reply, thread } = answer else { return answer };
+    match reply.strip_prefix(STOPPED) {
+        Some(reason) => Answer::Workflow { result: None, stopped: Some(reason.to_owned()), thread },
+        None => Answer::Workflow { result: Some(reply), stopped: None, thread },
     }
 }
 

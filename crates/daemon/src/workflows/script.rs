@@ -7,7 +7,7 @@ mod branches;
 
 use crate::agent;
 use branches::{Asked, Branches, bodies};
-use lithium_protocol::ThreadId;
+use lithium_protocol::{ThreadId, WORKFLOW_AGENT};
 use mlua::chunk::ChunkMode;
 use mlua::thread::ThreadStatus;
 use mlua::{Function, HookTriggers, IntoLuaMulti, Lua, LuaOptions, MultiValue, StdLib, Table, Thread, Value, VmState};
@@ -65,9 +65,18 @@ pub(crate) struct Declared {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Call {
     Agent(AgentCall),
-    Run { command: String },
-    Read { path: String },
-    Ask { title: String, choices: Vec<String> },
+    /// A workflow is a thread's agent, so this is the call of an agent, with the workflow's name for its model.
+    Workflow(AgentCall),
+    Run {
+        command: String,
+    },
+    Read {
+        path: String,
+    },
+    Ask {
+        title: String,
+        choices: Vec<String>,
+    },
     Say(String),
 }
 
@@ -82,6 +91,12 @@ pub(crate) struct AgentCall {
     pub(crate) title: Option<String>,
 }
 
+impl AgentCall {
+    pub(crate) fn runs_a_workflow(&self) -> bool {
+        self.agent.as_deref() == Some(WORKFLOW_AGENT)
+    }
+}
+
 /// Kept in the record of a run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -89,6 +104,13 @@ pub(crate) enum Answer {
     Done,
     Agent {
         reply: String,
+        thread: ThreadId,
+    },
+    Workflow {
+        /// None where it stopped.
+        result: Option<String>,
+        /// The reason it gave.
+        stopped: Option<String>,
         thread: ThreadId,
     },
     Ran {
@@ -114,7 +136,8 @@ pub(crate) enum Answer {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Ending {
-    Finished,
+    /// With what the script returned, where it returned something.
+    Finished(Option<String>),
     Stopped(String),
     Failed(String),
 }
@@ -398,6 +421,20 @@ fn read_call(name: &str, first: Value, second: Value) -> Result<Asked, String> {
             let choices = choices.ok_or("ask needs choices, a list of one or more answers to choose from")?;
             Call::Ask { title, choices }
         }
+        "run_workflow" => {
+            let asked = Fields::new("run_workflow", table(first)?, &["name", "task", "title"])?;
+            let given = |key: &str| asked.text(key).map(|text| text.filter(|text| !text.trim().is_empty()));
+            let name =
+                given("name")?.ok_or("run_workflow needs a name, which is that of a workflow of this project")?;
+            let task = given("task")?.ok_or("run_workflow needs a task, which is what the workflow is given")?;
+            Call::Workflow(AgentCall {
+                brief: task,
+                agent: Some(WORKFLOW_AGENT.to_owned()),
+                model: Some(name),
+                title: given("title")?,
+                ..AgentCall::default()
+            })
+        }
         _ => {
             const TAKES: [&str; 6] = ["brief", "thread", "agent", "model", "options", "title"];
             let asked = Fields::new("agent", table(first)?, &TAKES)?;
@@ -420,6 +457,11 @@ fn read_call(name: &str, first: Value, second: Value) -> Result<Asked, String> {
                 title: asked.text("title")?,
             };
             let chosen = call.agent.is_some() || call.model.is_some() || call.options.is_some() || call.title.is_some();
+            if call.runs_a_workflow() {
+                return Err(
+                    "agent starts an agent. Use run_workflow{name = \"...\", task = \"...\"} for a workflow".to_owned()
+                );
+            }
             if call.thread.is_some() && chosen {
                 return Err(
                     "agent takes only brief with thread: a thread keeps the agent, model and title it started \

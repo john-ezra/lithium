@@ -93,8 +93,9 @@ fn delegate_input() -> Value {
             "target": {
                 "type": "object",
                 "properties": {
-                    "agent": {"type": "string", "description": "An agent `orchestrator_capabilities` lists. \
-                        Defaults to this thread's."},
+                    "agent": {"type": "string", "description": "An agent `orchestrator_capabilities` lists, or \
+                        'workflow' to run the workflow of this project that `model` names by its id. Defaults to this \
+                        thread's."},
                     "model": {"type": "string", "description": "A model id of that agent's. Defaults to this \
                         thread's on the same agent, else the agent's own default."},
                     "options": options_input(),

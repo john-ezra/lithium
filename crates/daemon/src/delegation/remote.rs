@@ -16,8 +16,8 @@ use lithium_protocol::{
     ARCHIVE_SUBAGENTS, Call, ClientLine, ClientMessage, Commits, DaemonLine, Delivered, Ended, Failure, FailureKind,
     Hello, Incoming, ItemId, Joined, MemberId, ModelList, OrganizeAction, Project, ProjectFolder, ProjectId,
     ProjectRepository, Reads, Reply, RequestId, Selection, SendId, Source, StreamNumbers, Streamed, Subscription, Task,
-    TaskOutcome, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate,
-    decode, request,
+    TaskOutcome, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadUpdate, WORKFLOW_AGENT, Workspace,
+    WorkspaceUpdate, decode, request,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::io;
@@ -598,6 +598,11 @@ pub(crate) async fn delegate(
     let mut far = reach(&daemon.machines, &machine).await.map_err(ReachFailure::refusal)?;
     let dropped = |_: io::Error| Refusal::new("orchestration_error", format!("The link to {machine} dropped."));
     let Workspace { agents, choosing, projects, accounts, .. } = far.workspace().await.map_err(dropped)?;
+    if agent == WORKFLOW_AGENT {
+        let message = "A workflow runs on the machine of the thread that delegates to it. Omit target.environmentId, or \
+                       delegate to an agent there and have it run the workflow.";
+        return Err(Refusal::new("invalid_request", message));
+    }
     if !agents.contains(&agent) {
         let message = format!(
             "{machine} has no agent named {agent:?}. It has {}. Use orchestrator_capabilities for that machine and set target.agent to its agent ID. Separate accounts have machine-specific IDs.",

@@ -70,6 +70,12 @@ impl Tasks<'_> {
         state.log.thread().tasks.iter().find(begun).map(|task| task.id)
     }
 
+    /// The task the agent named `request`.
+    pub(crate) fn asked_as(&self, request: &str) -> Option<Task> {
+        let state = self.0.record.peek();
+        state.log.thread().tasks.iter().find(|task| task.request.as_deref() == Some(request)).cloned()
+    }
+
     /// The newest task delegated to that thread of that machine.
     pub(crate) fn last_on(&self, machine: &str, child: ThreadId) -> Option<Task> {
         let state = self.0.record.peek();

@@ -170,6 +170,21 @@ impl Workflows {
         self.of(project).into_iter().find(|workflow| workflow.id == id)
     }
 
+    /// The one a selection names as its model.
+    pub(crate) fn chosen(&self, project: ProjectId, model: Option<&str>) -> Option<Workflow> {
+        self.get(project, model?.parse().ok()?)
+    }
+
+    /// By the name its project lists it under. The error names those there are.
+    pub(crate) fn named(&self, project: ProjectId, name: &str) -> Result<SendId, String> {
+        let all = self.of(project);
+        let found = all.iter().find(|workflow| workflow.name == name).map(|workflow| workflow.id);
+        found.ok_or_else(|| {
+            let names: Vec<String> = all.iter().map(|workflow| format!("\"{}\"", workflow.name)).collect();
+            format!("This project has no workflow named \"{name}\". It has: {}.", names.join(", "))
+        })
+    }
+
     /// In place of `id` where it is given, and otherwise a new one. The error is in words for the one who wrote the
     /// script.
     pub(crate) async fn save(

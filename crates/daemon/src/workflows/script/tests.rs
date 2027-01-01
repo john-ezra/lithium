@@ -11,7 +11,7 @@ async fn said_by(body: &str) -> Vec<String> {
         said.push(text);
         moved = playing.answer(at, Answer::Done).await;
     }
-    assert_eq!(moved.ended, Some(Ending::Finished));
+    assert_eq!(moved.ended, Some(Ending::Finished(None)));
     said
 }
 
@@ -35,7 +35,7 @@ async fn a_script_reaches_nothing_but_plain_values_and_what_is_recorded() {
 
     let expected = [
         "_G _VERSION agent ask assert error getmetatable ipairs math next pairs parallel pcall rawequal rawget rawlen rawset read \
-         run say select setmetatable step stop string table tonumber tostring type utf8 workflow xpcall",
+         run run_workflow say select setmetatable step stop string table tonumber tostring type utf8 workflow xpcall",
         "abs acos asin atan atan2 ceil cos cosh deg exp floor fmod frexp huge ldexp log log10 max maxinteger min \
          mininteger modf pi pow rad sin sinh sqrt tan tanh tointeger type ult",
         "byte char find format gmatch gsub len lower match pack packsize rep reverse sub unpack upper",

@@ -4,7 +4,11 @@ use super::mcp::{Access, CallFuture, Failure, NOT_ACTIVE, Tool};
 use crate::delegation::{held_speed, within};
 use crate::schedules::{self, ScheduleRequest, Trigger, time};
 use crate::thread::Thread;
-use lithium_protocol::{ProjectId, RunStatus, RuntimeMode, Schedule, ScheduleId, ScheduledTask, ThreadId, ThreadMode};
+use crate::workflows::no_such;
+use lithium_protocol::{
+    ProjectId, RunStatus, RuntimeMode, Schedule, ScheduleId, ScheduledTask, Selection, ThreadId, ThreadMode,
+    WORKFLOW_AGENT,
+};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
@@ -20,7 +24,8 @@ pub(super) const SCHEDULE: Tool = Tool {
     name: "schedule_task",
     title: "Schedule a task",
     description: "Create scheduled work that runs with no turn active, from `prompt` and object `schedule`. \
-                  `scheduledTaskId` updates only given fields; `enabled=false` pauses. Report next run time.",
+                  `scheduledTaskId` updates only given fields; `enabled=false` pauses. `workflowId` runs a \
+                  workflow instead of an agent. Report next run time.",
     input: || {
         json!({
             "type": "object",
@@ -52,6 +57,9 @@ pub(super) const SCHEDULE: Tool = Tool {
                 "bindToCurrentThread": {"type": "boolean", "description": "Use this thread’s settings when the turn \
                     starts, or open a new thread with the task’s saved settings. Defaults to true in this project \
                     and false elsewhere. Updates keep the current choice."},
+                "workflowId": {"type": "string", "minLength": 1, "description": "Runs this workflow of the \
+                    project's, as `project_workflow` lists it, with `prompt` as its task. Each run is a thread of its \
+                    own, so it cannot be bound to a thread."},
                 "clientRequestId": {"type": "string", "maxLength": REQUEST_LIMIT,
                     "description": "Reuse it to retry the same call. A new call gets a new key."},
                 "scheduledTaskId": {"type": "integer", "minimum": 1},
@@ -129,6 +137,7 @@ fn schedule(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         let title = text(&arguments, "title", TITLE_LIMIT)?.filter(|title| !title.trim().is_empty());
         let enabled = boolean(&arguments, "enabled")?;
         let bind = boolean(&arguments, "bindToCurrentThread")?;
+        let workflow = text(&arguments, "workflowId", usize::MAX)?;
         let project = match arguments.get("projectId") {
             None | Some(Value::Null) => parent.project(),
             Some(given) => {
@@ -136,19 +145,24 @@ fn schedule(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
             }
         };
         if let Some(id) = task_id(&arguments, "scheduledTaskId")? {
-            let changes = Changes { prompt, schedule, title, enabled, bind };
+            let changes = Changes { prompt, schedule, title, enabled, bind, workflow };
             return update(&caller, &parent, id, changes).await.map(|task| summary(&task));
         }
         let (Some(prompt), Some(schedule)) = (prompt, schedule) else {
             return Err(invalid("A new scheduled task needs `prompt` and `schedule`.".to_owned()));
         };
-        let bind = bind.unwrap_or(project == parent.project());
+        if let Some(id) = &workflow {
+            runs_apart(&caller, project, id, bind)?;
+        }
+        let bind = bind.unwrap_or(workflow.is_none() && project == parent.project());
         if bind && project != parent.project() {
             let message = "bindToCurrentThread binds to this thread, which belongs to a different project.";
             return Err(invalid(message.to_owned()));
         }
-        let agent = parent.runs_on().0;
-        let mut selection = parent.selection();
+        let (agent, mut selection) = match workflow {
+            Some(id) => (WORKFLOW_AGENT.to_owned(), Some(running(id, &parent.selection().unwrap_or_default()))),
+            None => (parent.runs_on().0, parent.selection()),
+        };
         let accounts = caller.daemon.accounts().listed(caller.daemon.agents());
         if let Some(speed) = held_speed(&caller.daemon, &accounts, &agent) {
             selection.get_or_insert_default().options.extend([speed]);
@@ -180,15 +194,39 @@ struct Changes {
     title: Option<String>,
     enabled: Option<bool>,
     bind: Option<bool>,
+    workflow: Option<String>,
+}
+
+/// In the modes `held` has.
+fn running(workflow: String, held: &Selection) -> Selection {
+    Selection { model: Some(workflow), mode: held.mode, plan: held.plan, ..Selection::default() }
+}
+
+fn runs_apart(caller: &Caller, project: ProjectId, workflow: &str, bind: Option<bool>) -> Result<(), Failure> {
+    if bind == Some(true) {
+        return Err(invalid("A workflow runs in threads of its own. Omit bindToCurrentThread.".to_owned()));
+    }
+    let known = caller.daemon.workflows().chosen(project, Some(workflow)).is_some();
+    known.then_some(()).ok_or_else(|| Failure { code: "not_found", message: no_such(workflow) })
 }
 
 async fn update(caller: &Caller, parent: &Thread, id: ScheduleId, changes: Changes) -> Result<ScheduledTask, Failure> {
     let existing = permitted(caller, parent, id)?;
-    if changes.bind == Some(true) && existing.project != parent.project() {
+    let bind = match &changes.workflow {
+        Some(workflow) => {
+            runs_apart(caller, existing.project, workflow, changes.bind)?;
+            Some(false)
+        }
+        None if changes.bind == Some(true) && existing.agent == WORKFLOW_AGENT => {
+            return Err(invalid("This task runs a workflow, which runs in threads of its own.".to_owned()));
+        }
+        None => changes.bind,
+    };
+    if bind == Some(true) && existing.project != parent.project() {
         let message = "bindToCurrentThread binds to this thread, which belongs to a different project.";
         return Err(invalid(message.to_owned()));
     }
-    let apart = changes.bind == Some(false) && schedules::holds_worktrees(&caller.daemon, existing.project).await;
+    let apart = bind == Some(false) && schedules::holds_worktrees(&caller.daemon, existing.project).await;
     let now = time::now();
     let updated = caller.daemon.schedules().update(id, |task| {
         if let Some(schedule) = &changes.schedule {
@@ -200,7 +238,11 @@ async fn update(caller: &Caller, parent: &Thread, id: ScheduleId, changes: Chang
         task.title = changes.title.as_deref().map_or(task.title.clone(), |title| title.trim().to_owned());
         task.schedule = changes.schedule.clone().unwrap_or_else(|| task.schedule.clone());
         task.enabled = changes.enabled.unwrap_or(task.enabled);
-        if let Some(bind) = changes.bind {
+        if let Some(workflow) = &changes.workflow {
+            task.agent = WORKFLOW_AGENT.to_owned();
+            task.selection = Some(running(workflow.clone(), &task.selection.clone().unwrap_or_default()));
+        }
+        if let Some(bind) = bind {
             let was_bound = task.thread.is_some();
             task.thread = bind.then(|| parent.id());
             task.thread_mode = if bind { ThreadMode::Continue } else { ThreadMode::NewThread };
@@ -379,6 +421,7 @@ fn summary(task: &ScheduledTask) -> Value {
         "prompt": task.prompt,
         "enabled": task.enabled,
         "projectId": task.project.0,
+        "workflowId": task.selection.as_ref().filter(|_| task.agent == WORKFLOW_AGENT).map(|on| &on.model),
         "boundThreadId": task.thread.map(|thread: ThreadId| thread.0),
         "freshSession": false,
         "schedule": schedule,
@@ -407,7 +450,7 @@ mod tests {
     use crate::terminal::Terminals;
     use crate::test_agent::TestAgent;
     use crate::thread::SentMessage;
-    use lithium_protocol::{Selection, SendId};
+    use lithium_protocol::SendId;
     use tokio::sync::{Notify, mpsc};
 
     struct Report(mpsc::UnboundedSender<Selection>, Arc<Notify>);

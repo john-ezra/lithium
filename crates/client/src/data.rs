@@ -35,8 +35,8 @@ pub use lithium_protocol::{
     RememberedChoice, RemovableWorktree, Reply, Reviewer, RunStatus, RuntimeMode, Schedule, ScheduleAct, ScheduleId,
     ScheduledTask, Selection, SendId, Since, Skill, Switch, Task, TaskStatus, TeamIssues, TerminalEvent, TerminalId,
     TerminalNumber, TerminalSize, Thread, ThreadId, ThreadNotLoaded, ThreadOutline, ThreadPlace, ThreadState,
-    ThreadSummary, Todo, TodoState, Tokens, UncommittedCounts, Upload, UsageReport, Verdict, WaitingMessage, Writer,
-    checks_standing, folded,
+    ThreadSummary, Todo, TodoState, Tokens, UncommittedCounts, Upload, UsageReport, Verdict, WORKFLOW_AGENT,
+    WaitingMessage, Writer, checks_standing, folded,
 };
 pub use lithium_protocol::{Foreground, ProgramKind, ProgramReport, ProgramState, TerminalActivity, TerminalHint};
 pub use lithium_protocol::{LoginScreen, LoginStatus, SignIn};

@@ -1,3 +1,4 @@
+use super::acts::runs_no_workflow;
 use super::{Schedules, time};
 use crate::child;
 use crate::daemon::{Daemon, Launch, LaunchFailure, no_such_thread};
@@ -142,6 +143,11 @@ async fn dispatch(daemon: &Daemon, task: &ScheduledTask, sent: SendId) -> Result
     }
     daemon.machines.standing().require_host()?;
     let project = daemon.project(task.project).ok_or_else(|| no_such_project(task.project))?;
+    if runs_no_workflow(daemon, task.project, &task.agent, task.selection.as_ref()) {
+        return Err("This project no longer has the workflow this task runs. Delete the task, or ask an \
+                    agent to have it run another."
+            .to_owned());
+    }
     let start = SendId::new().map_err(|error| format!("the daemon cannot name the run's thread: {error}"))?;
     let worktree = task.worktree.then(NewWorktree::default);
     let launch = Launch {

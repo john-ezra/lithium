@@ -40,7 +40,15 @@ async fn project(client: &mut Client, path: &SocketPath) -> ProjectId {
 }
 
 async fn add(client: &mut Client, project: ProjectId, prompt: &str, schedule: Schedule) -> Vec<ScheduledTask> {
-    let task = NewSchedule { title: None, prompt: prompt.to_owned(), schedule, project, worktree: false, agent: None };
+    let task = NewSchedule {
+        title: None,
+        prompt: prompt.to_owned(),
+        schedule,
+        project,
+        worktree: false,
+        agent: None,
+        model: None,
+    };
     let acted = client.call(request::Schedule { act: ScheduleAct::Add { task } }).await;
     acted.unwrap_or_else(|failure| panic!("the task was not added: {}", failure.message));
     loop {

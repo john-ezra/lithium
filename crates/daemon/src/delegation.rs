@@ -19,9 +19,10 @@ use crate::daemon::Daemon;
 use crate::machines::Machines;
 use crate::store::Store;
 use crate::thread::{Changes, TaskStart, Thread};
+use crate::workflows::Workflow;
 use lithium_protocol::{
     At, Attachment, Ended, Item, ItemId, ItemKind, ModelList, NewWorktree, RuntimeMode, Selection, SendId, Streamed,
-    Task, TaskOutcome, TaskStatus, Thread as Snapshot, ThreadId, ThreadOutline, ThreadState,
+    Task, TaskOutcome, TaskStatus, Thread as Snapshot, ThreadId, ThreadOutline, ThreadState, WORKFLOW_AGENT,
 };
 use std::future::Future;
 use std::sync::Arc;
@@ -80,13 +81,20 @@ pub(crate) async fn delegate(
     let mode = asked.mode.unwrap_or(held.mode);
     let plan = asked.plan.unwrap_or(held.plan);
     within(&held, mode, plan)?;
+    let (mut title, mut model) = (asked.title, asked.model);
+    if agent == WORKFLOW_AGENT {
+        let workflow = workflow(daemon, &parent, model.model.as_deref())?;
+        title = title.or(Some(workflow.name));
+        model.model = Some(workflow.id.to_string());
+    }
     let same_agent = (agent == parent_agent).then_some(&held);
-    let (model, options) = asked.model.settle_here(daemon, &agent, same_agent).await?;
+    let (model, options) = model.settle_here(daemon, &agent, same_agent).await?;
     let selection = daemon.agents().chooses(&agent).then_some(Selection { model, mode, plan, options });
     let not_kept = |why: String| Refusal::new("internal_error", format!("Lithium could not keep the task: {why}"));
     let child = daemon.store().reserve().map_err(|error| not_kept(error.to_string()))?;
     let message = SendId::new().map_err(|error| not_kept(error.to_string()))?;
-    let title = title(asked.title.as_deref(), &asked.task);
+    let title = self::title(title.as_deref(), &asked.task);
+    let runs_a_workflow = agent == WORKFLOW_AGENT;
     let begun = parent
         .tasks()
         .start(asked.request.as_deref(), |id, after| Task {
@@ -113,6 +121,8 @@ pub(crate) async fn delegate(
     };
     let prompt = match asked.role.as_deref() {
         None | Some("general") => asked.task,
+        // What it is given is its script's input, and not words to an agent.
+        Some(_) if runs_a_workflow => asked.task,
         Some(role) => format!("Act as the {role} sub-agent for this task.\n\n{}", asked.task),
     };
     let worktree = asked.worktree.then(NewWorktree::default);
@@ -120,6 +130,38 @@ pub(crate) async fn delegate(
     let launching = tokio::spawn(launch(daemon.clone(), parent.clone(), task.clone(), worktree, prompt));
     let _ = launching.await;
     Ok(parent.tasks().get(task.id).unwrap_or(task))
+}
+
+/// The workflow a thread delegates to. One at work above the thread is refused, since a workflow that starts itself,
+/// directly or through another, would go on doing so without end.
+fn workflow(daemon: &Daemon, parent: &Arc<Thread>, model: Option<&str>) -> Result<Workflow, Refusal> {
+    let refused = |message: String| Refusal::new("invalid_request", message);
+    let Some(workflow) = daemon.workflows().chosen(parent.project(), model) else {
+        let all = daemon.workflows().of(parent.project());
+        let listed: Vec<String> = all.iter().map(|known| format!("{} ({})", known.id, known.name)).collect();
+        return Err(refused(match listed.is_empty() {
+            true => "This project has no workflows. project_workflow writes one.".to_owned(),
+            false => format!("Name one of this project's workflows by its id as the model: {}.", listed.join(", ")),
+        }));
+    };
+    let id = workflow.id.to_string();
+    let runs_it = |thread: &Thread| {
+        thread.runs_on().0 == WORKFLOW_AGENT
+            && thread.turn_running()
+            && thread.selection().and_then(|held| held.model) == Some(id.clone())
+    };
+    let mut above = Some(parent.clone());
+    while let Some(thread) = above {
+        if runs_it(&thread) {
+            return Err(refused(format!(
+                "The workflow \"{}\" was not started, because this is part of a run of it. A workflow cannot start \
+                 itself, directly or through another.",
+                workflow.name
+            )));
+        }
+        above = thread.delegated_from().and_then(|from| daemon.thread(from.thread));
+    }
+    Ok(workflow)
 }
 
 async fn launch(daemon: Arc<Daemon>, parent: Arc<Thread>, task: Task, worktree: Option<NewWorktree>, prompt: String) {
