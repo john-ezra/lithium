@@ -14,6 +14,7 @@ use crate::delegation::{self, Author, DelegationRequest, ModelRequest, Taken, he
 use crate::setup::shell_command;
 use crate::store::RecordFailure;
 use crate::thread::{SentMessage, Thread};
+use crate::viewer;
 use lithium_protocol::{
     AcceptedAnswers, Answer as Allowed, Choice, ItemKind, Question, Reply, RuntimeMode, SendId, Task, TaskEnd,
     TaskStatus, ThreadEvent, ThreadId, Todo, TodoState, WORKFLOW_AGENT,
@@ -175,6 +176,7 @@ impl<'a> Run<'a> {
             }
             Call::Ask { title, choices } => self.ask(title, choices).await,
             Call::Run { command } => self.run(command).await,
+            Call::Read { path } => Ok(self.read(path).await),
             Call::Agent(call) => self.agent(call, &at).await,
             Call::Step(_) => Ok(Answer::Done),
         };
@@ -231,8 +233,10 @@ impl<'a> Run<'a> {
     }
 
     async fn run(&mut self, command: &str) -> Result<Answer, Interrupted> {
-        let folder = self.daemon.thread(self.turn.thread()).map(|own| own.folder());
-        let Some(folder) = folder else { return Ok(Answer::Refused("The run's thread is gone.".to_owned())) };
+        let folder = match self.folder() {
+            Ok(folder) => folder,
+            Err(why) => return Ok(Answer::Refused(why)),
+        };
         let item =
             self.turn.start_item(ItemKind::ToolCall, &format!("Run {}", first_line(command).unwrap_or_default()));
         self.turn.give_input(&item, ItemInput::Command(command.to_owned())).await;
@@ -285,6 +289,37 @@ impl<'a> Run<'a> {
             Some(_) => self.turn.fail(item),
         }
         Ok(Answer::Ran { code: status.code(), output, allowed: self.allowed.contains(command) })
+    }
+
+    /// Where the run's commands and agents work too.
+    fn folder(&self) -> Result<String, String> {
+        Ok(self.daemon.thread(self.turn.thread()).ok_or("The run's thread is gone.")?.folder())
+    }
+
+    /// Unasked in every mode, as an agent reads the files of its folder.
+    async fn read(&mut self, path: &str) -> Answer {
+        let item = self.turn.start_item(ItemKind::ToolCall, &format!("Read {}", first_line(path).unwrap_or_default()));
+        let read = match self.folder() {
+            Ok(folder) => viewer::read_within(folder, path.to_owned(), self.daemon.store().home().userdata()).await,
+            Err(why) => Err(why),
+        };
+        let said = match &read {
+            Ok(text) => text.as_deref().unwrap_or("There is no such file."),
+            Err(why) => why,
+        };
+        if !said.is_empty() {
+            let _ = self.turn.attach(&item, "text/plain", said.as_bytes().to_vec()).await;
+        }
+        match read {
+            Ok(text) => {
+                self.turn.complete(item);
+                Answer::Read { text }
+            }
+            Err(why) => {
+                self.turn.fail(item);
+                Answer::Refused(format!("\"{path}\" cannot be read: {why}"))
+            }
+        }
     }
 
     /// The daemon runs a command as the user, with none of the limits a provider puts on its agent's. So only a run in

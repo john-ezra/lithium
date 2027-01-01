@@ -1,6 +1,6 @@
 //! A file a thread names, read for the user to look at: a path from the thread's folder, from the home folder, or
 //! absolute, anywhere the user's account can read, following links, but never the daemon's own state. A file to read is
-//! text, and a picture a reply shows is an image.
+//! text, and a picture a reply shows is an image. A workflow's script reads text here too, from the run's folder alone.
 
 use lithium_protocol::{Bytes, home};
 use std::fs::OpenOptions;
@@ -12,6 +12,10 @@ const MOST_SAID: &str = "it is larger than the 256 MB the viewer shows";
 
 /// How many of its first bytes a file is judged to be text by.
 const JUDGED: usize = 1024 * 1024;
+
+/// Each reading a script makes is kept whole in the thread's file.
+const SCRIPT_MOST: u64 = 256 * 1024;
+const SCRIPT_MOST_SAID: &str = "it is larger than the 256 KB a script can read";
 
 /// As the interface's pictures decode at most.
 pub(crate) const PICTURE_MOST: u64 = 64 * 1024 * 1024;
@@ -26,6 +30,11 @@ pub(crate) async fn read(folder: String, path: String, own: PathBuf) -> Result<S
 
 pub(crate) async fn picture(folder: String, path: String, own: PathBuf) -> Result<Bytes, String> {
     reading(move || picture_of(&named(Path::new(&folder), &path)?, &own).map(Bytes)).await
+}
+
+/// For a workflow's script: `None` where there is no such file, and only what lies in `folder` once links are followed.
+pub(crate) async fn read_within(folder: String, path: String, own: PathBuf) -> Result<Option<String>, String> {
+    reading(move || text_within(Path::new(&folder), &path, &own)).await
 }
 
 const NO_HOME: &str = "the home folder is not known";
@@ -60,9 +69,31 @@ fn named(folder: &Path, path: &str) -> Result<PathBuf, &'static str> {
 }
 
 fn text_of(path: &Path, own: &Path) -> Result<String, String> {
-    let bytes = whole(&real(path, own)?, MOST, MOST_SAID)?;
+    text_in(&real(path, own)?, MOST, MOST_SAID)
+}
+
+/// What is not there is looked for as far as its path goes, so that one that leads outside is refused all the same.
+fn text_within(folder: &Path, path: &str, own: &Path) -> Result<Option<String>, String> {
+    let folder = lithium_protocol::canonical(folder).map_err(|error| format!("the run's folder: {}", said(&error)))?;
+    let path = folder.join(path);
+    if lithium_protocol::share_or_device(&path) {
+        return Err(ELSEWHERE.to_owned());
+    }
+    let there = path.ancestors().find_map(|above| lithium_protocol::canonical(above).ok());
+    if !there.is_some_and(|there| there.starts_with(&folder)) {
+        return Err("it is outside the run's folder".to_owned());
+    }
+    match lithium_protocol::canonical(&path) {
+        Ok(real) => text_in(&shown(real, own)?, SCRIPT_MOST, SCRIPT_MOST_SAID).map(Some),
+        Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => Ok(None),
+        Err(error) => Err(said(&error)),
+    }
+}
+
+fn text_in(real: &Path, most: u64, too_large: &str) -> Result<String, String> {
+    let bytes = whole(real, most, too_large)?;
     if !text(&bytes) {
-        return Err("it holds binary data, which the viewer does not show".to_owned());
+        return Err("it holds binary data, not text".to_owned());
     }
     Ok(String::from_utf8(bytes).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
 }
@@ -77,10 +108,14 @@ fn picture_of(path: &Path, own: &Path) -> Result<Vec<u8>, String> {
     whole(&real, PICTURE_MOST, PICTURE_MOST_SAID)
 }
 
-/// The file `path` leads to. Refused are `own`, the daemon's state, and `/dev/fd`, through which macOS would hand back
-/// the daemon's own open files.
+/// The file `path` leads to.
 fn real(path: &Path, own: &Path) -> Result<PathBuf, String> {
-    let real = lithium_protocol::canonical(path).map_err(|error| said(&error))?;
+    shown(lithium_protocol::canonical(path).map_err(|error| said(&error))?, own)
+}
+
+/// Refused are `own`, the daemon's state, and `/dev/fd`, through which macOS would hand back the daemon's own open
+/// files.
+fn shown(real: PathBuf, own: &Path) -> Result<PathBuf, String> {
     let own = lithium_protocol::canonical(own).unwrap_or_else(|_| own.to_owned());
     if real.starts_with(&own) || real.starts_with("/dev/fd") {
         return Err("it is the daemon's own state, which is not shown".to_owned());
@@ -166,5 +201,31 @@ mod tests {
         }
         assert_eq!(text_of(&folder.path().join("notes.txt"), &own), Ok("shown".to_owned()));
         assert_eq!(picture_of(&folder.path().join("shot.png"), &own), Ok(b"shown".to_vec()));
+    }
+
+    /// A script's reading asks no one, so what it reaches is all that holds it to the folder the user gave the run.
+    #[cfg(unix)]
+    #[test]
+    fn a_script_reads_nothing_outside_the_runs_folder() {
+        let all = lithium_testing::TestFolder::new("lithiumd-viewer-within", 32);
+        let (folder, own) = (all.path().join("run"), all.path().join("userdata"));
+        std::fs::create_dir_all(folder.join("stage")).unwrap();
+        std::fs::create_dir(&own).unwrap();
+        std::fs::write(all.path().join("secret.md"), "private").unwrap();
+        std::fs::write(folder.join("stage/notes.md"), "notes").unwrap();
+        std::os::unix::fs::symlink(all.path(), folder.join("out")).unwrap();
+        std::os::unix::fs::symlink("stage/notes.md", folder.join("latest.md")).unwrap();
+        let absolute = all.path().join("secret.md");
+
+        for path in
+            ["../secret.md", "stage/../../secret.md", "out/secret.md", "out/missing.md", absolute.to_str().unwrap()]
+        {
+            let read = text_within(&folder, path, &own);
+            assert!(read.as_ref().is_err_and(|why| why.contains("outside")), "{path}: {read:?}");
+        }
+        for path in ["stage/notes.md", "latest.md", folder.join("stage/notes.md").to_str().unwrap()] {
+            assert_eq!(text_within(&folder, path, &own), Ok(Some("notes".to_owned())), "{path}");
+        }
+        assert_eq!(text_within(&folder, "stage/missing.md", &own), Ok(None));
     }
 }
