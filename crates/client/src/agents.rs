@@ -1,4 +1,4 @@
-//! A thread's agents, apart from drawing: the thread it was delegated or forked from and its side chats, the agents it
+//! A thread's agents, apart from drawing: the thread it was delegated from and its side chats, the agents it
 //! delegated to that still run, and those that ended, each with how it stands, what it runs on and how long it ran. The
 //! agents' view lists them, and the details column shows them, in every app alike. [`AgentsList`] is the view's list:
 //! which rows show, the one chosen, and what each key does there.
@@ -61,8 +61,7 @@ pub struct Agent {
     pub thread: Option<ThreadAt>,
     /// The thread's latest task, which tells apart two children where neither is reached; `None` for the parent's row.
     pub task: Option<u32>,
-    /// "parent" for the thread delegated from, "forked from" for the thread forked from, and else how its latest task
-    /// stands.
+    /// The relationship for a parent or side chat, otherwise how the latest task stands.
     pub state: &'static str,
     pub stops: bool,
     /// A subagent runs under its agent's provider, which is asked to stop it.
@@ -171,7 +170,7 @@ pub fn state_tone(state: &str) -> Tone {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Lineage {
-    /// The thread it was delegated or forked from, while the daemon has it.
+    /// The thread it was delegated from and its own side chats.
     pub related: Vec<Agent>,
     /// Newest first.
     pub active: Vec<Agent>,
@@ -189,17 +188,6 @@ impl Lineage {
             Some(Agent { thread, task, state, stops, subagent, title, runs_on, ran })
         };
         let parent = thread.delegated_from.as_ref().and_then(|from| related(from.thread, "parent"));
-        let source = thread
-            .forked_from
-            .as_ref()
-            .and_then(|from| related(from.thread, if from.is_handoff() { "handoff ←" } else { "forked from" }));
-        let handoffs = listed
-            .threads
-            .iter()
-            .filter_map(|(at, summary)| {
-                (at.machine == on && summary.handed_off_from == Some(thread.id)).then_some(at.id)
-            })
-            .filter_map(|id| related(id, "handoff →"));
         let side_chats = listed.side_chats(ThreadAt::new(on, thread.id));
         let side_chats = side_chats.into_iter().filter_map(|(at, summary)| {
             let state = if listed.activity_current(at.machine) && summary.state == ThreadState::Asking {
@@ -209,7 +197,7 @@ impl Lineage {
             };
             related(at.id, state)
         });
-        let related = parent.into_iter().chain(source).chain(handoffs).chain(side_chats).collect();
+        let related = parent.into_iter().chain(side_chats).collect();
 
         // A later task for the same child replaces its status without moving its place in the list.
         let mut children: Vec<&Task> = Vec::new();
@@ -244,8 +232,7 @@ impl Lineage {
         }
     }
 
-    /// The details column's agents: the threads delegated or forked from, then those delegated to that still run,
-    /// each told by whether it is related.
+    /// The details column's agents: parent and side chats, then the active children.
     pub fn listed(&self) -> impl Iterator<Item = (&Agent, bool)> + Clone {
         let related = self.related.iter().map(|agent| (agent, true));
         related.chain(self.active.iter().map(|agent| (agent, false)))

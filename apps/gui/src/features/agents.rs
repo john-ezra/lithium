@@ -1,4 +1,4 @@
-//! The agents' view, put up by its key over the page: the thread the page's thread was delegated or forked from and
+//! The agents' view, put up by its key over the page: the thread the page's thread was delegated from and
 //! its side chats, the agents it delegated to that still run, and, behind a row that opens them, those that ended, as
 //! the terminal interface lists them. Enter opens a subagent's conversation in a pane beside the thread, or the thread
 //! it came from in its place; Ctrl+Enter opens any as the page's thread; X stops one still running. Which agents show,

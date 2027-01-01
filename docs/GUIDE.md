@@ -86,6 +86,8 @@ Use a **fork** to test a second approach from an earlier point in the conversati
 
 Use **Compact** between turns when you want to keep going in the same thread without starting over. Use **Handoff** when a thread has grown long or noisy and you want a fresh start. The agent writes a briefing and opens it as a draft in a new thread with the same folder, branch, model, and permissions. Edit the briefing before sending, and press `Leader a m` first if you want to hand the work off to a different provider or model.
 
+To return to the original conversation, choose **Forked from** or **Handoff from** below the thread title in **Details**. In the original thread, **Handoff to** opens the new conversation.
+
 ### Organizing threads
 
 The sidebar shows a status mark beside each thread so you can scan active work at a glance: working, unread finished reply, waiting for your approval or answer, or failed.
