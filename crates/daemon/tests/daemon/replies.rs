@@ -44,6 +44,7 @@ fn kind(asked: &ClientMessage) -> usize {
         M::Diff(_) => 24,
         M::PullRequest(_) => 25,
         M::PullRequestDiff(_) => 26,
+        M::PullRequestImage(_) => 86,
         M::PullRequestAct(_) => 27,
         M::Content(_) => 28,
         M::File(_) => 29,
@@ -104,7 +105,7 @@ fn kind(asked: &ClientMessage) -> usize {
     }
 }
 
-const KINDS: usize = 86;
+const KINDS: usize = 87;
 
 /// Each asks of a thread, a project, or a task the daemon does not have, or of what is harmless to ask here, so that
 /// none reaches beyond the test's folder.
@@ -200,6 +201,15 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
             repository: repository.clone(),
             number: number_of,
             page: None,
+        }
+        .into(),
+        request::PullRequestImage {
+            thread,
+            image: lithium_protocol::GitHubImage::File {
+                repository: repository.clone(),
+                revision: "main".to_owned(),
+                path: "image.png".to_owned(),
+            },
         }
         .into(),
         request::PullRequestAct {

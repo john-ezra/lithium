@@ -13,10 +13,11 @@ mod summary;
 
 use crate::daemons::Daemons;
 use crate::diff_view::{self, DiffView, ShowsDiff};
-use crate::feature::{Ask, BarPart, Confirmation, Heard, KeyState, PaneBar, View};
+use crate::feature::{Ask, BarPart, Confirmation, Enlarged, Heard, KeyState, Opening, PaneBar, View};
 use crate::keys::{self, Hint};
 use crate::look::{HAIRLINE, LINE, Look, MARGIN, UNIT, one_line, tone};
 use crate::parts::{self, Edge, Lit};
+use crate::pictures::Pictures;
 use crate::selecting;
 use crate::shown::Showing;
 use gpui::{
@@ -27,19 +28,18 @@ use gpui::{
 use gpui_component::input::{Copy, InputEvent, Textarea, TextareaState};
 use gpui_component::text::TextViewState;
 use lithium_client::client::{Notice, Outcome, Ticket};
-use lithium_client::data::{PullRequestAct, PullRequestDetail};
+use lithium_client::data::PullRequestAct;
 use lithium_client::diff::{self as diff, DiffState};
 use lithium_client::keys::{PaneKeys, Reach};
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::ThreadAt;
 use lithium_client::panes::PullRequestId;
-use lithium_client::pull_request::words::{self, NO_DESCRIPTION};
+use lithium_client::pull_request::words;
 use lithium_client::pull_request::{
     self as shared, ChangesRead, Face, Prompt, PullRequestState, Readings, Request, Scrolled,
 };
 use lithium_client::response::Response;
 use lithium_client::response::pull_request::{DiffPage, PullRequestResponse};
-use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How often it looks whether it is due to be read again.
@@ -64,17 +64,15 @@ pub struct PullRequest {
     /// What going on with the confirmation it asked sends.
     confirming: Option<PullRequestAct>,
     prose: Prose,
+    pictures: Entity<Pictures>,
     _subscriptions: Vec<Subscription>,
     _again: Task<()>,
 }
 
-/// The pull request's prose parsed, as the conversation parses a reply, for the reading it was parsed from: its
-/// description, and each remark's body by its discussion and its place there.
 #[derive(Default)]
 struct Prose {
-    of: Option<PullRequestDetail>,
-    description: Option<Entity<TextViewState>>,
-    remarks: HashMap<(usize, usize), Entity<TextViewState>>,
+    of: Vec<String>,
+    parsed: Vec<Entity<TextViewState>>,
 }
 
 impl EventEmitter<Ask> for PullRequest {}
@@ -132,6 +130,10 @@ impl PullRequest {
             changes: DiffView::default(),
             confirming: None,
             prose: Prose::default(),
+            pictures: cx.new(|cx| {
+                cx.on_release(|pictures: &mut Pictures, cx| pictures.release(cx)).detach();
+                Pictures::default()
+            }),
             _subscriptions: vec![typing, returning],
             _again: again,
         };
@@ -218,6 +220,16 @@ impl PullRequest {
 
     /// Each part takes only the answer to its own latest request; after an act it reads again.
     fn answered(&mut self, ticket: Ticket, outcome: &Outcome, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pictures.update(cx, |pictures, cx| {
+            let answered = pictures.answered(ticket, outcome, cx);
+            if answered {
+                cx.notify();
+            }
+            answered
+        }) {
+            cx.notify();
+            return;
+        }
         let response = match outcome {
             Outcome::Response(Response::PullRequest(response)) => Some(response),
             Outcome::Dropped | Outcome::NotSent(_) => None,
@@ -266,7 +278,11 @@ impl PullRequest {
 
     fn asked_for(&mut self, asks: Request, window: &mut Window, cx: &mut Context<Self>) {
         match asks {
-            Request::Read => self.read(cx),
+            Request::Read => {
+                self.pictures.read(cx).retry();
+                self.read(cx);
+            }
+            Request::Images => self.enlarge(0, cx),
             Request::Changes => self.read_changes(None, cx),
             Request::Close => cx.emit(Ask::Close),
             Request::Act(act) => self.act(act, cx),
@@ -324,24 +340,18 @@ impl PullRequest {
 
     /// The prose of what was read, parsed again only once a new reading holds other words.
     fn parse_prose(&mut self, cx: &mut Context<Self>) {
-        let Some(read) = self.state.read() else { return };
-        if self.prose.of.as_ref() == Some(read) {
-            return;
+        let text = &self.state.prose.text;
+        if &self.prose.of != text {
+            self.prose.parsed = text.iter().map(|part| cx.new(|cx| TextViewState::markdown(part, cx))).collect();
+            self.prose.of.clone_from(text);
         }
-        let read = read.clone();
-        let parsed = |text: &str, cx: &mut Context<Self>| {
-            let text = text.to_owned();
-            cx.new(|cx| TextViewState::markdown(&text, cx))
-        };
-        let description = if read.body.trim().is_empty() { NO_DESCRIPTION } else { read.body.as_str() };
-        self.prose.description = Some(parsed(description, cx));
-        self.prose.remarks.clear();
-        for (discussion, held) in read.discussions.iter().enumerate() {
-            for (at, remark) in held.remarks.iter().enumerate().filter(|(_, remark)| !remark.body.trim().is_empty()) {
-                self.prose.remarks.insert((discussion, at), parsed(&remark.body, cx));
-            }
-        }
-        self.prose.of = Some(read);
+    }
+
+    fn enlarge(&self, at: usize, cx: &mut Context<Self>) {
+        let Some(thread) = shown(cx) else { return };
+        let images =
+            Enlarged::Review { pictures: self.state.prose.images.clone(), at, thread, cache: self.pictures.clone() };
+        cx.emit(Ask::PutUp(Opening::Large(images)));
     }
 
     /// A review thread clicked is marked, as Tab marks it; a way of merging clicked is chosen, as Enter chooses it.
@@ -461,7 +471,10 @@ impl View for PullRequest {
                 }
                 cx.notify();
             }
-            Heard::Notice(Notice::Reconnected(_)) => self.read(cx),
+            Heard::Notice(Notice::Reconnected(_)) => {
+                self.pictures.read(cx).retry();
+                self.read(cx);
+            }
             Heard::Link => cx.notify(),
             Heard::Confirmed(_) => {
                 if let Some(act) = self.confirming.take().and_then(|act| self.state.confirmed(Some(act))) {
@@ -476,6 +489,7 @@ impl View for PullRequest {
 impl Render for PullRequest {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.parse_prose(cx);
+        self.pictures.update(cx, |pictures, cx| pictures.frame(window, cx));
         let look = Look::global(cx);
         let (colors, tones, sans) = (look.colors, look.tones, look.sans.clone());
         let body = match self.state.face() {

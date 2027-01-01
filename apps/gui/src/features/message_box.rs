@@ -695,7 +695,7 @@ impl MessageBox {
         let at = at.unwrap_or(images.len().saturating_sub(1));
         let pictures = images.iter().map(|(_, file)| (attach::upload_label(file), thumbnail(&self.pictures, file)));
         let files = images.iter().map(|(_, file)| (*file).clone()).collect();
-        let enlarged = Enlarged { pictures: pictures.collect(), at, draft: Some((self.of, files)) };
+        let enlarged = Enlarged::Ready { pictures: pictures.collect(), at, draft: Some((self.of, files)) };
         cx.emit(Ask::PutUp(Opening::Large(enlarged)));
     }
 

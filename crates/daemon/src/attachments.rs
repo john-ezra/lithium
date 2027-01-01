@@ -1,4 +1,5 @@
 //! Every agent is told in the message's text where each file is kept, so that it can read the file with its own tools.
+//! An image the text places, as [`lithium_protocol::image_marker`] says, is handed to the agent there.
 
 use crate::store::Store;
 use lithium_protocol::{Attachment, Bytes, ContentHash, SentFile, ThreadId};
@@ -130,14 +131,58 @@ pub(crate) async fn kept_to_name(store: &Store, attachments: &[Attachment]) -> V
     attached.filter(|attached| attached.path.exists()).collect()
 }
 
-/// Each file is pointed to, whatever else the agent is handed of it.
+/// Each file is pointed to, whatever else the agent is handed of it, and an image the text places by the words that
+/// place it.
 pub fn with_paths(text: &str, attached: &[Attached]) -> String {
-    let mut with = text.to_owned();
+    let named: Vec<usize> = lithium_protocol::image_markers(text).into_iter().map(|(_, number)| number).collect();
+    let (mut with, mut images) = (text.to_owned(), 0);
     for file in attached {
-        let line = format!("[Attached {} \"{}\" is saved at: {}]", file.kind(), file.name, file.path.display());
+        images += usize::from(file.is_image());
+        let called = match file.is_image() && named.contains(&images) {
+            true => format!("Image {images}"),
+            false => format!("Attached {}", file.kind()),
+        };
+        let line = format!("[{called} \"{}\" is saved at: {}]", file.name, file.path.display());
         with = if with.is_empty() { line } else { format!("{with}\n\n{line}") };
     }
     with
+}
+
+/// A piece of a message's text, or the file at a place among those attached to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Piece<'a> {
+    Text(&'a str),
+    Image(usize),
+}
+
+/// A message's text as an agent is handed it.
+pub struct Placed<'a> {
+    /// In the order read, and the text pieces together are the text.
+    pub pieces: Vec<Piece<'a>>,
+    /// Those the text places nowhere, which the agent is handed where it takes a message's images.
+    pub unplaced: Vec<usize>,
+}
+
+/// `text` in pieces about the images it places, of those at `inline` among `attached`, which are the ones the agent
+/// is handed: each stands before the first marker that names it, so that the agent sees it beside the words about it.
+/// Every piece after an image so begins with a marker, and none with words from the middle of a sentence, which an
+/// agent's program could take for a command.
+pub fn placed<'a>(text: &'a str, attached: &[Attached], inline: &[usize]) -> Placed<'a> {
+    let images: Vec<usize> = (0..attached.len()).filter(|&at| attached[at].is_image()).collect();
+    let (mut pieces, mut unplaced, mut from) = (Vec::new(), inline.to_vec(), 0);
+    for (marker, number) in lithium_protocol::image_markers(text) {
+        let image = number.checked_sub(1).and_then(|image| images.get(image));
+        let Some(waiting) = image.and_then(|at| unplaced.iter().position(|unplaced| unplaced == at)) else { continue };
+        if marker.start > from {
+            pieces.push(Piece::Text(&text[from..marker.start]));
+        }
+        pieces.push(Piece::Image(unplaced.remove(waiting)));
+        from = marker.start;
+    }
+    if from < text.len() {
+        pieces.push(Piece::Text(&text[from..]));
+    }
+    Placed { pieces, unplaced }
 }
 
 #[cfg(test)]
@@ -156,5 +201,38 @@ pub(crate) mod tests {
 
     pub(crate) fn pointed(image: &Attached) -> String {
         format!("Look\n\n[Attached image \"shot.png\" is saved at: {}]", image.path.display())
+    }
+
+    #[test]
+    fn an_image_the_text_places_stands_before_the_first_marker_that_names_it_and_is_pointed_to_by_it() {
+        let file = |name: &str, media_type: &str| Attached {
+            name: name.to_owned(),
+            media_type: media_type.to_owned(),
+            path: PathBuf::from("/kept").join(name),
+            size: 1,
+            pasted: false,
+        };
+        let attached = [file("a.png", "image/png"), file("notes.txt", "text/plain"), file("b.png", "image/png")];
+        let (first, second) = (lithium_protocol::image_marker(1), lithium_protocol::image_marker(2));
+        let text = format!("Compare {second} with {first}, then {second} again, not [Image 0] or [Image 3].");
+
+        let placed = placed(&text, &attached, &[0, 2]);
+        let pointed = with_paths(&text, &attached);
+
+        let after = "[Image 1], then [Image 2] again, not [Image 0] or [Image 3].";
+        let pieces = [
+            Piece::Text("Compare "),
+            Piece::Image(2),
+            Piece::Text("[Image 2] with "),
+            Piece::Image(0),
+            Piece::Text(after),
+        ];
+        assert_eq!((placed.pieces.as_slice(), placed.unplaced.as_slice()), (pieces.as_slice(), [].as_slice()));
+        let [a, notes, b] = attached.each_ref().map(|file| file.path.display());
+        let lines = format!(
+            "[Image 1 \"a.png\" is saved at: {a}]\n\n[Attached file \"notes.txt\" is saved at: {notes}]\n\n[Image 2 \
+             \"b.png\" is saved at: {b}]"
+        );
+        assert_eq!(pointed, format!("{text}\n\n{lines}"));
     }
 }

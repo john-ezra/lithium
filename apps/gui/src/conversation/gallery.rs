@@ -156,7 +156,7 @@ impl Conversation {
             let image = self.pictures.standing(&source).image();
             (label, image)
         });
-        cx.emit(Ask::PutUp(Opening::Large(Enlarged { pictures: pictures.collect(), at, draft: None })));
+        cx.emit(Ask::PutUp(Opening::Large(Enlarged::Ready { pictures: pictures.collect(), at, draft: None })));
     }
 }
 

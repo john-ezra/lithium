@@ -416,12 +416,19 @@ pub enum Opening {
 /// Pictures shown large, as [`lithium_client::pictures::Large`] looks through them: each with its line of words, and
 /// what it shows where it has come. Of a draft, each is one of the draft's files, which can be taken off it from there.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Enlarged {
-    pub pictures: Vec<(String, Option<Arc<Image>>)>,
-    /// Which shows first.
-    pub at: usize,
-    /// Whose draft they are of, and the draft's file each one is.
-    pub draft: Option<(DraftOf, Vec<Upload>)>,
+pub enum Enlarged {
+    Ready {
+        pictures: Vec<(String, Option<Arc<Image>>)>,
+        at: usize,
+        draft: Option<(DraftOf, Vec<Upload>)>,
+    },
+    /// A review can include pictures that have not scrolled into view yet.
+    Review {
+        pictures: Vec<(lithium_client::pictures::Source, String)>,
+        at: usize,
+        thread: ThreadAt,
+        cache: Entity<crate::pictures::Pictures>,
+    },
 }
 
 impl Opening {

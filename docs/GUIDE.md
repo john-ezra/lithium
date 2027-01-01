@@ -171,6 +171,10 @@ Press `Leader g g` to open **Git actions** to stage files, commit, push, or open
 
 Once a thread has a linked pull request, press `Leader g p`, or click the PR in **Details**, to view its summary, diff, review threads, and CI checks in a pane. You can reply to reviewers, rerun failed jobs, or merge without leaving Lithium, and you can ask an agent to watch a pull request for new reviews and check failures. Pull request features need `gh` installed and signed in on the machine where the thread runs.
 
+The terminal and desktop apps show GitHub screenshots in the description, comments, and review replies. Click any screenshot to enlarge it, or press `i` in the summary to start with the first one. Use the left and right arrows to step through the images and `Esc` to return. Press `r` in the summary to refresh and retry any images that failed to load.
+
+The thread’s machine uses your `gh` sign-in to load GitHub uploads and repository images as they come into view. A link to a specific commit shows the image from that commit. A relative path uses the pull request’s current head. Lithium leaves images on other sites unloaded.
+
 ## Subagents and delegation
 
 Delegation lets one agent hand a piece of work to another agent, on a different provider or on another computer in your group. Ask for it in plain English, such as "have Codex review these changes" or "run the macOS build on the Mac mini." Having a second model review changes, or sending OS-specific tests to the right computer, are the most common uses.

@@ -16,7 +16,7 @@ use crate::agent::{
     Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, GoesOn, Lister, Meter, NotRewound,
     OpenItem, RewindFuture, SignInCheck, Turn, TurnFailed, TurnFuture, TurnStart, WakeFuture, Who, email,
 };
-use crate::attachments::{self, Attached};
+use crate::attachments::{self, Attached, Piece};
 use crate::child::group::Groups;
 use crate::child::{ANSWER_WITHIN, Adapter, DeliveryFailure, LineWait, OwedAnswer};
 use crate::goal::{self, Command as GoalCommand};
@@ -580,12 +580,20 @@ impl Server {
     }
 }
 
+/// An image the text places goes there, and each other one after the text.
 async fn input(text: &str, attached: &[Attached]) -> Result<Vec<UserInput>, TurnFailed> {
     let text = attachments::with_paths(text, attached);
-    let mut input: Vec<UserInput> = (!text.is_empty()).then_some(UserInput::Text { text }).into_iter().collect();
-    for image in attached.iter().filter(|file| file.is_native_image()) {
-        let data = image.base64().await.map_err(TurnFailed)?;
-        input.push(UserInput::Image { url: format!("data:{};base64,{data}", image.essence()) });
+    let native: Vec<usize> = (0..attached.len()).filter(|&at| attached[at].is_native_image()).collect();
+    let placed = attachments::placed(&text, attached, &native);
+    let mut input = Vec::new();
+    for piece in placed.pieces.into_iter().chain(placed.unplaced.into_iter().map(Piece::Image)) {
+        input.push(match piece {
+            Piece::Text(text) => UserInput::Text { text: text.to_owned() },
+            Piece::Image(at) => {
+                let data = attached[at].base64().await.map_err(TurnFailed)?;
+                UserInput::Image { url: format!("data:{};base64,{data}", attached[at].essence()) }
+            }
+        });
     }
     Ok(input)
 }

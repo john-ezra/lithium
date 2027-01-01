@@ -222,7 +222,7 @@ pub fn group_standing(tasks: &[&Task]) -> String {
 }
 
 /// Replies are written as CommonMark with GitHub's tables, strikethrough and task lists.
-pub(super) const WRITTEN_AS: Options =
+pub(crate) const WRITTEN_AS: Options =
     Options::ENABLE_TABLES.union(Options::ENABLE_STRIKETHROUGH).union(Options::ENABLE_TASKLISTS);
 
 /// Plain text for previews, keeping the contents of code spans and links.

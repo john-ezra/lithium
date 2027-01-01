@@ -7,6 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+html5gum = "0.9.2"
 jiff.workspace = true
 lithium-local.workspace = true
 lithium-protocol.workspace = true
