@@ -735,7 +735,6 @@ dependencies = [
  "tree-sitter-swift",
  "tree-sitter-toml-ng",
  "tree-sitter-yaml",
- "unicode-normalization",
  "unicode-segmentation",
 ]
 

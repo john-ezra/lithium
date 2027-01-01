@@ -264,7 +264,7 @@ fn a_refused_palette_action_leaves_the_message_and_its_file_for_the_next_send() 
     app.type_text(">handoff");
     app.press("enter");
     let request =
-        request_of(|asked| matches!(asked, ClientMessage::Send(sent) if sent.text == crate::handoff::REQUEST));
+        request_of(|asked| matches!(asked, ClientMessage::Send(sent) if sent.text == lithium_client::handoff::REQUEST));
     app.proxy().send(lithium_testing::reply::<()>(request, Err(Failure::refused("Agent unavailable")))).unwrap();
     settled(&app);
     app.press("enter");
@@ -277,7 +277,7 @@ fn a_refused_palette_action_leaves_the_message_and_its_file_for_the_next_send() 
             _ => None,
         })
         .collect();
-    let [(crate::handoff::REQUEST, []), ("Continue", [attachment])] = deliveries.as_slice() else {
+    let [(lithium_client::handoff::REQUEST, []), ("Continue", [attachment])] = deliveries.as_slice() else {
         panic!("{deliveries:?}");
     };
     assert_eq!(whole(attachment).bytes.0, b"Draft notes");

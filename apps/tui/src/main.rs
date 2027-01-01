@@ -24,6 +24,7 @@ mod fit;
 mod focus;
 mod fork;
 mod frame;
+#[cfg(test)]
 mod handoff;
 mod help;
 mod highlight;
@@ -42,7 +43,6 @@ mod machines_page;
 mod marks;
 mod menu;
 mod message_box;
-mod not_loaded;
 mod notify;
 mod opener;
 mod page;

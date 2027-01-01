@@ -2,7 +2,7 @@
 
 use super::chart::{self, shared};
 use super::{GAP, Line};
-use crate::fit::{columns, cut_end, one_line};
+use crate::fit::{columns, cut_end, one_line, span_columns};
 use crate::theme::toned;
 use lithium_client::palette::Tone;
 use lithium_client::usage::{Breakdown, Measure, Row, Spent};
@@ -116,12 +116,8 @@ impl Drawn<'_> {
         share.clone().map_or_else(|| "".into(), |share| share.fg(self.app.theme().muted))
     }
 
-    fn width(&self, line: &[Span]) -> usize {
-        line.iter().map(|span| columns(self.app, &span.content)).sum()
-    }
-
     fn spread(&self, mut left: Line, right: Line) -> Line {
-        let between = self.inside.saturating_sub(self.width(&left) + self.width(&right));
+        let between = self.inside.saturating_sub(span_columns(self.app, &left) + span_columns(self.app, &right));
         left.push(" ".repeat(between).into());
         left.extend(right);
         left
@@ -129,7 +125,7 @@ impl Drawn<'_> {
 
     /// The first column takes the room the others leave, and those line up on the right.
     fn table(&self, rows: Vec<(Line, Line)>) -> Vec<Line> {
-        let width = |line: &[Span]| self.width(line);
+        let width = |line: &[Span]| span_columns(self.app, line);
         let count = rows.iter().map(|(_, cells)| cells.len()).max().unwrap_or(0);
         let widest = |at: usize| rows.iter().filter_map(|(_, cells)| cells.get(at..=at)).map(width).max().unwrap_or(0);
         let widths: Vec<usize> = (0..count).map(|at| widest(at) + GAP.len() + 1).collect();

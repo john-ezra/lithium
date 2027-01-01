@@ -4,6 +4,7 @@ pub use lithium_client::local::folder_as_shown;
 use lithium_client::measure::Measure;
 use opentui::input::strip_ansi_sequences;
 use opentui::prelude::App;
+use opentui::style::Span;
 use std::io::IsTerminal;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -28,6 +29,10 @@ pub fn columns(app: &App, text: &str) -> usize {
     let measured = app.session().context().text_width(text, app.width_method());
     // Text the terminal's own measure fails on is taken as a column a character.
     measured.map_or_else(|_| text.chars().count(), |width| width as usize)
+}
+
+pub fn span_columns(app: &App, spans: &[Span<'_>]) -> usize {
+    spans.iter().map(|span| columns(app, &span.content)).sum()
 }
 
 pub fn cut_end(app: &App, text: &str, room: usize) -> String {

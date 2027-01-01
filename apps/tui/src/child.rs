@@ -267,7 +267,6 @@ impl CompanionPane for ChildPane {
                 }
             }
             Shows::Reading(reading) => {
-                self.room.size();
                 reading.draw(app, self.id, self.room.size(), model, drawing);
             }
         }
@@ -283,7 +282,9 @@ impl Feature for ChildPane {
             (_, Shows::Reading(reading)) => {
                 reading.conversation.as_ref().is_some_and(|shown| shown.borrow().available(app, command, beside))
             }
-            (Command::Model | Command::Effort | Command::Mode, _) => crate::chooser::can_choose(beside, command),
+            (Command::Model | Command::Effort | Command::Mode, _) => {
+                lithium_client::chooser::can_choose(beside, command)
+            }
             (Command::DeleteSideChat, _) => beside.reachable(),
             (command, Shows::SideChat(page)) => {
                 page.feature(command, |feature| feature.available(app, command, beside)) == Some(true)
