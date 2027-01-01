@@ -710,18 +710,18 @@ impl Hands<'_> {
     }
 
     /// Has a workflow this run started go on in its thread: from where its run failed, and from the top where that run
-    /// was stopped. One that runs there by now, or has ended well, is waited for alone.
+    /// ended otherwise, since the call is made again for an ending of its own and not for the one before. One that runs
+    /// there by now is waited for alone.
     async fn take_up(&self, child: ThreadId, task: &str, key: &str) -> Result<Option<Task>, String> {
         let own = self.daemon.thread(self.turn.thread()).ok_or("The run's thread is gone.")?;
         if let Some(task) = own.tasks().asked_as(key) {
             return Ok(Some(task));
         }
         let thread = self.child(child)?;
-        let (fails, runs, ended) = thread
-            .read(|held| (held.allows(Action::ResumeRun), held.running_turn.is_some(), held.ended))
+        let (fails, runs) = thread
+            .read(|held| (held.allows(Action::ResumeRun), held.running_turn.is_some()))
             .ok_or("The workflow's thread was deleted.")?;
-        let ended_well = thread.ended_run().is_some_and(|(turn, _)| Some(turn) == ended);
-        if !fails && !runs && !ended_well || own.tasks().begun_by(child, send_id(own.id(), key)).is_some() {
+        if !fails && !runs || own.tasks().begun_by(child, send_id(own.id(), key)).is_some() {
             return self.send_on(child, task, key);
         }
         if fails {

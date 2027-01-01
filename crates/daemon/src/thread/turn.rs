@@ -32,7 +32,8 @@ pub(super) struct TurnState {
     handed: Option<ItemId>,
     /// It and every message that waited before it are not given to the agent.
     withdrawn: Option<ItemId>,
-    /// The run of a workflow that the daemon stopped in the middle of, or that the user resumed, until its turn goes on.
+    /// The run of a workflow that the daemon stopped in the middle of, or that the user resumed, until its turn goes on
+    /// or ends.
     cut: Option<RecordedRun>,
     /// By the item that opened each turn, as [`crate::agent::Turn::mark`] marked its end.
     marks: HashMap<ItemId, String>,
@@ -189,6 +190,8 @@ impl TurnState {
     }
 
     fn end(&mut self, log: &mut Log) {
+        // A turn that ended before its run went on leaves the run to be resumed, and not to the next message.
+        self.cut = None;
         // One the program never took in would be left to a turn of its own.
         for wake in self.live.take().map(|turn| turn.lapsed).unwrap_or_default() {
             if log.thread().waiting.iter().any(|waiting| waiting.id == wake) {

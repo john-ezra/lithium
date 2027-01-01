@@ -411,7 +411,9 @@ impl MessageBox {
                 self.hold(String::new(), cx);
             }
             Typed::Carried(Command::SideChat, rest) if !rest.is_empty() => self.side_chat(Some(rest), cx),
-            Typed::Carried(command @ (Command::Handoff | Command::Compact), rest) if !rest.is_empty() => {
+            Typed::Carried(command @ (Command::Handoff | Command::Compact | Command::ResumeRun), rest)
+                if !rest.is_empty() =>
+            {
                 cx.remark(format!("Use /{} on its own", slash::name(command).unwrap()).into());
             }
             Typed::Carried(command @ (Command::Handoff | Command::Compact), rest) => {

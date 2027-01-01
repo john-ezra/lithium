@@ -490,6 +490,13 @@ impl Thread {
     pub(crate) fn resume_run(&self, turn: ItemId, resumed: Resumed, run: RecordedRun) -> Result<At, String> {
         self.standing.borrow().require_work()?;
         self.attendance.lock().state.require()?;
+        let folder = self.folder();
+        if !Path::new(&folder).is_dir() {
+            return Err(format!(
+                "The folder this thread works in, {folder}, is not there, so the run cannot go on. Resume it once the \
+                 folder is back."
+            ));
+        }
         let at = {
             let state = &mut *self.record.lock();
             state.may_resume()?;

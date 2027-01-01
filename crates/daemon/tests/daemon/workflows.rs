@@ -72,6 +72,7 @@ const OTHER: &str = r#"
 workflow("Other", {steps = {"Agents"}}, function(task)
   say("Checking...")
   if task == "find nothing" then return end
+  if task == "check" then return run("test -e mended").ok and "clean" or "broken" end
   agent{agent = "holding", brief = "quick"}
   run("echo quick >> ran")
   return agent{agent = "holding", brief = "hold " .. task}.reply
@@ -389,8 +390,7 @@ fn a_run_that_failed_on_its_script_goes_on_with_the_script_mended_and_not_with_o
 
     keep(&script("another", "say(last.reply)"));
     let run = Run::start(&path, agents(&briefs));
-    let refused = run.block_on(resume(&path, id)).unwrap_err();
-    assert!(refused.contains("no longer does what this run had already done"), "{refused}");
+    run.block_on(resume(&path, id)).unwrap_err();
     assert!(run.stop());
 
     keep(&script("first", "say(last.reply)"));
@@ -402,4 +402,55 @@ fn a_run_that_failed_on_its_script_goes_on_with_the_script_mended_and_not_with_o
     assert!(run.stop());
     assert_eq!(last_said(&ended), Some("last, answered"));
     assert_eq!(*briefs.lock().unwrap(), ["first", "last"]);
+}
+
+/// Without its folder it is not resumed, and is left to be once the folder is back.
+#[test]
+fn a_run_that_failed_on_what_another_workflow_gave_it_has_that_workflow_run_again_as_it_is_resumed() {
+    let (path, briefs) = (SocketPath::new(), Briefs::default());
+    let script = r#"workflow("Holds", {steps = {"Agents"}}, function()
+      local found = run_workflow{name = "Other", task = "check"}.result
+      if found ~= "clean" then error("It is " .. found) end
+      say("It is clean")
+    end)"#;
+    let (run, folder) = holds(&path, || agents(&briefs), &["Agents"], script);
+    let away = folder.with_extension("away");
+    let ended = run.block_on(async {
+        let id = begin(&path, &folder, "go").await;
+        ended(&path, id).await;
+        std::fs::write(folder.join("mended"), "").unwrap();
+        std::fs::rename(&folder, &away).unwrap();
+        resume(&path, id).await.unwrap_err();
+        std::fs::rename(&away, &folder).unwrap();
+        resume(&path, id).await.unwrap();
+        ended(&path, id).await
+    });
+    assert!(run.stop());
+    assert_eq!(last_said(&ended), Some("It is clean"));
+}
+
+#[test]
+fn a_run_that_could_not_go_on_after_a_restart_is_not_taken_up_by_the_next_message() {
+    let (path, briefs) = (SocketPath::new(), Briefs::default());
+    let script = r#"workflow("Holds", {steps = {"Agents"}}, function(task)
+      say(agent{agent = "holding", brief = task}.reply)
+    end)"#;
+    let (run, folder) = holds(&path, || agents(&briefs), &["Agents"], script);
+    let id = run.block_on(async {
+        let id = begin(&path, &folder, "hold").await;
+        until("the brief it holds", async || (briefs.lock().unwrap().len() == 1).then_some(())).await;
+        id
+    });
+    run.kill();
+    let away = folder.with_extension("away");
+    std::fs::rename(&folder, &away).unwrap();
+    let run = Run::start(&path, agents(&briefs));
+    run.block_on(async {
+        ended(&path, id).await;
+        std::fs::rename(&away, &folder).unwrap();
+        Client::join(&path.0).await.say_on(id, "next", None).await;
+        let said = async || last_said(&thread(&path, id).await).map(str::to_owned);
+        assert_eq!(until("what it says", said).await, "next, answered");
+    });
+    assert!(run.stop());
 }

@@ -329,7 +329,7 @@ There are three more ways to start a workflow:
 
 #### Resuming a failed run
 
-A resumed run goes on from where it failed. Every agent, command, and answer that had finished is kept, and the last thing the run did before it failed is done again. So a test command that failed runs again, and an agent that failed gets its brief again in the same conversation. Where several worked at once, only those that failed do so. If a workflow that this one runs failed, it is resumed in the same way.
+A resumed run goes on from where it failed. Every agent, command, and answer that had finished is kept, and the last thing the run did before it failed is done again. So a test command that failed runs again, and an agent that failed gets its brief again in the same conversation. Where several worked at once, only those that failed do so. If a workflow that this one runs failed, it is resumed in the same way. If it ended without failing, but what it gave made this run fail, it runs again from the top.
 
 The run uses the workflow as the project has it now. If the script itself was at fault and you had it corrected, the run goes on past the mistake and does nothing twice. If the new script no longer does what the run had already done, Lithium says so and leaves the run as it was. Send a message to start from the top.
 
