@@ -4,7 +4,7 @@
 
 use crate::keys::Command;
 pub use crate::slash::{OWN, Own, name};
-use lithium_protocol::{Action, CommandList, Thread, ThreadState};
+use lithium_protocol::{Action, CommandList, Thread, ThreadState, WORKFLOW_AGENT};
 
 /// Whether the `/` menu offers it, given those of Lithium's commands the page allows, the agent's commands as listed,
 /// and what follows the slash.
@@ -75,6 +75,9 @@ pub fn unavailable(command: Command, here: &Here) -> Option<&'static str> {
             return (!here.allows(Action::SideChat)).then_some("Open a thread that allows side chats");
         }
         _ if !here.allows(Action::Send) => super::TAKES_NONE,
+        _ if here.thread.is_some_and(|thread| thread.agent == WORKFLOW_AGENT) => {
+            "What is sent here runs the workflow again"
+        }
         _ if here.rewinding => crate::rewind::REWINDING,
         Command::Goal => return None,
         _ => {
