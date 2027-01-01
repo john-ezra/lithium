@@ -2,7 +2,7 @@
 //! again while the machine cannot be reached, as the desktop app tries its own daemon, and read by Swift as one page,
 //! ready to draw, each time it is told something changed.
 
-use crate::actions::{self, Acting, ActionSaid, Asks, ThreadAction};
+use crate::actions::{self, Acting, ActionAsks, ActionSaid, ThreadAction};
 use crate::conversation::{Conversation, Held};
 use crate::message_box::untaken;
 use crate::new_thread::{self, NewThread};
@@ -588,7 +588,7 @@ pub struct Page {
     /// What the list says in place of its rows where it has none: a line, and any under it.
     pub empty: Vec<String>,
     /// What the list asks before it acts on a thread.
-    pub asks: Option<Asks>,
+    pub asks: Option<ActionAsks>,
     /// What came of the last it did to one.
     pub said: Option<ActionSaid>,
     /// Asked before the phone forgets the machine, while the machine still has it.

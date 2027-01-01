@@ -17,7 +17,7 @@ struct ThreadMenu: View {
 struct Asking: ViewModifier {
     @Environment(Phone.self) private var phone
     @State private var typed = ""
-    let asks: Asks?
+    let asks: ActionAsks?
 
     func body(content: Content) -> some View {
         content

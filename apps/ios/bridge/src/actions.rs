@@ -34,18 +34,18 @@ pub enum Act {
     Organize {
         change: OrganizeAction,
     },
-    /// Asks for the title first, as [`Asks::Rename`].
+    /// Asks for the title first, as [`ActionAsks::Rename`].
     Rename,
     Retitle,
     MarkUnread,
     TurnIntoProject,
-    /// Asks first, as [`Asks::Delete`].
+    /// Asks first, as [`ActionAsks::Delete`].
     Delete,
 }
 
 /// What the list asks before it acts on a thread, until its user answers or puts it away.
 #[derive(Clone, uniffi::Enum)]
-pub enum Asks {
+pub enum ActionAsks {
     /// Answered with [`Session::rename`].
     Rename { thread: ThreadAt, question: String, title: String, confirm: String },
     /// Answered with [`Session::delete`]: with the worktree too, where the thread's machine said it could go.
@@ -76,7 +76,7 @@ pub struct ActionSaid {
 #[derive(Default)]
 pub(crate) struct Acting {
     awaiting: HashMap<Ticket, Awaiting>,
-    asks: Option<Asks>,
+    asks: Option<ActionAsks>,
     told: Option<Told>,
 }
 
@@ -154,7 +154,7 @@ impl Session {
         });
     }
 
-    /// The title typed where [`Asks::Rename`] asked for one.
+    /// The title typed where [`ActionAsks::Rename`] asked for one.
     pub fn rename(&self, thread: ThreadAt, typed: String) {
         self.shared.acting(|acting, client| {
             let list = client.snapshot().list();
@@ -171,7 +171,7 @@ impl Session {
         });
     }
 
-    /// The user went on where [`Asks::Delete`] asked.
+    /// The user went on where [`ActionAsks::Delete`] asked.
     pub fn delete(&self, thread: ThreadAt, worktree: bool) {
         self.shared.acting(|acting, client| {
             let list = client.snapshot().list();
@@ -224,7 +224,7 @@ impl Acting {
         self.awaiting.retain(|_, awaiting| !matches!(awaiting.asked, Asked::Worktree));
     }
 
-    pub(crate) fn asks(&self) -> Option<Asks> {
+    pub(crate) fn asks(&self) -> Option<ActionAsks> {
         self.asks.clone()
     }
 
@@ -310,8 +310,8 @@ pub(crate) fn settling(thread: &ThreadSummary) -> Option<ThreadAction> {
     thread.allows(listing::settling(&thread.place)).then_some(ThreadAction { title, act: Act::Organize { change } })
 }
 
-fn renaming(thread: ThreadAt, listed: &ThreadSummary) -> Asks {
-    Asks::Rename {
+fn renaming(thread: ThreadAt, listed: &ThreadSummary) -> ActionAsks {
+    ActionAsks::Rename {
         thread,
         question: entry_of(Command::Rename).title.to_owned(),
         title: listed.title.clone(),
@@ -321,7 +321,7 @@ fn renaming(thread: ThreadAt, listed: &ThreadSummary) -> Asks {
 
 /// The deletion's question, with the worktree the thread's machine said it could remove, if any. None where the thread
 /// has gone.
-fn deletion(snapshot: &Snapshot, thread: ThreadAt, removable: Option<&RemovableWorktree>) -> Option<Asks> {
+fn deletion(snapshot: &Snapshot, thread: ThreadAt, removable: Option<&RemovableWorktree>) -> Option<ActionAsks> {
     let list = snapshot.list();
     let question = listing::deletion_question(&one_line(&list.threads.get(&thread)?.title));
     let mut says = listing::deletion_says(&list, &snapshot.family(), thread);
@@ -330,7 +330,7 @@ fn deletion(snapshot: &Snapshot, thread: ThreadAt, removable: Option<&RemovableW
         says.extend(losing);
     }
     let mut choices = listing::deletion_choices(removable.is_some()).iter().map(|&choice| choice.to_owned());
-    Some(Asks::Delete {
+    Some(ActionAsks::Delete {
         thread,
         question,
         says: says.join("\n\n"),
