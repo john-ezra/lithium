@@ -61,6 +61,8 @@ Toggle **Plan** mode in the permissions picker (`Leader a p` or `/permissions`) 
 
 Press `Enter` to send a message, and `Shift+Enter` on desktop or `Ctrl+J` in the terminal app for a new line. Inside the message box, `/` lists commands, `$` inserts a skill, and `@` mentions a file from the thread's folder. Drop files onto the conversation to attach them, use `Leader m a` on desktop to open the system file chooser, or paste an image from your clipboard with your normal paste shortcut on desktop or `Ctrl+V` in the terminal app.
 
+On desktop, each image you attach also appears in your text as a numbered chip, such as **Image 1**, at the cursor, so you can say which image you mean where. The thumbnails above the text carry the same numbers. Click a chip to preview its image, or type `[Image 1]` to mention that image again. Deleting a chip leaves the image attached. Removing an image removes its chips and renumbers the rest.
+
 While an agent is mid-turn, you have three choices:
 
 - Press `Enter` to **steer** the active turn with a new instruction.
@@ -92,7 +94,9 @@ To return to the original conversation, choose **Forked from** or **Handoff from
 
 The sidebar shows a status mark beside each thread so you can scan active work at a glance: working, unread finished reply, waiting for your approval or answer, or failed.
 
-Press `Leader v g` to switch between grouping threads by project and grouping them by **status**. In status view, threads appear under **Needs you**, **Working**, and **Idle**, with each thread naming its project. Pinned threads stay at the top and the Settled shelf stays at the bottom either way.
+Under **Settings > This machine > Interface > Sidebar**, set **Thread grouping** to **By project** (the default) or **By status**. Press `Leader v g` to switch between the two. The terminal and desktop apps share this choice on each machine. If both are open, the other app picks up the change the next time you open Settings.
+
+When grouped by status, threads appear under **Needs you**, **Working**, and **Idle**, with each thread naming its project. Pinned threads stay at the top and the Settled shelf stays at the bottom either way.
 
 Four actions under `Leader t` keep your sidebar tidy:
 
@@ -255,13 +259,20 @@ Create recurring prompts under **Settings > Scheduled tasks**. Choose **New task
 
 A workflow runs a job whose order is fixed: which agents start and with what brief, which files it reads and commands it runs between them, and where you are asked. Lithium follows the order itself, so no agent has to remember it. You can start one from the terminal app or the desktop app.
 
-1. Ask an agent in the project to write one, such as "Make a workflow that fixes the bug I describe, runs the tests, sends failures back to the same agent up to three times, and asks me before it commits." The agent saves it with the project, on that machine. Ask the same way to list, change, or remove workflows.
+1. Ask an agent in the project to write one, such as "Make a workflow that fixes the bug I describe, runs the tests, sends failures back to the same agent up to three times, and asks me before it commits." The agent saves it with the project. Ask the same way to list, change, or remove workflows.
 2. Start a new thread in the project, press `Leader a m`, and choose the workflow under **Workflow**. Your message is its task.
 3. Follow it like any other thread. **Details** shows its steps under **Tasks** and each agent it started as a subagent.
 
 A workflow can split a job between several agents that work at once. Say how many may, such as "one agent for each module, two at a time"; it is four if you don't. **Tasks** shows which agents are waiting for a place. If one fails, the others finish first, and then the run fails unless the workflow says what to do about it. Stopping the run stops them all.
 
 If the daemon restarts in the middle, the run goes on without being asked. What had finished is not done again; an agent or a command that was at work is started again. A run ends as failed after 500 calls to Lithium, in case its script loops by mistake, and a workflow that needs more can raise that. To run the workflow once more, send another message in the thread.
+
+In a [group](MACHINES.md), a project's workflows are on every Controller and Both machine, and each keeps its own copy. You can run or change one while the other machines are out of reach. The change reaches them when the machines reconnect. Lithium matches projects by their Git remote, so the workflows of a folder without one stay on that machine. A workflow never starts by arriving: it runs when you or a scheduled task starts it.
+
+- **Changed on two machines while apart.** Both versions stay. The later one keeps its place and the other is listed beside it with a number after its name, as in "Fix and review 2". Ask an agent to combine them or remove one.
+- **Removed on one machine and changed on another while apart.** The changed workflow stays.
+- **Changed during a run.** The run finishes with the script it started with.
+- **Project removed from one machine.** Its workflows stay with the project on the others, and come back if you add it again.
 
 Agents in a workflow get the permissions you gave its thread. Unless that is **Full access**, you are asked before each command. A workflow reads files in the thread's folder without asking, and none outside it, so ask for one that uses `read` rather than a command to look at a file.
 

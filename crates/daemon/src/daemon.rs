@@ -268,10 +268,10 @@ impl Daemon {
         let agents = Arc::new(agents);
         let projects =
             Arc::new(Projects::open(store.projects().to_owned(), list.clone(), machines.follow_reachability())?);
-        machines.attach_projects(&projects);
+        let workflows = Workflows::open(store.workflows().to_owned(), list.clone())?;
+        machines.attach_projects(&projects, &workflows);
         let remembered = Arc::new(Remembered::open(&store, list.clone()));
         let schedules = Schedules::open(store.schedules().to_owned())?;
-        let workflows = Workflows::open(store.workflows().to_owned(), list.clone())?;
         workflows::register(&agents, &workflows);
         let syncing = Arc::default();
         let (natives, heard) = Natives::channel();

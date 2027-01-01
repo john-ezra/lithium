@@ -127,8 +127,10 @@ impl Screen {
     }
 
     pub(super) fn put_up(&mut self, app: &App, kind: DialogKind) {
-        if kind == DialogKind::Settings {
-            self.interface.refresh_startup_check();
+        if kind == DialogKind::Settings
+            && let Some(by) = self.interface.refresh_settings()
+        {
+            self.list.list_by(by);
         }
         self.cover.put_up(kind);
         self.tell_showing(app);
@@ -200,6 +202,7 @@ impl Screen {
             theme: self.look.choice(),
             themes: self.look.offered(),
             notify: self.notifications.mode(),
+            threads_by: self.interface.threads_by(),
             preferences: group.and_then(|group| group.preferences.clone()),
             presets: group.map(|group| group.presets.clone()).unwrap_or_default(),
             in_force: settings::in_force(
@@ -309,6 +312,7 @@ impl Screen {
                 self.marks.page(app);
                 self.marks.panes(app);
             }
+            Act::Chose(Choice::ThreadsBy(by)) => self.group_threads(app, by),
             Act::Chose(Choice::EveryProject(every)) => {
                 self.interface.list_every_project(every);
                 self.list.list_every_project(every);

@@ -18,11 +18,12 @@ use gpui::{
 };
 use gpui_component::text::markdown_ast::Node;
 use gpui_component::text::{InlineElement, InlineRenderContext, MarkdownNode, MarkdownParseContext, MarkdownPlugin};
+use lithium_client::comments;
 use lithium_client::conversation::folding::Folding;
 use lithium_client::conversation::lines::shows;
 use lithium_client::conversation::words::size_in_words;
 use lithium_client::data::{Attachment, Item, ItemId, ItemKind, Thread};
-use lithium_client::message_box::attach;
+use lithium_client::message_box::{attach, placing};
 use lithium_client::pictures::{self as shared, Hung, Source, pictured};
 
 /// Where a set of pictures hangs: under the item, or of a run, under the step that leads it; in a reply, counted
@@ -37,8 +38,9 @@ pub(super) enum Hangs {
 pub(super) struct Hanging {
     pub hangs: Hangs,
     pub hung: Hung,
-    /// Each with its line of words.
-    pub pictures: Vec<(Source, String)>,
+    /// Each with its line of words, and the number its message's text names it by, where that text places any of the
+    /// message's images.
+    pub pictures: Vec<(Source, String, Option<usize>)>,
 }
 
 /// Whether the item is one of the agent's steps, whose pictures are those its call gave back.
@@ -53,12 +55,12 @@ pub(super) fn of(hangs: Hangs, thread: &Thread, folding: &Folding) -> Option<Han
         Hangs::Said(id, at) => {
             let reply = rows::item(thread, id)?;
             let said = shared::said(&reply.text).into_iter().nth(at)?;
-            let pictures = said.pictures.iter().map(|named| (named.source(id), one_line(named.label())));
+            let pictures = said.pictures.iter().map(|named| (named.source(id), one_line(named.label()), None));
             return Some(Hanging { hangs, hung: Hung::Said, pictures: pictures.collect() });
         }
         Hangs::Waiting(id) => {
             let message = thread.waiting.iter().find(|message| message.id == id)?;
-            return hanging(hangs, Hung::Waiting, &message.attachments);
+            return hanging(hangs, Hung::Waiting, &message.attachments, &placing_words(hangs, thread));
         }
     };
     let row = thread.items.iter().rposition(|item| item.id == id)?;
@@ -72,17 +74,42 @@ pub(super) fn of(hangs: Hangs, thread: &Thread, folding: &Folding) -> Option<Han
         (true, None) if folding.head(id).is_some() => return None,
         (true, None) => (Hung::Returned, vec![item]),
     };
-    hanging(hangs, hung, items.into_iter().flat_map(|item| &item.attachments))
+    hanging(hangs, hung, items.into_iter().flat_map(|item| &item.attachments), &placing_words(hangs, thread))
 }
 
-/// The pictures of the attachments, each once.
-fn hanging<'a>(hangs: Hangs, hung: Hung, attachments: impl IntoIterator<Item = &'a Attachment>) -> Option<Hanging> {
-    let mut pictures: Vec<(Source, String)> = Vec::new();
-    for attachment in attachments {
+/// The words that place what hangs there: those of the message it hangs on, sent or waiting, as the conversation
+/// shows them. What an agent gave back is placed by none.
+fn placing_words(hangs: Hangs, thread: &Thread) -> String {
+    let words = match hangs {
+        Hangs::Under(id) => {
+            rows::item(thread, id).filter(|item| item.kind == ItemKind::UserMessage).map(|item| &item.text)
+        }
+        Hangs::Waiting(id) => thread.waiting.iter().find(|message| message.id == id).map(|message| &message.text),
+        Hangs::Said(..) => None,
+    };
+    words.map(|text| comments::shown(text)).unwrap_or_default()
+}
+
+/// The number each of the `attachments` hung there carries, as [`placing::numbers`] says of the message they are of.
+pub(super) fn numbers(hangs: Hangs, thread: &Thread, attachments: &[Attachment]) -> Vec<Option<usize>> {
+    placing::numbers(&placing_words(hangs, thread), attachments.iter().map(Attachment::media_type))
+}
+
+/// The pictures of the attachments, each once, with the number the `text` of the message they are of gives it.
+fn hanging<'a>(
+    hangs: Hangs,
+    hung: Hung,
+    attachments: impl IntoIterator<Item = &'a Attachment>,
+    text: &str,
+) -> Option<Hanging> {
+    let attachments: Vec<&Attachment> = attachments.into_iter().collect();
+    let numbers = placing::numbers(text, attachments.iter().map(|held| held.media_type()));
+    let mut pictures: Vec<(Source, String, Option<usize>)> = Vec::new();
+    for (attachment, number) in attachments.into_iter().zip(numbers) {
         if let Some(source) = pictured(attachment)
-            && !pictures.iter().any(|(held, _)| *held == source)
+            && !pictures.iter().any(|(held, ..)| *held == source)
         {
-            pictures.push((source, label(attachment)));
+            pictures.push((source, label(attachment), number));
         }
     }
     (!pictures.is_empty()).then_some(Hanging { hangs, hung, pictures })
@@ -132,10 +159,10 @@ pub(super) fn label(attachment: &Attachment) -> String {
 pub(super) fn draw(hanging: &Hanging, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyElement {
     let shape = hanging.hung.shape(hanging.pictures.len());
     let hangs = hanging.hangs;
-    let each = hanging.pictures.iter().enumerate().map(|(at, (source, label))| {
+    let each = hanging.pictures.iter().enumerate().map(|(at, (source, label, number))| {
         let standing = drawing.pictures.standing(source);
         let marked = drawing.marked == Some(Mark::Picture(hangs, at));
-        let picture = pictures::drawn(standing, shape, drawing.room, label, marked, cx);
+        let picture = pictures::drawn(standing, shape, drawing.room, label, marked, *number, cx);
         div()
             .id(("picture", at))
             .cursor_pointer()
@@ -152,7 +179,7 @@ impl Conversation {
     pub(super) fn enlarge(&mut self, hangs: Hangs, at: usize, cx: &mut Context<Self>) {
         let Some(thread) = &self.thread else { return };
         let Some(hanging) = of(hangs, thread, &self.folding) else { return };
-        let pictures = hanging.pictures.into_iter().map(|(source, label)| {
+        let pictures = hanging.pictures.into_iter().map(|(source, label, _)| {
             let image = self.pictures.standing(&source).image();
             (label, image)
         });
@@ -239,7 +266,7 @@ impl MarkdownPlugin for Images {
             });
         }
         let (marked, shape) = (said.marked == Some((*set, *at)), Hung::Said.shape(1));
-        let picture = pictures::drawn(standing, shape, said.room, label, marked, cx);
+        let picture = pictures::drawn(standing, shape, said.room, label, marked, None, cx);
         let (hangs, at, conversation) = (Hangs::Said(said.reply, *set), *at, said.conversation.clone());
         let clicked = div().id(("said", *written)).cursor_pointer().child(picture).on_click(move |_, _, cx| {
             _ = conversation.update(cx, |conversation, cx| conversation.enlarge(hangs, at, cx));

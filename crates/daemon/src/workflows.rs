@@ -5,26 +5,30 @@
 mod record;
 mod runner;
 mod script;
+mod shared;
 
 pub(crate) use record::{RecordedRun, RunLine};
 pub(crate) use script::Declared;
+pub(crate) use shared::Packet;
 
 use crate::agent::Lister;
 use crate::agents::Agents;
 use crate::daemon::Daemon;
+use crate::projects::now;
 use crate::store::replace;
 use crate::thread::{ListChange, ListSender};
 use lithium_protocol::{Model, ModelList, ProjectId, SendId, WORKFLOW_AGENT};
 use runner::Runner;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use shared::{Content, Record, Version};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use tokio::sync::watch;
 
-/// A daemon refuses a file of another version, which it would misread.
-const VERSION: u32 = 1;
+/// A daemon refuses a file of a later version, which it would misread.
+const VERSION: u32 = 2;
 
 /// In characters, of a script.
 pub(crate) const SCRIPT_LIMIT: usize = 100_000;
@@ -37,22 +41,102 @@ pub(crate) struct Workflows {
     daemon: watch::Sender<Option<Weak<Daemon>>>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct WorkflowsFile {
     version: u32,
-    /// Oldest first.
-    workflows: Vec<Workflow>,
+    /// Names this machine in the version of a workflow it changes.
+    writer: String,
+    /// The repository the group last knew each of this machine's projects by. Kept after the group is left, so that
+    /// the projects keep their workflows.
+    projects: BTreeMap<ProjectId, String>,
+    workflows: Vec<Kept>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Kept {
+    record: Record,
+    /// Only of one that stays on this machine. Project numbers never cross a group connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project: Option<ProjectId>,
+    /// Holds a change made here that the hub has yet to confirm it has.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unsent: bool,
+}
+
+/// One as its project lists it.
 pub(crate) struct Workflow {
-    /// Unlike any other machine's, so that one chosen elsewhere, or deleted since, is never taken for another.
     pub(crate) id: SendId,
-    pub(crate) project: ProjectId,
-    /// As the script declares both, read as it was saved.
+    /// Numbered where an older one of the project declares the same, as two machines apart can each have made one.
     pub(crate) name: String,
     pub(crate) steps: Vec<String>,
     pub(crate) script: String,
+    pub(crate) copy_of: Option<SendId>,
+}
+
+impl WorkflowsFile {
+    fn new() -> io::Result<Self> {
+        let writer = SendId::new()?.to_string();
+        Ok(Self { version: VERSION, writer, projects: BTreeMap::new(), workflows: Vec::new() })
+    }
+
+    fn belongs(&self, kept: &Kept, project: ProjectId) -> bool {
+        kept.project == Some(project)
+            || self.projects.get(&project).is_some_and(|known| kept.record.repositories.contains(known))
+    }
+
+    /// Oldest first, which is the same order on every machine.
+    fn of(&self, project: ProjectId) -> Vec<Workflow> {
+        let mut records: Vec<_> = self
+            .workflows
+            .iter()
+            .filter(|kept| self.belongs(kept, project))
+            .filter_map(|kept| Some((&kept.record, kept.record.content.as_ref()?)))
+            .collect();
+        records.sort_by_key(|(record, _)| (record.made, record.id.to_string()));
+        let declared: HashSet<&str> = records.iter().map(|(_, content)| content.name.as_str()).collect();
+        let mut used = HashSet::new();
+        let listed = records.iter().map(|(record, content)| {
+            let mut name = content.name.clone();
+            if used.contains(&name) {
+                let numbered = (2..).map(|number| format!("{} {number}", content.name));
+                let free = |name: &String| !used.contains(name) && !declared.contains(name.as_str());
+                name = numbered.into_iter().find(free).expect("some number names none");
+            }
+            used.insert(name.clone());
+            let Content { steps, script, .. } = Content::clone(content);
+            // Once the other is removed, this is the workflow and no longer a copy beside it.
+            let copy_of = record.copy_of.filter(|of| records.iter().any(|(other, _)| other.id == *of));
+            Workflow { id: record.id, name, steps, script, copy_of }
+        });
+        listed.collect()
+    }
+
+    fn held_mut(&mut self, project: ProjectId, id: SendId) -> Result<&mut Kept, String> {
+        let at = self
+            .workflows
+            .iter()
+            .position(|kept| kept.record.id == id && kept.record.content.is_some() && self.belongs(kept, project));
+        at.map(|at| &mut self.workflows[at]).ok_or_else(|| no_such(id))
+    }
+
+    fn take(&mut self, theirs: Record, unsent: bool) {
+        let Some(kept) = self.workflows.iter_mut().find(|kept| kept.record.id == theirs.id) else {
+            self.workflows.push(Kept { record: theirs, project: None, unsent });
+            return;
+        };
+        if kept.record.version.includes(&theirs.version) {
+            return;
+        }
+        if theirs.version.includes(&kept.record.version) {
+            (kept.record, kept.unsent) = (theirs, unsent);
+            return;
+        }
+        // Until the hub confirms the two made one, this machine may be all that holds its own script.
+        kept.unsent = true;
+        if let Some(copy) = kept.record.reconcile(theirs) {
+            self.take(copy, true);
+        }
+    }
 }
 
 impl Workflows {
@@ -62,9 +146,7 @@ impl Workflows {
             Ok(bytes) => read(&bytes).map_err(|why| {
                 io::Error::new(io::ErrorKind::InvalidData, format!("workflows.json cannot be read: {why}"))
             })?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                WorkflowsFile { version: VERSION, workflows: Vec::new() }
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => WorkflowsFile::new()?,
             Err(error) => return Err(error),
         };
         Ok(Arc::new(Self { path, held: Mutex::new(held), list, daemon: watch::channel(None).0 }))
@@ -81,11 +163,11 @@ impl Workflows {
     }
 
     pub(crate) fn of(&self, project: ProjectId) -> Vec<Workflow> {
-        self.lock().workflows.iter().filter(|workflow| workflow.project == project).cloned().collect()
+        self.lock().of(project)
     }
 
     pub(crate) fn get(&self, project: ProjectId, id: SendId) -> Option<Workflow> {
-        self.lock().workflows.iter().find(|workflow| workflow.id == id && workflow.project == project).cloned()
+        self.of(project).into_iter().find(|workflow| workflow.id == id)
     }
 
     /// In place of `id` where it is given, and otherwise a new one. The error is in words for the one who wrote the
@@ -98,46 +180,117 @@ impl Workflows {
     ) -> Result<Workflow, String> {
         let Declared { name, steps } = script::declared(&script).await?;
         let new = SendId::new().map_err(|error| format!("the daemon cannot name it: {error}"))?;
+        let saved = id.unwrap_or(new);
         self.change(|held| {
-            let taken = |other: &&Workflow| other.project == project && other.name == name && Some(other.id) != id;
-            if let Some(other) = held.workflows.iter().find(taken) {
+            let declares = |kept: &&Kept| kept.record.content.as_ref().is_some_and(|content| content.name == name);
+            let mut namesakes = held.workflows.iter().filter(|kept| held.belongs(kept, project)).filter(declares);
+            // One that shares its name already, as a copy does, can be changed without first being renamed.
+            if !namesakes.clone().any(|kept| Some(kept.record.id) == id)
+                && let Some(other) = namesakes.next()
+            {
                 return Err(format!(
                     "this project already has a workflow named \"{name}\", with id {}. Save with that id to replace it.",
-                    other.id
+                    other.record.id
                 ));
             }
-            let saved = Workflow { id: id.unwrap_or(new), project, name, steps, script };
-            match id {
-                Some(id) => {
-                    let kept = held.workflows.iter_mut().find(|kept| kept.id == id && kept.project == project);
-                    *kept.ok_or_else(|| no_such(id))? = saved.clone();
-                }
-                None => held.workflows.push(saved.clone()),
+            let (writer, content) = (held.writer.clone(), Some(Content { name, steps, script }));
+            if let Some(id) = id {
+                held.held_mut(project, id)?.write(&writer, content);
+                return Ok(());
             }
-            Ok(saved)
-        })
+            let known = held.projects.get(&project).cloned();
+            let mut kept = Kept {
+                project: known.is_none().then_some(project),
+                record: Record {
+                    id: new,
+                    made: now(),
+                    repositories: known.into_iter().collect(),
+                    version: Version::default(),
+                    copy_of: None,
+                    content: None,
+                },
+                unsent: true,
+            };
+            kept.write(&writer, content);
+            held.workflows.push(kept);
+            Ok(())
+        })?;
+        self.get(project, saved).ok_or_else(|| no_such(saved))
     }
 
     pub(crate) fn delete(&self, project: ProjectId, id: SendId) -> Result<(), String> {
         self.change(|held| {
-            let at = held.workflows.iter().position(|kept| kept.id == id && kept.project == project);
-            held.workflows.remove(at.ok_or_else(|| no_such(id))?);
+            let writer = held.writer.clone();
+            held.held_mut(project, id)?.write(&writer, None);
+            // No other machine has to hear of one that never left this one.
+            held.workflows.retain(|kept| kept.project.is_none() || kept.record.content.is_some());
             Ok(())
         })
     }
 
-    /// For a project removed.
+    /// For a project removed from this machine. What the group shares is still the project's on the others.
     pub(crate) fn forget(&self, project: ProjectId) {
-        if self.of(project).is_empty() {
-            return;
-        }
-        let forgotten = self.change(|held| {
-            held.workflows.retain(|kept| kept.project != project);
-            Ok(())
+        self.change_or_say("the workflows of a removed project cannot be removed", |held| {
+            held.workflows.retain(|kept| kept.project != Some(project));
+            held.projects.remove(&project);
         });
-        if let Err(error) = forgotten {
-            eprintln!("lithiumd: the workflows of a removed project cannot be removed: {error}");
-        }
+    }
+
+    /// For a machine that is a Worker now, which keeps nothing of the group's. A change only this machine has stays.
+    pub(crate) fn withdraw(&self) {
+        self.change_or_say("the group's workflows cannot be removed", |held| {
+            held.workflows.retain(|kept| kept.project.is_some() || kept.unsent);
+        });
+    }
+
+    /// Takes what the group knows each of this machine's projects by. The workflows of one it did not know are shared
+    /// from then on, and a project whose repository changed keeps those it had. Whether any is to be sent.
+    pub(crate) fn know(&self, repositories: BTreeMap<ProjectId, String>) -> bool {
+        self.change_or_say("a project's workflows cannot be shared", |held| {
+            let mut share = false;
+            for (project, repository) in repositories {
+                let before = held.projects.insert(project, repository.clone());
+                if before.as_ref() == Some(&repository) {
+                    continue;
+                }
+                for kept in &mut held.workflows {
+                    let theirs = before.as_ref().is_some_and(|before| kept.record.repositories.contains(before));
+                    if kept.project != Some(project) && !theirs {
+                        continue;
+                    }
+                    kept.project = kept.project.filter(|kept| *kept != project);
+                    if kept.record.repositories.insert(repository.clone()) {
+                        kept.record.version.advance(&held.writer);
+                        (kept.unsent, share) = (true, true);
+                    }
+                }
+            }
+            share
+        })
+        .unwrap_or(false)
+    }
+
+    /// What to tell another machine next, once what it told is kept here, and whether that changed anything.
+    pub(crate) fn exchange(&self, theirs: Option<Packet>) -> Result<(Packet, bool), String> {
+        let Some(mut theirs) = theirs else {
+            return Ok((Packet::of(self.lock().workflows.iter().map(|kept| &kept.record), None), false));
+        };
+        let brought = std::mem::take(&mut theirs.records);
+        self.change(|held| {
+            let before = held.workflows.clone();
+            for record in brought {
+                held.take(record, false);
+            }
+            let changed = held.workflows != before;
+            for kept in &mut held.workflows {
+                kept.unsent &= !theirs.holds(&kept.record);
+            }
+            Ok((Packet::of(held.workflows.iter().map(|kept| &kept.record), Some(&theirs)), changed))
+        })
+    }
+
+    fn change_or_say<T>(&self, failed: &str, change: impl FnOnce(&mut WorkflowsFile) -> T) -> Option<T> {
+        self.change(|held| Ok(change(held))).inspect_err(|error| eprintln!("lithiumd: {failed}: {error}")).ok()
     }
 
     /// Where `change` refuses or the file cannot keep the workflows, nothing changes. Every client is told of the rest.
@@ -145,6 +298,9 @@ impl Workflows {
         let mut held = self.lock();
         let mut changed = held.clone();
         let outcome = change(&mut changed)?;
+        if changed == *held {
+            return Ok(outcome);
+        }
         let bytes = serde_json::to_vec(&changed).map_err(|error| error.to_string())?;
         replace(&self.path, &bytes).map_err(|error| format!("the daemon cannot keep the workflows: {error}"))?;
         *held = changed;
@@ -157,12 +313,51 @@ impl Workflows {
     }
 }
 
-fn read(bytes: &[u8]) -> Result<WorkflowsFile, String> {
-    let held: WorkflowsFile = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
-    match held.version {
-        VERSION => Ok(held),
-        other => Err(format!("it is of version {other}, and this lithiumd reads only version {VERSION}")),
+impl Kept {
+    /// A copy changed here has been taken in hand, and is a workflow of its own from then on.
+    fn write(&mut self, writer: &str, content: Option<Content>) {
+        self.record.content = content;
+        self.record.copy_of = None;
+        self.record.version.advance(writer);
+        self.unsent = true;
     }
+}
+
+fn read(bytes: &[u8]) -> Result<WorkflowsFile, String> {
+    #[derive(Deserialize)]
+    struct Versioned {
+        version: u32,
+    }
+    let Versioned { version } = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+    match version {
+        1 => from_first(bytes),
+        VERSION => serde_json::from_slice(bytes).map_err(|error| error.to_string()),
+        other => Err(format!("it is of version {other}, and this lithiumd reads only versions up to {VERSION}")),
+    }
+}
+
+/// The first version kept each workflow under its project's number alone, oldest first.
+fn from_first(bytes: &[u8]) -> Result<WorkflowsFile, String> {
+    #[derive(Deserialize)]
+    struct First {
+        workflows: Vec<FirstWorkflow>,
+    }
+    #[derive(Deserialize)]
+    struct FirstWorkflow {
+        id: SendId,
+        project: ProjectId,
+        #[serde(flatten)]
+        content: Content,
+    }
+    let First { workflows } = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+    let mut held = WorkflowsFile::new().map_err(|error| error.to_string())?;
+    for (made, FirstWorkflow { id, project, content }) in (1..).zip(workflows) {
+        let (repositories, mut version) = (BTreeSet::new(), Version::default());
+        version.advance(&held.writer);
+        let record = Record { id, made, repositories, version, copy_of: None, content: Some(content) };
+        held.workflows.push(Kept { record, project: Some(project), unsent: true });
+    }
+    Ok(held)
 }
 
 pub(crate) fn no_such(id: impl std::fmt::Display) -> String {
@@ -170,14 +365,20 @@ pub(crate) fn no_such(id: impl std::fmt::Display) -> String {
 }
 
 fn listed(held: &WorkflowsFile) -> ModelList {
-    let model = |workflow: &Workflow| Model {
-        id: workflow.id.to_string(),
-        name: workflow.name.clone(),
-        description: workflow.steps.join(", "),
-        project: Some(workflow.project),
+    let projects: BTreeSet<ProjectId> =
+        held.projects.keys().copied().chain(held.workflows.iter().filter_map(|kept| kept.project)).collect();
+    let model = |project: ProjectId, workflow: Workflow| {
+        let description = match workflow.copy_of {
+            Some(_) => "The earlier of two changes made apart".to_owned(),
+            None => workflow.steps.join(", "),
+        };
+        Model { id: workflow.id.to_string(), name: workflow.name, description, project: Some(project) }
     };
     ModelList::Listed {
-        models: held.workflows.iter().map(model).collect(),
+        models: projects
+            .into_iter()
+            .flat_map(|project| held.of(project).into_iter().map(move |workflow| model(project, workflow)))
+            .collect(),
         options: HashMap::new().into_iter().collect(),
         default: None,
         resolved: HashMap::new().into_iter().collect(),
@@ -192,4 +393,42 @@ pub(crate) fn register(agents: &Agents, workflows: &Arc<Workflows>) {
         Box::pin(std::future::ready(listed))
     });
     agents.run_workflows(Arc::new(move |_, _| Box::new(Runner::new(running.clone()))), lister);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::tests::TestDirectory;
+
+    #[tokio::test]
+    async fn a_workflow_two_machines_change_while_apart_keeps_both_scripts_on_each() {
+        let directory = TestDirectory::new();
+        let project = ProjectId(1);
+        let machine = |name: &str| {
+            let workflows = Workflows::open(directory.beside(name), ListSender::new(4)).unwrap();
+            workflows.know([(project, "github.com/example/site".to_owned())].into());
+            workflows
+        };
+        let (desk, laptop) = (machine("desk.json"), machine("laptop.json"));
+        let meet = || {
+            let mut told = desk.exchange(None).unwrap().0;
+            for _ in 0..4 {
+                let answer = laptop.exchange(Some(told)).unwrap().0;
+                told = desk.exchange(Some(answer)).unwrap().0;
+            }
+        };
+        let script =
+            |says: &str| format!("workflow(\"Ship\", {{steps = {{\"Say\"}}}}, function() say(\"{says}\") end)");
+        let id = desk.save(project, None, script("first")).await.unwrap().id;
+        meet();
+        desk.save(project, Some(id), script("desk")).await.unwrap();
+        laptop.save(project, Some(id), script("laptop")).await.unwrap();
+        meet();
+
+        for machine in [desk, laptop] {
+            let mut scripts: Vec<_> = machine.of(project).into_iter().map(|workflow| workflow.script).collect();
+            scripts.sort();
+            assert_eq!(scripts, [script("desk"), script("laptop")]);
+        }
+    }
 }

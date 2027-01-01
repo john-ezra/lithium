@@ -63,6 +63,7 @@ use lithium_client::keys::{
     PaneKeys, Reaches, Routed,
 };
 use lithium_client::link::{DROPPED, Disconnected, Opened, Outage, Transport};
+use lithium_client::listing::By;
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::message_box::not_taken;
 use lithium_client::new_thread::NewThread;
@@ -1203,7 +1204,7 @@ impl Screen {
             Command::Threads => self.show_list(app),
             Command::ThreadsColumn => self.toggle_column(app, Column::Threads),
             Command::DetailsColumn => self.toggle_column(app, Column::Details),
-            Command::GroupByStatus => self.switch_grouping(app),
+            Command::GroupByStatus => self.group_threads(app, self.interface.threads_by().other()),
             Command::Jump(_) => {
                 let choice = self.destination(command).and_then(choice);
                 self.list_chose(app, choice);
@@ -1983,8 +1984,7 @@ impl Screen {
     }
 
     /// Lists the threads by status, or by project again, and says so where the list does not show.
-    fn switch_grouping(&mut self, app: &App) {
-        let by = self.interface.threads_by().other();
+    fn group_threads(&mut self, app: &App, by: By) {
         self.interface.list_threads_by(by);
         self.list.list_by(by);
         self.list.unsay();

@@ -151,6 +151,15 @@ impl Kept {
         }
     }
 
+    /// Refresh the local choices shown in Settings without replacing preferences supplied by the group.
+    pub fn refresh_local_settings(&mut self) {
+        if let Some(state) = &self.state {
+            let saved = KeptFile::read(state);
+            self.kept.threads_by = saved.threads_by;
+            self.kept.check_updates_on_startup = saved.check_updates_on_startup;
+        }
+    }
+
     pub fn lists_every_project(&self) -> bool {
         self.kept.every_project
     }
@@ -226,7 +235,7 @@ impl Kept {
         self.kept.threads_by
     }
 
-    /// A choice the disk will not take is still in force until the app ends.
+    /// If saving fails, the choice lasts until the app reads its settings again.
     pub fn list_threads_by(&mut self, by: By) {
         self.kept.threads_by = by;
         self.write(|kept| kept.threads_by = by);
