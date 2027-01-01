@@ -2,6 +2,11 @@
 
 Open pull requests against `dev`. Describe what changed, why and how you checked it. Identify any third-party material and include its source and license.
 
+## Working on the code
+
+- Read [Developing Lithium](docs/DEVELOPMENT.md) for the workspace layout, building from source, running `bin/check`, and working on the desktop and iPhone apps.
+- Read [Releasing Lithium](docs/RELEASING.md) for release channels, versioning, signing, and publishing releases.
+
 ## Contributor agreement, version 2
 
 This agreement covers your original work in every pull request you submit to Lithium, before or after you accept it, including the updates you submit to them.
