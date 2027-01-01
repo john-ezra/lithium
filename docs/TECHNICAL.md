@@ -1,14 +1,6 @@
-# Technical Manual
+# Command and Settings Reference
 
-Reference for installing, configuring, running, and pairing Lithium. Start with [Getting Started](GETTING-STARTED.md) for your first project, the [User Guide](GUIDE.md) for daily workflows, [Machines and Phone](MACHINES.md) for multi-machine setup, the [README](../README.md) for an overview, and the [Privacy Policy](../PRIVACY.md) for what Lithium stores and sends.
-
-Lithium runs as three separate programs:
-
-- `lithiumd` is the local daemon. One daemon runs per machine, owns that machine's agents, state, Git worktrees, and terminals, and connects to peer machines over encrypted links.
-- `lithium` is the terminal app. It connects to the local daemon.
-- `lithium-gui` is the desktop app for Linux and macOS. It connects to the same local daemon.
-
-An iPhone app is in development.
+Look up [keyboard shortcuts](#keyboard-shortcuts), [command-line options](#command-line), and [configuration files](#files-and-environment). For a walkthrough, see [Getting Started](GETTING-STARTED.md), [Using Lithium](GUIDE.md), or [Computers and iPhone](MACHINES.md). The [README](../README.md) gives an overview and the [Privacy Policy](../PRIVACY.md) explains what Lithium stores and sends.
 
 ## Installing
 
@@ -169,6 +161,10 @@ Known gaps on Windows:
 - `lithium uninstall` isn't supported. Run `lithium service uninstall`, or `schtasks /Delete /TN lithiumd` if installed as administrator, then delete `~\.lithium\versions`.
 - Signed-in providers and pairing haven't been verified, and the service ignores PowerShell profile `PATH` edits.
 
+## Updates and removal
+
+Check your installation before updating or removing it. If you only want to stop the background service, see [Running as a service](#running-as-a-service).
+
 ### Checking an installation
 
 Run `lithium doctor`, or `lithiumd doctor` [without the terminal app](#without-the-terminal-app). It checks installed packages, protocol versions, the data directory, the login service, the daemon socket, and command symlinks in `LITHIUM_INSTALL_BIN_DIR` without modifying files or contacting providers or peers. It exits `0` on success, or `1` with repair advice.
@@ -181,9 +177,9 @@ Open **Settings > Updates** (`Leader s u`) to set release channels per machine o
 lithium update [--yes]
 ```
 
-- Both apps check for updates on launch, configurable to **This machine** or **All machines**, and install nothing until you confirm.
+- Both apps check for updates on launch. Choose **This machine** or **All machines**. The apps ask before installing. On the command line, `--yes` skips confirmation even if a restart will end active turns and terminals.
 - Remote updates require the hub online. Each machine downloads its own packages, with the hub and your local machine restarting last.
-- Interface updates leave running turns and terminals alone and carry drafts across via `userdata/left-<pid>.json`, recoverable with `--resume <file>`. Daemon updates ask first because restarting ends active turns and terminals.
+- Interface updates leave running turns and terminals alone and carry drafts across via `userdata/left-<pid>.json`, recoverable with `--resume <file>`. Restarting the daemon ends active turns and terminals.
 - On macOS, updates download a full `Lithium.app`, verify its SHA-256 checksum, signature, and notarization, and swap it in place. The previous copy stays in `~/.lithium/replaced/` until idle and is deleted on the next launch.
 
 ### Uninstalling
@@ -211,7 +207,9 @@ A full uninstall removes the login service, command symlinks, desktop launcher e
 
 On macOS, quit the desktop app and drag `Lithium.app` to the Trash. Within seconds its daemon, terminals, login service, and `lithium` symlink stop and clear, while `~/.lithium` and group membership stay intact. Run `lithium uninstall` beforehand if you also want data cleanup. `--tui` and `--desktop` do nothing on the bundled Mac app.
 
-## Providers, accounts, and proxies
+## Provider settings
+
+Choose providers, logins, and [proxy connections](GUIDE.md#proxies) for the machine that runs the agent.
 
 ### Choosing providers
 
@@ -255,7 +253,9 @@ Operational behavior:
 - **Pausing and deleting.** Press `Enter` on an **Optional** connection to pause it without breaking its threads, or `d` to delete the connection and its stored key. Threads from a removed connection stay readable; pick another agent with `/model` to continue.
 - **Pool meters and account naming.** Thread **Details** shows the pool average and soonest reset, plus the active pooled account when the proxy reports session affinity. `/usage` lists every pool and account, merging any subscription also signed in directly on that machine into one meter. Name pooled accounts using their single-line `note` field at the proxy, up to 64 characters.
 
-## Running and files
+## Command line
+
+Run `lithium` to open the terminal app or `lithium-gui` for the desktop app. Both connect to `lithiumd`, the local background service that runs agents and terminals and stores thread history.
 
 ### Running Lithium
 
@@ -291,6 +291,10 @@ lithiumd [--login]
 ### Without the terminal app
 
 On `--headless` or desktop-only installations, `lithiumd` runs `doctor`, `serve`, `service`, `pair`, and `uninstall` directly with the same options, such as `~/.local/bin/lithiumd service restart`. Run `lithiumd pair --help` or see [Pairing CLI](#pairing-cli) for the exact pairing actions available on headless machines.
+
+## Files and environment
+
+Lithium stores its data under `~/.lithium` by default. Set `LITHIUM_HOME` to change that location.
 
 ### Where things are
 
@@ -331,6 +335,10 @@ Per-machine behavior settings live under **Settings > This machine > Thread defa
 - **Permissions.** Default permission mode for new threads started on that machine.
 - **Fast mode for subagents.** Off by default, so delegated threads run at standard speed unless you enable it on that machine.
 - **Keep awake while agents work.** On by default on Linux and macOS; see [Keeping a machine awake](#keeping-a-machine-awake).
+
+## Interface preferences
+
+Choose how the apps look on one computer and which preferences to share across your group.
 
 ### Theme
 
@@ -373,19 +381,21 @@ lithium preferences override <key> <value>
 lithium preferences reset <key>
 ```
 
-`override` and `reset` apply locally even while the hub is offline. Every other subcommand requires the hub.
+In an existing group, `show` reads the local copy. You can also use `override` and `reset` while the hub is offline. Changes to shared settings need the hub.
 
-### Project setup and environment
+## Project setup and environment
 
-#### Cloning a project onto another machine
+Open **Settings > Projects** and choose your project. These settings apply to its checkouts and worktrees.
+
+### Cloning a project onto another machine
 
 From a new thread's machine picker or **Settings > Projects**, pick another machine to clone the project's Git remote with submodules, join private file sync, and run the project's setup command. If an SSH remote fails, Lithium retries over HTTPS; for GitHub remotes, it also falls back from HTTPS to SSH. Existing checkouts and differing local files stay untouched.
 
-#### Relocating a moved project folder
+### Relocating a moved project folder
 
 When a project's folder is renamed or moved outside Lithium, it shows `folder not found` and stops accepting messages until you run **Locate project folder** (`Leader p l`). Relocation stops any background commands left running by an agent, refuses while a thread in that project is running, and rejects selecting an ancestor directory that contained the old folder. See [Moving or renaming a project folder](GUIDE.md#moving-or-renaming-a-project-folder).
 
-#### Removing clean worktrees on archive
+### Removing clean worktrees on archive
 
 Off by default under **Thread defaults** on each machine (**Remove clean worktrees on archive**). Applies to both **Archive thread** and **Archive settled threads**:
 
@@ -393,7 +403,7 @@ Off by default under **Thread defaults** on each machine (**Remove clean worktre
 - Skips worktrees with uncommitted changes, untracked files, another checkout nested inside, no checked-out branch, another unarchived thread, work still running, or files Git can't inspect.
 - Unarchiving restores the thread record without recreating the worktree or rerunning the setup command.
 
-#### Worktree setup command
+### Worktree setup command
 
 Configure a setup command under **Settings > Projects**. The daemon runs it in your login shell with stdin closed whenever it creates a new worktree or clones a checkout on another machine.
 
@@ -404,27 +414,29 @@ Configure a setup command under **Settings > Projects**. The daemon runs it in y
 | `NO_COLOR` | `1` |
 | `FORCE_COLOR` | `0` |
 
-#### Private files and project secrets
+### Private files and project secrets
 
 - **Private file sharing.** Under **Settings > Projects > Environment**, Lithium syncs selected untracked, Git-ignored regular files up to 1 MiB directly between opted-in checkouts and copies them into new worktrees before the setup command runs.
 - **Project secrets.** The masked secrets dialog writes values to a Git-ignored `.env`, `.env.*`, or `.dev.vars` file without recording them in chat history or logs. Commands and agents with file access can still read that file.
 
-#### Workflows
+### Workflows
 
 **Settings > Projects > Workflows** lists a project's workflows with their steps and scripts, and exports, imports, and removes them. An exported file is the bare Lua script, UTF-8, at most 100,000 characters. The app reads and writes it on its own machine and sends only the script to the project's daemon. For what a script can say, see [Workflow scripts](#workflow-scripts).
 
-#### Linear and scheduled tasks
+### Linear and scheduled tasks
 
 - **Linear.** Connect one personal API key for full members under **Settings > Group > Linear**, then press `Leader p i` and `t` to assign teams per project. Checkouts match across machines by primary Git remote.
 - **Scheduled tasks.** Configure recurring prompts under **Settings > Scheduled tasks**. The minimum interval is 1 minute, or `60000` ms.
 
-### Agent skills and paths
+## Agent skills and paths
 
 Skill management starts off. Open **Installed skills** on a machine to manage its local library, or **Settings > Group > Skills library** to share one library through the hub. The hub holds a copy and pushes updates while member machines keep working offline from their local copies.
 
+### Library contents
+
 A library defaults to `~/.lithium` or any folder you choose. It holds one global Markdown file named `GLOBAL-AGENTS.md`, `AGENTS.md`, `CLAUDE.md`, or `GEMINI.md`, optional files in `docs/`, and one folder per skill under `skills/<name>/` containing `SKILL.md` and supporting files. Each shared document or skill is capped at 16 MiB and 4,096 entries.
 
-Managed native symlink paths:
+### Provider paths
 
 | Provider | Global instructions | Personal skills |
 | --- | --- | --- |
@@ -434,17 +446,23 @@ Managed native symlink paths:
 
 The daemon honors absolute `CLAUDE_CONFIG_DIR` and `CODEX_HOME` overrides and imports personal skills from `~/.agents/skills`, `~/.gemini/antigravity-cli/skills`, `~/.gemini/skills`, and `~/.gemini/config/skills.json`. It moves replaced originals to `.lithium-originals/` and retains deleted shared skills for 30 days for recovery.
 
-### Tokens and cost
+## Tokens and cost
 
 Press `Leader a u`, type `/usage`, or click **Usage** to view live provider and proxy pool limits alongside 24-hour, 7-day, 30-day, and 90-day group token and cost totals.
 
 ![Usage and cost summary](USAGE.png)
 
+### How Lithium counts usage
+
 Lithium counts only work it runs, including Claude and Codex subagents, and excludes external CLI transcripts and generated titles or commits. Reasoning tokens count inside output. Claude displays Claude Code's reported cost, while Codex and Antigravity use local API rates from `prices.json`. Unpriced models show `no price` and mark totals with `+`. Estimates reflect API prices, not subscription billing.
+
+### Read usage from the command line
 
 `lithium usage [--since <seconds>] [--json]` prints the same totals from the local daemon for the past 30 days, or since a Unix timestamp rounded up to a UTC hour. It never starts a daemon and exits non-zero on error.
 
-`--json` prints a single compact JSON line for external tools. The example below is indented for readability:
+### JSON fields
+
+`--json` prints one line. Here is the same output with indentation.
 
 ```json
 {
@@ -493,9 +511,11 @@ Lithium counts only work it runs, including Claude and Codex subagents, and excl
 | `cached` | Other group machines included, with `machine` name and `confirmed` Unix timestamp of the last report. |
 | `missing` | Other group machines with no cached figures on this daemon, including all peers on a Worker. |
 
-### Keeping a machine awake
+## Keeping a machine awake
 
 **Keep awake while agents work** is on by default under **Thread defaults** on every Linux and macOS machine. It applies on both battery and external power, even when both apps are closed. Turning it off releases the sleep hold immediately.
+
+### When Lithium blocks sleep
 
 | Keeps the machine awake | Does not block sleep |
 | --- | --- |
@@ -506,6 +526,8 @@ Lithium counts only work it runs, including Claude and Codex subagents, and excl
 
 One sleep hold covers overlapping work and ends after a 1-minute grace period once the last active task finishes.
 
+### Linux and macOS
+
 | System | What to expect |
 | --- | --- |
 | Linux | `systemd-inhibit` requests a sleep block from `logind`. Some desktops prompt you to override it for manual Sleep, or you can toggle the setting off first. |
@@ -513,7 +535,7 @@ One sleep hold covers overlapping work and ends after a 1-minute grace period on
 
 The OS can refuse the request, and if the system helper isn't available, work continues without sleep protection. Lithium leaves screen locking, display sleep, and lid settings untouched. It can't wake a sleeping machine or keep work running across logout or shutdown.
 
-## Keys
+## Keyboard shortcuts
 
 Both apps share one keymap rooted at the leader key: `Ctrl+Space` on Linux and Windows, or `Ctrl+X` on macOS. If a Linux input method such as `fcitx5` claims `Ctrl+Space`, unbind it there or pick another leader in [custom keybindings](#custom-keybindings). See [Finding your way](GETTING-STARTED.md#finding-your-way) for how menus and embedded terminals behave.
 
@@ -726,7 +748,7 @@ Precedence and unbinding rules:
 
 ## Workflow scripts
 
-A [workflow](GUIDE.md#workflows) is one script in Lua 5.4. Look things up here when you read or change one. To get a workflow, ask an agent, as the guide shows.
+A [workflow](GUIDE.md#workflows) is one script in Lua 5.4. To create one, [describe the job to your agent](GUIDE.md#getting-a-workflow).
 
 A misspelled field, a value of the wrong kind, or a step that the workflow did not declare is an error too. It fails the run, and the message gives the line of the script.
 
@@ -853,7 +875,9 @@ end)
 
 ## Running as a service
 
-Toggle **Start server at login** under **Settings > This machine > Connection & startup**, or under **Remote machines**. You can also manage the service from a shell with `lithium service`, or with `lithiumd service` on daemon-only machines:
+Toggle **Start server at login** under **Settings > This machine > Connection & startup**, or under **Remote machines**. You can also manage the service from a shell with `lithium service`, or with `lithiumd service` on daemon-only machines.
+
+### Service commands
 
 | Command | Effect |
 | --- | --- |
@@ -861,6 +885,8 @@ Toggle **Start server at login** under **Settings > This machine > Connection & 
 | `lithium service install --keep-settings [--keep-work]` | Take over an existing service while keeping its saved `LITHIUM_*` values and login-startup state. Add `--keep-work` to abort if turns or terminals are running. |
 | `lithium service restart` | Restart the installed service. Ends active turns and thread terminals. |
 | `lithium service uninstall` | Stop and remove the login service. |
+
+### Service files and logs
 
 | Platform | Service file | Log |
 | --- | --- | --- |
@@ -872,9 +898,9 @@ Toggle **Start server at login** under **Settings > This machine > Connection & 
 - Set `LITHIUM_SERVICE` to install or manage an isolated trial service under a name other than `lithiumd`.
 - On macOS, run `lithium service install` from your own terminal, not through an agent.
 
-## Pairing machines
+## Pairing commands
 
-See [Machines and Phone](MACHINES.md) for a walkthrough of pairing in the app and working across devices. This section covers roles, networking, recovery, and the full CLI reference.
+Use `lithium pair` to connect computers and phones. To use the app instead, see [Pairing machines](MACHINES.md#pairing-machines).
 
 > [!WARNING]
 > Pair only your own machines and phones. Full members, **Controller** or **Both**, can open conversations, files, and terminals on other machines and run agents under those machines' provider logins.
@@ -950,7 +976,7 @@ Listening addresses:
 
 - **Tailscale.** Recommended. Lithium queries `tailscale status` and `tailscale whois` and listens on TCP port `7300`.
 - **Local network.** Off by default. Enable with `lithium pair --lan on` or when creating a LAN link. Lithium never scans or broadcasts on the LAN.
-- **Override.** Set `LITHIUM_LISTEN` to a space- or comma-separated list of `<ip>:<port>`, `tailscale[:<port>]`, or `lan[:<port>]`, defaulting to port `7300`. An empty value disables Tailscale discovery.
+- **Override.** Set `LITHIUM_LISTEN` to a space- or comma-separated list of `<ip>:<port>`, `tailscale[:<port>]`, or `lan[:<port>]`, defaulting to port `7300`. An empty value suppresses the default Tailscale addresses. Saved network choices still apply.
 
 If pairing fails, verify that `lithiumd` is running on both machines, TCP port `7300` or your chosen port is reachable, the hub is online, and both machines run compatible versions on the same release channel.
 
@@ -958,12 +984,12 @@ If pairing fails, verify that `lithiumd` is running on both machines, TCP port `
 
 - **Invitations and approvals.** `--allow <name> [--as <kind>]` prints a five-minute one-use link. Paste links into the app to keep codes out of shell history. Appending `--kind <kind>` when joining rejects any other assigned role. On a headless full member, run `lithiumd pair --requests`, match the device and ID, and approve with `lithiumd pair --approve <id> [--as <kind>]`.
 - **Demoting members and hub backups.** Demoting a member drops its active work links once the hub notifies peers; revoke and replace any shared Linear key afterward. Restoring a hub backup reverts group membership and flags newer peers in **Members & roles** and `lithiumd pair --hub` until you inspect them.
-- **Planned hub move.** Choose **Transfer hub** in Settings or run `lithium pair --move-hub <name>` or `lithiumd pair --move-hub <name>` on the current hub with both machines online. Repeat if interrupted.
-- **Permanent hub loss.** On a surviving full member that accepts connections, run `lithium pair --recover-hub --confirm`. For each returning machine, including a former hub, run `lithium pair --allow <name>` on the new hub and `lithium pair --join-replacement <hub-name> <pairing-link>` on the returning machine. On headless machines, use `lithiumd pair`.
+- **Planned hub move.** Choose **Transfer hub** in Settings or run `lithium pair --move-hub <name>` or `lithiumd pair --move-hub <name>` on the current hub. Both machines must be online with all member links enabled. The destination must accept connections. Repeat if interrupted.
+- **Permanent hub loss.** On a surviving full member that accepts connections, run `lithium pair --recover-hub --confirm`. Set up library sharing again. For each returning machine, including a former hub, run `lithium pair --allow <name> --as <kind>` on the new hub and `lithium pair --join-replacement <hub-name> <pairing-link>` on the returning machine. Without `--as`, returning machines become Workers. On headless machines, use `lithiumd pair`.
 - **Phone pairing CLI.** Generate a five-minute one-use link and QR code from **Settings > This machine > Connection & startup > Pair a phone** (or under **Remote machines** from any Controller or Both machine in the group), or run `lithium pair --phone [<name>]` on the machine. Cancel an unused link with `lithium pair --revoke <number>`, list paired phones with `lithium pair --phones`, and disconnect one immediately from Settings, with `lithium pair --forget-phone <name>`, or with **Forget this machine** in the iPhone app. See [Pairing a phone](MACHINES.md#pairing-a-phone) for capabilities, restrictions, and setup steps.
 
-<a id="building"></a>
-
 ## Building and releasing
+
+<a id="building"></a>
 
 Contributors building from source, running checks, or working on the desktop or iPhone apps should see [Developing Lithium](DEVELOPMENT.md). For release channels, tagging, signing, notarization, and publishing steps, see [Releasing Lithium](RELEASING.md).
