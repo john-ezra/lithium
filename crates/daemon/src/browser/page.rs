@@ -105,9 +105,15 @@ impl Page {
             "Page.frameNavigated" if params["frame"]["parentId"].is_null() => {
                 let frame = &params["frame"];
                 self.main_frame = frame["id"].as_str().unwrap_or_default().to_owned();
-                let mut url = frame["url"].as_str().unwrap_or_default().to_owned();
-                url.push_str(frame["urlFragment"].as_str().unwrap_or_default());
-                self.url = if url == "about:blank" { String::new() } else { url };
+                // Chromium commits its own error document when a dev server isn't listening yet.
+                self.url = match frame["unreachableUrl"].as_str() {
+                    Some(address) => address.to_owned(),
+                    None => {
+                        let url = frame["url"].as_str().unwrap_or_default();
+                        let fragment = frame["urlFragment"].as_str().unwrap_or_default();
+                        if url == "about:blank" { String::new() } else { format!("{url}{fragment}") }
+                    }
+                };
                 self.title.clear();
                 Ok(Some(self.state()))
             }

@@ -532,7 +532,8 @@ impl Browser {
 impl Render for Browser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
-        let picture = self.picture.clone();
+        let blank = self.page.as_ref().is_some_and(|page| page.url.is_empty());
+        let picture = self.picture.clone().filter(|_| !blank);
         let canvas = canvas(
             move |bounds, window, cx| view.update(cx, |browser, cx| browser.laid_out(bounds, window, cx)),
             move |bounds, drawn, window, _| {
@@ -552,6 +553,9 @@ impl Render for Browser {
                         .on_click(cx.listener(|browser, _, _, cx| browser.retry(cx))),
                 ),
             )
+        } else if blank && let Some(at) = self.at {
+            let machine = Daemons::global(cx).snapshot().roster().name(at.machine);
+            Some(parts::instead(format!("Local addresses like localhost:5173 open on {machine}."), false, cx))
         } else if self.picture.is_none() {
             let status =
                 if self.connected(cx) { "Opening browser…" } else { "Waiting for the thread’s machine…" };
