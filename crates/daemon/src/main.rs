@@ -47,7 +47,8 @@ fn serve_help(lithium: &str) -> String {
 Usage: {lithium} serve
 
 Run the daemon in this terminal until you press Ctrl+C, with its log on
-screen. Stopping it ends running turns and processes in thread terminals.
+screen. Stopping it ends running turns, processes in thread terminals
+and browser sessions.
 
 To start the daemon at login instead, run {lithium} service install."
     )

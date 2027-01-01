@@ -54,7 +54,8 @@ data separately. Keeping it is the default.
   --yes           Skip confirmation. Keeps local data unless paired with
                   --purge. Required without a terminal
 
-Stopping the daemon ends running turns and processes in thread terminals.
+Stopping the daemon ends running turns, processes in thread terminals
+and browser sessions.
 Removing one interface leaves the daemon and its work running."
     )
 }
@@ -476,21 +477,12 @@ impl Listening {
 
     fn warnings(&self) -> Vec<String> {
         let Self::Here(daemon) = self else { return Vec::new() };
-        let StopOffer { turns, terminals, threads, .. } = &daemon.offer;
-        let mut ending = Vec::new();
-        if *turns > 0 {
-            let turn = if *turns == 1 { "turn" } else { "turns" };
-            ending.push(format!("{turns} active {turn}"));
-        }
-        if *terminals > 0 {
-            let terminal = if *terminals == 1 { "terminal" } else { "terminals" };
-            ending.push(format!("all processes in {terminals} {terminal}"));
-        }
-        if ending.is_empty() {
+        let offer = &daemon.offer;
+        let Some(work) = lithium_update::interrupted_work(offer.turns, offer.terminals, offer.browsers) else {
             return Vec::new();
-        }
-        let mut lines = vec![format!("Stopping the daemon ends {}.", ending.join(" and "))];
-        for thread in threads {
+        };
+        let mut lines = vec![format!("Stopping the daemon ends {work}.")];
+        for thread in &offer.threads {
             lines.push(format!("  {}", thread.replace(char::is_control, "")));
         }
         lines

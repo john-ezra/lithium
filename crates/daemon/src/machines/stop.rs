@@ -19,6 +19,7 @@ impl Machines {
                 program: program.to_str().ok_or("The daemon's program is not UTF-8")?.to_owned(),
                 turns: ending.turns,
                 terminals: ending.terminals,
+                browsers: ending.browsers,
                 threads: ending.threads.clone(),
             };
             *lock(&self.updates.stop) = Some((offer.offer, ending));
