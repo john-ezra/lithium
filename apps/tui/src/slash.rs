@@ -21,6 +21,7 @@ fn here<R>(model: &Model, with: impl FnOnce(&Here) -> R) -> R {
         placed: !new.folder.is_empty(),
         needs_provider: model.needs_provider(),
         rewinding: shown.is_some_and(|id| model.rewinding(id)),
+        resumes: model.resumes_runs(),
         unsettled: shown.is_some_and(|id| model.unsettled(id)),
         agent: agent.as_deref(),
         listed,

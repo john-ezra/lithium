@@ -55,6 +55,7 @@ fn for_phones(message: &ClientMessage) -> bool {
         | Asked::Stop(_)
         | Asked::StopSubagent(_)
         | Asked::Resume(_)
+        | Asked::ResumeRun(_)
         | Asked::Answer(_)
         | Asked::PrivateReply(_)
         | Asked::Reply(_)

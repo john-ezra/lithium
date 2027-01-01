@@ -1,7 +1,7 @@
 //! Runs a workflow's script, which is Lua, and turns what it asks for into [`Call`]s. A script is sealed: Lua's own
 //! libraries for the clock, files, processes, the environment and other code are never loaded, so all it learns comes
 //! in the answers to its calls. Given the same answers it therefore asks for the same things again, which is how a run
-//! goes on after a restart. Nothing else in the daemon knows of Lua.
+//! goes on after a restart, and from where it failed. Nothing else in the daemon knows of Lua.
 
 mod branches;
 
@@ -142,7 +142,18 @@ pub(crate) enum Ending {
     /// With what the script returned, where it returned something.
     Finished(Option<String>),
     Stopped(String),
-    Failed(String),
+    Failed {
+        why: String,
+        /// The calls it failed at, by place: on each path that failed, the last that gave the script anything. None
+        /// where no answer had a part in it, as where the script made too many calls.
+        at: Vec<Vec<u32>>,
+    },
+}
+
+impl Ending {
+    pub(super) fn failed(why: String) -> Self {
+        Self::Failed { why, at: Vec::new() }
+    }
 }
 
 /// What a script did from when it was last given something until every branch of it waited, or it ended.
@@ -212,7 +223,7 @@ impl Playing {
 
     async fn hear(&mut self) -> Moved {
         let moved = in_time(self.moved.recv()).await;
-        moved.unwrap_or_else(|why| Moved { said: Vec::new(), ended: Some(Ending::Failed(why)) })
+        moved.unwrap_or_else(|why| Moved { said: Vec::new(), ended: Some(Ending::failed(why)) })
     }
 }
 

@@ -1030,6 +1030,13 @@ impl View for MessageBox {
             Command::Rename => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Rename))),
             Command::Goal if self.ready(cx) => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Goal))),
             Command::SideChat => self.side_chat(None, cx),
+            Command::ResumeRun => {
+                let page = self.page(cx);
+                cx.emit(Ask::ClearNotes(page));
+                if let (Some(at), Some(client)) = (at, Daemons::global(cx).client()) {
+                    _ = client.resume_run(at);
+                }
+            }
             Command::Compact | Command::Handoff => _ = self.direct(command, cx),
             _ => {}
         }

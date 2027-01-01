@@ -177,6 +177,8 @@ pub struct Conversation {
     cells: f64,
     activity: Activity,
     submitting_compaction: bool,
+    /// Whether the thread's daemon takes up a failed run again.
+    resumes: bool,
     zen_preview: Text,
     waiting: View,
     /// Oldest first.
@@ -251,6 +253,7 @@ impl Conversation {
                 cells: app.session().cell_aspect(),
                 activity,
                 submitting_compaction: false,
+                resumes: false,
                 zen_preview,
                 waiting,
                 waiting_messages: Vec::new(),
@@ -578,6 +581,7 @@ impl Conversation {
         let seen = activity::Seen {
             reachable: self.reachable,
             submitting_compaction: self.submitting_compaction,
+            resumes: self.resumes,
             visibility: self.in_force(),
             left_out: self.folding.left_out(),
         };
@@ -1151,9 +1155,9 @@ impl Feature for Conversation {
 
     fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
         let id = ThreadAt::new(cx.model().on(), self.thread.read().id);
-        let submitting = cx.daemons().submitting_compaction(id);
-        let changed = self.submitting_compaction != submitting;
-        self.submitting_compaction = submitting;
+        let now = (cx.daemons().submitting_compaction(id), cx.daemons().resumes_runs(id.machine));
+        let changed = (self.submitting_compaction, self.resumes) != now;
+        (self.submitting_compaction, self.resumes) = now;
         let moved = self.thread.revision() != self.drawn_at;
         if moved {
             self.draw_since(app);

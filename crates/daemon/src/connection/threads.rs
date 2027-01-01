@@ -3,7 +3,7 @@ use crate::daemon::{Start, no_such_thread};
 use crate::machines::Machines;
 use crate::thread::{Changes, Thread};
 use lithium_protocol::{
-    Ended, Failure, Held, Replier, Streamed, Streamer, Thread as Snapshot, ThreadEvent, ThreadUpdate,
+    Ended, Failure, Held, Replier, Streamed, Streamer, Thread as Snapshot, ThreadEvent, ThreadUpdate, Todo, TodoState,
 };
 use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
@@ -23,12 +23,25 @@ pub(super) struct ThreadFeed {
     /// The thread as it is first sent, and what the client said it holds of it.
     first: Option<(Snapshot, Option<Held>)>,
     events: Changes,
+    /// Whether the client knows [`TodoState::Failed`].
+    knows_failed: bool,
 }
 
 impl ThreadFeed {
-    pub(super) fn of(thread: Arc<Thread>, linked: Option<Arc<Machines>>, held: Option<Held>) -> Result<Self, Failure> {
+    pub(super) fn of(
+        thread: Arc<Thread>,
+        linked: Option<Arc<Machines>>,
+        held: Option<Held>,
+        knows_failed: bool,
+    ) -> Result<Self, Failure> {
         let (snapshot, events) = thread.subscribe().ok_or_else(|| Failure::not_found(no_such_thread(thread.id())))?;
-        Ok(Self { thread, linked, first: Some((snapshot, held)), events })
+        Ok(Self { thread, linked, first: Some((snapshot, held)), events, knows_failed })
+    }
+
+    fn told<'a>(&self, todos: impl Iterator<Item = &'a mut Todo>) {
+        for todo in todos.filter(|todo| !self.knows_failed && todo.state == TodoState::Failed) {
+            todo.state = TodoState::Pending;
+        }
     }
 
     fn snapshot(&self, thread: Snapshot, held: Option<Held>) -> Streamed<(u64, ThreadUpdate), ()> {
@@ -36,6 +49,12 @@ impl ThreadFeed {
         if let Some(machines) = &self.linked {
             for task in &mut thread.tasks {
                 machines.linked_task(task);
+            }
+        }
+        for item in &mut thread.items {
+            // Only then, as an item shared with the thread is copied to change it.
+            if !self.knows_failed && item.todos.iter().any(|todo| todo.state == TodoState::Failed) {
+                self.told(item.todos.iter_mut());
             }
         }
         // Compared as it would be sent.
@@ -58,6 +77,9 @@ impl Source<(u64, ThreadUpdate), ()> for ThreadFeed {
                     && let ThreadEvent::TaskStarted { task } = &mut event
                 {
                     machines.linked_task(task);
+                }
+                if let ThreadEvent::TodosChanged { changed, .. } = &mut event {
+                    self.told(changed.iter_mut().map(|(_, todo)| todo));
                 }
                 Streamed::Item((number, ThreadUpdate::Event { event }))
             }

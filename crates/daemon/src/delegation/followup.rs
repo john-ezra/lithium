@@ -103,22 +103,64 @@ fn task_of(
     if let Some(open) = parent.tasks().open_of(None, thread.id()) {
         return Some((open, At::default()));
     }
-    let (agent, selection) = match another {
+    let on = match another {
         Some(agent) => (agent, selection),
         None => (thread.runs_on().0, thread.selection().map(|held| selection.unwrap_or(held))),
     };
+    let task = begin(daemon, &parent, thread, on, Some(send_id), None).ok()?;
+    Some((task.id, parent.at()))
+}
+
+/// Takes up the workflow's run that failed last in `thread`, for the user. In a child whose every task has ended, that
+/// starts a new task of the parent's, as a message does.
+pub(crate) async fn resume_run(daemon: &Daemon, thread: &Arc<Thread>) -> Result<At, String> {
+    let at = crate::workflows::resume(daemon, thread).await?;
+    let parent = thread.delegated_from().and_then(|from| daemon.thread(from.thread));
+    let Some(parent) = parent.filter(|parent| parent.tasks().open_of(None, thread.id()).is_none()) else {
+        return Ok(at);
+    };
+    Ok(match begin(daemon, &parent, thread, (thread.runs_on().0, thread.selection()), None, None) {
+        Ok(_) => at.and(parent.at()),
+        Err(_) => at,
+    })
+}
+
+/// The task of `parent` that stands for what runs in `thread`, its child: the one yet to end, or else a new one named
+/// `request`, which began with no message.
+pub(crate) fn take_up(
+    daemon: &Daemon,
+    parent: &Arc<Thread>,
+    thread: &Arc<Thread>,
+    request: &str,
+) -> Result<Task, String> {
+    if let Some(open) = parent.tasks().open_of(None, thread.id()).and_then(|open| parent.tasks().get(open)) {
+        return Ok(open);
+    }
+    let on = (thread.runs_on().0, thread.selection());
+    begin(daemon, parent, thread, on, None, Some(request.to_owned()))
+}
+
+/// Starts a task of `parent` for what its child `thread` does from `message` on, and follows it to its end.
+fn begin(
+    daemon: &Daemon,
+    parent: &Arc<Thread>,
+    thread: &Arc<Thread>,
+    (agent, selection): (String, Option<Selection>),
+    message: Option<SendId>,
+    request: Option<String>,
+) -> Result<Task, String> {
     // Titled as the thread is by now: as it was delegated, unless renamed since.
     let title = thread.title();
-    let begun = parent.tasks().start(None, |id, after| Task {
+    let begun = parent.tasks().start(request.clone().as_deref(), |id, after| Task {
         id,
         child: thread.id(),
-        child_message: Some(send_id),
+        child_message: message,
         machine: None,
         member: None,
         title,
         agent,
         selection,
-        request: None,
+        request,
         after,
         ended: None,
         delivered: None,
@@ -128,13 +170,12 @@ fn task_of(
     });
     let task = match begun {
         Ok(TaskStart::New(task) | TaskStart::Again(task)) => task,
-        Err(_) => {
+        Err(why) => {
             eprintln!("lithiumd: a follow-up task of thread {} could not be kept", parent.id().0);
-            return None;
+            return Err(why);
         }
     };
     let models = Box::pin(daemon.agents().models(task.agent.clone()));
-    let at = parent.at();
-    tokio::spawn(follow(daemon.store().clone(), parent, thread.clone(), task.id, models));
-    Some((task.id, at))
+    tokio::spawn(follow(daemon.store().clone(), parent.clone(), thread.clone(), task.id, models));
+    Ok(task)
 }

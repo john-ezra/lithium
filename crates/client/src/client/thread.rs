@@ -42,6 +42,11 @@ impl Client {
         self.ask(move |daemons| daemons.resume_thread(at))
     }
 
+    /// Takes up the thread's failed run again. A refusal is told as [`super::Notice::NotResumed`].
+    pub fn resume_run(&self, at: ThreadAt) -> Ticket {
+        self.ask(move |daemons| daemons.resume_run(at))
+    }
+
     pub fn stop_thread(&self, at: ThreadAt) -> Ticket {
         self.ask(move |daemons| daemons.stop_thread(at))
     }
@@ -271,6 +276,7 @@ pub(super) struct Standing {
     on_their_way: Vec<OnItsWay>,
     rewinding: bool,
     submitting_compaction: bool,
+    resumes: bool,
 }
 
 impl Standing {
@@ -281,6 +287,7 @@ impl Standing {
             on_their_way: daemons.on_their_way(at),
             rewinding: daemons.rewinding(at),
             submitting_compaction: daemons.submitting_compaction(at),
+            resumes: daemons.resumes_runs(at.machine),
         }
     }
 }
@@ -332,12 +339,18 @@ impl OfThread {
         let thread = self.thread();
         let left_out = steps::left_out_by(&thread, visibility);
         let (reachable, submitting_compaction) = (self.follows(), self.submitting_compaction());
-        activity::now(&thread, &Seen { reachable, submitting_compaction, visibility, left_out: &left_out })
+        let resumes = self.resumes();
+        activity::now(&thread, &Seen { reachable, submitting_compaction, resumes, visibility, left_out: &left_out })
     }
 
     /// Whether the current connection follows it, and so whether anything can be done to it.
     pub fn follows(&self) -> bool {
         self.standing.follows
+    }
+
+    /// Whether its daemon takes up a failed run again.
+    pub fn resumes(&self) -> bool {
+        self.standing.resumes
     }
 
     /// Whether something sent to it has yet to show the daemon took it.

@@ -109,6 +109,7 @@ fn lacks(command: Command, standing: &Standing) -> &'static str {
         | Command::Image
         | Command::Goal
         | Command::Compact
+        | Command::ResumeRun
         | Command::Handoff
         | Command::SideChat => "Focus the message box",
 

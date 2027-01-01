@@ -562,6 +562,11 @@ impl Feature for MessageBox {
             Command::OpenImage => self.tray.enlarge(app, cx.model().page(), None, cx),
             Command::NewThread => cx.queue(Ask::NewHere),
             Command::SideChat => self.side_chat(None, cx),
+            Command::ResumeRun => {
+                let Some(shown) = shown else { return };
+                cx.queue(Ask::ClearNotes);
+                _ = cx.daemons().resume_run(shown);
+            }
             Command::Usage => cx.cover(DialogKind::Usage),
             Command::Rename => cx.cover(DialogKind::Rename),
             Command::Goal => cx.cover(DialogKind::Goal),

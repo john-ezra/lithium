@@ -8,7 +8,7 @@ use crate::delegation;
 use crate::store::RecordFailure;
 use crate::subagents::Natives;
 use crate::usage::Count;
-use crate::workflows::{RecordedRun, RunLine};
+use crate::workflows::{RecordedRun, Resumed, RunLine};
 use lithium_protocol::{
     AcceptedAnswers, Action, Answer, At, Attachment, BackgroundCommand, ContextUsage, Goal, Item, ItemId, ItemKind,
     ItemState, Limits, PoolRecovery, Question, Reply, Selection, Settings, Task, ThreadEvent, ThreadId, Todo,
@@ -18,6 +18,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Weak};
 use tokio::sync::{mpsc, oneshot};
+
+const RESUMED: &str = "Resumed from where the run failed";
 
 /// What the daemon knows of the agent's turns: the one it runs, the message handed to the agent, those withdrawn, and
 /// where the provider's conversation stood as each ended.
@@ -30,7 +32,7 @@ pub(super) struct TurnState {
     handed: Option<ItemId>,
     /// It and every message that waited before it are not given to the agent.
     withdrawn: Option<ItemId>,
-    /// The run of a workflow that the daemon stopped in the middle of, until its turn goes on.
+    /// The run of a workflow that the daemon stopped in the middle of, or that the user resumed, until its turn goes on.
     cut: Option<RecordedRun>,
     /// By the item that opened each turn, as [`crate::agent::Turn::mark`] marked its end.
     marks: HashMap<ItemId, String>,
@@ -527,6 +529,16 @@ impl TurnState {
         for item in items {
             log.publish(ThreadEvent::ItemFailed { item, at: None });
         }
+    }
+
+    /// Opens the turn of `run`, which failed and is resumed. It goes on as one cut short does, so a daemon that stops
+    /// before it has comes back to the same. The line goes first: without the turn it changes nothing.
+    pub(super) fn resume(&mut self, log: &mut Log, resumed: Resumed, run: RecordedRun) -> Result<(), RecordFailure> {
+        log.record_run(RunLine::Resumed(resumed))?;
+        log.publish_whole(ThreadEvent::Woke { item: log.upcoming_id(), text: RESUMED.to_owned(), at: None })?;
+        log.next_id();
+        self.cut = Some(run);
+        Ok(())
     }
 
     pub(super) fn delete(&mut self) {

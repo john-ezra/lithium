@@ -150,6 +150,11 @@ impl Daemons {
         self.transport.borrow().offers(machine, FILES_FOLLOW)
     }
 
+    /// Whether the machine's daemon takes up a failed run again, by its current connection.
+    pub fn resumes_runs(&self, machine: Machine) -> bool {
+        self.transport.borrow().offers(machine, lithium_protocol::RESUME_RUNS)
+    }
+
     /// Whether files are still following a message the thread took.
     pub(super) fn sending_files(&self, id: ThreadAt) -> bool {
         self.each.get(&id.machine).is_some_and(|daemon| daemon.following.contains_key(&id.id))

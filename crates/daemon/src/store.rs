@@ -15,8 +15,8 @@ use content::{Content, sync_directory};
 use journal::{OnDisk, ThreadFile};
 use lithium_protocol::runs::ListedItems;
 use lithium_protocol::{
-    Attachment, Bytes, ContentHash, DelegatedFrom, ForkedFrom, Home, Item, ItemId, NotLoadedReason, ProjectId,
-    Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadNotLoaded, Upload, decode, encode, make_private,
+    Attachment, Bytes, ContentHash, DelegatedFrom, ForkedFrom, Home, Item, ItemId, ItemKind, NotLoadedReason,
+    ProjectId, Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadNotLoaded, Upload, decode, encode, make_private,
     private_file, private_folder, unfollowed,
 };
 use serde::{Deserialize, Serialize};
@@ -675,8 +675,20 @@ impl Store {
         if id.0 > MAX_ID {
             return Err(refuse(format!("its id is above the largest a thread may have, {MAX_ID}").into()));
         }
-        let ReplayedThread { thread, next_item, kept, origin, handed, activity, usage, cut, stopped, ended_run, whole } =
-            replay(id, &contents).map_err(refuse)?;
+        let ReplayedThread {
+            thread,
+            next_item,
+            kept,
+            origin,
+            handed,
+            activity,
+            usage,
+            cut,
+            stopped,
+            ended_run,
+            whole,
+            ..
+        } = replay(id, &contents).map_err(refuse)?;
         let (length, whole) = (contents.len() as u64, whole as u64);
         let file = ThreadFile { path, target: Arc::new(OnDisk), length, whole };
         Ok(LoadedThread {
@@ -700,6 +712,12 @@ impl Store {
     pub(crate) fn conversation(id: ThreadId, lines: &WholeLines) -> Result<Vec<Item>, String> {
         let lines = lines.read().map_err(|error| error.to_string())?;
         replay(id, &lines).map(|replayed| replayed.thread.items).map_err(|refusal| refusal.to_string())
+    }
+
+    /// The run of the last turn to end, where it failed. Blocks on the disk.
+    pub(crate) fn failed_run(id: ThreadId, lines: &WholeLines) -> Result<Option<RecordedRun>, String> {
+        let lines = lines.read().map_err(|error| error.to_string())?;
+        replay(id, &lines).map(|replayed| replayed.failed).map_err(|refusal| refusal.to_string())
     }
 
     pub(crate) fn resume(&self, loaded: LoadedThread) -> StoredThread {
@@ -976,6 +994,8 @@ struct ReplayedThread {
     activity: Activity,
     usage: Usage,
     cut: Option<RecordedRun>,
+    /// The run of the last turn to end, where it failed.
+    failed: Option<RecordedRun>,
     stopped: HashSet<ItemId>,
     ended_run: Option<(ItemId, RunEnd)>,
     whole: usize,
@@ -1017,6 +1037,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
     let mut usage = Usage::default();
     // Of the turn that runs, or whose message is about to open it.
     let mut run: Option<RecordedRun> = None;
+    let mut failed: Option<RecordedRun> = None;
     let mut stopped = HashSet::new();
     let mut ended_run = None;
     for (number, line) in (2..).zip(lines) {
@@ -1058,7 +1079,8 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
             Change::Thread(event) => {
                 visited |= matches!(event, ThreadEvent::Seen { .. });
                 if let ThreadEvent::TurnCompleted { .. } = event {
-                    run = None;
+                    let fails = thread.items.last().is_some_and(|last| last.kind == ItemKind::Failure);
+                    failed = run.take().filter(|_| fails);
                 }
                 thread.apply(&event);
             }
@@ -1068,9 +1090,15 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
             Change::Activity(held) => activity = Activity { made: activity.made, ..held },
             Change::Used(used) => usage.add(used),
             Change::Run(RunLine::Begun(begun)) => run = Some(RecordedRun::new(begun)),
+            Change::Run(RunLine::Resumed(resumed)) => {
+                run.clone_from(&failed);
+                if let (Some(run), Some(turn)) = (&mut run, thread.ended) {
+                    run.resume(resumed, turn);
+                }
+            }
             Change::Run(RunLine::Answered(answered)) => {
                 if let Some(run) = &mut run {
-                    run.answers.push_back(answered);
+                    run.answers.push(answered);
                 }
             }
             Change::Run(RunLine::HandedIn(HandedIn { at, attempt, answer })) => {
@@ -1088,7 +1116,20 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
     // A run about to begin has done nothing yet, so its message is given again as one never handed over.
     let handed = handed.filter(|handed| run.is_none() && thread.waiting.iter().any(|message| message.id == *handed));
     let cut = run.filter(|_| thread.running_turn.is_some());
-    Ok(ReplayedThread { thread, next_item, kept, origin, handed, activity, usage, cut, stopped, ended_run, whole })
+    Ok(ReplayedThread {
+        thread,
+        next_item,
+        kept,
+        origin,
+        handed,
+        activity,
+        usage,
+        cut,
+        failed,
+        stopped,
+        ended_run,
+        whole,
+    })
 }
 
 /// Gives back to the system what the loaders freed. glibc keeps what a thread frees in that thread's own arena, and the
@@ -1116,7 +1157,7 @@ fn thread_ids(threads: &Path) -> io::Result<Vec<ThreadId>> {
 pub(crate) mod tests {
     pub(crate) use super::journal::tests::{Fault, Faults, failing_thread};
     use super::*;
-    use lithium_protocol::{ItemData, ItemId, ItemKind, ItemState, TurnEnd};
+    use lithium_protocol::{ItemData, ItemState, TurnEnd};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 

@@ -20,6 +20,7 @@ pub const OWN: &[Own] = &[
     Own { name: "handoff", command: Command::Handoff, description: "Ask the agent for an editable briefing", argument: false },
     Own { name: "side", command: Command::SideChat, description: "Ask a question in a new side chat", argument: true },
     Own { name: "btw", command: Command::SideChat, description: "Same as /side", argument: true },
+    Own { name: "resume", command: Command::ResumeRun, description: "Resume this workflow from where it failed", argument: false },
     Own { name: "rename", command: Command::Rename, description: "Rename this thread", argument: true },
     Own { name: "usage", command: Command::Usage, description: "Show usage limits, tokens and cost", argument: false },
 ];

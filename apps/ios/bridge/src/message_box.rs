@@ -57,7 +57,9 @@ pub struct MessageBox {
     pub queue: Option<String>,
     /// What the button that stops the thread says, where anything of it can be stopped.
     pub stop: Option<String>,
-    /// Why the last message was not sent or not taken, until the next is or its user closes it.
+    /// What the button that takes up the thread's failed run of a workflow again says, where it can be.
+    pub resume: Option<String>,
+    /// Why the last message was not sent or not taken, or the run not taken up again, until the next is or its user closes it.
     pub untaken: Option<String>,
 }
 
@@ -126,6 +128,7 @@ impl Writer {
                 *self.drawn() = Some(snapshot.clone());
             }
         }
+        let resumes = snapshot.here(page, &stands, |here| slash::unavailable(Command::ResumeRun, here).is_none());
         Some(MessageBox {
             text,
             placeholder: PLACEHOLDER.to_owned(),
@@ -136,6 +139,7 @@ impl Writer {
             send: primary.word(),
             queue: (primary == Primary::Steer).then(|| Primary::Queue.word()),
             stop: snapshot.stopping(page, &stands).map(|_| Primary::Halt(Command::Stop).word()),
+            resume: resumes.then(|| Primary::Resume.word()),
             untaken: self.shared.untaken(self.draft()),
         })
     }
@@ -192,7 +196,15 @@ impl Writer {
         }
     }
 
-    /// Its user has read why the last message was not sent.
+    /// Takes up the thread's failed run again, going on from where it failed. Why it could not be is then `untaken`.
+    pub fn resume_run(&self) {
+        if let (Writes::To(at), Some(client)) = (&self.writes, self.shared.client()) {
+            self.shared.tell_untaken(self.draft(), None);
+            _ = client.resume_run(*at);
+        }
+    }
+
+    /// Its user has read why the last message was not sent, or the run not taken up again.
     pub fn close_untaken(&self) {
         self.shared.tell_untaken(self.draft(), None);
     }
@@ -246,13 +258,16 @@ impl Writer {
     }
 }
 
-/// Of the boxes whose message the notice says was not taken, what to say of each. The library has put the words back.
+/// Of the boxes whose message, or whose thread's run, the notice says was not taken, what to say of each. The library has put the words back.
 pub(crate) fn untaken(notice: &Notice, client: &Arc<Client>) -> Vec<(DraftOf, String)> {
     let refused = |of: DraftOf| client.snapshot().refused_action(of);
     match notice {
         Notice::NotKept { at, reason, .. } => {
             let (of, reason) = (DraftOf::Thread(*at), not_taken::reason(one_line(reason)));
             vec![(of, sentence(&not_taken::not_kept(&reason, refused(of).as_deref())))]
+        }
+        Notice::NotResumed { at, reason } => {
+            vec![(DraftOf::Thread(*at), sentence(&not_taken::reason(one_line(reason))))]
         }
         Notice::NotStarted { reason } => {
             let reason = not_taken::reason(one_line(reason));

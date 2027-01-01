@@ -269,6 +269,15 @@ impl<W> Connection<'_, W> {
                 let reply = asked.replier(request);
                 Replying::Now(reply.reply(done_at(self.with_thread(asked.thread, |thread| thread.resume()))))
             }
+            ClientMessage::ResumeRun(asked) => {
+                let (reply, daemon, thread) = (asked.replier(request), daemon.clone(), self.thread(asked.thread));
+                Replying::run(reply, async move {
+                    done_at(match thread {
+                        Ok(thread) => crate::delegation::resume_run(&daemon, &thread).await.map_err(Failure::refused),
+                        Err(gone) => Err(gone),
+                    })
+                })
+            }
             ClientMessage::Answer(asked) => {
                 let reply = asked.replier(request);
                 let request::Answer { thread, item, answer } = asked;
