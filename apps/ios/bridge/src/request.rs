@@ -1,7 +1,6 @@
-//! What an agent asks of the user, as a conversation's page shows it: a line that says what waits, and once the user
-//! reviews it, the request itself in the message box's place. Which request asks, what each tap does and sends, and the
-//! answers begun and kept are the library's, in `lithium_client::review`. The app calls these on the thread it draws on,
-//! and every tap names the request it was drawn for, so that none answers another.
+//! What an agent asks of the user. Questions open in the message box's place and approvals wait for a tap on the line
+//! above it. The library's `lithium_client::review` follows the request, handles taps and keeps unfinished answers.
+//! Every tap names the request it was drawn for, so that none answers another.
 
 use crate::conversation::{Conversation, Held};
 use lithium_client::chooser::Facts;
@@ -148,8 +147,11 @@ impl Reviewing {
             self.line.clear();
             self.shown += 1;
         }
-        if !snapshot.facts(Page::Thread(at)).reachable() {
-            self.leave();
+        if snapshot.facts(Page::Thread(at)).reachable() {
+            self.review.open_question();
+        } else {
+            self.review.suspend(&self.line);
+            self.line.clear();
         }
         Some(thread)
     }
@@ -163,7 +165,7 @@ impl Reviewing {
     /// An approval's details are read whole as it is reviewed, unasked, so that nothing is allowed that could not be
     /// read first.
     fn read_whole(&mut self, client: &Client, machine: Machine) {
-        let Some(asking) = self.review.asking().filter(|asking| asking.reviewing) else { return };
+        let Some(asking) = self.review.asking().filter(|asking| asking.expanded()) else { return };
         if self.details.unread(&asking.shown) && self.details.read(Some(client), machine, &asking.shown) {
             self.shown += 1;
         }
@@ -197,8 +199,8 @@ impl Reviewing {
             // A private request has a dialog of its own in the other apps.
             None => request.instead = Some(said::ANSWER_ELSEWHERE.to_owned()),
             Some(_) if !reachable => request.instead = Some(OFFLINE.to_owned()),
-            Some(asking) if asking.sent => request.instead = Some(said::ANSWERING.to_owned()),
-            Some(asking) if !asking.reviewing => request.review = Some(REVIEW.to_owned()),
+            Some(asking) if asking.sent() => request.instead = Some(said::ANSWERING.to_owned()),
+            Some(asking) if !asking.expanded() => request.review = Some(REVIEW.to_owned()),
             Some(asking) => match &asking.answering {
                 Answering::Approval(approval) => {
                     let offer = |decision: &Decision| Offer { decision: *decision, word: decision.label().to_owned() };

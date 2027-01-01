@@ -55,7 +55,7 @@ Use `Leader a e` (`/effort`) to change reasoning effort, and `Leader a p` (`/per
 - **Auto.** Approves routine actions when the provider supports it, and asks otherwise.
 - **Full access.** Runs commands and edits files without asking.
 
-Toggle **Plan** mode in the permissions picker (`Leader a p` or `/permissions`) if you want the agent to propose a plan before editing files. Whenever an agent asks for approval or asks a question, press `Tab` to review it without losing your unsent draft. Each provider's CLI must be installed and signed in on the machine running the thread; press `Leader a s` in a thread to reconnect Claude Code or Codex without losing your draft.
+Toggle **Plan** mode in the permissions picker (`Leader a p` or `/permissions`) if you want the agent to propose a plan before editing files. Questions open automatically. If you’re typing a message, the draft keeps the keyboard until you press `Tab` or click a choice. Press `Esc` to return to your draft without answering. Press `Tab` to reopen the question or review an approval request. Each provider's CLI must be installed and signed in on the machine running the thread; press `Leader a s` in a thread to reconnect Claude Code or Codex without losing your draft.
 
 ### Sending, steering, queueing, and rewinding
 

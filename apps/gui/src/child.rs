@@ -260,6 +260,7 @@ impl View for ChildPane {
     /// A side chat's own commands, its choosers', and its page's; a subagent's conversation's.
     fn available(&self, command: Command, cx: &App) -> bool {
         match (command, entry_of(command).owner) {
+            (Command::Review, _) if self.open_on_it(cx).reviewing => false,
             (Command::AddToChat, _) => self.added(cx).is_some(),
             (Command::DeleteSideChat, _) => self.side_chat().is_some() && self.reachable(cx),
             (command, Owner::Dialog(DialogKind::Chooser)) => {
