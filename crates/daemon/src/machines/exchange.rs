@@ -11,7 +11,7 @@ use super::noise::{PrivateKey, PublicKey, receive, send};
 use super::presence::Snapshot;
 use super::roster::{Roster, Shared};
 use super::{Machines, NOT_A_MEMBER, lock};
-use crate::linear;
+use crate::{linear, workflows};
 use lithium_protocol::machines::{ANSWERED_WITHIN, GROUP, MachineKind, PairingRequest, ReleaseAction, ReleaseStatus};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -62,6 +62,7 @@ pub(super) enum Request {
     /// The target takes it, answering with its own.
     Roster(Box<Shared>),
     Linear(linear::Shared),
+    Workflows(workflows::Packet),
 }
 
 impl Request {
@@ -115,6 +116,7 @@ pub(super) enum Answer {
     },
     Roster(Box<Shared>),
     Linear(linear::Shared),
+    Workflows(workflows::Packet),
     /// The answer to a request of a `type` this daemon does not know.
     Unknown,
 }
@@ -305,6 +307,11 @@ impl Machines {
 
     pub(crate) fn linear_changed(&self) {
         self.list.send(crate::thread::ListChange::LinearChanged);
+        self.share_changes();
+    }
+
+    /// For what full members share beside the roster: the hub is told, or tells the others.
+    pub(crate) fn share_changes(&self) {
         self.exchanges.revise();
         self.changed.send_replace(());
         self.exchange_with_hub(true);
@@ -320,6 +327,14 @@ impl Machines {
                 self.catalogue.forget(&self.directory, key);
             }
         }
+        self.apply_workflows(roster, own);
+    }
+
+    /// Of what only full members hold, and only the hub passes on.
+    fn shares_with(&self, member: &PublicKey) -> Result<bool, String> {
+        let roster = self.roster()?;
+        let own = super::files::read_key(&self.directory).map_err(super::said)?.ok_or(NOT_A_MEMBER)?.public();
+        Ok(roster.full(*member) && roster.full(own) && self.hub_contact(&roster, *member))
     }
 
     // Membership must still hold when taking or copying the key, even for an exchange
@@ -330,9 +345,7 @@ impl Machines {
         incoming: Option<linear::Shared>,
     ) -> Result<Option<linear::Shared>, String> {
         let _writing = lock(&self.writing);
-        let roster = self.roster()?;
-        let own = super::files::read_key(&self.directory).map_err(super::said)?.ok_or(NOT_A_MEMBER)?.public();
-        if !roster.full(*member) || !roster.full(own) || !self.hub_contact(&roster, *member) {
+        if !self.shares_with(member)? {
             return Ok(None);
         }
         if let Some(shared) = incoming
@@ -341,6 +354,36 @@ impl Machines {
             self.linear_changed();
         }
         self.linear.shared().map(Some)
+    }
+
+    /// Under the same conditions as the Linear key.
+    fn workflows_for(
+        &self,
+        member: &PublicKey,
+        incoming: Option<workflows::Packet>,
+    ) -> Result<Option<workflows::Packet>, String> {
+        let _writing = lock(&self.writing);
+        let Some(workflows) = self.workflows.get() else { return Ok(None) };
+        if !self.shares_with(member)? {
+            return Ok(None);
+        }
+        let (packet, changed) = workflows.exchange(incoming)?;
+        if changed {
+            self.share_changes();
+        }
+        Ok(Some(packet))
+    }
+
+    /// Each side first says which versions it holds, so that only scripts the other lacks are sent.
+    async fn share_workflows(&self, peer: PublicKey, connection: &mut Connection) -> Result<(), String> {
+        let mut packet = self.workflows_for(&peer, None)?;
+        while let Some(asked) = packet {
+            // A hub of an earlier Lithium does not know the request.
+            let Ok(Answer::Workflows(reply)) = connection.ask(&Request::Workflows(asked)).await else { break };
+            let received = reply.brings_nothing();
+            packet = self.workflows_for(&peer, Some(reply))?.filter(|next| !received || !next.brings_nothing());
+        }
+        Ok(())
     }
 
     /// So that it learns of its removal.
@@ -497,6 +540,9 @@ impl Machines {
                     && self.with_hub(key)
                 {
                     self.identify_link(key, &connection.stream);
+                    if let Err(error) = self.share_workflows(key, &mut connection).await {
+                        eprintln!("lithiumd: could not synchronize the projects' workflows: {error}");
+                    }
                     if let Err(error) = self.share_catalogue(key, &mut connection).await {
                         eprintln!("lithiumd: could not synchronize the group catalogue: {error}");
                     }
@@ -776,6 +822,9 @@ impl Machines {
                 Some(Request::Linear(shared)) => {
                     self.linear_for(&caller, Some(shared)).map(|answer| answer.map_or(Answer::Unknown, Answer::Linear))
                 }
+                Some(Request::Workflows(packet)) => self
+                    .workflows_for(&caller, Some(packet))
+                    .map(|answer| answer.map_or(Answer::Unknown, Answer::Workflows)),
                 Some(Request::Release { action }) => {
                     Ok(Answer::Release { result: self.recover_release(caller, action).await })
                 }

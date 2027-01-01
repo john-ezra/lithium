@@ -8,6 +8,7 @@ use super::noise::PublicKey;
 use super::roster::Roster;
 use super::{Machines, NOT_A_MEMBER, files};
 use crate::projects::{ProjectSettings, Projects, SharedProject};
+use crate::workflows::Workflows;
 use lithium_protocol::request::{EditProject, ProjectChange};
 use lithium_protocol::{Project, ProjectId, ProjectRepository};
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,14 @@ impl Definitions {
             }
             !definition.folders.is_empty()
         });
+    }
+
+    pub(super) fn repositories(&self, owner: PublicKey) -> impl Iterator<Item = (ProjectId, &String)> {
+        self.0.iter().filter_map(move |definition| Some((definition, definition.repository.as_ref()?))).flat_map(
+            move |(definition, repository)| {
+                definition.folders.iter().filter(move |at| at.owner == owner).map(move |at| (at.project, repository))
+            },
+        )
     }
 
     pub(super) fn register(&mut self, owner: PublicKey, projects: &[Project], repositories: &[ProjectRepository]) {
@@ -128,10 +137,28 @@ impl Definition {
 }
 
 impl Machines {
-    pub(crate) fn attach_projects(&self, projects: &Arc<Projects>) {
+    pub(crate) fn attach_projects(&self, projects: &Arc<Projects>, workflows: &Arc<Workflows>) {
         let _ = self.project_view.set(Arc::downgrade(projects));
+        let _ = self.workflows.set(workflows.clone());
         if let Ok(roster) = self.roster() {
             self.apply_projects(&roster);
+            if let Ok(Some(key)) = files::read_key(&self.directory) {
+                self.apply_workflows(&roster, key.public());
+            }
+        }
+    }
+
+    /// Called under the roster write lock, as [`Self::apply_projects`] is.
+    pub(super) fn apply_workflows(&self, roster: &Roster, own: PublicKey) {
+        let Some(workflows) = self.workflows.get() else { return };
+        if roster.worker(own) {
+            return workflows.withdraw();
+        }
+        let Some(projects) = self.project_view.get().and_then(std::sync::Weak::upgrade) else { return };
+        let Some(authority) = &roster.authority else { return };
+        let known = authority.projects.repositories(own).filter(|(project, _)| projects.get(*project).is_some());
+        if workflows.know(known.map(|(project, repository)| (project, repository.clone())).collect()) {
+            self.share_changes();
         }
     }
 

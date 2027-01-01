@@ -56,11 +56,14 @@ fn call(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
             "save" => {
                 let script = needed(text(&arguments, "script", SCRIPT_LIMIT)?, "script")?;
                 let saved = workflows.save(project, id, script).await;
-                summary(&saved.map_err(|why| invalid(format!("The workflow was not saved: {why}")))?)
+                let saved = saved.map_err(|why| invalid(format!("The workflow was not saved: {why}")))?;
+                caller.daemon.machines.share_changes();
+                summary(&saved)
             }
             _ => {
                 let id = needed(id, "workflowId")?;
                 workflows.delete(project, id).map_err(not_found)?;
+                caller.daemon.machines.share_changes();
                 json!({"deleted": id.to_string()})
             }
         })
@@ -68,7 +71,11 @@ fn call(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
 }
 
 fn summary(workflow: &Workflow) -> Value {
-    json!({"workflowId": workflow.id.to_string(), "name": workflow.name, "steps": workflow.steps})
+    let mut said = json!({"workflowId": workflow.id.to_string(), "name": workflow.name, "steps": workflow.steps});
+    if let Some(of) = workflow.copy_of {
+        said["copyOf"] = json!(of.to_string());
+    }
+    said
 }
 
 fn not_found(message: String) -> Failure {

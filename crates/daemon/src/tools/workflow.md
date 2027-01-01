@@ -50,6 +50,7 @@ An agent that fails, a command the user does not allow, and any Lua error end th
 - Lithium can restart in the middle. It runs the script again from the top and gives it every answer it had, so nothing that finished is done twice. An agent or a command that was at work is given its brief or started again, so write commands that can be run twice.
 - A script that works for 10 seconds without calling one of these functions, or uses more than 64 MB, is stopped. It may make 10,000 calls.
 - One thing runs at a time.
+- In a group, the project's other full machines receive each workflow saved here. Do not write in a folder or program that only this machine has. Where two machines changed one while apart, both are kept, and the earlier is listed with `copyOf`. Combine the two with the user, then delete it.
 - Saving checks the script and refuses one that does not load, saying why. It runs only what stands outside the function given to `workflow`, where plain Lua such as tables and helper functions may stand.
 - A run that ended is not resumed. A new message in its thread starts the workflow again from the top.
 - A run keeps the script it started with. Saving a change takes effect from the next run.
