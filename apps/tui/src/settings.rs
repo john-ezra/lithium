@@ -35,6 +35,7 @@ use lithium_client::daemons::{Daemons, NotSent, Ticket, WriterOffer};
 use lithium_client::data::{Account, AccountChange, RuntimeMode};
 use lithium_client::data::{PreferenceAction, Profile, Values};
 use lithium_client::keys::{Command, DialogKind, Hint};
+use lithium_client::listing::By;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::models::Catalog;
 use lithium_client::response::Response;
@@ -169,6 +170,7 @@ pub struct SettingsValues {
     pub theme: theme::ThemeChoice,
     pub themes: Vec<theme::ThemeChoice>,
     pub notify: notify::Mode,
+    pub threads_by: By,
     pub preferences: Option<Box<Profile>>,
     pub presets: Vec<String>,
     /// The value in force of each shared preference.
@@ -661,6 +663,7 @@ impl Settings {
                     theme: held.theme,
                     themes: &held.themes,
                     notifications,
+                    threads_by: held.threads_by,
                     profile: held.preferences.as_deref(),
                     presets: &held.presets,
                     group_defaults: page == Section::Defaults,

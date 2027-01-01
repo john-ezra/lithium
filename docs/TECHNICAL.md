@@ -343,13 +343,17 @@ Choose a theme under **Settings > This machine > Interface > Theme**. Both apps 
 | System | Default. Follows OS appearance on desktop, or Omarchy and terminal background in TUI, falling back to dark. |
 | Omarchy | Follows the live Omarchy theme when available. |
 
+### Sidebar
+
+Under **Settings > This machine > Interface > Sidebar**, **Thread grouping** offers **By project** (the default) and **By status**. Both apps on this machine share the choice. `Leader v g` changes the same setting. **Projects in the list** applies only when grouping by project.
+
 ### Shared preferences
 
 Shared preferences keep conversation and sidebar settings consistent across every machine in a group, while named presets group overrides for machines that share a role.
 
 Preferences resolve from most specific to least specific: machine override, named preset, then group default. Edit them in **Settings > This machine > Interface** and **Settings > Group > Interface defaults**, or from the CLI.
 
-![The Interface section shows each preference and whether it comes from the group, a preset, or a machine override](SETTINGS.png)
+![Thread grouping is local to this machine. Shared preferences show their source below the setting name.](SETTINGS.png)
 
 | Setting | Key | Values |
 | --- | --- | --- |

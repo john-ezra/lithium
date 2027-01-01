@@ -213,6 +213,7 @@ impl Settings {
                     theme,
                     themes: &themes,
                     notifications,
+                    threads_by: preferences::threads_by(cx),
                     profile,
                     presets: &presets,
                     group_defaults: page == Section::Defaults,
@@ -281,6 +282,10 @@ impl Settings {
                 self.enter(section, window, cx);
             }
             Act::Chose(Choice::Theme(choice)) => look::choose(choice, cx),
+            Act::Chose(Choice::ThreadsBy(by)) => {
+                preferences::list_threads_by(by, cx);
+                cx.emit(Ask::Say(Word::Preferences));
+            }
             Act::Chose(Choice::Login(action)) => {
                 self.asked.sign_ins.hide();
                 self.logins.act(action, &hosts(cx), &mut SigningIn::new(cx));
@@ -493,7 +498,11 @@ impl View for Settings {
             cx.notify();
             return;
         }
+        let before = preferences::threads_by(cx);
         preferences::read_again(cx);
+        if before != preferences::threads_by(cx) {
+            cx.emit(Ask::Say(Word::Preferences));
+        }
         notify::read_again(cx);
         self.leave_page(cx);
         self.remote = None;
