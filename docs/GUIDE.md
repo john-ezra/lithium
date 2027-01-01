@@ -365,13 +365,28 @@ Your **setup command** runs in your login shell inside each new worktree and new
 
 When an agent needs an API key or secret for a project, Lithium opens a masked **project secrets** dialog instead of asking for the value in chat. Saving writes the value to a Git-ignored `.env`, `.env.*`, or `.dev.vars` file without recording it in conversation history or daemon logs. Commands and agents with file access can still read that file on disk.
 
+## Git actions
+
+Press `Leader g g` in a thread to see the current branch and changed files. Lithium uses Git on the machine that holds your repository, including your existing Git settings, SSH keys, and credential helper.
+
+### Choose files to commit
+
+1. Press `c` to review a commit. All changed files start selected.
+2. In the file list, move with the arrows and press `Space` to leave a file out or include it again. Press `a` to clear or restore the whole selection.
+3. Press `Tab` to move between the list and the commit message. Write a message or leave it blank for Lithium to generate one.
+4. Check the branch name. Press `Enter` to commit on that branch or `Alt+N` to commit on a new branch.
+
+To inspect the diff first, leave the Git dialog with `Esc` and open [Changes](#reviewing-changes).
+
+### Push a branch
+
+If the repository has a remote, open **Git actions** and press `p` to push your commits. Pull any changes from upstream first if your branch is behind. On GitHub you can also [open a pull request](#github-pull-requests).
+
 ## GitHub pull requests
 
-Lithium uses Git and the GitHub CLI on the machine that holds the repository.
+Open a pull request from your thread and follow the checks and reviews beside the conversation.
 
 ### Git and GitHub
-
-Lithium runs your system `git` binary with your existing Git config, SSH keys, or credential helper. You don't need to configure Git inside Lithium. Once a project folder is a Git repository with at least one commit, you get single-turn and whole-thread diffs under **Changes**, isolated branches through worktrees, and **Git actions** (`Leader g g`) for staging, committing, and pushing.
 
 If you host code on GitHub and want to open, review, watch, and merge pull requests inside Lithium, install the [GitHub CLI](https://cli.github.com/) (`gh`) on the machine that holds your repos and sign in.
 
@@ -383,7 +398,7 @@ If you push over HTTPS instead of SSH, run `gh auth setup-git` as well so Git re
 
 ### Open a pull request
 
-Press `Leader g g` to open **Git actions** to stage files, commit, push, or open a pull request. Leave the commit message blank and Lithium generates one for you.
+After you [commit your changes](#git-actions), press `Leader g g` to open **Git actions**. Press `r` to start a pull request.
 
 ### Review and merge
 
