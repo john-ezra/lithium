@@ -155,9 +155,8 @@ impl Browser {
 
     fn show_url(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(page) = &self.page else { return };
-        let url = if page.url == "about:blank" { String::new() } else { page.url.clone() };
-        if self.address.read(cx).value().as_ref() != url {
-            self.address.update(cx, |input, cx| input.set_value(url, window, cx));
+        if self.address.read(cx).value().as_ref() != page.url {
+            self.address.update(cx, |input, cx| input.set_value(page.url.clone(), window, cx));
         }
     }
 
@@ -192,7 +191,7 @@ impl Browser {
                     }
                     if let Some(link) = self.link.take() {
                         self.browse(link, cx);
-                    } else if first && !*agent_allowed && url == "about:blank" && self.focus.is_focused(window) {
+                    } else if first && !*agent_allowed && url.is_empty() && self.focus.is_focused(window) {
                         window.focus(&self.address.focus_handle(cx), cx);
                     }
                 }
