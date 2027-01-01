@@ -724,7 +724,7 @@ impl Pen<'_, '_> {
         (parts::entry(lit, cx).child(named), Some(choice))
     }
 
-    /// Its mark, then its text on one line: the one being done in the color of text, and those done quiet.
+    /// Its mark, then its text on one line: the one being done, or that failed, in the color of text, and those done quiet.
     fn todo(&self, todo: &Todo) -> Div {
         let look = Look::global(self.cx);
         let (colors, tones) = (look.colors, look.tones);
@@ -732,6 +732,7 @@ impl Pen<'_, '_> {
             TodoState::Done => (Icon::Check, tones.note, colors.muted),
             TodoState::InProgress => (Icon::Doing, colors.accent, colors.foreground),
             TodoState::Pending => (Icon::Ring, tones.note, tones.rest),
+            TodoState::Failed => (Icon::Failed, colors.error, colors.foreground),
         };
         let text = div().min_w_0().truncate().text_color(ink).child(one_line(&todo.text));
         self.still().child(line().child(parts::icon(mark, mark_ink)).child(text))

@@ -687,6 +687,10 @@ impl Screen {
                     self.not_changed(app, at, not_changed);
                 }
             }
+            Notice::NotResumed { at, reason } => {
+                let said = shown_reason(app, &reason);
+                self.tell(app, at, &said);
+            }
             Notice::Gone(at) => self.gone(app, at),
             Notice::Went(machine) => self.went(app, machine),
             Notice::Response { .. } | Notice::Dropped { .. } | Notice::Reconnected(_) => {}

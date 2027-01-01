@@ -411,8 +411,10 @@ impl MessageBox {
                 self.hold(String::new(), cx);
             }
             Typed::Carried(Command::SideChat, rest) if !rest.is_empty() => self.side_chat(Some(rest), cx),
-            Typed::Carried(command @ (Command::Handoff | Command::Compact), rest) if !rest.is_empty() => {
-                cx.remark(format!("Use /{} on its own", slash::name(command).unwrap()).into());
+            Typed::Carried(command @ (Command::Handoff | Command::Compact | Command::ResumeRun), rest)
+                if !rest.is_empty() =>
+            {
+                cx.remark(slash::alone(command).into());
             }
             Typed::Carried(command @ (Command::Handoff | Command::Compact), rest) => {
                 Self::directive(command, rest, true, cx);
@@ -562,6 +564,11 @@ impl Feature for MessageBox {
             Command::OpenImage => self.tray.enlarge(app, cx.model().page(), None, cx),
             Command::NewThread => cx.queue(Ask::NewHere),
             Command::SideChat => self.side_chat(None, cx),
+            Command::ResumeRun => {
+                let Some(shown) = shown else { return };
+                cx.queue(Ask::ClearNotes);
+                _ = cx.daemons().resume_run(shown);
+            }
             Command::Usage => cx.cover(DialogKind::Usage),
             Command::Rename => cx.cover(DialogKind::Rename),
             Command::Goal => cx.cover(DialogKind::Goal),

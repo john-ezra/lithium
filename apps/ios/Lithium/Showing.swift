@@ -44,6 +44,8 @@ final class Showing {
     @ObservationIgnored private var scrolling = false
     /// Its reader scrolled away from the end, and rests there.
     @ObservationIgnored private var left = false
+    /// The run it shows could be taken up again as the app last heard, by a button where the one that stops it stands.
+    @ObservationIgnored private var resumed = false
     /// The conversation changed since it was last asked for.
     @ObservationIgnored private var stale = false
     @ObservationIgnored private var asking = false
@@ -72,6 +74,14 @@ final class Showing {
     func stop() {
         guard asks?.settling != true else { return }
         draft?.stop()
+    }
+
+    /// Takes up the run that failed again, which goes on at the end of the conversation.
+    func resume() {
+        guard asks?.settling != true else { return }
+        draft?.resumeRun()
+        asks?.settle()
+        followEnd()
     }
 
     /// To the end, and following it from then on.
@@ -115,6 +125,11 @@ final class Showing {
 
     private func changed() {
         draft?.follow()
+        let resumes = draft?.box?.resume != nil
+        if resumes != resumed {
+            resumed = resumes
+            asks?.settle()
+        }
         stale = true
         asks?.follow()
         guard !asking, let conversation else { return }

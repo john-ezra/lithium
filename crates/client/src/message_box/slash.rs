@@ -42,6 +42,8 @@ pub struct Here<'a> {
     /// Whether the new thread has a provider to choose before it can start.
     pub needs_provider: bool,
     pub rewinding: bool,
+    /// Whether the thread's daemon takes up a failed run again.
+    pub resumes: bool,
     /// Whether something sent to the thread has yet to show the daemon took it.
     pub unsettled: bool,
     /// The agent the next message would run on.
@@ -74,6 +76,9 @@ pub fn unavailable(command: Command, here: &Here) -> Option<&'static str> {
         Command::SideChat => {
             return (!here.allows(Action::SideChat)).then_some("Open a thread that allows side chats");
         }
+        Command::ResumeRun if !here.resumes => "Update Lithium on that machine to resume a run there",
+        Command::ResumeRun if here.unsettled => "Wait for the thread to finish",
+        Command::ResumeRun => return here.thread?.refuses(Action::ResumeRun),
         _ if !here.allows(Action::Send) => super::TAKES_NONE,
         _ if here.thread.is_some_and(|thread| thread.agent == WORKFLOW_AGENT) => {
             "What is sent here runs the workflow again"
@@ -158,6 +163,11 @@ pub fn typed<'t>(text: &'t str, here: &Here) -> Typed<'t> {
 /// Said where a command typed is one Lithium does not send.
 pub fn refused(name: &str) -> String {
     format!("Lithium has no /{name} command")
+}
+
+/// Said where words follow a command that takes none and acts at once.
+pub fn alone(command: Command) -> String {
+    format!("Use /{} on its own", name(command).unwrap_or_default())
 }
 
 /// The name a message starts with as a command, and what follows it. A first word that holds another `/` or `\` is a

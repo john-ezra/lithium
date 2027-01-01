@@ -157,6 +157,10 @@ pub const SCHEDULED_WORKFLOWS: &str = "scheduled_workflows";
 pub const PROXIES: &str = "proxies";
 pub const PROXY_ROUTING: &str = "proxy_routing";
 
+/// Offered by a daemon that takes [`request::ResumeRun`], and by a reader that knows [`TodoState::Failed`], which came
+/// with it. A reader that does not offer it is sent such a step as [`TodoState::Pending`].
+pub const RESUME_RUNS: &str = "resume_runs";
+
 /// Reads a daemon's long lines in the parts [`Outgoing`] cuts them into, which let shorter ones go between.
 pub const PARTS: &str = "parts";
 
@@ -196,6 +200,7 @@ impl Hello {
                 KEEP_AWAKE.into(),
                 WORKFLOWS.into(),
                 SCHEDULED_WORKFLOWS.into(),
+                RESUME_RUNS.into(),
                 PROXIES.into(),
                 PROXY_ROUTING.into(),
                 PARTS.into(),
@@ -320,6 +325,7 @@ requests! {
         AgentInterrupt => (),
         Stop => (),
         Resume => (),
+        ResumeRun => (),
         Answer => (),
         PrivateReply => (),
         Delete => Deleted,
@@ -2517,6 +2523,8 @@ pub enum TodoState {
     Pending,
     InProgress,
     Done,
+    /// Only of a workflow's step: the one under way when its run failed.
+    Failed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

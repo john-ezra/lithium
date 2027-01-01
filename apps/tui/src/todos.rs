@@ -19,7 +19,7 @@ pub fn mark(state: TodoState, theme: &Theme) -> Span<'static> {
     mark.fg(toned(theme, tone))
 }
 
-/// The text's color: only the one in progress stands out.
+/// The text's color: only the one in progress, or the one that failed, stands out.
 pub fn color(state: TodoState, theme: &Theme) -> Color {
     toned(theme, todos::tone(state))
 }

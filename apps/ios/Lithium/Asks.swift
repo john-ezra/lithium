@@ -26,6 +26,12 @@ final class Asks {
     /// is taken, since a view told to take no touches still takes one for a frame or two.
     var settling: Bool { ContinuousClock.now - replaced < .milliseconds(400) }
 
+    /// As [`settling`], of the button at the end of the line over the message box, which stops a run and then takes it up
+    /// again. Once it is tapped too, so that a second tap of the same finger does nothing more.
+    func settle() {
+        replaced = .now
+    }
+
     /// Its reader opens what asks, to answer it.
     func review() {
         guard !settling, let request else { return }

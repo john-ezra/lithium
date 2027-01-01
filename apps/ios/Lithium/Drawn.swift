@@ -266,6 +266,7 @@ struct Tasks: View {
         case .done: "Check"
         case .inProgress: "Doing"
         case .pending: "Ring"
+        case .failed: "Failed"
         }
     }
 }

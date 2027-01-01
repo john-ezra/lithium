@@ -235,11 +235,21 @@ impl Log {
         write(&self.journal, &event)?;
         // The summary tells when a message was last sent, so it changes with the message, before anyone is told.
         if let ThreadEvent::MessageWaiting { unattended, .. } = &event {
-            self.activity = self.activity.resumed_at(crate::projects::now(), *unattended);
-            self.journal.activity(self.activity);
+            self.goes_on_now(*unattended);
         }
         self.tell(event);
         Ok(())
+    }
+
+    /// Counts the thread as used from now, by the user unless `unattended`.
+    pub(super) fn goes_on_now(&mut self, unattended: bool) {
+        self.activity = self.activity.resumed_at(crate::projects::now(), unattended);
+        self.journal.activity(self.activity);
+    }
+
+    /// What the thread's file holds by now.
+    pub(super) fn file(&self) -> WholeLines {
+        self.journal.whole_lines()
     }
 
     pub(super) fn show(&mut self, shown: Shown) {
@@ -494,7 +504,7 @@ impl Log {
     /// `None` unless the conversation is set aside and the thread not deleted, whose file is gone.
     pub(super) fn aside(&self) -> Option<SetAside> {
         let aside = self.rested.is_some() && self.followers.is_some();
-        aside.then(|| SetAside { id: self.thread.id, rests: self.rests, lines: self.journal.whole_lines() })
+        aside.then(|| SetAside { id: self.thread.id, rests: self.rests, lines: self.file() })
     }
 
     /// Puts back what `aside` read, unless the conversation was read back meanwhile, perhaps to change and be set aside

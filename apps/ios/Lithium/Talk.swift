@@ -167,7 +167,8 @@ struct Talk: View {
             }
             Activity(
                 doing: showing.around?.activity, steps: showing.around?.steps, listed: $listed,
-                stops: showing.draft?.box?.stop, stop: showing.stop
+                stops: showing.draft?.box?.stop, stop: showing.stop,
+                resumes: showing.draft?.box?.resume, resume: showing.resume
             )
             .layoutPriority(1)
             if showing.around?.writes == true, let draft = showing.draft {
@@ -192,8 +193,9 @@ struct Talk: View {
 /// What the agent is doing: its mark, in words where the mark does not say it, and how long the turn has run. What stops
 /// it stands at the end of the line, where it is in reach whatever the message box holds.
 ///
-/// Of a workflow the line says the step at hand, and a tap anywhere on it but on what stops it lists every step over it,
-/// so that the line stays under the finger that shuts them again.
+/// Of a workflow the line says the step at hand, or the one its run failed in, and a tap anywhere on it but on the button
+/// at its end lists every step over it, so that the line stays under the finger that shuts them again. What takes a
+/// failed run up again stands where what stops it stood.
 private struct Activity: View {
     @Environment(\.look) private var look
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -203,6 +205,11 @@ private struct Activity: View {
     /// What the button that stops it says, where it can be stopped.
     let stops: String?
     let stop: () -> Void
+    /// What the button that takes its failed run up again says, where it can be.
+    let resumes: String?
+    let resume: () -> Void
+
+    private var failed: ListedTask? { steps?.tasks.first { $0.state == .failed } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -227,6 +234,13 @@ private struct Activity: View {
                 if let stops {
                     Press(word: stops, icon: "Stop", tint: Color(look.palette.error), look: .outlined, does: stop)
                         .padding(.vertical, Size.unit)
+                } else if let resumes {
+                    // Longer than the word that stops it, it gives its icon's room to the step at the largest text sizes.
+                    Press(
+                        word: resumes, icon: typeSize.isAccessibilitySize ? nil : "Resume", look: .outlined,
+                        does: resume
+                    )
+                    .padding(.vertical, Size.unit)
                 }
             }
             .frame(minHeight: Size.row)
@@ -240,6 +254,8 @@ private struct Activity: View {
             // At the largest text sizes the count and the step need its room, and the page's head has the mark.
             if steps != nil, typeSize.isAccessibilitySize {
                 EmptyView()
+            } else if let failed {
+                Icon(name: "Failed", color: look.color(failed.mark))
             } else if let doing {
                 ThreadMark(mark: doing.mark, ink: doing.ink)
             } else if steps != nil {
@@ -263,7 +279,12 @@ private struct Activity: View {
         if typeSize.isAccessibilitySize {
             VStack(alignment: .leading, spacing: 0) {
                 Text(verbatim: line.said)
-                if !line.aside.isEmpty, doing?.mark != .asking {
+                if let failed {
+                    HStack(spacing: Size.unit * 2) {
+                        Icon(name: "Failed", color: look.color(failed.mark), side: Size.small)
+                        Text(verbatim: failed.text).foregroundStyle(look.color(failed.words))
+                    }
+                } else if !line.aside.isEmpty, doing?.mark != .asking {
                     Text(verbatim: line.aside)
                 }
             }
@@ -272,7 +293,9 @@ private struct Activity: View {
         } else {
             Text(verbatim: line.said).lineLimit(1).layoutPriority(1)
             if !line.aside.isEmpty {
-                Text(verbatim: line.aside).lineLimit(1)
+                Text(verbatim: line.aside)
+                    .foregroundStyle(look.color(failed?.words ?? .muted))
+                    .lineLimit(1)
             }
             time(after: true)
             if listed {

@@ -8,7 +8,7 @@ mod outline;
 pub(crate) mod remote;
 
 pub(crate) use choice::{FAST_MODE_OFF, ModelRequest, held_speed, option_ids};
-pub(crate) use followup::{Author, Taken, send};
+pub(crate) use followup::{Author, Taken, resume_run, send, take_up};
 pub(crate) use lithium_protocol::activity::task_title as title;
 pub(crate) use outline::{OutlineFeed, TaskFeed};
 

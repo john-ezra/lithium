@@ -103,10 +103,11 @@ fn kind(asked: &ClientMessage) -> usize {
         M::FollowTask(_) => 81,
         M::Piece(_) => 83,
         M::ProjectWorkflows(_) => 87,
+        M::ResumeRun(_) => 88,
     }
 }
 
-const KINDS: usize = 88;
+const KINDS: usize = 89;
 
 /// Each asks of a thread, a project, or a task the daemon does not have, or of what is harmless to ask here, so that
 /// none reaches beyond the test's folder.
@@ -244,6 +245,7 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         .into(),
         request::StopCheckout { folder: folder() }.into(),
         request::ProjectWorkflows { project, ask: WorkflowAsk::List }.into(),
+        request::ResumeRun { thread }.into(),
         request::Browse { path: folder(), from: None }.into(),
         request::EditProject { machine: None, project, change: request::ProjectChange::Rename("Renamed".to_owned()) }
             .into(),

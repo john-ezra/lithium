@@ -26,6 +26,9 @@ struct Branch {
     made: u32,
     /// The one it began last, and after it those that branches of its own failed in, which are not done for that.
     steps: Vec<String>,
+    /// Where the last call it had something from stands: what it fails on, if it fails now. After a `parallel` those are
+    /// the last of the branches that failed, or of all of them where none did.
+    last: Vec<Place>,
     gathering: Option<Gathering>,
 }
 
@@ -36,6 +39,8 @@ struct Gathering {
     ended: usize,
     /// By the branch's number.
     failed: BTreeMap<u32, String>,
+    /// As [`Branch::last`], of those that ended well and of those that failed.
+    last: [Vec<Place>; 2],
 }
 
 /// What a script asks for.
@@ -68,13 +73,13 @@ impl<'a> Branches<'a> {
     fn moved(&mut self, given: impl FnOnce(&mut Self) -> mlua::Result<(Place, MultiValue)>) -> Moved {
         let mut said = Vec::new();
         let gone_on = given(self).and_then(|(at, given)| self.go_on(at, given, &mut said));
-        let ended = gone_on.unwrap_or_else(|error| Some(Ending::Failed(self.engine.why(&error))));
+        let ended = gone_on.unwrap_or_else(|error| Some(Ending::failed(self.engine.why(&error))));
         Moved { said, ended }
     }
 
     fn branch(&mut self, at: Place, body: &Function) -> mlua::Result<()> {
         let thread = self.engine.lua.create_thread(body.clone())?;
-        self.open.insert(at, Branch { thread, made: 0, steps: Vec::new(), gathering: None });
+        self.open.insert(at, Branch { thread, made: 0, steps: Vec::new(), last: Vec::new(), gathering: None });
         Ok(())
     }
 
@@ -84,7 +89,7 @@ impl<'a> Branches<'a> {
         let mut ready = VecDeque::from([(at, given)]);
         while let Some((at, given)) = ready.pop_front() {
             let Some(branch) = self.open.get(&at) else { continue };
-            let thread = branch.thread.clone();
+            let (thread, last) = (branch.thread.clone(), branch.last.clone());
             let resumed = self.engine.resume(&thread, given);
             if self.engine.limits.passed.get().is_some() {
                 return resumed.map(|_| None);
@@ -93,7 +98,8 @@ impl<'a> Branches<'a> {
                 let ended = resumed.map(|returned| returned.into_iter().next().unwrap_or(Value::Nil));
                 let ended = ended.map_err(|error| super::said(&error));
                 if at.is_empty() {
-                    return Ok(Some(ended.and_then(result).map_or_else(Ending::Failed, Ending::Finished)));
+                    let failed = |why| Ending::Failed { why, at: last };
+                    return Ok(Some(ended.and_then(result).map_or_else(failed, Ending::Finished)));
                 }
                 ready.extend(self.end(&at, ended)?);
                 self.tell_steps(said);
@@ -108,7 +114,7 @@ impl<'a> Branches<'a> {
             };
             self.made += 1;
             if self.made > self.declaration.max_calls {
-                return Ok(Some(Ending::Failed(too_many(self.declaration.max_calls))));
+                return Ok(Some(Ending::failed(too_many(self.declaration.max_calls))));
             }
             let Some(branch) = self.open.get_mut(&at) else { continue };
             branch.made += 1;
@@ -121,6 +127,9 @@ impl<'a> Branches<'a> {
                     ready.push_front((at, true.into_lua_multi(lua)?));
                 }
                 Asked::Call(call) => {
+                    if !matches!(call, super::Call::Say(_)) {
+                        branch.last = vec![place.clone()];
+                    }
                     said.push(Said::Called(Box::new(Called { at: place, call, step: self.step(&at) })))
                 }
                 Asked::Parallel(bodies) if bodies.is_empty() => {
@@ -128,7 +137,8 @@ impl<'a> Branches<'a> {
                 }
                 Asked::Parallel(bodies) => {
                     let (results, failed) = (lua.create_table()?, BTreeMap::new());
-                    branch.gathering = Some(Gathering { results, all: bodies.len(), ended: 0, failed });
+                    branch.gathering =
+                        Some(Gathering { results, all: bodies.len(), ended: 0, failed, last: [vec![], vec![]] });
                     for (number, body) in (1..).zip(&bodies) {
                         let at = [&place[..], &[number]].concat();
                         self.branch(at.clone(), body)?;
@@ -161,6 +171,7 @@ impl<'a> Branches<'a> {
         let Some(waits) = self.open.get_mut(&outer) else { return Ok(None) };
         let Some(gathering) = &mut waits.gathering else { return Ok(None) };
         gathering.ended += 1;
+        gathering.last[usize::from(ended.is_err())].extend(branch.last);
         match ended {
             // A list with a nil in it would seem to end there.
             Ok(Value::Nil) => gathering.results.raw_set(number, false)?,
@@ -173,11 +184,19 @@ impl<'a> Branches<'a> {
         if gathering.ended < gathering.all {
             return Ok(None);
         }
-        let gathered = waits.gathering.take().map(|Gathering { results, all, failed, .. }| match failed.is_empty() {
-            true => (true, results).into_lua_multi(lua),
-            false => (false, told(all, &failed)).into_lua_multi(lua),
-        });
-        gathered.map(|given| Ok((outer, given?))).transpose()
+        let Some(Gathering { results, all, failed, last, .. }) = waits.gathering.take() else { return Ok(None) };
+        let [well, badly] = last;
+        let given = if failed.is_empty() {
+            // Branches that only said something leave what came before them.
+            if !well.is_empty() {
+                waits.last = well;
+            }
+            (true, results).into_lua_multi(lua)
+        } else {
+            waits.last = badly;
+            (false, told(all, &failed)).into_lua_multi(lua)
+        };
+        Ok(Some((outer, given?)))
     }
 
     /// The one the branch is in, which until it begins one of its own is that of the branch it came from.

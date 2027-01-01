@@ -234,7 +234,7 @@ impl<'d, W> Connection<'d, W> {
     }
 
     fn thread_feed(&self, thread: Arc<Thread>, held: Option<Held>) -> Result<ThreadFeed, Failure> {
-        ThreadFeed::of(thread, self.linked(), held)
+        ThreadFeed::of(thread, self.linked(), held, self.hello.offers(lithium_protocol::RESUME_RUNS))
     }
 
     /// A thread deleted between its start and its stream's opening is started afresh, as a start sent again is.

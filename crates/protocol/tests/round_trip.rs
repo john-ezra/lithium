@@ -95,7 +95,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         Question { header: String::new(), text: text.clone(), choices: vec![choice.clone(), choice], several: true },
     ];
     let replies = vec![Reply::Wrote(text.clone()), Reply::Chose(vec![0, 1])];
-    let todos = [TodoState::Pending, TodoState::InProgress, TodoState::Done]
+    let todos = [TodoState::Pending, TodoState::InProgress, TodoState::Done, TodoState::Failed]
         .map(|state| Todo { text: text.clone(), state })
         .to_vec();
     let send_id = SendId::new().unwrap();
