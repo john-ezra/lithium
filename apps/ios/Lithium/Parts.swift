@@ -20,14 +20,15 @@ private let tagGround = 0.13
 struct Tag: View {
     @Environment(\.look) private var look
     let said: Said
+    var wraps = false
 
     var body: some View {
         let color = look.color(said.ink)
         Text(said.text)
             .font(.sans(Size.tag, relativeTo: .caption, face: .emphasis))
             .foregroundStyle(color)
-            .lineLimit(1)
-            .fixedSize()
+            .lineLimit(wraps ? nil : 1)
+            .fixedSize(horizontal: !wraps, vertical: true)
             .padding(.horizontal, Size.unit * 1.5)
             .padding(.vertical, Size.unit / 2)
             .background(color.opacity(tagGround), in: .rect(cornerRadius: Round.chip))

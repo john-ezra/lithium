@@ -71,8 +71,8 @@ struct Projects: View {
                 .font(.sans(Size.small, relativeTo: .footnote))
                 .foregroundStyle(Color(look.tones.note))
             if !page.down.isEmpty {
-                Flowing(spacing: Size.unit * 2) {
-                    ForEach(page.down, id: \.text) { Tag(said: $0) }
+                Flowing(spacing: Size.unit * 2, rowSpacing: Size.unit) {
+                    ForEach(page.down, id: \.text) { Tag(said: $0, wraps: true) }
                 }
             }
         }

@@ -345,6 +345,12 @@ private struct Choose: View {
 /// Its parts one after another, on as many lines as they take.
 struct Flowing: Layout {
     let spacing: CGFloat
+    let rowSpacing: CGFloat
+
+    init(spacing: CGFloat, rowSpacing: CGFloat? = nil) {
+        self.spacing = spacing
+        self.rowSpacing = rowSpacing ?? spacing
+    }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let placed = places(of: subviews, in: proposal.width ?? .infinity)
@@ -353,7 +359,7 @@ struct Flowing: Layout {
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        for (view, place) in zip(subviews, places(of: subviews, in: bounds.width)) {
+        for (view, place) in zip(subviews, places(of: subviews, in: proposal.width ?? .infinity)) {
             view.place(
                 at: CGPoint(x: bounds.minX + place.minX, y: bounds.minY + place.minY), proposal: .init(place.size))
         }
@@ -364,7 +370,7 @@ struct Flowing: Layout {
         return subviews.map { view in
             let size = view.sizeThatFits(.init(width: width, height: nil))
             if x > 0, x + size.width > width {
-                (x, y, high) = (0, y + high + spacing, 0)
+                (x, y, high) = (0, y + high + rowSpacing, 0)
             }
             defer { (x, high) = (x + size.width + spacing, max(high, size.height)) }
             return CGRect(origin: CGPoint(x: x, y: y), size: size)
