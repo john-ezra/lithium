@@ -73,6 +73,7 @@ end)
 
 - Give `parallel` functions, not calls: `parallel{function() return agent{brief = "..."} end}`. `parallel{agent{brief = "..."}}` would run the agent first, and is an error.
 - Start as many branches as there is work. Only `agents_at_once` agents work at a time, and the next agent asked for begins when one of them replies. The user sees which wait. An agent that waits for the user to allow something keeps its place. Commands do not count toward it.
+- One agent does one thing at a time. If two branches send to the same one, the second brief waits for the reply to the first.
 - All agents work in the same folder, so give each files of its own.
 - If a branch fails, the others still run to their end, and then `parallel` raises an error that says which failed and why, which fails the run. To keep what the others returned, catch the failure inside the branch: `function() local ok, result = pcall(agent, {brief = "..."}) return ok and result.reply or "Failed: " .. result end`.
 - A branch that returns nothing has `false` in the list.

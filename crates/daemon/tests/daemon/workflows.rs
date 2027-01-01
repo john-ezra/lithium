@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 
 type Briefs = Arc<Mutex<Vec<String>>>;
 
-/// Never answers a brief that asks it to hold the first time it is given it. It runs on another model than the one it is asked for, which is
-/// said ahead of whatever its parent is told.
+/// Never answers a brief that asks it to hold the first time it is given it. It runs on another model than the one it
+/// is asked for, which is said ahead of whatever its parent is told.
 struct Holding(Briefs);
 
 impl Agent for Holding {
@@ -106,7 +106,17 @@ async fn begin(path: &SocketPath, folder: &Path, task: &str) -> ThreadId {
 }
 
 async fn ended(path: &SocketPath, id: ThreadId) -> Thread {
-    until("the run's end", async || Some(thread(path, id).await).filter(|thread| thread.running_turn.is_none())).await
+    until("the run's end", async || {
+        Some(thread(path, id).await).filter(|thread| !thread.turns.is_empty() && thread.running_turn.is_none())
+    })
+    .await
+}
+
+/// Two that work at once begin in either order.
+fn sorted(briefs: &Briefs) -> Vec<String> {
+    let mut briefs = briefs.lock().unwrap().clone();
+    briefs.sort();
+    briefs
 }
 
 fn last_said(thread: &Thread) -> Option<&str> {
@@ -155,15 +165,48 @@ fn branches_go_on_after_a_restart_from_where_each_was_and_give_their_results_in_
         id
     });
     run.kill();
+    assert_eq!(sorted(&briefs), ["hold one", "hold two", "quick"]);
     let run = Run::start(&path, agents(&briefs));
     let ended = run.block_on(ended(&path, id));
     assert!(run.stop());
 
-    let mut briefs = briefs.lock().unwrap().clone();
-    assert_eq!(briefs.pop().as_deref(), Some("late"));
-    briefs.sort();
-    assert_eq!(briefs, ["hold one", "hold one", "hold two", "hold two", "quick"]);
+    assert_eq!(sorted(&briefs), ["hold one", "hold one", "hold two", "hold two", "late", "quick"]);
     assert_eq!(std::fs::read_to_string(folder.join("ran")).unwrap(), "quick\n");
     let said = "quick first: hold one, answered; quick, answered; hold two, answered; late, answered";
     assert_eq!(last_said(&ended), Some(said));
+}
+
+fn ran_through(script: &str) -> (Thread, Vec<String>) {
+    let (path, briefs) = (SocketPath::new(), Briefs::default());
+    let (run, folder) = holds(&path, &briefs, &["Agents"], script);
+    let ended = run.block_on(async { ended(&path, begin(&path, &folder, "go").await).await });
+    assert!(run.stop());
+    (ended, sorted(&briefs))
+}
+
+#[test]
+fn a_run_that_a_branch_stops_starts_no_agent_another_branch_has_just_asked_for() {
+    let (ended, _) = ran_through(
+        r#"workflow("Holds", {steps = {"Agents"}}, function()
+          parallel{
+            function() say("Nothing to do") stop("done") end,
+            function() agent{agent = "holding", brief = "work"} end,
+          }
+        end)"#,
+    );
+    assert_eq!(last_said(&ended), Some("The workflow stopped: done"));
+    assert_eq!(ended.tasks, []);
+}
+
+#[test]
+fn branches_that_send_to_one_agent_are_each_given_the_reply_to_their_own_brief() {
+    let (ended, briefs) = ran_through(
+        r#"workflow("Holds", {steps = {"Agents"}}, function()
+          local one = agent{agent = "holding", brief = "first"}.thread
+          local function sends(brief) return function() return agent{thread = one, brief = brief}.reply end end
+          say(table.concat(parallel{sends("this"), sends("that")}, "; "))
+        end)"#,
+    );
+    assert_eq!(last_said(&ended), Some("this, answered; that, answered"));
+    assert_eq!(briefs, ["first", "that", "this"]);
 }

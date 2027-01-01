@@ -236,20 +236,23 @@ impl<'a> Run<'a> {
         Ok((past.at, past.answer))
     }
 
-    /// The agents that have a place are the first the script asked for of those it still waits on.
+    /// The agents that have a place are the first the script asked for of those it still waits on. One sent two briefs
+    /// takes them in turn, and the second needs no place until then: sent at once, both would be given one reply.
     fn begin_what_may(&mut self, open: &mut [Open], at_work: &mut AtWork<'a>, agents_at_once: usize) {
         let hands = self.hands;
-        let (mut agents, mut waiting) = (0, Vec::new());
+        let (mut agents, mut waiting, mut busy) = (0, Vec::new(), HashSet::new());
         for open in open {
             let agent = match &open.called.call {
                 Call::Agent(call) => Some(call),
                 _ => None,
             };
-            agents += usize::from(agent.is_some());
+            let sent_to = agent.and_then(|call| call.thread);
+            let in_turn = sent_to.is_none_or(|thread| busy.insert(thread));
+            agents += usize::from(agent.is_some() && in_turn);
             if open.begun {
                 continue;
             }
-            if let Some(call) = agent.filter(|_| agents > agents_at_once) {
+            if let Some(call) = agent.filter(|_| !in_turn || agents > agents_at_once) {
                 waiting.push(hands.named(call).unwrap_or_else(|_| delegation::title(None, &call.brief)));
                 continue;
             }
@@ -339,6 +342,7 @@ struct Hands<'a> {
 
 impl Hands<'_> {
     async fn carry_out(&self, Called { at, call, step }: &Called) -> Result<Answer, Stopped> {
+        self.begins()?;
         match call {
             Call::Say(text) => {
                 self.turn.say(ItemKind::AssistantText, text);
@@ -353,10 +357,16 @@ impl Hands<'_> {
         }
     }
 
+    /// Asked before a call, and each attempt at an agent, is begun, so that a run that is over begins nothing.
+    fn begins(&self) -> Result<(), Stopped> {
+        if self.stopping.is_asked() { Err(Stopped) } else { Ok(()) }
+    }
+
     async fn unless_stopped<T>(&self, done: impl Future<Output = T>) -> Result<T, Stopped> {
         tokio::select! {
-            done = done => Ok(done),
+            biased;
             () = self.stopping.asked() => Err(Stopped),
+            done = done => Ok(done),
         }
     }
 
@@ -546,6 +556,7 @@ impl Hands<'_> {
     async fn agent_reply(&self, call: &AgentCall, at: &[u32]) -> Result<Result<(String, ThreadId), String>, Stopped> {
         let mut child = call.thread;
         for attempt in 0_u32.. {
+            self.begins()?;
             let key = self.key(at, attempt);
             let task = match child {
                 None => self.delegate(call, key).await.map(Some),
@@ -558,12 +569,18 @@ impl Hands<'_> {
                 Err(why) => return Ok(Err(why)),
             };
             let own = self.turn.thread();
-            let Ok(end) = self.unless_stopped(ended(&self.daemon, own, task.id)).await else {
+            let Ok((end, told)) = self.unless_stopped(ended(&self.daemon, own, task.id)).await else {
                 if let Some(own) = self.daemon.thread(own) {
                     delegation::cancel(&self.daemon, &own, &task);
                 }
                 return Err(Stopped);
             };
+            // The user's stop ends the run's agents, whose ends it wants no one told of, just before it interrupts the
+            // run. An answer now would have the script go on, and another agent take the place.
+            if told && task.delivered.is_none() {
+                self.stopping.asked().await;
+                return Err(Stopped);
+            }
             if let Some(own) = self.daemon.thread(own) {
                 own.tasks().deliver(task.id);
             }
@@ -675,13 +692,13 @@ async fn heard(user: &mut mpsc::UnboundedReceiver<FromUser>) -> FromUser {
     }
 }
 
-/// Returns once the task has ended, however long that takes.
-async fn ended(daemon: &Arc<Daemon>, parent: ThreadId, task: u32) -> TaskEnd {
+/// Returns once the task has ended, however long that takes, with whether its end counts as told already.
+async fn ended(daemon: &Arc<Daemon>, parent: ThreadId, task: u32) -> (TaskEnd, bool) {
     while let Some(thread) = daemon.thread(parent) {
         let Some(mut events) = thread.events() else { break };
         let Some(held) = thread.tasks().get(task) else { break };
         if let Some(end) = held.ended {
-            return end;
+            return (end, held.delivered.is_some());
         }
         drop(thread);
         loop {
