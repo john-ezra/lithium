@@ -103,8 +103,7 @@ impl Viewer {
     fn read(&mut self, cx: &mut Context<Self>) {
         let Some(thread) = self.thread(cx) else { return };
         let daemons = Daemons::global(cx);
-        let machines = daemons.snapshot().machines();
-        let up = machines.into_iter().any(|state| state.machine == thread.machine && state.down.is_none());
+        let up = daemons.reaches(thread.machine);
         let path = self.id.path();
         self.asked = daemons.client().filter(|_| up).map(|client| match is_picture(&path) {
             true => client.read_picture(thread, path),

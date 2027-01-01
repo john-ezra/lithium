@@ -5,10 +5,11 @@
 //! opening of what the agent last thought or said shows above it. A side chat's pane has a line of its own, made by
 //! [`Activity::of`].
 
-use crate::conversation::{now_ms, tool_calls};
+use crate::conversation::tool_calls;
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Feature, Heard, Place, View, Word};
 use crate::look::{self, INSET, LINE, Look, MARGIN, ROW, UNIT};
+use crate::now_ms;
 use crate::parts::{self, Icon};
 use crate::preferences;
 use crate::shown::Showing;

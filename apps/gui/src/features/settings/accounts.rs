@@ -2,7 +2,6 @@
 
 use super::machine_page::{DROPPED, Keyed, MachinePage, Prompt, Typing, UNREACHED};
 use super::{Act, Line, Mark, Settings};
-use crate::conversation::now_ms;
 use crate::daemons::Daemons;
 use crate::dialog;
 use crate::feature::Confirmation;
@@ -81,7 +80,7 @@ impl Accounts {
         let offer = Daemons::global(cx).snapshot().offer(self.machine);
         let said = accounts(self.machine, cx)
             .get(at)
-            .map(|account| meters::text(offer.as_ref(), &account.id, &account.limits, now_ms() / 1000));
+            .map(|account| meters::text(offer.as_ref(), &account.id, &account.limits, crate::now_secs()));
         let form = said.as_ref().and_then(|said| said.beside(&name, room, &measure));
         let (held, settings) = (self.room.clone(), cx.entity().downgrade());
         // Measured as the window draws, when a notice to draw again goes unheard, so it is sent once the frame is done.
@@ -127,8 +126,7 @@ impl Accounts {
 
     fn change(&mut self, change: AccountChange, cx: &App) {
         let daemons = Daemons::global(cx);
-        let up = daemons.snapshot().machines().iter().any(|host| host.machine == self.machine && host.down.is_none());
-        match daemons.client().filter(|_| up) {
+        match daemons.client().filter(|_| daemons.reaches(self.machine)) {
             Some(client) => self.changing.push(client.change_account(self.machine, change)),
             None => self.said = Some(UNREACHED.to_owned()),
         }

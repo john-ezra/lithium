@@ -189,11 +189,7 @@ impl Installer {
             "left" => self.selected = 0,
             "right" => self.selected = 1,
             "tab" => self.selected = 1 - self.selected,
-            "up" | "down" => {
-                let offset = self.scroll.offset();
-                let step = if event.keystroke.key == "up" { LINE } else { -LINE };
-                self.scroll.set_offset(point(offset.x, (offset.y + step).clamp(-self.scroll.max_offset().y, px(0.))));
-            }
+            "up" | "down" => parts::scroll_by(&self.scroll, if event.keystroke.key == "up" { -LINE } else { LINE }),
             _ => return,
         }
         cx.notify();

@@ -3,7 +3,7 @@
 //! which the app replaces itself with the one installed here, as the terminal interface does.
 
 use super::{Ask, DesktopFit, Line, Settings, Word};
-use crate::daemons::Daemons;
+use crate::daemons::{self, Daemons};
 use crate::feature::Confirmation;
 use crate::preferences;
 use gpui::{App, Context};
@@ -183,11 +183,7 @@ impl Updates {
 
     /// What came of something the page asked, which shows on its rows.
     pub fn answered(&mut self, ticket: Ticket, outcome: &Outcome, cx: &App) {
-        let response = match outcome {
-            Outcome::Response(response) => Some(response),
-            Outcome::Dropped | Outcome::NotSent(_) | Outcome::Ended => None,
-            Outcome::Taken | Outcome::Sent(_) | Outcome::Draft(_) => return,
-        };
+        let Some(response) = daemons::finished(outcome) else { return };
         self.with(cx, |model, releasing| _ = model.heard(ticket, response, releasing));
     }
 

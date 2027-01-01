@@ -10,15 +10,15 @@ use crate::daemons::{Daemons, Link};
 use crate::diff_view::{self, DiffView, ShowsDiff};
 use crate::feature::{Ask, BarPart, Heard, KeyState, PaneBar, View};
 use crate::keys::{self, Hint};
-use crate::look::{LINE, Look, TEXT, UNIT};
-use crate::parts::{self, Edge};
+use crate::look::{LINE, Look, TEXT};
+use crate::parts;
 use crate::selecting;
 use crate::shown::Showing;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, Keystroke,
-    MouseButton, ParentElement, Render, SharedString, Styled, Window, div, prelude::FluentBuilder,
+    MouseButton, ParentElement, Render, Styled, Window, div, prelude::FluentBuilder,
 };
-use gpui_component::input::{Copy, Textarea, TextareaState};
+use gpui_component::input::{Copy, TextareaState};
 use lithium_client::changes::{ChangesRequest, ChangesState, Mutations, Room};
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
 use lithium_client::comments;
@@ -302,23 +302,9 @@ impl Render for Changes {
             .on_mouse_down(MouseButton::Left, cx.listener(|changes, _, window, cx| window.focus(&changes.focus, cx)))
             .on_action(cx.listener(|changes, _: &Copy, _, cx| selecting::copy(changes.view.selected(cx), cx)))
             .child(div().flex_1().min_h_0().child(diff))
-            .when(self.state.writes(), |pane| pane.child(self.writing(window, cx)))
-    }
-}
-
-impl Changes {
-    /// The comment's field, titled with the lines it is on.
-    fn writing(&self, window: &Window, cx: &App) -> impl IntoElement {
-        let on: SharedString = format!("Comment on {}", self.state.writing_on()).into();
-        let keyed = self.comment.focus_handle(cx).is_focused(window);
-        let field = parts::field(if keyed { Edge::Keyed } else { Edge::Rest }, cx)
-            .px(UNIT / 2.)
-            .pt(UNIT * 2.)
-            .pb(UNIT / 2.)
-            .flex()
-            .flex_col()
-            .child(parts::aside(on, cx).px(UNIT * 2.5).truncate())
-            .child(Textarea::new(&self.comment).appearance(false));
-        div().flex_none().p(UNIT * 3.).font_family(Look::global(cx).sans.clone()).child(field)
+            .when(self.state.writes(), |pane| {
+                let on = format!("Comment on {}", self.state.writing_on());
+                pane.child(parts::comment_field(on, &self.comment, window, cx))
+            })
     }
 }

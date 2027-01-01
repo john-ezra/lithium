@@ -403,3 +403,34 @@ pub use lithium_client::conversation::words::one_line;
 pub fn tone(tone: Tone, cx: &App) -> Hsla {
     hsla(Look::global(cx).palette.tone(tone))
 }
+
+/// The name the kit's grammars know a file's language by, from its name, as the terminal's toolkit reads one. A
+/// language no grammar knows shows in one color.
+pub fn language(path: &str) -> &'static str {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_lowercase();
+    let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
+    match (name.as_str(), extension) {
+        (".bashrc" | ".bash_profile" | ".profile" | ".zshrc" | ".zprofile", _) => "bash",
+        (_, "sh" | "bash" | "zsh") => "bash",
+        (_, "c" | "h") => "c",
+        (_, "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx") => "cpp",
+        (_, "css" | "scss") => "css",
+        (_, "go") => "go",
+        (_, "html" | "htm") => "html",
+        (_, "java") => "java",
+        (_, "js" | "mjs" | "cjs" | "jsx") => "javascript",
+        (_, "json" | "jsonc") => "json",
+        (_, "lua") => "lua",
+        (_, "md" | "markdown" | "mdown" | "mkd" | "mdx") => "markdown",
+        (_, "py" | "pyi") => "python",
+        (_, "rb") => "ruby",
+        (_, "rs") => "rust",
+        (_, "swift") => "swift",
+        (_, "toml") => "toml",
+        (_, "tsx") => "tsx",
+        (_, "ts" | "mts" | "cts") => "typescript",
+        (_, "yaml" | "yml") => "yaml",
+        (_, "zig") => "zig",
+        _ => "text",
+    }
+}

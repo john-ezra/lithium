@@ -5,7 +5,7 @@
 
 use super::Viewer;
 use crate::find_line::marked;
-use crate::look::{CODE, LINE, Look, MARGIN, UNIT};
+use crate::look::{self, CODE, LINE, Look, MARGIN, UNIT};
 use crate::selecting::Selecting;
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -46,7 +46,7 @@ impl Source {
         if !file.formatted() {
             return;
         }
-        let (text, language) = (file.text().clone(), language(path));
+        let (text, language) = (file.text().clone(), look::language(path));
         let parsing = cx.background_spawn(async move {
             let mut colors = SyntaxHighlighter::new(language);
             colors.update(None, &Rope::from_str(&text), None);
@@ -189,37 +189,6 @@ fn row(viewer: &Viewer, number: usize, cx: &App) -> Option<gpui::AnyElement> {
         )
         .child(div().flex_1().min_w_0().min_h(LINE).text_color(tones.rest).child(text));
     Some(element.into_any_element())
-}
-
-/// The name the kit's grammars know a file's language by, from its name, as the terminal's toolkit reads one. A
-/// language no grammar knows shows in one color.
-fn language(path: &str) -> &'static str {
-    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_lowercase();
-    let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
-    match (name.as_str(), extension) {
-        (".bashrc" | ".bash_profile" | ".profile" | ".zshrc" | ".zprofile", _) => "bash",
-        (_, "sh" | "bash" | "zsh") => "bash",
-        (_, "c" | "h") => "c",
-        (_, "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx") => "cpp",
-        (_, "css" | "scss") => "css",
-        (_, "go") => "go",
-        (_, "html" | "htm") => "html",
-        (_, "java") => "java",
-        (_, "js" | "mjs" | "cjs" | "jsx") => "javascript",
-        (_, "json" | "jsonc") => "json",
-        (_, "lua") => "lua",
-        (_, "md" | "markdown" | "mdown" | "mkd" | "mdx") => "markdown",
-        (_, "py" | "pyi") => "python",
-        (_, "rb") => "ruby",
-        (_, "rs") => "rust",
-        (_, "swift") => "swift",
-        (_, "toml") => "toml",
-        (_, "tsx") => "tsx",
-        (_, "ts" | "mts" | "cts") => "typescript",
-        (_, "yaml" | "yml") => "yaml",
-        (_, "zig") => "zig",
-        _ => "text",
-    }
 }
 
 /// A piece of code apart from a file, as the metadata Preview shows above a Markdown file, parsed as `language`.
