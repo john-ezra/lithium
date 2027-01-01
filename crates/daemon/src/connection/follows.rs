@@ -134,6 +134,7 @@ async fn whole(daemon: &Daemon, addresses: bool) -> (u64, Workspace, ListChanges
         default_mode: defaults.mode,
         agents_start_fast: defaults.agents_start_fast,
         keep_awake: defaults.offered_keep_awake(),
+        remove_worktrees_on_archive: Some(defaults.remove_worktrees_on_archive),
         last_agent: remembered.last_agent(),
         writer: remembered.writer(),
         writers: agents.writers(),
@@ -164,8 +165,12 @@ fn update(daemon: &Daemon, change: ListChange, addresses: bool) -> WorkspaceUpda
         ListChange::ConfigurationChanged => WorkspaceUpdate::ConfigurationChanged,
         ListChange::Commands(agent, folder, commands) => WorkspaceUpdate::Commands { agent, folder, commands },
         ListChange::NewThreads(mode, agent) => WorkspaceUpdate::NewThreads { mode, agent },
-        ListChange::AgentSettings { agents_start_fast, keep_awake } => {
-            WorkspaceUpdate::AgentSettings { agents_start_fast, keep_awake }
+        ListChange::AgentSettings { agents_start_fast, keep_awake, remove_worktrees_on_archive } => {
+            WorkspaceUpdate::AgentSettings {
+                agents_start_fast,
+                keep_awake,
+                remove_worktrees_on_archive: Some(remove_worktrees_on_archive),
+            }
         }
         ListChange::LinearChanged => WorkspaceUpdate::LinearChanged,
         ListChange::Favorites(favorites) => WorkspaceUpdate::Favorites { favorites },

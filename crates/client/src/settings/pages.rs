@@ -194,7 +194,13 @@ pub fn general<A: From<Choice>>(page: General<'_, A>, fit: &dyn Fit) -> Vec<Line
     lines
 }
 
-pub fn threads<A: From<Choice>>(mode: RuntimeMode, agents_start_fast: bool, keep_awake: Option<bool>) -> Vec<Line<A>> {
+pub fn threads<A: From<Choice>>(
+    mode: RuntimeMode,
+    agents_start_fast: bool,
+    keep_awake: Option<bool>,
+    remove_worktrees_on_archive: Option<bool>,
+    fit: &dyn Fit,
+) -> Vec<Line<A>> {
     let modes = RuntimeMode::ALL.map(|each| (Choice::Mode(each), mode_name(each), mode == each));
     let mut lines = vec![
         Line::Heading("New threads".into()),
@@ -202,6 +208,13 @@ pub fn threads<A: From<Choice>>(mode: RuntimeMode, agents_start_fast: bool, keep
         Line::Heading("Delegation".into()),
         switch("Fast mode for subagents", agents_start_fast, Choice::AgentsStartFast),
     ];
+    if let Some(enabled) = remove_worktrees_on_archive {
+        lines.push(Line::Heading("Archiving".into()));
+        lines.push(switch("Remove clean worktrees on archive", enabled, Choice::RemoveWorktreesOnArchive));
+        let warning = "Keeps the branch but deletes ignored files, including .env and installed dependencies. \
+                       To resume a thread, restore its worktree at the original path.";
+        lines.extend(fit.wrapped(warning).into_iter().map(Line::Said));
+    }
     if let Some(enabled) = keep_awake {
         lines.push(Line::Heading("Background activity".into()));
         lines.push(switch("Keep awake while agents work", enabled, Choice::KeepAwake));

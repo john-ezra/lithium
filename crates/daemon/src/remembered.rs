@@ -77,11 +77,20 @@ impl Remembered {
         self.set_agent_settings(|held| held.keep_awake = enabled)
     }
 
+    pub(crate) fn remove_worktrees_on_archive(&self) -> bool {
+        self.defaults.held.borrow().remove_worktrees_on_archive
+    }
+
+    pub(crate) fn set_remove_worktrees_on_archive(&self, enabled: bool) -> Result<u64, String> {
+        self.set_agent_settings(|held| held.remove_worktrees_on_archive = enabled)
+    }
+
     fn set_agent_settings(&self, change: impl FnOnce(&mut DefaultsFile)) -> Result<u64, String> {
         let tell = |held: DefaultsFile| {
             self.list.send(ListChange::AgentSettings {
                 agents_start_fast: held.agents_start_fast,
                 keep_awake: held.offered_keep_awake(),
+                remove_worktrees_on_archive: held.remove_worktrees_on_archive,
             })
         };
         Ok(self.defaults.set(change, tell)?.unwrap_or_else(|| self.list.count()))
@@ -182,11 +191,18 @@ pub(crate) struct DefaultsFile {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) agents_start_fast: bool,
     pub(crate) keep_awake: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) remove_worktrees_on_archive: bool,
 }
 
 impl Default for DefaultsFile {
     fn default() -> Self {
-        Self { mode: RuntimeMode::default(), agents_start_fast: false, keep_awake: true }
+        Self {
+            mode: RuntimeMode::default(),
+            agents_start_fast: false,
+            keep_awake: true,
+            remove_worktrees_on_archive: false,
+        }
     }
 }
 

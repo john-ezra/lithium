@@ -6,7 +6,8 @@ use crate::client::{Client, HUNG, Heard, Run, SocketPath, start_daemon};
 use crate::client::{limited_git, start_daemon_with};
 use crate::repository::{empty_repository, folder_beside, git, git_in, known, repository, text};
 use lithium_protocol::{
-    Head, ItemKind, NewWorktree, RemovableWorktree, SendId, Thread, ThreadId, ThreadSummary, UncommittedCounts, request,
+    ArchiveWorktree, Head, ItemKind, NewWorktree, OrganizeAction, RemovableWorktree, SendId, Thread, ThreadId,
+    ThreadSummary, UncommittedCounts, request,
 };
 use lithiumd::{Agent, Agents, Turn, TurnFuture, TurnStart, WriteFn, WriteInput};
 use std::path::{Path, PathBuf};
@@ -196,6 +197,119 @@ async fn deleting_a_thread_started_in_a_worktree_leaves_the_worktree_its_branch_
         before.3
     );
     assert_eq!(std::fs::read_to_string(worktree.join("notes.md")).unwrap(), "Work in progress\n");
+}
+
+async fn archive(client: &mut Client, thread: ThreadId) -> Option<ArchiveWorktree> {
+    client.call(request::Organize { thread, change: OrganizeAction::Archive }).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn archiving_removes_a_clean_worktree_only_when_enabled_and_keeps_the_unpushed_branch() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    let mut client = Client::join(&path.0).await;
+    let thread = start_in_worktree(&mut client, &project, None).await;
+    let folder = Path::new(&thread.folder);
+    git(folder, &["branch", "-m", "feature"]);
+    git(folder, &["commit", "--quiet", "--allow-empty", "-m", "Local work"]);
+    let commit = git(folder, &["rev-parse", "HEAD"]);
+
+    assert_eq!(archive(&mut client, thread.id).await, None);
+    assert!(folder.is_dir());
+    client.call(request::Organize { thread: thread.id, change: OrganizeAction::Unarchive }).await.unwrap();
+    client.call(request::SetRemoveWorktreesOnArchive { enabled: true }).await.unwrap();
+
+    assert_eq!(archive(&mut client, thread.id).await, Some(ArchiveWorktree::Removed));
+    assert!(!folder.exists());
+    assert_eq!(git(&project, &["rev-parse", "refs/heads/feature"]), commit);
+    // The original branch name is free again. A new thread must not take over the archived thread's folder.
+    let next = start_in_worktree(&mut client, &project, None).await;
+    assert_ne!(next.folder, thread.folder);
+    assert!(removable(&mut client, thread.id).await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn archiving_preserves_untracked_work_even_when_git_status_hides_it() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    git(&project, &["config", "status.showUntrackedFiles", "no"]);
+    let mut client = Client::join(&path.0).await;
+    client.call(request::SetRemoveWorktreesOnArchive { enabled: true }).await.unwrap();
+    let thread = start_in_worktree(&mut client, &project, None).await;
+    let notes = Path::new(&thread.folder).join("notes.md");
+    std::fs::write(&notes, "Draft").unwrap();
+
+    assert_eq!(archive(&mut client, thread.id).await, Some(ArchiveWorktree::Uncommitted));
+    assert_eq!(std::fs::read_to_string(notes).unwrap(), "Draft");
+    assert!(client.open(thread.id).await.place.archived.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn archiving_keeps_edits_git_was_told_to_assume_unchanged() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    let mut client = Client::join(&path.0).await;
+    client.call(request::SetRemoveWorktreesOnArchive { enabled: true }).await.unwrap();
+    let thread = start_in_worktree(&mut client, &project, None).await;
+    let folder = Path::new(&thread.folder);
+    git(folder, &["update-index", "--assume-unchanged", "README.md"]);
+    std::fs::write(folder.join("README.md"), "Local edits").unwrap();
+
+    archive(&mut client, thread.id).await;
+    assert_eq!(std::fs::read_to_string(folder.join("README.md")).unwrap(), "Local edits");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn archiving_leaves_a_manual_worktree_moved_into_the_originals_place() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    let manual = project.with_file_name("manual");
+    git(&project, &["worktree", "add", "-b", "manual", text(&manual)]);
+    let mut client = Client::join(&path.0).await;
+    client.call(request::SetRemoveWorktreesOnArchive { enabled: true }).await.unwrap();
+    let thread = start_in_worktree(&mut client, &project, None).await;
+    git(&project, &["worktree", "remove", &thread.folder]);
+    git(&project, &["worktree", "move", text(&manual), &thread.folder]);
+
+    archive(&mut client, thread.id).await;
+    assert!(Path::new(&thread.folder).is_dir());
+    assert!(removable(&mut client, thread.id).await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn archiving_preserves_another_checkout_in_an_ignored_folder() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    git(&project, &["config", "core.excludesFile", text(&project.join(".git/ignored"))]);
+    std::fs::write(project.join(".git/ignored"), ".worktrees/\n").unwrap();
+    let mut client = Client::join(&path.0).await;
+    client.call(request::SetRemoveWorktreesOnArchive { enabled: true }).await.unwrap();
+    let thread = start_in_worktree(&mut client, &project, None).await;
+    let nested = Path::new(&thread.folder).join(".worktrees/manual");
+    git(&project, &["worktree", "add", "-b", "manual", text(&nested)]);
+    std::fs::write(nested.join("README.md"), "Work in progress").unwrap();
+
+    archive(&mut client, thread.id).await;
+    assert_eq!(std::fs::read_to_string(nested.join("README.md")).unwrap(), "Work in progress");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn archiving_keeps_a_worktree_used_by_a_thread_in_a_subfolder() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    let mut client = Client::join(&path.0).await;
+    client.call(request::SetRemoveWorktreesOnArchive { enabled: true }).await.unwrap();
+    let thread = start_in_worktree(&mut client, &project, None).await;
+    let other = start(&mut client, &Path::new(&thread.folder).join("crates"), None).await.unwrap();
+
+    assert_eq!(archive(&mut client, thread.id).await, Some(ArchiveWorktree::InUse));
+    assert!(Path::new(&other.folder).is_dir());
 }
 
 async fn removable(client: &mut Client, thread: ThreadId) -> Option<RemovableWorktree> {

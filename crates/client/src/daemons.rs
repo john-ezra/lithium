@@ -535,6 +535,7 @@ pub struct DaemonOffer {
     pub agents_start_fast: bool,
     /// As [`Workspace::keep_awake`](lithium_protocol::Workspace::keep_awake).
     pub keep_awake: Option<bool>,
+    pub remove_worktrees_on_archive: Option<bool>,
     pub accounts: Vec<Account>,
     /// The proxy connections the machine keeps, each with what it last read of the accounts its proxy pools.
     pub proxies: Vec<ProxyConnection>,

@@ -32,7 +32,7 @@ fn told(client: &mut Client, id: ThreadAt, heard: Heard) -> Vec<Told> {
     let mut told = Vec::new();
     while let Some(notice) = daemons.notice(&daemons.shows().clone()) {
         match notice {
-            Notice::Response { ticket, response: Response::Thread(ThreadResponse::Organized) } => {
+            Notice::Response { ticket, response: Response::Thread(ThreadResponse::Organized(_)) } => {
                 let texts = daemons.thread(id).unwrap().items.iter().map(|item| item.text.clone()).collect();
                 told.push(Told::Answered(ticket, texts));
             }
@@ -250,6 +250,7 @@ fn holding(project: ProjectId) -> Workspace {
         default_mode: Default::default(),
         agents_start_fast: false,
         keep_awake: None,
+        remove_worktrees_on_archive: None,
         last_agent: None,
         writer: None,
         writers: Vec::new(),

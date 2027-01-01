@@ -2524,8 +2524,10 @@ impl Screen {
                     self.dialogs.borrow_mut().settings.tell(&notice.text);
                     self.marks.over(app);
                 }
-            } else {
+            } else if notice.refusing {
                 self.note(notice.text);
+            } else {
+                self.note(Note::done(notice.text));
             }
         }
         self.find_home(app);

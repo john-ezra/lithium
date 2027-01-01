@@ -695,6 +695,12 @@ pub struct SetKeepAwake {
     pub enabled: bool,
 }
 
+/// Applies when the user archives a thread on this machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetRemoveWorktreesOnArchive {
+    pub enabled: bool,
+}
+
 /// Sent once the client shows the thread to the user. Takes effect only if `turn` opened the thread's last
 /// [ended](Thread::ended) turn, told as [`ThreadEvent::Seen`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -709,7 +715,8 @@ pub struct MarkUnread {
     pub thread: ThreadId,
 }
 
-/// Answered once the thread's file holds the change; refused when nothing changes.
+/// Answered once the thread's file holds the change. Only clients offering [`crate::ARCHIVE_WORKTREE`] can
+/// trigger cleanup and receive a worktree outcome. Otherwise the reply is null as before.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Organize {
     pub thread: ThreadId,

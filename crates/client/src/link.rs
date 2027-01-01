@@ -982,6 +982,10 @@ fn unsupported(hello: &Hello, line: &ClientLine) -> Option<Replied> {
     let login = || hello.capabilities.iter().any(|name| name == lithium_protocol::PROVIDER_LOGIN);
     let update = || Failure::refused("Update this machine's daemon to manage sign-ins.");
     match &line.message {
+        ClientMessage::SetRemoveWorktreesOnArchive(ask) if !hello.offers(lithium_protocol::ARCHIVE_WORKTREE) => {
+            let reason = Failure::refused("Update this machine’s daemon to remove worktrees on archive.");
+            Some(ask.replier(line.id).reply((Err(reason), Default::default())))
+        }
         ClientMessage::SetKeepAwake(ask) if !hello.offers(lithium_protocol::KEEP_AWAKE) => {
             let reason = Failure::refused("Keeping this machine awake is unavailable.");
             Some(ask.replier(line.id).reply((Err(reason), Default::default())))

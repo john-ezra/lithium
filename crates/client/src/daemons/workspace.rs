@@ -103,10 +103,11 @@ impl Daemons {
             WorkspaceUpdate::NewThreads { mode, agent } => {
                 self.offered_mut(machine, |offered| (offered.default_mode, offered.last_agent) = (mode, agent));
             }
-            WorkspaceUpdate::AgentSettings { agents_start_fast, keep_awake } => {
+            WorkspaceUpdate::AgentSettings { agents_start_fast, keep_awake, remove_worktrees_on_archive } => {
                 self.offered_mut(machine, |offered| {
                     offered.agents_start_fast = agents_start_fast;
                     offered.keep_awake = keep_awake;
+                    offered.remove_worktrees_on_archive = remove_worktrees_on_archive;
                 });
             }
             WorkspaceUpdate::ConfigurationChanged => {
@@ -173,6 +174,7 @@ impl Daemons {
             default_mode,
             agents_start_fast,
             keep_awake,
+            remove_worktrees_on_archive,
             last_agent,
             writer,
             writers,
@@ -193,6 +195,7 @@ impl Daemons {
             (offered.default_mode, offered.last_agent) = (default_mode, last_agent);
             offered.agents_start_fast = agents_start_fast;
             offered.keep_awake = keep_awake;
+            offered.remove_worktrees_on_archive = remove_worktrees_on_archive;
             offered.writer = Some(WriterOffer { writer, writers });
         });
         self.ask_repositories(machine);

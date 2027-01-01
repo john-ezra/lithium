@@ -12,10 +12,10 @@ use crate::machine::{Machine, ProjectAt, ThreadAt};
 use crate::palette::Tone;
 use crate::standing::{Status, ThreadStanding};
 use crate::thread_list::ThreadList;
-use lithium_protocol::{Action, OrganizeAction, ThreadPlace, ThreadState};
+use lithium_protocol::{Action, ArchiveWorktree, OrganizeAction, ThreadPlace, ThreadState};
 use lithium_protocol::{Project, RemovableWorktree, SendId, ThreadSummary, UncommittedCounts};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// What the archive says with nothing in it: a line, and a muted line under it.
@@ -680,11 +680,36 @@ pub fn named(title: &str) -> String {
 }
 
 /// What the list says of a change its daemon made, where it says anything, of a thread titled so on one line.
-pub fn organized_said(change: &OrganizeAction, title: &str) -> Option<String> {
+pub fn organized_said(change: &OrganizeAction, title: &str, worktree: Option<ArchiveWorktree>) -> Option<String> {
     let (_, done) = organized_words(change);
     let mut letters = done.chars();
     let done: String = letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default();
-    matches!(change, OrganizeAction::Archive | OrganizeAction::Unarchive).then(|| format!("{done} {}.", named(title)))
+    matches!(change, OrganizeAction::Archive | OrganizeAction::Unarchive).then(|| {
+        let mut said = format!("{done} {}.", named(title));
+        if let Some(outcome) = worktree {
+            said.push(' ');
+            said.push_str(&worktrees_said(outcome, None));
+        }
+        said
+    })
+}
+
+fn worktrees_said(outcome: ArchiveWorktree, count: Option<usize>) -> String {
+    let (what, branches, subject) = match count {
+        None => ("the worktree".to_owned(), "its branch", "it is"),
+        Some(1) => ("1 worktree".to_owned(), "its branch", "it is"),
+        Some(n) => (format!("{n} worktrees"), "their branches", "they are"),
+    };
+    match outcome {
+        ArchiveWorktree::Removed => format!("Removed {what} and kept {branches}."),
+        ArchiveWorktree::Uncommitted => format!("Kept {what} with uncommitted changes."),
+        ArchiveWorktree::UncheckedFiles => format!("Kept {what} because Git skips checks on some files."),
+        ArchiveWorktree::NestedCheckout => format!("Kept {what} with another checkout inside."),
+        ArchiveWorktree::InUse => format!("Kept {what} because {subject} still in use."),
+        ArchiveWorktree::NoBranch => format!("Kept {what} because no branch is checked out."),
+        ArchiveWorktree::Unverified => format!("Kept {what} because Lithium could not confirm safe removal."),
+        ArchiveWorktree::GitRefused => format!("Git could not remove {what}."),
+    }
 }
 
 /// What deleting a thread costs, said under the question that asks it.
@@ -879,6 +904,7 @@ pub struct Shelving {
     /// told of.
     left: HashMap<ThreadAt, String>,
     archived: usize,
+    worktrees: BTreeMap<ArchiveWorktree, usize>,
     refused: Vec<String>,
     dropped: usize,
 }
@@ -890,11 +916,16 @@ impl Shelving {
 
     /// Takes its daemon's answer for a thread, with the reason it gave where it refused, fit to show. Says whether the
     /// thread was one archived with the shelf.
-    pub fn answered(&mut self, thread: ThreadAt, refused: Option<&str>) -> bool {
+    pub fn answered(&mut self, thread: ThreadAt, result: Result<Option<ArchiveWorktree>, &str>) -> bool {
         let Some(title) = self.left.remove(&thread) else { return false };
-        match refused {
-            None => self.archived += 1,
-            Some(reason) => self.refused.push(format!("Cannot archive {}: {reason}", named(&title))),
+        match result {
+            Ok(worktree) => {
+                self.archived += 1;
+                if let Some(outcome) = worktree {
+                    *self.worktrees.entry(outcome).or_default() += 1;
+                }
+            }
+            Err(reason) => self.refused.push(format!("Cannot archive {}: {reason}", named(&title))),
         }
         true
     }
@@ -919,6 +950,7 @@ impl Shelving {
         if self.archived > 0 {
             said.push(format!("Archived {}.", threads(self.archived)));
         }
+        said.extend(self.worktrees.iter().map(|(&outcome, &count)| worktrees_said(outcome, Some(count))));
         said.extend(self.refused.iter().cloned());
         if self.dropped > 0 {
             said.push(format!(

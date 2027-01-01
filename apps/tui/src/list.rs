@@ -22,7 +22,7 @@ use crate::not_loaded;
 use crate::window::Window;
 pub use display::StandingWord;
 use lithium_client::daemons::{Daemons, Ticket};
-use lithium_client::data::{OrganizeAction, Thread};
+use lithium_client::data::{ArchiveWorktree, OrganizeAction, Thread};
 pub use lithium_client::group::PickableProject;
 use lithium_client::group::{GroupKey, Grouping};
 use lithium_client::keys::{Command, CommandPlace, KeyContext, KeyResolution, Keys};
@@ -370,8 +370,8 @@ impl List {
         self.asking.is_some() || self.removal.confirming()
     }
 
-    fn organized(&mut self, app: &App, thread: ThreadAt, change: &OrganizeAction) {
-        if self.answered_on_shelf(app, thread, change, None) {
+    fn organized(&mut self, app: &App, thread: ThreadAt, change: &OrganizeAction, worktree: Option<ArchiveWorktree>) {
+        if self.answered_on_shelf(thread, change, Ok(worktree)) {
             return;
         }
         let said = self
@@ -379,7 +379,7 @@ impl List {
             .read()
             .threads
             .get(&thread)
-            .and_then(|summary| listing::organized_said(change, &one_line(app, &summary.title)));
+            .and_then(|summary| listing::organized_said(change, &one_line(app, &summary.title), worktree));
         if let Some(text) = said {
             self.said = Some(StatusLine { text, refusing: false });
         }
@@ -388,7 +388,7 @@ impl List {
     /// `reason` comes from outside, so it goes through [`shown_reason`] and nothing in it reaches past it.
     /// What is left to say of a refusal once the Settled shelf has taken its own.
     fn not_organized(&mut self, app: &App, thread: ThreadAt, change: &OrganizeAction, reason: &str) -> Option<String> {
-        if self.answered_on_shelf(app, thread, change, Some(reason)) {
+        if self.answered_on_shelf(thread, change, Err(&shown_reason(app, reason))) {
             return None;
         }
         let (verb, _) = organizing(change);
@@ -398,15 +398,14 @@ impl List {
     /// Whether the answer was for a thread archived with the shelf, which is told of with the rest.
     fn answered_on_shelf(
         &mut self,
-        app: &App,
         thread: ThreadAt,
         change: &OrganizeAction,
-        refused: Option<&str>,
+        result: Result<Option<ArchiveWorktree>, &str>,
     ) -> bool {
         let Some(shelving) = self.shelving.as_mut().filter(|_| *change == OrganizeAction::Archive) else {
             return false;
         };
-        if !shelving.answered(thread, refused.map(|reason| shown_reason(app, reason)).as_deref()) {
+        if !shelving.answered(thread, result) {
             return false;
         }
         self.shelved();
@@ -702,7 +701,7 @@ impl List {
         self.shelving = Some(Shelving::of(left));
         for thread in threads {
             if !self.organize(thread, OrganizeAction::Archive, cx) {
-                self.answered_on_shelf(app, thread, &OrganizeAction::Archive, Some(UNREACHED));
+                self.answered_on_shelf(thread, &OrganizeAction::Archive, Err(UNREACHED));
             }
         }
     }
@@ -861,9 +860,9 @@ impl Feature for List {
         match (awaited, answer) {
             (
                 Awaiting::Organize { thread, change, leaving },
-                Answer::Response(Response::Thread(ThreadResponse::Organized)),
+                Answer::Response(Response::Thread(ThreadResponse::Organized(worktree))),
             ) => {
-                self.organized(app, thread, &change);
+                self.organized(app, thread, &change, worktree);
                 if let Some(then) = leaving {
                     cx.queue(Ask::Leave { thread, to: self.first_open(&then) });
                 }
