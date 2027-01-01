@@ -51,9 +51,14 @@ fn update_button(line: &Line) -> bool {
     matches!(line, Line::Choice { mark: Mark::Act(Act::Updates(_)), .. })
 }
 
-/// Adjacent update buttons share one row, both on screen and when scrolling to a setting.
+/// Drawing, scrolling and keyboard navigation agree on which buttons share a row.
 pub(super) fn rows(lines: &[Line]) -> impl Iterator<Item = &[Line]> {
     lines.chunk_by(|left, right| update_button(left) && update_button(right))
+}
+
+pub(super) fn button_row(lines: &[Line], marked: Option<Mark>) -> Option<&[Line]> {
+    let mark = marked?;
+    rows(lines).find(|row| row.len() > 1 && row.iter().any(|line| line.holds(mark)))
 }
 
 impl Settings {
