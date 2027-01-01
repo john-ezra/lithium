@@ -2,6 +2,7 @@ use crate::hex;
 use crate::terminal::Bytes;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
+use std::ops::Range;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -41,6 +42,27 @@ impl Attachment {
             }
         }
     }
+}
+
+/// What a message's text holds where it places one of the message's images: the `number`th, counted from 1, of the
+/// attachments whose media type says image, in their order. An agent is handed the image there, and an app draws the
+/// marker as what names that image. The text is all that says so, so that a program which knows nothing of markers
+/// reads the message as it reads any other.
+pub fn image_marker(number: usize) -> String {
+    format!("[Image {number}]")
+}
+
+/// Each marker in `text`, as [`image_marker`] writes them and in the order written: where it is, and the number it
+/// names. One whose number names no image of its message is plain words, which whoever has the message tells.
+pub fn image_markers(text: &str) -> Vec<(Range<usize>, usize)> {
+    const OPENS: &str = "[Image ";
+    let marker = |(start, _)| {
+        let rest = &text[start + OPENS.len()..];
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let number = rest[..digits].parse().ok().filter(|_| !rest.starts_with('0'))?;
+        rest[digits..].starts_with(']').then(|| (start..start + OPENS.len() + digits + 1, number))
+    };
+    text.match_indices(OPENS).filter_map(marker).collect()
 }
 
 /// Sent whole, since the daemon may run on another machine than the client.
