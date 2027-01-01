@@ -160,6 +160,11 @@ impl Seats {
         Wanted { at: Some(at), stays: false }
     }
 
+    /// Of a turn that goes on where the daemon stopped in it.
+    pub(super) fn seated_on(&self) -> Wanted {
+        Wanted { at: Some(self.on), stays: false }
+    }
+
     fn seat(&mut self, name: &str) -> Option<usize> {
         if let Some(at) = self.seats.iter().position(|seat| seat.name == name) {
             return Some(at);

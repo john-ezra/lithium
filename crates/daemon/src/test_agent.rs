@@ -51,8 +51,12 @@ impl TestAgent {
     }
 
     pub fn lister() -> Lister {
-        let model =
-            |id: &str| Model { id: id.to_owned(), name: id.to_owned(), description: "The same reply.".to_owned() };
+        let model = |id: &str| Model {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            description: "The same reply.".to_owned(),
+            project: None,
+        };
         let value = |id: &str, label: &str, default| OptionValue {
             id: id.to_owned(),
             label: label.to_owned(),

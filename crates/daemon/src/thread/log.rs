@@ -6,12 +6,13 @@ use super::{ListChange, ListSender, Proxied};
 use crate::search::searches;
 use crate::store::{Activity, Journal, RecordFailure, Rested, Store, StoredThread, WholeLines};
 use crate::usage::{Count, Reporting, Usage, Used};
+use crate::workflows::RunLine;
 use lithium_protocol::runs::ListedThread;
 use lithium_protocol::{
     At, BackgroundCommand, ContextUsage, Head, Item, ItemId, Limits, ModelUsage, PoolRecovery, SendId, Source,
     TerminalActivity, TerminalNumber, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -57,6 +58,8 @@ pub(super) struct Log {
     pooled: Option<(Proxied, SendId)>,
     /// As its file holds it, conversation set aside or not.
     usage: Usage,
+    /// The turns that ended only because the daemon stopped, each by the item that opened it.
+    stopped: HashSet<ItemId>,
 }
 
 /// What the daemon learns while it runs, told to the thread's followers and never written to its file: each holds
@@ -132,7 +135,7 @@ impl Followers {
 
 impl Log {
     pub(super) fn open(stored: StoredThread, list: ListSender) -> Self {
-        let StoredThread { thread, next_item, journal, activity, kept, usage, rested, .. } = stored;
+        let StoredThread { thread, next_item, journal, activity, kept, usage, rested, stopped, .. } = stored;
         let summary = ThreadSummary { active: active(&thread, activity), ..thread.summary() };
         let listed = list.send(ListChange::Listed(summary.clone()));
         let followers = Some(Followers::default());
@@ -154,6 +157,7 @@ impl Log {
             kept,
             pooled: None,
             usage,
+            stopped,
         }
     }
 
@@ -334,6 +338,23 @@ impl Log {
     /// For the agent alone, never told: that the message was handed to it, whole in the file or not at all.
     pub(super) fn hand_over(&self, message: ItemId) -> Result<(), String> {
         self.journal.hand_over(message)
+    }
+
+    /// Never told: that the turn `opening` opened is ended only because the daemon stopped.
+    pub(super) fn stopped_in(&mut self, opening: ItemId) {
+        self.journal.stopped(opening);
+        self.stopped.insert(opening);
+    }
+
+    /// Whether the daemon's stopping ended the turn `message` opened, or one since.
+    pub(super) fn stopped_since(&self, message: SendId) -> bool {
+        let opening = self.thread.items.iter().find(|item| item.send_id == Some(message)).map(|item| item.id);
+        opening.is_some_and(|opening| self.stopped.iter().any(|turn| turn.0 >= opening.0))
+    }
+
+    /// For the agent alone, never told: what a workflow's run goes on from, whole in the file or not at all.
+    pub(super) fn record_run(&self, line: RunLine) -> Result<(), RecordFailure> {
+        self.journal.run(line)
     }
 
     /// For the agent the thread is on alone, never told: what it last kept.

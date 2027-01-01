@@ -5,7 +5,7 @@ use super::log::{Log, Shown};
 use super::turn::WakeOf;
 use super::{Record, Thread};
 use crate::delegation;
-use lithium_protocol::{Attachment, ItemId, MemberId, Selection, Task, TaskStatus, ThreadEvent, ThreadId};
+use lithium_protocol::{Attachment, ItemId, MemberId, Selection, SendId, Task, TaskStatus, ThreadEvent, ThreadId};
 
 pub(crate) enum TaskStart {
     New(Task),
@@ -63,6 +63,13 @@ impl Tasks<'_> {
         state.log.thread().tasks.iter().find(open).map(|task| task.id)
     }
 
+    /// The task that began with that message to a thread of this machine.
+    pub(crate) fn begun_by(&self, child: ThreadId, message: SendId) -> Option<u32> {
+        let state = self.0.record.peek();
+        let begun = |task: &&Task| task.child == child && task.child_message == Some(message);
+        state.log.thread().tasks.iter().find(begun).map(|task| task.id)
+    }
+
     /// The newest task delegated to that thread of that machine.
     pub(crate) fn last_on(&self, machine: &str, child: ThreadId) -> Option<Task> {
         let state = self.0.record.peek();
@@ -101,26 +108,33 @@ impl Tasks<'_> {
     }
 
     pub(crate) fn end(&self, task: u32, status: TaskStatus, result: Attachment) {
-        if self.ended(vec![(task, status, result)], false) && wake(&self.0.record) {
+        if self.ended(vec![(task, status, result)], false, false) && wake(&self.0.record) {
+            self.0.wake_answering();
+        }
+    }
+
+    /// For a task whose child the daemon had yet to make as it stopped.
+    pub(crate) fn end_unmade(&self, task: u32, result: Attachment) {
+        if self.ended(vec![(task, TaskStatus::Failed, result)], false, true) && wake(&self.0.record) {
             self.0.wake_answering();
         }
     }
 
     pub(crate) fn end_unread(&self, task: u32, status: TaskStatus, result: Attachment) {
-        if self.ended(vec![(task, status, result)], true) && wake(&self.0.record) {
+        if self.ended(vec![(task, status, result)], true, false) && wake(&self.0.record) {
             self.0.wake_answering();
         }
     }
 
     pub(crate) fn cut(&self, ended: Vec<(u32, TaskStatus, Attachment)>, unread: bool) {
-        if self.ended(ended, unread) && wake_unless_settled(&self.0.record) {
+        if self.ended(ended, unread, false) && wake_unless_settled(&self.0.record) {
             self.0.wake_answering();
         }
     }
 
     /// A subagent the provider ran is delivered as it ends, since the agent heard of its end from its provider, unless
     /// the provider left its end `unread`. Whether the agent is to be told of any.
-    fn ended(&self, ended: Vec<(u32, TaskStatus, Attachment)>, unread: bool) -> bool {
+    fn ended(&self, ended: Vec<(u32, TaskStatus, Attachment)>, unread: bool, unmade: bool) -> bool {
         let state = &mut *self.0.record.peek();
         let mut told = false;
         for (task, status, result) in ended {
@@ -128,7 +142,8 @@ impl Tasks<'_> {
             else {
                 continue;
             };
-            state.log.publish(ThreadEvent::TaskEnded { task, status, result, at: Some(crate::projects::now()) });
+            let at = Some(crate::projects::now());
+            state.log.publish(ThreadEvent::TaskEnded { task, status, result, at, unmade });
             state.active_delegates.remove(&task);
             state.turn.lapse_questions(&mut state.log, task);
             match native && !unread {

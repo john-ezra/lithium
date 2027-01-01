@@ -251,6 +251,18 @@ Create recurring prompts under **Settings > Scheduled tasks**. Choose **New task
 > [!WARNING]
 > Every scheduled task run starts a new thread with **Full access** permissions so it can finish unattended. Write prompts and pick projects with that access level in mind.
 
+## Workflows
+
+A workflow runs a job whose order is fixed: which agents start and with what brief, which commands run between them, and where you are asked. Lithium follows the order itself, so no agent has to remember it. You can start one from the terminal app or the desktop app.
+
+1. Ask an agent in the project to write one, such as "Make a workflow that fixes the bug I describe, runs the tests, sends failures back to the same agent up to three times, and asks me before it commits." The agent saves it with the project, on that machine. Ask the same way to list, change, or remove workflows.
+2. Start a new thread in the project, press `Leader a m`, and choose the workflow under **Workflow**. Your message is its task.
+3. Follow it like any other thread. **Details** shows its steps under **Tasks** and each agent it started as a subagent.
+
+If the daemon restarts in the middle, the run goes on without being asked. What had finished is not done again; an agent or a command that was at work is started again. To run the workflow once more, send another message in the thread.
+
+Agents in a workflow get the permissions you gave its thread. Unless that is **Full access**, you are asked before each command.
+
 ## Settings, themes, and updates
 
 Press `Leader s s` or click **Settings** at the bottom of Projects to configure this machine, remote machines, shared group defaults, and workspace options. Start typing anywhere in Settings to search every page and option.

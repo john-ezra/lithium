@@ -7,7 +7,7 @@ use crate::daemons::DaemonOffer;
 use crate::machine::Machine;
 use lithium_protocol::{
     BranchList, DefaultModel, Defaults, NewWorktree, ProxyConnection, RememberedChoice, RuntimeMode, Selection,
-    ThreadId,
+    ThreadId, WORKFLOW_AGENT,
 };
 use serde::{Deserialize, Serialize};
 
@@ -51,7 +51,11 @@ impl NewThread {
         self.handoff.as_ref().map_or(&self.folder, |from| &from.folder)
     }
 
+    /// Every new thread taken from another page or thread is made here. None takes a workflow with it, which the user
+    /// chooses for one thread, in one project on one machine.
     pub fn with(named: Option<String>, carried: Option<Carried>, folder: String) -> Self {
+        let named = named.filter(|agent| agent != WORKFLOW_AGENT);
+        let carried = carried.filter(|carried| carried.agent != WORKFLOW_AGENT);
         Self { folder, named, carried, ..Self::default() }
     }
 
@@ -131,10 +135,12 @@ impl NewThread {
         self.worktree.then_some(NewWorktree { branch, base })
     }
 
-    /// To `folder` on a machine whose daemon `runs` some agents, keeping what was chosen of those.
+    /// To `folder` on a machine whose daemon `runs` some agents, keeping what was chosen of those, but for a workflow,
+    /// as [`Self::with`] says.
     pub(crate) fn moved(&mut self, folder: String, runs: impl Fn(&String) -> bool) {
+        let runs = |agent: &String| agent != WORKFLOW_AGENT && runs(agent);
         self.handoff = None;
-        self.named = self.named.take().filter(&runs);
+        self.named = self.named.take().filter(runs);
         self.choice = self.choice.take().filter(|_| self.named.is_some());
         self.carried = self.carried.take().filter(|carried| runs(&carried.agent));
         (self.folder, self.base) = (folder, None);

@@ -674,6 +674,7 @@ mod tests {
                 status: TaskStatus::Completed,
                 result: command("Found"),
                 at: Some(18_000),
+                unmade: false,
             }),
             Opens(RowId::Fold { item: ItemId(1) }),
             Hears(ThreadEvent::Rewound { message: ItemId(6) }),

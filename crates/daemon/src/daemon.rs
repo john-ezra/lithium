@@ -24,12 +24,13 @@ use crate::sync::SyncQueue;
 use crate::terminal::{Histories, Terminals, ThreadTerminals};
 use crate::thread::{ForkAt, HeldSummary, ListChanges, ListSender, Seated, Seating, SentMessage, Thread};
 use crate::usage::Reporting;
+use crate::workflows::{self, Workflows};
 use crate::writer::Writers;
 use lithium_protocol::runs::ListedThread;
 use lithium_protocol::{
-    ArchiveWorktree, At, DelegatedFrom, GitStanding, ItemId, ItemKind, NewWorktree, NotLoadedReason, OrganizeAction,
-    Project, ProjectAction, ProjectId, RemovableWorktree, Selection, SendId, Source, Task, ThreadEvent, ThreadId,
-    ThreadNotLoaded, ThreadSummary, UsageReport, request,
+    ArchiveWorktree, At, DefaultModel, DelegatedFrom, GitStanding, ItemId, ItemKind, NewWorktree, NotLoadedReason,
+    OrganizeAction, Project, ProjectAction, ProjectId, RememberedChoice, RemovableWorktree, Selection, SendId, Source,
+    Task, ThreadEvent, ThreadId, ThreadNotLoaded, ThreadSummary, UsageReport, request,
 };
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -63,6 +64,7 @@ pub(crate) struct Daemon {
     proxies: Arc<Proxies>,
     remembered: Arc<Remembered>,
     schedules: Schedules,
+    workflows: Arc<Workflows>,
     /// Where the threads without a project are kept, and whether this daemon offers them.
     scratch: Scratch,
     syncing: Arc<SyncQueue>,
@@ -269,6 +271,8 @@ impl Daemon {
         machines.attach_projects(&projects);
         let remembered = Arc::new(Remembered::open(&store, list.clone()));
         let schedules = Schedules::open(store.schedules().to_owned())?;
+        let workflows = Workflows::open(store.workflows().to_owned(), list.clone())?;
+        workflows::register(&agents, &workflows);
         let syncing = Arc::default();
         let (natives, heard) = Natives::channel();
         let (mut history, mut not_loaded) = (Vec::new(), Vec::new());
@@ -386,6 +390,7 @@ impl Daemon {
             accounts,
             proxies,
             schedules,
+            workflows,
             syncing,
             natives,
             heard: Mutex::new(Some(heard)),
@@ -931,12 +936,17 @@ impl Daemon {
             }
         }
         let gone = self.projects.remove(id).await?;
+        self.workflows.forget(id);
         self.machines.forget_environment(id).await?;
         Ok(at.and(At::of(Source::Workspace, gone)))
     }
 
     pub(crate) fn schedules(&self) -> &Schedules {
         &self.schedules
+    }
+
+    pub(crate) fn workflows(&self) -> &Arc<Workflows> {
+        &self.workflows
     }
 
     /// One with a commit, which a worktree needs.
@@ -1306,6 +1316,29 @@ impl Daemon {
 
     pub(crate) fn accounts(&self) -> &Accounts {
         &self.accounts
+    }
+
+    /// What a thread of the project that the daemon starts runs on: `agent`, or where none is named the project's
+    /// default, the agent last used, or the first offered, each with the model and options last chosen for it.
+    pub(crate) fn starts_on(&self, project: Project, agent: Option<String>) -> Result<(String, Selection), String> {
+        let agents = self.agents.offered();
+        let own = project.defaults.model.filter(|own| agents.contains(&own.agent));
+        let implicit = agent.is_none() && own.is_none();
+        let agent = match agent {
+            Some(agent) if !agents.contains(&agent) => return Err(self.agents.none_named(&agent)),
+            Some(agent) => agent,
+            None => (own.as_ref().map(|own| own.agent.clone()))
+                .or_else(|| self.remembered.last_agent().filter(|last| agents.contains(last)))
+                .or_else(|| agents.first().cloned())
+                .ok_or("Open Providers in the machine’s settings and enable a provider.")?,
+        };
+        let started = match own.filter(|own| own.agent == agent) {
+            Some(DefaultModel { model, options, .. }) => {
+                Selection { model: Some(model), options, ..Selection::default() }
+            }
+            None => self.remembered.choices().get(&agent).map(RememberedChoice::selection).unwrap_or_default(),
+        };
+        Ok((if implicit { self.preferred_agent(agent) } else { agent }, started))
     }
 
     /// The same choice the apps make when a start or new schedule names no agent.

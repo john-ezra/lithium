@@ -21,6 +21,7 @@ mod send;
 mod target;
 mod threads;
 mod watching;
+mod workflow;
 
 pub use bridge::bridge;
 pub(crate) use mcp::reading;

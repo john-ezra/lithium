@@ -9,7 +9,7 @@
 use super::follow;
 use crate::daemon::Daemon;
 use crate::thread::{Sent, SentMessage, TaskStart, Thread};
-use lithium_protocol::{Action, At, ItemId, Joined, Selection, SendId, Task, ThreadId};
+use lithium_protocol::{Action, At, ItemId, Joined, Selection, SendId, Task, ThreadId, WORKFLOW_AGENT};
 use std::sync::Arc;
 
 /// Who wrote a message a thread is sent.
@@ -62,6 +62,12 @@ pub(crate) fn send(
     }
     if let Some(agent) = &another {
         daemon.agents().require(agent)?;
+    }
+    // A run is a turn of its workflow's thread, which another agent's conversation has no part in.
+    if let Some(agent) = &another
+        && (agent == WORKFLOW_AGENT || thread.runs_on().0 == WORKFLOW_AGENT)
+    {
+        return Err("A thread that runs a workflow runs only workflows. Start a new thread instead.".to_owned());
     }
     let (selection, send_id) = (sent.selection.clone(), sent.send_id);
     let Some(Sent { at, message, joined }) = thread.send(sent)? else {

@@ -1,5 +1,6 @@
 use super::{Activity, AgentSessionState, Change, HandedOver};
 use crate::usage::Used;
+use crate::workflows::RunLine;
 use lithium_protocol::{ItemId, ThreadEvent, encode};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -212,10 +213,28 @@ impl Journal {
 
     /// Must be called inside a Tokio runtime.
     pub(crate) fn hand_over(&self, message: ItemId) -> Result<(), String> {
-        self.write_whole(&Change::HandedOver(HandedOver { message })).map_err(|unrecorded| match unrecorded {
-            RecordFailure::Closed => "the daemon is stopping".to_owned(),
-            RecordFailure::Failed(why) => why,
+        self.write_whole(&Change::HandedOver(HandedOver { message, stopped: false })).map_err(|unrecorded| {
+            match unrecorded {
+                RecordFailure::Closed => "the daemon is stopping".to_owned(),
+                RecordFailure::Failed(why) => why,
+            }
         })
+    }
+
+    /// That the turn `opening` opened ended only because the daemon stopped. Must be called inside a Tokio runtime.
+    pub(crate) fn stopped(&self, opening: ItemId) {
+        let mut open = lock(&self.0);
+        if open.closed {
+            return;
+        }
+        open.end_run();
+        open.pending.extend(encode(&Change::HandedOver(HandedOver { message: opening, stopped: true })));
+        let _ = open.catch_up();
+    }
+
+    /// As [`Self::record_whole`], of what a workflow's run goes on from after a restart.
+    pub(crate) fn run(&self, line: RunLine) -> Result<(), RecordFailure> {
+        self.write_whole(&Change::Run(line))
     }
 
     /// Unless the file has `event` whole, nothing of it is recorded, now or later. Must be called inside a Tokio
@@ -440,6 +459,8 @@ pub(super) mod tests {
                 handed: None,
                 activity: Activity::default(),
                 usage: Usage::default(),
+                cut: None,
+                stopped: Default::default(),
                 rested: None,
                 file,
             }),

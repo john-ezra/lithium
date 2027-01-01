@@ -59,6 +59,7 @@ mod uninstall;
 mod usage;
 mod viewer;
 mod watch;
+mod workflows;
 mod writer;
 
 pub use accounts::{LaunchSetup, Provider, ProviderParts, Setup, StandardSpeed};
@@ -117,6 +118,7 @@ pub async fn serve(
     sleep: SleepRequests,
 ) -> io::Result<Infallible> {
     let daemon = Arc::new(Daemon::open(store, agents, git, terminals)?);
+    daemon.workflows().serve(&daemon);
     if let Err(error) = daemon.linear().upgrade(&daemon).await {
         eprintln!("lithiumd: upgrading Linear settings failed: {error}");
     }

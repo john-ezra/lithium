@@ -97,6 +97,7 @@ fn a_new_thread_moved_to_another_machine_starts_there_in_that_machines_folder_an
                 id: id.to_owned(),
                 name: id.to_owned(),
                 description: String::new(),
+                project: None,
             };
             let models = ModelList::Listed {
                 models: vec![model("first"), model("second")],

@@ -40,7 +40,7 @@ Turning off a provider stops new work and usage checks. A running turn can finis
 
 ## What Lithium saves
 
-The machine running a thread saves messages, attachments and tool results so you can reopen it. These files live in `~/.lithium/userdata` by default, alongside settings, scheduled prompts and usage records. Lithium relies on file permissions and adds no encryption on disk. Programs running as you can read these files and talk to Lithium.
+The machine running a thread saves messages, attachments and tool results so you can reopen it. These files live in `~/.lithium/userdata` by default, alongside settings, scheduled prompts, workflows and usage records. Lithium relies on file permissions and adds no encryption on disk. Programs running as you can read these files and talk to Lithium.
 
 Lithium reads files to show their contents and changes. Local Git snapshots for diffs and rewinds include untracked files unless Git ignores them.
 

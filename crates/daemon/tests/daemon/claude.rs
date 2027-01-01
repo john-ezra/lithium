@@ -3465,6 +3465,7 @@ async fn the_models_offered_are_claudes_own_and_are_asked_for_once() {
         id: id.into(),
         name: name.into(),
         description: description.into(),
+        project: None,
     };
     let listed = vec![model("default", "Default (recommended)", "Opus 5"), model("sonnet", "Sonnet", "Fast")];
     let models = lithium_protocol::ModelList::Listed {
