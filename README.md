@@ -10,7 +10,7 @@ Your own agent CLIs (`claude`, `codex`, and `agy`) do all the AI work under your
 
 Even on a single laptop, Lithium puts your agents, diffs, files, and terminals side by side in one interface.
 
-[![A conversation beside a diff that spaces out webhook retries, with a question on line 13 and test results below.](docs/CODE-REVIEW.svg)](docs/CODE-REVIEW.svg?raw=true)
+[![A conversation beside a diff that spaces out webhook retries, with a question on line 13 and test results below.](docs/CODE-REVIEW.png)](docs/CODE-REVIEW.png?raw=true)
 
 - Run Claude Code, Codex, and Antigravity in the same app, or switch providers mid-thread and pass the conversation history to the new agent.
 - Inspect diffs for one turn or the whole thread, mark lines to attach inline comments to your next message, and review linked GitHub pull requests, CI checks, and comments in the same pane.
@@ -23,7 +23,7 @@ Even on a single laptop, Lithium puts your agents, diffs, files, and terminals s
 
 Link your computers together over direct, encrypted connections with no relay server. You can drive a Linux desktop or a Mac from a laptop that has no Git and no local agent CLIs installed, and agents can delegate tasks across providers and machines.
 
-[![Side by side in Lithium, Codex fixes an installer on Linux and Claude Code tests it on a Mac mini.](docs/DELEGATION.svg)](docs/DELEGATION.svg?raw=true)
+[![Side by side in Lithium, Codex fixes an installer on Linux and Claude Code tests it on a Mac mini.](docs/DELEGATION.png)](docs/DELEGATION.png?raw=true)
 
 Say a macOS installer breaks and you keep checkouts on a Linux desktop and a Mac mini:
 

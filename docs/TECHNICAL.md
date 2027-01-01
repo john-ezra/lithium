@@ -349,7 +349,7 @@ Shared preferences keep conversation and sidebar settings consistent across ever
 
 Preferences resolve from most specific to least specific: machine override, named preset, then group default. Edit them in **Settings > This machine > Interface** and **Settings > Group > Interface defaults**, or from the CLI.
 
-![The Interface section shows each preference and whether it comes from the group, a preset, or a machine override](SETTINGS.svg)
+![The Interface section shows each preference and whether it comes from the group, a preset, or a machine override](SETTINGS.png)
 
 | Setting | Key | Values |
 | --- | --- | --- |
@@ -430,7 +430,7 @@ The daemon honors absolute `CLAUDE_CONFIG_DIR` and `CODEX_HOME` overrides and im
 
 Press `Leader a u`, type `/usage`, or click **Usage** to view live provider and proxy pool limits alongside 24-hour, 7-day, 30-day, and 90-day group token and cost totals.
 
-![Usage and cost summary](USAGE.svg)
+![Usage and cost summary](USAGE.png)
 
 Lithium counts only work it runs, including Claude and Codex subagents, and excludes external CLI transcripts and generated titles or commits. Reasoning tokens count inside output. Claude displays Claude Code's reported cost, while Codex and Antigravity use local API rates from `prices.json`. Unpriced models show `no price` and mark totals with `+`. Estimates reflect API prices, not subscription billing.
 

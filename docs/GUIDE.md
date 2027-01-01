@@ -109,7 +109,7 @@ Press `Leader g c`, or click **Changes** in the **Details** column, to open the 
 
 To comment on specific lines, press `c` or click a line to start marking. Move with `↑` and `↓`, hold `Shift` to extend the selection across lines, and press `Enter` to write an inline comment. Press `Enter` again to attach that comment to your next message in the thread. Press `x` on a marked line to remove an unsent comment.
 
-![Reviewing an agent's changes and inline comments in Lithium](CODE-REVIEW.svg)
+![Reviewing an agent's changes and inline comments in Lithium](CODE-REVIEW.png)
 
 In any Git repository with at least one commit, Lithium snapshots the workspace before and after each turn as lightweight checkpoints under `refs/lithium/checkpoints`, without touching your branches, index, or working files. Those checkpoints power single-turn diffs in **Changes** and file rollback when you rewind a worktree thread with `Leader m r`.
 
@@ -173,7 +173,7 @@ Once a thread has a linked pull request, press `Leader g p`, or click the PR in 
 
 Delegation lets one agent hand a piece of work to another agent, on a different provider or on another computer in your group. Ask for it in plain English, such as "have Codex review these changes" or "run the macOS build on the Mac mini." Having a second model review changes, or sending OS-specific tests to the right computer, are the most common uses.
 
-![Delegating a task to another provider and machine](DELEGATION.svg)
+![Delegating a task to another provider and machine](DELEGATION.png)
 
 In the sidebar, a single status mark on the parent thread covers both the parent and any running subagents. To inspect subagents, check **Agents** in the **Details** column or press `Leader a a` (`Leader a o` shows finished subagents). Pick a subagent to open its live conversation in a side pane beside the parent thread. From that pane, press `Enter`, or `Ctrl+Enter` in the **Agents** view, to open the subagent as the main conversation if you want to steer it yourself, or press `x` in **Agents** to stop it.
 
@@ -194,7 +194,7 @@ Before changing any files or links, Lithium previews what will change and moves 
 
 Track how close your providers are to their rate limits and estimate token spend across your machines. **Details** shows live limits for the open thread's account or proxy pool. Type `/usage`, press `Leader a u`, or click **Usage** at the bottom of Projects to view live limits for every provider on that machine along with 24-hour, 7-day, 30-day, and 90-day group token and cost totals.
 
-![Token usage, limits, and estimated API cost](USAGE.svg)
+![Token usage, limits, and estimated API cost](USAGE.png)
 
 Cost figures are estimates at API token rates, never what a flat-rate subscription bills you. Lithium counts only runs it starts, including Claude and Codex subagents, and leaves out external CLI sessions and generated titles or commit messages.
 
@@ -249,7 +249,7 @@ Create recurring prompts under **Settings > Scheduled tasks**. Choose **New task
 
 Press `Leader s s` or click **Settings** at the bottom of Projects to configure this machine, remote machines, shared group defaults, and workspace options. Start typing anywhere in Settings to search every page and option.
 
-![Lithium Settings showing machine and group sections](SETTINGS.svg)
+![Lithium Settings showing machine and group sections](SETTINGS.png)
 
 - **Themes.** Pick your appearance under **Settings > This machine > Interface > Theme**: Light mode with the [light palette](PALETTE-LIGHT.png), Dark mode with the [dark palette](PALETTE-DARK.png), System to match your OS or terminal, or live Omarchy theme sync. Both apps on the same machine share this choice.
 - **Shared preferences.** Set group-wide rules for tool calls in chat, loaded skills in Details, thread width, and project list visibility under **Settings > Group > Interface defaults**. Each machine can override those values or follow a named preset under **Settings > This machine > Interface**.
