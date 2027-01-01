@@ -31,6 +31,7 @@ tree-sitter-yaml.workspace = true
 unicode-segmentation.workspace = true
 
 [dev-dependencies]
+jiff.workspace = true
 # The tests play the daemon, in its own words; the interface itself reads the daemons only through the library.
 lithium-local.workspace = true
 lithium-protocol.workspace = true
