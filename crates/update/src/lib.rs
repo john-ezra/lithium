@@ -456,22 +456,10 @@ fn selection(versions: &Path) -> Option<PathBuf> {
 
 /// mise lists a tool's versions oldest first.
 fn installed(mise: &Path) -> Result<BTreeMap<String, Vec<InstalledVersion>>, String> {
-    let unrun = |error: io::Error| match error.kind() {
-        io::ErrorKind::NotFound => "there is no mise on PATH".to_owned(),
-        _ => format!("cannot run mise: {error}"),
-    };
-    let mut list = Command::new(mise);
-    list.args(["ls", "--installed", "--json"]).env(mise::NO_NEWER_MISE.0, mise::NO_NEWER_MISE.1);
-    // Where it reads the user's own settings and no project's, which may be one mise is not to trust.
-    if let Some(home) = lithium_protocol::home().filter(|home| home.is_dir()) {
-        list.current_dir(home);
-    }
-    let listed = list.output().map_err(unrun)?;
-    if !listed.status.success() {
-        let why = String::from_utf8_lossy(&listed.stderr);
-        return Err(format!("mise did not list what it installed ({}): {}", listed.status, why.trim()));
-    }
-    serde_json::from_slice(&listed.stdout).map_err(|error| format!("mise's list of what it installed is {error}"))
+    let mut list = mise::command(mise);
+    list.args(["ls", "--installed", "--json"]);
+    let listed = mise::run(&mut list)?;
+    serde_json::from_str(&listed).map_err(|error| format!("mise's list of what it installed is {error}"))
 }
 
 // Only `install.sh` makes sets.

@@ -29,20 +29,11 @@ pub enum Reads {}
 /// Of a request that changes what a stream carries.
 pub enum Commits {}
 
-/// The value the call `C` is answered with.
-pub type ReplyOf<C> = <C as Call>::Reply;
-
 /// Makes the one reply to a request, of the type the request names.
 #[must_use = "every request is answered"]
 pub struct Replier<T, K = Reads> {
     request: RequestId,
     carries: PhantomData<fn(T, K)>,
-}
-
-impl<T, K> Replier<T, K> {
-    pub fn request(&self) -> RequestId {
-        self.request
-    }
 }
 
 /// Makes the reply from what the request came to.
@@ -69,7 +60,7 @@ impl<T: Serialize> Replies for Replier<T, Commits> {
     }
 }
 
-fn raw(value: &impl Serialize) -> Box<RawValue> {
+pub(crate) fn raw(value: &impl Serialize) -> Box<RawValue> {
     serde_json::value::to_raw_value(value).expect("protocol messages have string keys and always encode")
 }
 

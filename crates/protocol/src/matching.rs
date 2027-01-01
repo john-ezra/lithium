@@ -3,7 +3,7 @@
 use crate::{Hint, HintField, MarkedSpan, folded};
 
 pub const WHOLE_WORD: f64 = 1.0;
-pub const WHOLE_NAME: f64 = 1.5;
+const WHOLE_NAME: f64 = 1.5;
 pub const MID_WORD: f64 = 0.3;
 const TYPO: f64 = 0.45;
 const JOINED_WORDS: f64 = 0.6;

@@ -1,7 +1,7 @@
 use crate::client::{Client, Heard, Run, SocketPath, temp_folder};
 use lithium_protocol::{
-    Attachment, Bytes, DaemonLine, Deleted, Failure, ItemKind, ReplyOf, SendId, Thread, ThreadEvent, ThreadId,
-    ThreadSummary, Upload, WorkspaceUpdate, request,
+    Attachment, Bytes, DaemonLine, Deleted, Failure, ItemKind, SendId, Thread, ThreadEvent, ThreadId, ThreadSummary,
+    Upload, WorkspaceUpdate, request,
 };
 use lithiumd::{Agent, Agents, TestAgent, Turn, TurnFuture, TurnStart};
 use std::path::PathBuf;
@@ -79,7 +79,7 @@ async fn delete(client: &mut Client, thread: ThreadId) -> (Vec<Heard>, Result<De
     loop {
         match client.said().await.expect("the daemon answers the deletion") {
             DaemonLine::Reply(replied) if replied.request == id => {
-                return (read, replied.read::<ReplyOf<request::Delete>>());
+                return (read, replied.read::<Deleted>());
             }
             line => read.extend(client.hear(&line)),
         }
