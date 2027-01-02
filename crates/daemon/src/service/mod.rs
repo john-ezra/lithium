@@ -84,17 +84,22 @@ pub fn command(args: impl Iterator<Item = OsString>) -> ExitCode {
         ["install", "--access", access] => {
             AccessAsked::read(access, &switches).and_then(|asked| service()?.install(Some(asked)))
         }
-        ["install", KEEP_SETTINGS] => service().and_then(|service| service.take_over(false)),
-        ["install", KEEP_SETTINGS, KEEP_WORK] => service().and_then(|service| service.take_over(true)),
-        ["restart"] => service().and_then(|service| service.restart()),
-        ["uninstall"] => service().and_then(|service| service.uninstall()),
+        ["install", KEEP_SETTINGS] if switches.is_empty() => service().and_then(|service| service.take_over(false)),
+        ["install", KEEP_SETTINGS, KEEP_WORK] if switches.is_empty() => {
+            service().and_then(|service| service.take_over(true))
+        }
+        ["restart"] if switches.is_empty() => service().and_then(|service| service.restart()),
+        ["uninstall"] if switches.is_empty() => service().and_then(|service| service.uninstall()),
         _ => {
             let reason = match words[..] {
                 [] => "choose install, restart or uninstall",
                 ["install", "--kind", ..] => removed_word("--kind"),
                 ["install", "--access"] | ["install"] => lithium_protocol::machines::ACCESS_WORDS,
-                ["install", ..] if ["--access", KEEP_SETTINGS].iter().all(|option| words.contains(option)) => {
-                    "--access does not go with --keep-settings, which leaves the machine's access as it is"
+                ["install", ..]
+                    if words.contains(&KEEP_SETTINGS) && (words.contains(&"--access") || !switches.is_empty()) =>
+                {
+                    "--access and the work switches do not go with --keep-settings, which leaves the machine's \
+                     access as it is"
                 }
                 ["install", ..] if words.contains(&KEEP_WORK) => {
                     "--keep-work goes after --keep-settings, and nothing else"
