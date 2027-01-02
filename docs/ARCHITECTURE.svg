@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 480" width="1120" height="480" role="img" aria-labelledby="arch-title arch-desc">
   <title id="arch-title">How Lithium fits together on one machine and across a group</title>
-  <desc id="arch-desc">Left panel shows one machine: the desktop or terminal app talks over a local socket to the lithiumd daemon, which runs your agent CLIs (claude, codex, agy), project worktrees, and terminals. Right panel shows a linked group: a Controller laptop and a Worker machine connect directly with an always-on Workstation Hub (Both) over encrypted Tailscale or LAN connections, while an iPhone pairs with one machine outside the group.</desc>
+  <desc id="arch-desc">Left panel shows one machine: the desktop or terminal app talks over a local socket to the lithiumd daemon, which runs your agent CLIs (claude, codex, agy), project worktrees, and terminals. Right panel shows a linked group: a laptop with full access and both work switches off and a build machine with limited access connect directly with an always-on workstation hub that has full access, over encrypted Tailscale or LAN connections, while an iPhone pairs with one machine outside the group.</desc>
   <defs>
     <style>
       .bg { fill: #f7f9fa; stroke: #c7ccce; stroke-width: 1; }
@@ -92,38 +92,38 @@
   <rect class="box-group" x="498" y="84" width="592" height="258" rx="10"/>
   <text class="edge-label" x="514" y="105">YOUR GROUP (each machine runs its own lithiumd)</text>
 
-  <!-- Top-left: Controller Laptop -->
+  <!-- Top-left: laptop with full access and both work switches off -->
   <rect class="box" x="516" y="120" width="242" height="82" rx="8"/>
   <text class="title" x="532" y="146">Laptop</text>
-  <rect class="badge" x="650" y="130" width="94" height="22" rx="4"/>
-  <text class="badge-txt" x="697" y="145" text-anchor="middle">CONTROLLER</text>
-  <text class="meta" x="532" y="168">Full member · No local agents</text>
+  <rect class="badge" x="688" y="130" width="56" height="22" rx="4"/>
+  <text class="badge-txt" x="716" y="145" text-anchor="middle">FULL</text>
+  <text class="meta" x="532" y="168">Full access · Work switches off</text>
   <text class="meta" x="532" y="186">Drives remote projects &amp; group</text>
 
-  <!-- Top-right: Worker Machine -->
+  <!-- Top-right: machine with limited access -->
   <rect class="box" x="830" y="120" width="242" height="82" rx="8"/>
   <text class="title" x="846" y="146">Mac / Build Box</text>
-  <rect class="badge-muted" x="988" y="130" width="68" height="22" rx="4"/>
-  <text class="badge-txt" x="1022" y="145" text-anchor="middle">WORKER</text>
-  <text class="meta" x="846" y="168">Default role · Delegated tasks</text>
-  <text class="meta" x="846" y="186">Cannot access other machines</text>
+  <rect class="badge-muted" x="982" y="130" width="74" height="22" rx="4"/>
+  <text class="badge-txt" x="1019" y="145" text-anchor="middle">LIMITED</text>
+  <text class="meta" x="846" y="168">Limited access · Delegated tasks</text>
+  <text class="meta" x="846" y="186">Sees nothing else of the group</text>
 
-  <!-- Direct work arrow between Controller and Worker -->
+  <!-- Direct work arrow between the laptop and the build box -->
   <line class="arrow" x1="762" y1="161" x2="826" y2="161" marker-start="url(#ah-blue)" marker-end="url(#ah-blue)"/>
   <text class="edge-label" x="794" y="152" text-anchor="middle">direct</text>
   <text class="edge-label" x="794" y="177" text-anchor="middle">work</text>
 
-  <!-- Encrypted connections Controller <-> Hub and Worker <-> Hub -->
+  <!-- Encrypted connections from each machine to the hub -->
   <line class="arrow" x1="654" y1="204" x2="704" y2="238" marker-start="url(#ah-blue)" marker-end="url(#ah-blue)"/>
   <line class="arrow" x1="934" y1="204" x2="884" y2="238" marker-start="url(#ah-blue)" marker-end="url(#ah-blue)"/>
 
-  <!-- Bottom-center: Hub (Both) -->
+  <!-- Bottom-center: hub with full access and both work switches on -->
   <rect class="box-daemon" x="636" y="241" width="316" height="84" rx="8"/>
   <text class="title" x="654" y="267">Workstation (Hub)</text>
-  <rect class="badge" x="866" y="251" width="68" height="22" rx="4"/>
-  <text class="badge-txt" x="900" y="266" text-anchor="middle">BOTH</text>
-  <text class="meta" x="654" y="289">Always-on full member · Manages group</text>
-  <text class="meta" x="654" y="307">Runs local projects and drives peers</text>
+  <rect class="badge" x="878" y="251" width="56" height="22" rx="4"/>
+  <text class="badge-txt" x="906" y="266" text-anchor="middle">FULL</text>
+  <text class="meta" x="654" y="289">Always-on · Full access · Manages group</text>
+  <text class="meta" x="654" y="307">Runs threads and takes agents' work</text>
 
   <!-- Phone outside the group, paired straight to Workstation (Hub) -->
   <line class="arrow-dash" x1="794" y1="328" x2="794" y2="374" marker-start="url(#ah-grey)" marker-end="url(#ah-grey)"/>
