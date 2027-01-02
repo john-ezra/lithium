@@ -1,5 +1,5 @@
 use crate::client::{Client, Run, SocketPath, code_from, start_daemon_listening, until};
-use crate::repository::{empty_repository, git, text};
+use crate::repository::{empty_repository, git};
 use crate::tools::{self, Bridged, HOLD};
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
 use lithium_protocol::{
@@ -457,23 +457,70 @@ fn a_run_that_could_not_go_on_after_a_restart_is_not_taken_up_by_the_next_messag
     assert!(run.stop());
 }
 
-/// What the daemon of a run knows the other machine by.
-const THERE: &str = "build-box";
+const ELSEWHERE: &str = r#"
+workflow("Holds", {steps = {"Commands"}}, function()
+  local ran = run("echo ran >> ran; while [ ! -e go ]; do sleep 0.05; done; echo finished", {machine = "build-box"})
+  say(ran.output .. ": " .. read("ran", {machine = "build-box"}))
+end)
+"#;
 
-/// Pairs the daemon at `path` with the one listening at `far`, and gives that one a project of the repository `folder`
-/// is made a checkout of, which is how a run's agent finds where to work there.
-async fn pair(path: &SocketPath, far: &SocketPath, folder: &Path) {
-    let there = empty_repository(far, "project");
-    git(folder, &["init", "--quiet"]);
-    for checkout in [folder, &there] {
-        git(checkout, &["remote", "add", "origin", "git@example.test:org/project.git"]);
-    }
-    let added = Client::join(&far.0).await.call(request::AddProject { folder: text(&there).to_owned() }).await;
-    added.unwrap_or_else(|failure| panic!("{}", failure.message));
-    let (code, address) = code_from(far, "laptop").await;
-    let pair = MachinesRequest::Pair { kind: None, name: THERE.to_owned(), address, alternates: vec![], code };
-    assert_eq!(Client::ask_machines(&path.0, &pair).await, MachinesAnswer::Done);
+/// The daemon at `here` with the workflow, paired with one at `far` that it knows as build-box and that has a project of
+/// the same repository. Each comes with the agents it has. The folders are the project's on each.
+fn with_another_machine(
+    (here, agents): (&SocketPath, impl Fn() -> Agents),
+    (far, agents_there): (&SocketPath, Agents),
+    steps: &[&str],
+    script: &str,
+) -> (Run, PathBuf, PathBuf) {
+    let clone = |path: &SocketPath| {
+        let folder = empty_repository(path, "project");
+        git(&folder, &["remote", "add", "origin", "https://example.com/org/project.git"]);
+        folder
+    };
+    let (_, there) = (clone(here), clone(far));
+    let (run, folder) = holds(here, agents, steps, script);
+    start_daemon_listening(far, agents_there, "127.0.0.1:0".parse().unwrap());
+    run.block_on(async {
+        let added = request::AddProject { folder: there.to_str().unwrap().to_owned() };
+        Client::join(&far.0).await.call(added).await.unwrap_or_else(|failure| panic!("{}", failure.message));
+        let (code, address) = code_from(far, "origin").await;
+        let pair =
+            MachinesRequest::Pair { kind: None, name: "build-box".to_owned(), address, alternates: vec![], code };
+        assert_eq!(Client::ask_machines(&here.0, &pair).await, MachinesAnswer::Done);
+    });
+    (run, folder, there)
 }
+
+/// The run's daemon dies while the command runs on the other machine, which goes on with it.
+#[test]
+fn a_command_on_another_machine_runs_there_once_though_the_runs_daemon_restarts_meanwhile() {
+    let (here, far) = (SocketPath::new(), SocketPath::new());
+    let (run, folder, there) =
+        with_another_machine((&here, Agents::new), (&far, Agents::new()), &["Commands"], ELSEWHERE);
+    let id = run.block_on(async {
+        let id = begin(&here, &folder, "go").await;
+        until("the command there", async || there.join("ran").exists().then_some(())).await;
+        id
+    });
+    run.kill();
+    let run = Run::start(&here, Agents::new());
+    std::fs::write(there.join("go"), "").unwrap();
+    let ended = run.block_on(ended(&here, id));
+    assert!(run.stop());
+
+    assert_eq!(last_said(&ended), Some("finished: ran\n"));
+    assert!(!folder.join("ran").exists());
+}
+
+const AGENTS_ELSEWHERE: &str = r#"
+workflow("Holds", {steps = {"Agents"}}, function()
+  local here = agent{agent = "holding", brief = "here"}
+  agent{machine = "build-box", brief = "one"}
+  local two = agent{machine = "build-box", agent = "holding", brief = "two"}
+  local again = agent{thread = two.thread, brief = "two again"}
+  say(again.reply .. "; " .. agent{thread = here.thread, brief = "here again"}.reply)
+end)
+"#;
 
 /// Each machine numbers its threads alone, so the second agent started there has the number of the one started here.
 /// A brief that went by the number alone would be answered by the wrong agent, and nothing would say so.
@@ -481,19 +528,9 @@ async fn pair(path: &SocketPath, far: &SocketPath, folder: &Path) {
 fn an_agent_on_another_machine_is_given_its_briefs_there_and_the_script_has_its_replies() {
     let (path, far) = (SocketPath::new(), SocketPath::new());
     let (here, there) = (Briefs::default(), Briefs::default());
-    start_daemon_listening(&far, agents(&there), "127.0.0.1:0".parse().unwrap());
-    let script = format!(
-        r#"workflow("Holds", {{steps = {{"Agents"}}}}, function()
-          local here = agent{{agent = "holding", brief = "here"}}
-          agent{{machine = "{THERE}", brief = "one"}}
-          local two = agent{{machine = "{THERE}", agent = "holding", brief = "two"}}
-          local again = agent{{thread = two.thread, brief = "two again"}}
-          say(again.reply .. "; " .. agent{{thread = here.thread, brief = "here again"}}.reply)
-        end)"#
-    );
-    let (run, folder) = holds(&path, || agents(&here), &["Agents"], &script);
+    let (run, folder, _) =
+        with_another_machine((&path, || agents(&here)), (&far, agents(&there)), &["Agents"], AGENTS_ELSEWHERE);
     let (ended, started_there) = run.block_on(async {
-        pair(&path, &far, &folder).await;
         let ended = ended(&path, begin(&path, &folder, "go").await).await;
         (ended, Client::join(&far.0).await.workspace().await.threads.len())
     });
@@ -521,6 +558,13 @@ impl Agent for Gated {
     }
 }
 
+const GATED_ELSEWHERE: &str = r#"
+workflow("Holds", {steps = {"Agents"}}, function()
+  local first = agent{machine = "build-box", agent = "gated", brief = "first"}
+  say(first.reply .. "; " .. agent{thread = first.thread, brief = "second"}.reply)
+end)
+"#;
+
 /// An agent there works on while the daemon here is away, so its brief given again would have it do the work twice.
 #[test]
 fn an_agent_on_another_machine_is_not_given_a_brief_again_when_the_daemon_of_its_run_restarts() {
@@ -530,26 +574,16 @@ fn an_agent_on_another_machine_is_not_given_a_brief_again_when_the_daemon_of_its
         let (briefs, let_go) = (briefs.clone(), let_go.clone());
         Agents::new().register("gated", move |_, _| Box::new(Gated(briefs.clone(), let_go.clone())))
     };
-    start_daemon_listening(&far, gated, "127.0.0.1:0".parse().unwrap());
-    let script = format!(
-        r#"workflow("Holds", {{steps = {{"Agents"}}}}, function()
-          local first = agent{{machine = "{THERE}", agent = "gated", brief = "first"}}
-          say(first.reply .. "; " .. agent{{thread = first.thread, brief = "second"}}.reply)
-        end)"#
-    );
-    let here = || agents(&Briefs::default());
-    let (mut run, folder) = holds(&path, here, &["Agents"], &script);
-    let id = run.block_on(async {
-        pair(&path, &far, &folder).await;
-        begin(&path, &folder, "go").await
-    });
+    let (mut run, folder, _) =
+        with_another_machine((&path, Agents::new), (&far, gated), &["Agents"], GATED_ELSEWHERE);
+    let id = run.block_on(begin(&path, &folder, "go"));
     for held in 1..=2 {
         run.block_on(until("the brief it holds there, as a task of the run", async || {
             let tasks = thread(&path, id).await.tasks.len();
             (briefs.lock().unwrap().len() == held && tasks == held).then_some(())
         }));
         run.kill();
-        run = Run::start(&path, here());
+        run = Run::start(&path, Agents::new());
         let_go.add_permits(1);
     }
     // A brief given again is answered too, so that it shows below and holds up nothing.

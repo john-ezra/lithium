@@ -27,8 +27,8 @@ use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinSet;
 
-const FIRST_RETRY: Duration = Duration::from_secs(2);
-const LONGEST_RETRY: Duration = Duration::from_secs(5 * 60);
+pub(crate) const FIRST_RETRY: Duration = Duration::from_secs(2);
+pub(crate) const LONGEST_RETRY: Duration = Duration::from_secs(5 * 60);
 
 /// Per task, from dialing the machine to its answer.
 const TOLD_WITHIN: Duration = Duration::from_secs(5);
@@ -183,6 +183,16 @@ impl RemoteDaemon {
             });
         }
         Ok(())
+    }
+
+    /// Whether its daemon offers a part of the protocol that not every daemon has.
+    pub(crate) fn offers(&self, part: &str) -> bool {
+        self.hello.offers(part)
+    }
+
+    /// The reply to a request that follows no thread.
+    pub(crate) async fn ask<C: Call>(&mut self, asked: C) -> io::Result<Result<C::Reply, Failure>> {
+        self.call(asked, None).await
     }
 
     /// The id its reply carries.
@@ -647,7 +657,7 @@ pub(crate) async fn delegate(
     }
     let (parent_agent, _) = parent.runs_on();
     let held = parent.selection().unwrap_or_default();
-    let named = match asked.agent {
+    let chosen = match asked.agent {
         TaskAgent::Named(agent) => Some(agent),
         TaskAgent::Parents => Some(parent_agent.clone()),
         TaskAgent::Projects => None,
@@ -658,12 +668,12 @@ pub(crate) async fn delegate(
     let mut far = reach(&daemon.machines, &machine).await.map_err(ReachFailure::refusal)?;
     let dropped = |_: io::Error| Refusal::new("orchestration_error", format!("The link to {machine} dropped."));
     let there = far.workspace().await.map_err(dropped)?;
-    if named.as_deref() == Some(WORKFLOW_AGENT) {
+    if chosen.as_deref() == Some(WORKFLOW_AGENT) {
         let message = "A workflow runs on the machine of the thread that delegates to it. Omit target.environmentId, or \
                        delegate to an agent there and have it run the workflow.";
         return Err(Refusal::new("invalid_request", message));
     }
-    if let Some(agent) = named.as_ref().filter(|agent| !there.agents.contains(agent)) {
+    if let Some(agent) = chosen.as_ref().filter(|agent| !there.agents.contains(agent)) {
         let message = format!(
             "{machine} has no agent named {agent:?}. It has {}. Use orchestrator_capabilities for that machine and set target.agent to its agent ID. Separate accounts have machine-specific IDs.",
             there.agents.join(", ")
@@ -672,12 +682,12 @@ pub(crate) async fn delegate(
     }
     let project = match project {
         Some(id) => there.projects.iter().find(|project| project.id == id).cloned().ok_or_else(|| {
-            let message = format!("{machine} has no project {}. Its projects: {}.", id.0, named_projects(&there.projects));
+            let message = format!("{machine} has no project {}. Its projects: {}.", id.0, named(&there.projects));
             Refusal::new("invalid_request", message)
         })?,
         None => matching(daemon, &parent, &mut far, &machine, &there.projects).await?,
     };
-    let (agent, asked_model) = match named {
+    let (agent, asked_model) = match chosen {
         Some(agent) => (agent, asked.model),
         None => {
             let (agent, started) = starts_on(&there, &project.defaults).ok_or_else(|| {
@@ -798,42 +808,66 @@ async fn matching(
     machine: &str,
     projects: &[Project],
 ) -> Result<Project, Refusal> {
-    let Some(repository) = daemon.git().repository(std::path::Path::new(&parent.folder())).await else {
-        let message = format!(
-            "Pass target.projectId: this thread's folder has no repository to match on {machine}. Its projects: {}.",
-            named_projects(projects)
-        );
-        return Err(Refusal::new("target_required", message));
-    };
     let dropped = |_| Refusal::new("orchestration_error", format!("The link to {machine} dropped."));
-    let listed = far.call(request::Repositories {}, None).await.map_err(dropped)?;
-    let listed: Vec<ProjectRepository> = listed.unwrap_or_default();
-    let same = |project: &&Project| {
-        listed.iter().any(|of| of.project == project.id && of.repository.as_ref() == Some(&repository))
-    };
-    let matches: Vec<&Project> = projects.iter().filter(same).collect();
-    match matches[..] {
-        [project] => Ok(project.clone()),
-        [] => {
+    match counterpart(daemon, &parent.folder(), far, projects).await.map_err(dropped)? {
+        Counterpart::One(project) => Ok(project),
+        Counterpart::NoRepository => {
+            let message = format!(
+                "Pass target.projectId: this thread's folder has no repository to match on {machine}. Its projects: {}.",
+                named(projects)
+            );
+            Err(Refusal::new("target_required", message))
+        }
+        Counterpart::None => {
             let message = format!(
                 "No project on {machine} has this repository. Use project_checkout with environmentId and folder to \
                  clone or register it, or pass target.projectId for another project. Its projects: {}.",
-                named_projects(projects)
+                named(projects)
             );
             Err(Refusal::new("invalid_request", message))
         }
-        _ => {
-            let several: Vec<Project> = matches.into_iter().cloned().collect();
+        Counterpart::Several(several) => {
             let message = format!(
                 "Several projects on {machine} have this repository: {}. Pass target.projectId.",
-                named_projects(&several)
+                named(&several)
             );
             Err(Refusal::new("invalid_request", message))
         }
     }
 }
 
-fn named_projects(projects: &[Project]) -> String {
+/// The far machine's project of the repository a folder here has.
+pub(crate) enum Counterpart {
+    One(Project),
+    /// The folder here has none to go by.
+    NoRepository,
+    None,
+    Several(Vec<Project>),
+}
+
+/// Of `projects`, which are the far machine's, by the repository `folder` has here.
+pub(crate) async fn counterpart(
+    daemon: &Daemon,
+    folder: &str,
+    far: &mut RemoteDaemon,
+    projects: &[Project],
+) -> io::Result<Counterpart> {
+    let Some(repository) = daemon.git().repository(std::path::Path::new(folder)).await else {
+        return Ok(Counterpart::NoRepository);
+    };
+    let listed: Vec<ProjectRepository> = far.call(request::Repositories {}, None).await?.unwrap_or_default();
+    let same = |project: &&Project| {
+        listed.iter().any(|of| of.project == project.id && of.repository.as_ref() == Some(&repository))
+    };
+    let matches: Vec<&Project> = projects.iter().filter(same).collect();
+    Ok(match matches[..] {
+        [project] => Counterpart::One(project.clone()),
+        [] => Counterpart::None,
+        _ => Counterpart::Several(matches.into_iter().cloned().collect()),
+    })
+}
+
+pub(crate) fn named(projects: &[Project]) -> String {
     let named: Vec<String> = projects.iter().map(|project| format!("{} ({})", project.title, project.id.0)).collect();
     if named.is_empty() { "none".to_owned() } else { named.join(", ") }
 }

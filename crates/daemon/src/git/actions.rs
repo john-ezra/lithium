@@ -513,6 +513,11 @@ impl Git {
         self.groups.end_all_of(thread).await;
     }
 
+    /// Whether the daemon is stopping, which ends what [`Self::start_own`] started.
+    pub(crate) fn stopping(&self) -> bool {
+        self.groups.stopping()
+    }
+
     pub(crate) async fn program(
         &self,
         program: &'static str,

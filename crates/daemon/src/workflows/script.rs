@@ -71,9 +71,16 @@ pub(crate) enum Call {
     Workflow(AgentCall),
     Run {
         command: String,
+        /// The machine of the group to run it on, where the script names one. Left out of the digest where it does
+        /// not, as in the records of runs from before it could.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
     },
     Read {
         path: String,
+        /// As that of [`Self::Run`].
+        #[serde(skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
     },
     Ask {
         title: String,
@@ -428,15 +435,14 @@ fn read_call(name: &str, first: Value, second: Value) -> Result<Asked, String> {
         "say" => Call::Say(text(first, "what to say")?),
         "run" => {
             let command = text(first, "a command")?;
-            if !second.is_nil() {
-                return Err("run takes a command and nothing else".to_owned());
-            }
             if command.trim().is_empty() {
                 return Err("run takes a command, and this one is empty".to_owned());
             }
-            Call::Run { command }
+            Call::Run { command, machine: machine("run", "a command", second)? }
         }
-        "read" => Call::Read { path: text(first, "a file's path")? },
+        "read" => {
+            Call::Read { path: text(first, "a file's path")?, machine: machine("read", "a file's path", second)? }
+        }
         "ask" => {
             let asked = Fields::new("ask", table(first)?, &["title", "choices"])?;
             let title = asked.text("title")?.ok_or("ask needs a title, which is the question")?;
@@ -463,10 +469,7 @@ fn read_call(name: &str, first: Value, second: Value) -> Result<Asked, String> {
             let asked = Fields::new("agent", table(first)?, &TAKES)?;
             let brief = asked.text("brief")?.filter(|brief| !brief.trim().is_empty());
             let brief = brief.ok_or("agent needs a brief, which is the message the agent is given")?;
-            let machine = asked.text("machine")?;
-            if machine.as_ref().is_some_and(|machine| machine.trim().is_empty()) {
-                return Err("agent's machine is the name of a machine of the group, and this one is empty".to_owned());
-            }
+            let machine = asked.machine()?;
             let (thread, there) = asked.thread("thread")?.unzip();
             let options = match asked.value("options")? {
                 Value::Nil => None,
@@ -512,6 +515,18 @@ pub(super) fn handle(thread: ThreadId, machine: Option<&str>) -> String {
     match machine {
         Some(machine) => format!("{}@{machine}", thread.0),
         None => thread.0.to_string(),
+    }
+}
+
+/// The machine a call names after what it is given, as `{machine = "build-box"}`.
+fn machine(of: &'static str, first: &str, second: Value) -> Result<Option<String>, String> {
+    match second {
+        Value::Nil => Ok(None),
+        Value::Table(named) => Fields::new(of, named, &["machine"])?.machine(),
+        other => {
+            let kind = other.type_name();
+            Err(format!("{of} takes {first} and then only {{machine = \"...\"}}, not a {kind}"))
+        }
     }
 }
 
@@ -565,6 +580,16 @@ impl Fields {
             Value::Nil => Ok(None),
             Value::Integer(count @ 1..=0xffff_ffff) => Ok(Some(count as u32)),
             _ => Err(format!("{}: {key} is a whole number, 1 or more", self.of)),
+        }
+    }
+
+    /// The machine the call names, where it names one.
+    fn machine(&self) -> Result<Option<String>, String> {
+        match self.text("machine")? {
+            Some(named) if named.trim().is_empty() => {
+                Err(format!("{}: machine is the name of a machine of the group", self.of))
+            }
+            named => Ok(named),
         }
     }
 
