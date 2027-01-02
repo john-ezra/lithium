@@ -698,7 +698,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_worker_claiming_to_need_the_whole_catalogue_gets_only_its_own_revision() {
+    async fn a_machine_with_limited_access_claiming_to_need_the_whole_catalogue_gets_only_its_own_revision() {
         let (hub, worker, address) = paired().await;
         let peer = worker.machines.key().unwrap();
         let own = hub.machines.key().unwrap().public();

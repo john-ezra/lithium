@@ -406,7 +406,7 @@ fn a_machine_that_goes_takes_what_it_lists_with_it_and_lists_it_again_on_coming_
 }
 
 #[test]
-fn a_workers_favorites_cannot_reach_this_machine_through_an_open_workspace() {
+fn favorites_of_a_machine_with_limited_access_cannot_reach_this_machine_through_an_open_workspace() {
     let mut client = Client::new();
     let group_stream = client.request_id(|message| matches!(message, ClientMessage::Group(_)));
     let role = |n, kind| lithium_testing::item(group_stream, n, &GroupUpdate::Machines(Box::new(group(kind))));

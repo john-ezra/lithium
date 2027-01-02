@@ -662,7 +662,7 @@ async fn what_a_full_member_asks_about_another_machines_phones_is_done_on_that_m
 }
 
 #[tokio::test]
-async fn a_worker_cannot_use_a_full_members_sync_requests_or_reclaim_its_former_role() {
+async fn a_machine_given_limited_access_cannot_send_what_full_access_sends_or_reclaim_full_access() {
     use super::exchange::{Answer, Request, ask_direct};
     use super::management::{Management, Route};
     use lithium_protocol::machines::{Channel, ReleaseAction};

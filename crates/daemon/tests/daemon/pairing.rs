@@ -133,7 +133,7 @@ fn invite(target: &Daemon, name: &str, access: MachineAccess) -> (PairingCode, S
     }
 }
 
-fn reviewed_controller(laptop: &Daemon, through: &Daemon, goal: PairingGoal) -> MachinesRequest {
+fn reviewed_with_both_work_switches_off(laptop: &Daemon, through: &Daemon, goal: PairingGoal) -> MachinesRequest {
     let (code, address) = invite(through, "Laptop", MachineAccess::Full(WorkSwitches::NEITHER));
     let inspect =
         MachinesRequest::InspectPairing { name: "Desk".into(), address, alternates: vec![], code: code.clone() };
@@ -217,7 +217,7 @@ fn paired<'a>(target_path: &'a SocketPath, caller_path: &'a SocketPath) -> (Daem
 }
 
 #[test]
-fn a_direct_join_requires_the_role_in_the_invitation_to_match_the_request() {
+fn a_direct_join_requires_the_access_in_the_invitation_to_match_the_request() {
     let (target_path, caller_path) = (SocketPath::new(), SocketPath::new());
     let (target, caller) = (Daemon::start(&target_path, "127.0.0.1:0"), Daemon::start(&caller_path, ""));
     let join = |allowed| {
@@ -322,7 +322,7 @@ async fn a_machine_forgotten_loses_its_link_and_is_refused_another() {
 
 // A client's pipe closes on Windows only once the runtime is free to finish the read it had under way.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_controller_is_online_through_another_member_until_its_last_link_ends() {
+async fn a_machine_that_runs_no_work_is_online_through_another_member_until_its_last_link_ends() {
     let [desk_path, laptop_path, viewer_path] = [SocketPath::new(), SocketPath::new(), SocketPath::new()];
     let desk = Daemon::start(&desk_path, "127.0.0.1:0");
     let laptop = Daemon::start(&laptop_path, "");
@@ -562,7 +562,7 @@ async fn tailscale_requires_the_same_user_and_approval_for_the_requesting_machin
 }
 
 #[test]
-fn headless_approval_defaults_to_worker_and_only_the_original_caller_can_redeem_it() {
+fn headless_approval_defaults_to_limited_access_and_only_the_original_caller_can_redeem_it() {
     let (desk, first, second) = (SocketPath::new(), SocketPath::new(), SocketPath::new());
     let devices = tailscale(&desk, "desk", Some(1), &[("laptop", 1, false)]);
     let target = Daemon::start_asking(&desk, "127.0.0.1:0", Some(&devices));
@@ -597,7 +597,7 @@ fn headless_approval_defaults_to_worker_and_only_the_original_caller_can_redeem_
 }
 
 #[test]
-fn only_full_members_can_review_and_approve_a_join_through_another_member() {
+fn only_full_access_can_review_and_approve_a_join_through_another_member() {
     let [hub, entry, viewer, worker, joining] = std::array::from_fn(|_| SocketPath::new());
     let devices = tailscale(&entry, "entry", Some(1), &[("laptop", 1, false)]);
     whois(&devices, "laptop", Some(1));
@@ -669,7 +669,7 @@ fn a_tagged_or_shared_machine_cannot_list_a_users_other_devices_as_its_own() {
 
 /// Offering a renamed device for pairing again would silently misreport membership.
 #[test]
-fn an_offline_controller_is_still_recognized_after_a_restart_and_tailnet_rename() {
+fn an_offline_machine_that_runs_no_work_is_still_recognized_after_a_restart_and_tailnet_rename() {
     let (desk, laptop) = (SocketPath::new(), SocketPath::new());
     let devices = tailscale(&desk, "desk", Some(1), &[("laptop", 1, false)]);
     let peers = tailscale(&laptop, "laptop", Some(1), &[("desk", 1, false)]);
@@ -724,7 +724,7 @@ fn a_fresh_service_never_grants_tailscale_pairing_for_local_network_consent() {
 }
 
 #[tokio::test]
-async fn a_controller_keeps_its_pairing_policy_and_link_but_refuses_work_even_after_restart() {
+async fn a_machine_with_both_work_switches_off_keeps_its_pairing_policy_and_link_but_refuses_work_even_after_restart() {
     let (target_path, caller_path) = (SocketPath::new(), SocketPath::new());
     let target_tailscale = tailscale(&target_path, "framework", Some(1), &[("mac-mini", 1, false)]);
     let caller_tailscale = tailscale(&caller_path, "mac-mini", Some(1), &[("framework", 1, false)]);
@@ -807,7 +807,7 @@ fn a_lan_listener_tells_the_group_real_addresses_at_its_port() {
 }
 
 #[tokio::test]
-async fn a_controller_preserves_queued_messages_until_it_can_run_work_again() {
+async fn a_machine_with_both_work_switches_off_preserves_queued_messages_until_it_can_run_work_again() {
     let path = SocketPath::new();
     let daemon = Daemon::start(&path, "127.0.0.1:0");
     daemon.ask(&MachinesRequest::Reachability);
@@ -837,7 +837,7 @@ async fn a_controller_preserves_queued_messages_until_it_can_run_work_again() {
 /// beside the project's own, and take changes that nothing shows. What the folder held must be there when the machine
 /// has full access again, since the user typed it and nothing else keeps it.
 #[tokio::test]
-async fn a_workers_folders_are_checkouts_that_take_no_settings_and_are_projects_again_with_what_they_held() {
+async fn limited_access_makes_folders_checkouts_that_take_no_settings_and_projects_again_with_what_they_held() {
     let path = SocketPath::new();
     let daemon = Daemon::start(&path, "127.0.0.1:0");
     let made = |access| daemon.ask(&MachinesRequest::SetAccess { machine: None, access });
@@ -975,7 +975,7 @@ async fn matching_checkouts_keep_their_paths_and_share_the_latest_settings_acros
 /// What 0.19.2 and earlier wrote for a machine reachable by nobody: such a machine must never listen, even for the
 /// moment before its kind is read.
 #[test]
-fn a_home_kept_as_reachable_by_nobody_stays_closed_when_pairing_as_a_controller() {
+fn a_home_kept_as_reachable_by_nobody_stays_closed_when_pairing_with_both_work_switches_off() {
     let path = SocketPath::new();
     let address = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let machines = path.state().join("machines");
@@ -988,7 +988,7 @@ fn a_home_kept_as_reachable_by_nobody_stays_closed_when_pairing_as_a_controller(
     assert!(TcpStream::connect(address).is_err());
     let host_path = SocketPath::new();
     let host = Daemon::start(&host_path, "127.0.0.1:0");
-    let confirm = reviewed_controller(&daemon, &host, PairingGoal::FormThere);
+    let confirm = reviewed_with_both_work_switches_off(&daemon, &host, PairingGoal::FormThere);
     let answer = daemon.ask(&confirm);
     assert!(matches!(answer, MachinesAnswer::Paired { .. }), "{answer:?}");
     assert!(TcpStream::connect(address).is_err());
@@ -1004,7 +1004,7 @@ fn a_home_kept_as_reachable_by_nobody_stays_closed_when_pairing_as_a_controller(
 }
 
 #[test]
-fn a_failed_join_through_a_member_keeps_the_new_machines_previous_role_and_access() {
+fn a_failed_join_through_a_member_keeps_what_the_new_machine_had_and_how_it_is_reached() {
     let (hub_path, member_path, laptop_path) = (SocketPath::new(), SocketPath::new(), SocketPath::new());
     let hub = Daemon::start(&hub_path, "127.0.0.1:0");
     let member = Daemon::start(&member_path, "127.0.0.1:0");
@@ -1014,7 +1014,7 @@ fn a_failed_join_through_a_member_keeps_the_new_machines_previous_role_and_acces
     assert_eq!(member.ask(&pair), MachinesAnswer::Done);
 
     let before = laptop.ask(&MachinesRequest::Reachability);
-    let confirm = reviewed_controller(&laptop, &member, PairingGoal::Join);
+    let confirm = reviewed_with_both_work_switches_off(&laptop, &member, PairingGoal::Join);
     hub.stop();
     let answer = laptop.ask(&confirm);
     assert!(matches!(answer, MachinesAnswer::Refused { .. }), "{answer:?}");

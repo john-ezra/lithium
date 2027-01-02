@@ -681,7 +681,7 @@ async fn a_concurrent_edit_survives_group_deletion_and_is_available_for_resoluti
 }
 
 #[tokio::test]
-async fn a_worker_catches_up_on_new_skills_until_the_group_switch_is_off() {
+async fn a_machine_with_limited_access_catches_up_on_new_skills_until_the_group_switch_is_off() {
     let (hub, worker, _) = paired().await;
     let serving = tokio::spawn(worker.machines.keep_listening(
         vec![super::ListenAddress::At("127.0.0.1:0".parse().unwrap())],
