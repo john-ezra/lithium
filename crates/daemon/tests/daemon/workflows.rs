@@ -153,7 +153,9 @@ async fn begin(path: &SocketPath, folder: &Path, task: &str) -> ThreadId {
     let mut client = Client::join(&path.0).await;
     let id = client.start(WORKFLOW_AGENT, folder.to_str().unwrap()).await.id;
     let chosen = Selection { model: Some(ID.to_owned()), ..Selection::default() };
-    client.say_on(id, task, Some(chosen)).await;
+    let asked = client.say_on(id, task, Some(chosen)).await;
+    // A client gone before it is answered may not have had its message taken.
+    client.reply(asked).await;
     id
 }
 
