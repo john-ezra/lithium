@@ -70,7 +70,7 @@ A full `lithium uninstall` keeps local data by default. Its optional cleanup del
 
 ### Group connections and access
 
-Pair only your own machines. A machine with full access can manage the group, open conversations, files and terminals on other machines, and run agents with the accounts signed in there. The hub knows which machines ask to connect. Conversations, terminals and private project files travel directly between the machines using them over encrypted connections. Machines with full access keep project paths, thread titles, linked work and usage totals across the group. They also keep a copy of the workflow scripts of every project with a Git remote, which reach them through the hub. Treat anything written into a script as visible to every machine with full access. Removing a workflow deletes its script from each of them as it reconnects. A machine removed from the group keeps the copies it has. Titles can include your first line. A compromised machine with full access can expose the whole group.
+Pair only your own machines. A machine with full access can manage the group, open conversations, files and terminals on other machines, and run agents with the accounts signed in there. The hub knows which machines ask to connect. Conversations, terminals and private project files travel directly between the machines using them over encrypted connections. Machines with full access keep project paths, thread titles, linked work and usage totals across the group. They also keep a copy of the workflow scripts of every registered project, including ones without Git. Those scripts reach them through the hub. Treat anything written into a script as visible to every machine with full access. Removing a workflow deletes its script from each of them as it reconnects. A machine removed from the group keeps the copies it has. Titles can include your first line. A compromised machine with full access can expose the whole group.
 
 A machine with full access has two work switches that say what runs on the machine itself. Turning off **Take work from agents on other machines** keeps agents on other machines from being offered it, delegating tasks to it or reading its threads. Turning off **Run threads on this machine** keeps it from hosting projects and starting your threads. Neither switch limits what the machine can open on other machines, or what you open on it yourself from another machine with full access.
 
@@ -120,7 +120,7 @@ Stopping group sharing leaves existing files and links in place. If you start sh
 
 You choose which checkouts receive private project files. They exchange those files directly.
 
-The masked secret field saves the value in a file Git ignores and keeps it out of chat. Agents and commands with file access can read it. Selected files also go to new worktrees.
+The masked secret field saves the value in a private file and keeps it out of chat. In a repository Git must ignore the file. Agents and commands with file access can read it. Selected files also go to new worktrees.
 
 ## Git, GitHub and Linear
 

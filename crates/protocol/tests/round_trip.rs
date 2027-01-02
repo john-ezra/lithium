@@ -713,6 +713,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let choosing = vec!["claude".to_owned()];
     let folder = "/work/naïve".to_owned();
     let project = Project {
+        identity: None,
+        linked: false,
         id: ProjectId(3),
         title: text.clone(),
         folder,

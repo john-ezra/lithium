@@ -443,7 +443,7 @@ impl<T: Copy + Eq> Environment<T> {
             lines.push(choice(Edit::Refresh, "Refresh", "Check files and sync status", false));
         }
         let Some(status) = &self.status else { return lines };
-        lines.push(choice(Edit::Secret, "Add secret", "Save a value in an ignored .env file", false));
+        lines.push(choice(Edit::Secret, "Add secret", "Save a value in a private .env file", false));
         lines.push(choice(Edit::Add, "Add file", "Enter a path in the project", false));
         if status.grouped {
             lines.push(Line::Heading("Participating machines".into()));
@@ -468,7 +468,7 @@ impl<T: Copy + Eq> Environment<T> {
         };
         lines.extend(fit.wrapped(help).into_iter().map(Line::Said));
         if self.paths.is_empty() {
-            lines.push(Line::Said("No ignored files found.".into()));
+            lines.push(Line::Said("No private files suggested.".into()));
         }
         for (i, path) in self.paths.iter().enumerate() {
             let local = self.choices.local.contains(path);

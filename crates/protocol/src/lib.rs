@@ -144,6 +144,7 @@ pub const PROVIDER_SIGN_IN: &str = "provider_sign_in";
 
 pub const PROVIDER_LOGIN: &str = "provider_login";
 
+pub const PROJECT_IDENTITY: &str = "project_identity";
 pub const ADD_CHECKOUT: &str = "add_checkout";
 pub const ASSIGN_CHECKOUT: &str = "assign_checkout";
 
@@ -205,6 +206,7 @@ impl Hello {
                 PROVIDER_PREFERENCES.into(),
                 PROVIDER_SIGN_IN.into(),
                 PROVIDER_LOGIN.into(),
+                PROJECT_IDENTITY.into(),
                 ADD_CHECKOUT.into(),
                 ASSIGN_CHECKOUT.into(),
                 ARCHIVE_SUBAGENTS.into(),
@@ -860,6 +862,12 @@ pub struct UncommittedCounts {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
     pub id: ProjectId,
+    /// Shared by every folder of this project. Absent only on an older daemon or before migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<SendId>,
+    /// Once linked, a change of Git remote can never join this folder to a different project.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub linked: bool,
     /// The project's shared name, or the local name before registration.
     pub title: String,
     /// Absolute, on the daemon's machine, with every link resolved.

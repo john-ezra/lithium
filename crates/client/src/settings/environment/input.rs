@@ -117,9 +117,9 @@ impl Input {
         match self {
             Self::Path(path) => {
                 rows.push(help(if status.grouped {
-                    "Add an ignored file to the shared set. Review the participants before saving."
+                    "Add a private file to the shared set. Review the participants before saving."
                 } else {
-                    "Add an ignored file to new worktrees on this machine."
+                    "Add a private file to new worktrees on this machine."
                 }));
                 rows.push(InputRow::Heading("Path relative to the project".into()));
                 rows.push(InputRow::Field { typed: path, placeholder: None });
@@ -133,7 +133,9 @@ impl Input {
                 rows.push(InputRow::Named(name.clone()));
                 rows.push(InputRow::Heading("Environment file".into()));
                 rows.push(InputRow::Field { typed: file, placeholder: Some(".env") });
-                rows.push(help("The default is .env. You can also use an ignored .env.* or .dev.vars file."));
+                rows.push(help(
+                    "The default is .env. You can also use .env.* or .dev.vars. In a repository, Git must ignore it.",
+                ));
             }
             Self::Value { name, file, value } => {
                 rows.push(InputRow::Heading(name.clone()));

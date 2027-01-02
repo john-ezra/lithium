@@ -83,11 +83,16 @@ impl Steps<'_> {
 
     /// Fails only while the machine does not have the project: from then on, what does not come about is said beside it.
     async fn add(&self, asked: AddCheckout) -> Result<CheckoutAdded, String> {
-        let AddCheckout { remote, within, folder, from, files, setup, .. } = asked;
+        let AddCheckout { identity, register, remote, within, folder, from, files, setup, .. } = asked;
         let (git, projects) = (self.daemon.git(), self.daemon.projects());
-        let say = |said| self.say("Cloning the repository", said);
-        say(String::new());
-        let cloned = projects.clone_from(git, &remote, within.as_deref(), folder, self.stop, &say).await?;
+        let cloned = if register {
+            self.say("Linking the existing folder", String::new());
+            projects.link_existing(folder, identity).await?
+        } else {
+            let say = |said| self.say("Cloning the repository", said);
+            say(String::new());
+            projects.clone_from(git, &remote, within.as_deref(), (folder, identity), self.stop, &say).await?
+        };
         let mut unfinished = Vec::new();
         self.finish(&cloned, &from, files.as_ref(), setup.as_deref(), &mut unfinished).await;
         Ok(CheckoutAdded { folder: cloned.at.folder, unfinished })

@@ -1,5 +1,5 @@
 //! What a run has another machine of its group do: run a command, read a file, and start an agent, whose answer in a
-//! shape it takes. All work in that machine's project of the repository the run's own folder has, in the project's
+//! shape it takes. All work in the same project on that machine, in the project's
 //! folder as it stands. Lithium carries what is asked and what comes of it over its link, and moves no file of the
 //! project.
 
@@ -9,8 +9,8 @@ use crate::delegation::DelegationRequest;
 use crate::delegation::remote::{self, Counterpart, FIRST_RETRY, ReachFailure, RemoteDaemon};
 use crate::thread::Thread;
 use lithium_protocol::{
-    CommandEnd, Project, RequestId, SendId, Task, WORKFLOW_ANSWERS, WORKFLOW_CALLS, WORKFLOW_PROGRAMS, WorkflowCommand,
-    request,
+    CommandEnd, Project, ProjectId, RequestId, SendId, Task, WORKFLOW_ANSWERS, WORKFLOW_CALLS, WORKFLOW_PROGRAMS,
+    WorkflowCommand, request,
 };
 use serde_json::{Map, Value};
 use std::io;
@@ -45,7 +45,7 @@ impl Failed {
 /// first asked of it.
 pub(super) async fn run(
     daemon: &Arc<Daemon>,
-    folder: &str,
+    source: ProjectId,
     machine: &str,
     name: SendId,
     command: &WorkflowCommand,
@@ -56,7 +56,7 @@ pub(super) async fn run(
             Ok(mut far) => {
                 wait = FIRST_RETRY;
                 let ran = async {
-                    let folder = project_folder(daemon, folder, machine, &mut far).await?;
+                    let folder = project_folder(daemon, source, machine, &mut far).await?;
                     if matches!(command, WorkflowCommand::Program(_)) && !far.offers(WORKFLOW_PROGRAMS) {
                         return Err(Failed::Refused(format!(
                             "The Lithium on {machine} is older than this one, and runs a command given as text but not \
@@ -93,10 +93,15 @@ pub(super) fn end(daemon: &Arc<Daemon>, machine: String, name: SendId) {
 }
 
 /// As a workflow's `read` on its own machine, of a file of the project on `machine`.
-pub(super) async fn read(daemon: &Daemon, folder: &str, machine: &str, path: &str) -> Result<Option<String>, String> {
+pub(super) async fn read(
+    daemon: &Daemon,
+    source: ProjectId,
+    machine: &str,
+    path: &str,
+) -> Result<Option<String>, String> {
     let mut far = remote::reach(&daemon.machines, machine).await.map_err(|unreached| unreached.reason)?;
     let read = async {
-        let folder = project_folder(daemon, folder, machine, &mut far).await?;
+        let folder = project_folder(daemon, source, machine, &mut far).await?;
         let asking = request::ReadWithin { folder, path: path.to_owned() };
         far.ask(asking).await?.map_err(|failure| Failed::Refused(failure.message))
     };
@@ -112,7 +117,7 @@ pub(super) async fn agent(
     asked: DelegationRequest,
 ) -> Result<Task, String> {
     let mut far = remote::reach(&daemon.machines, machine).await.map_err(|unreached| unreached.reason)?;
-    let found = project(daemon, &parent.folder(), machine, &mut far).await;
+    let found = project(daemon, parent.project(), machine, &mut far).await;
     let project = found.map_err(|failed| failed.said(machine))?.id;
     drop(far);
     let begun = remote::delegate(daemon, parent, machine.to_owned(), Some(project), asked).await;
@@ -210,10 +215,10 @@ impl Answers {
     }
 }
 
-/// Where on `machine` a command or a file read of a run in `folder` works.
+/// Where on `machine` a command or a file read of this run works.
 async fn project_folder(
     daemon: &Daemon,
-    folder: &str,
+    source: ProjectId,
     machine: &str,
     far: &mut RemoteDaemon,
 ) -> Result<String, Failed> {
@@ -223,24 +228,20 @@ async fn project_folder(
              Update it."
         )));
     }
-    Ok(project(daemon, folder, machine, far).await?.folder)
+    Ok(project(daemon, source, machine, far).await?.folder)
 }
 
-/// The project on `machine` that a run in `folder` works in.
-async fn project(daemon: &Daemon, folder: &str, machine: &str, far: &mut RemoteDaemon) -> Result<Project, Failed> {
+/// The project on `machine` that the run works in.
+async fn project(daemon: &Daemon, source: ProjectId, machine: &str, far: &mut RemoteDaemon) -> Result<Project, Failed> {
     let projects = far.workspace().await?.projects;
-    let why = match remote::counterpart(daemon, folder, far, &projects).await? {
+    let why = match remote::counterpart(daemon, source, far, &projects).await? {
         Counterpart::One(project) => return Ok(project),
-        Counterpart::NoRepository => format!(
-            "This run's folder has no Git repository, which is what Lithium finds the same project on {machine} by."
-        ),
-        Counterpart::None => format!(
-            "{machine} has no project of this repository. Add the project to {machine} first. Its projects: {}.",
+        Counterpart::Unknown | Counterpart::None => format!(
+            "This project has no folder on {machine}. Add it to {machine} first. Its projects: {}.",
             remote::named(&projects)
         ),
         Counterpart::Several(several) => format!(
-            "Several projects on {machine} have this repository: {}. A workflow works in the one project a machine has \
-             of it.",
+            "Several folders on {machine} belong to this project: {}. A workflow needs a single matching folder.",
             remote::named(&several)
         ),
     };

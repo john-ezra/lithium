@@ -612,6 +612,12 @@ pub struct AddProject {
 /// (as for [`AddProject`]), ensures only that checkout and returns it. The address carries no credentials.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectCheckout {
+    /// Sent by a daemon that knows the project across machines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<SendId>,
+    /// Link this existing folder as it stands, even for projects without a repository.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub register: bool,
     pub remote: String,
     pub folder: Option<String>,
 }
@@ -623,6 +629,12 @@ pub struct ProjectCheckout {
 /// Only of a daemon that offers [`crate::ADD_CHECKOUT`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddCheckout {
+    /// Sent by a daemon that knows the project across machines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<SendId>,
+    /// Link this existing folder as it stands, even for projects without a repository.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub register: bool,
     /// When a machine with limited access needs private files, the initiating daemon, which has full access, approves
     /// the assignment after cloning.
     /// Only of a daemon that offers [`crate::ASSIGN_CHECKOUT`].

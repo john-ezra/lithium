@@ -16,12 +16,12 @@ use std::sync::Arc;
 pub(super) const ENVIRONMENT: Tool = Tool {
     name: "project_environment",
     title: "Inspect or propose a project environment",
-    description: "With no arguments, lists this project's ignored file names, checkouts and sync status. Give files to propose adding them to new worktrees, plus environmentId to include a linked checkout in the shared project environment. The user reviews the complete file and machine list. Check statusThere before setup, repeat the same call if pending. No file contents. Use request_secret for a missing value.",
+    description: "With no arguments, lists this project's private file candidates, checkouts and sync status. Give files to propose adding them to new worktrees, plus environmentId to include a linked checkout in the shared project environment. The user reviews the complete file and machine list. Check statusThere before setup, repeat the same call if pending. No file contents. Use request_secret for a missing value.",
     input: || {
         json!({
             "type":"object",
             "properties":{
-                "files":{"type":"array","items":{"type":"string"},"maxItems":200,"description":"Relative ignored paths to add. For first-time sharing, omit to propose common environment files. Without a linked checkout, new files stay local."},
+                "files":{"type":"array","items":{"type":"string"},"maxItems":200,"description":"Relative paths to add. In a repository Git must ignore them. For first-time sharing, omit to propose common environment files. Without a linked checkout, new files stay local."},
                 "environmentId":{"type":"string","description":"Also include this machine from environment_links. Use project_checkout first if missing."},
                 "projectId":{"type":"integer","description":"The checkout there, required if several match."}
             },
@@ -36,7 +36,7 @@ pub(super) const ENVIRONMENT: Tool = Tool {
 pub(super) const SECRET: Tool = Tool {
     name: "request_secret",
     title: "Ask for a project secret",
-    description: "Ask the user to enter one secret in a masked dialog. Lithium saves it in an ignored project file and the requesting worktree. Returns status only. Never put a secret in a message, command, or tool argument.",
+    description: "Ask the user to enter one secret in a masked dialog. Lithium saves it in a private project file and the requesting worktree. Returns status only. Never put a secret in a message, command, or tool argument.",
     input: || {
         json!({
             "type":"object",

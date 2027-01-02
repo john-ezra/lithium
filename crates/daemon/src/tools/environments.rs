@@ -1,5 +1,5 @@
 use super::Caller;
-use super::arguments::{invalid, text};
+use super::arguments::{flag, invalid, text};
 use super::mcp::{Access, CallFuture, Failure, Tool};
 use crate::delegation::remote;
 use crate::setup::AskedBy;
@@ -23,7 +23,8 @@ pub(super) const CHECKOUT: Tool = Tool {
     name: "project_checkout",
     title: "Find or add a checkout on another machine",
     description: "Lists this project's checkouts on a linked machine. Give a folder to register a matching checkout \
-                  there or clone this project's Git remote into a new or empty folder. Requires full access outside \
+                  there or clone this project's Git remote. Use `register: true` to link an existing folder without Git. \
+                  Requires full access outside \
                   plan mode. Pass a returned projectId to delegate_task as target.projectId on that machine.",
     input: || {
         json!({
@@ -31,6 +32,7 @@ pub(super) const CHECKOUT: Tool = Tool {
             "properties": {
                 "environmentId": {"type": "string", "description": "A machine environment_links lists."},
                 "folder": {"type": "string", "description": "An absolute path or ~/path on that machine. Omit to list."},
+                "register": {"type":"boolean", "description":"Link an existing copy of this project without a Git remote check or clone."},
             },
             "required": ["environmentId"],
             "additionalProperties": false,
@@ -53,7 +55,8 @@ fn checkout(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
             .ok_or_else(|| invalid("Choose an environmentId from environment_links.".into()))?;
         let folder = text(&arguments, "folder", usize::MAX)?;
         let parent = caller.thread(caller.thread)?;
-        let found = remote::project_checkout(&caller.daemon, &parent, &machine, folder).await?;
+        let register = flag(&arguments, "register")?;
+        let found = remote::project_checkout(&caller.daemon, &parent, &machine, folder, register).await?;
         let checkouts: Vec<_> =
             found.into_iter().map(|entry| json!({"projectId": entry.project.0, "folder": entry.folder})).collect();
         Ok(json!({"environmentId": machine, "checkouts": checkouts}))

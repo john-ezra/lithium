@@ -29,7 +29,7 @@ impl Listing for OnMachine<'_> {
     }
 
     fn project_title(&self, at: ProjectAt) -> Option<String> {
-        let key = self.list.grouping.key_of(at, &self.copy.projects.get(&at)?.folder);
+        let key = self.list.grouping.project_key(at, self.copy.projects.get(&at)?);
         Some(self.list.group(&self.copy, key)?.title().to_owned())
     }
 
@@ -91,11 +91,11 @@ impl List {
     }
 
     pub fn key_of(&self, id: ProjectAt) -> Option<GroupKey> {
-        self.copy.read().projects.get(&id).map(|project| self.grouping.key_of(id, &project.folder))
+        self.copy.read().projects.get(&id).map(|project| self.grouping.project_key(id, project))
     }
 
     pub(super) fn group<'a>(&self, list: &'a ThreadList, key: GroupKey) -> Option<Group<'a>> {
-        group::group(&list.projects, |at, project| self.grouping.key_of(at, &project.folder), key)
+        group::group(&list.projects, |at, project| self.grouping.project_key(at, project), key)
     }
 
     /// Every machine's projects, as [`group::pickable`] offers them from `machine`, with `current`'s first.
@@ -105,7 +105,7 @@ impl List {
     }
 
     pub(super) fn groups<'a>(&self, list: &'a ThreadList) -> Vec<Group<'a>> {
-        group::groups(&list.projects, |at, project| self.grouping.key_of(at, &project.folder))
+        group::groups(&list.projects, |at, project| self.grouping.project_key(at, project))
     }
 
     pub fn archive<A: From<settings::Choice>>(&self, fit: &dyn settings::Fit) -> Vec<settings::Line<A>> {
@@ -121,12 +121,8 @@ impl List {
     /// unless it is this machine's project.
     pub fn project_named(&self, app: &App, id: ProjectAt) -> Option<(String, String)> {
         let name = |machine| one_line(app, &self.machines.name(machine));
-        let (title, on) = listing::project_named(
-            &self.copy.read(),
-            |at, project| self.grouping.key_of(at, &project.folder),
-            id,
-            name,
-        )?;
+        let (title, on) =
+            listing::project_named(&self.copy.read(), |at, project| self.grouping.project_key(at, project), id, name)?;
         Some((one_line(app, &title), on))
     }
 

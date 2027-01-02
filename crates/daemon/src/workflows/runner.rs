@@ -408,8 +408,8 @@ impl Hands<'_> {
     }
 
     async fn run(&self, command: &WorkflowCommand, machine: Option<String>, at: &[u32]) -> Result<Answer, Stopped> {
-        let folder = match self.folder() {
-            Ok(folder) => folder,
+        let thread = match self.thread() {
+            Ok(thread) => thread,
             Err(why) => return Ok(Answer::Refused(why)),
         };
         let item = self.turn.start_item(ItemKind::ToolCall, &on(command_line(command), machine.as_deref()));
@@ -427,8 +427,8 @@ impl Hands<'_> {
             }
         }
         let ran = match &allowed.0 {
-            None => Ok(self.run_here(command, &folder).await),
-            Some(machine) => self.run_there(command, &folder, machine, at).await,
+            None => Ok(self.run_here(command, &thread.folder()).await),
+            Some(machine) => self.run_there(command, thread.project(), machine, at).await,
         };
         let Ran { code, failed, printed } = match ran {
             Ok(Ok(ran)) if !self.stopping.is_asked() => ran,
@@ -473,12 +473,12 @@ impl Hands<'_> {
     async fn run_there(
         &self,
         command: &WorkflowCommand,
-        folder: &str,
+        source: lithium_protocol::ProjectId,
         machine: &str,
         at: &[u32],
     ) -> Result<Result<Ran, String>, Stopped> {
         let name = self.command_name(at);
-        let ran = self.unless_stopped(elsewhere::run(&self.daemon, folder, machine, name, command)).await;
+        let ran = self.unless_stopped(elsewhere::run(&self.daemon, source, machine, name, command)).await;
         if ran.is_err() {
             elsewhere::end(&self.daemon, machine.to_owned(), name);
         }
@@ -502,19 +502,19 @@ impl Hands<'_> {
     }
 
     /// Where the run's commands and agents work too.
-    fn folder(&self) -> Result<String, String> {
-        Ok(self.daemon.thread(self.turn.thread()).ok_or("The run's thread is gone.")?.folder())
+    fn thread(&self) -> Result<Arc<Thread>, String> {
+        self.daemon.thread(self.turn.thread()).ok_or_else(|| "The run's thread is gone.".to_owned())
     }
 
     /// Unasked in every mode, as an agent reads the files of its folder.
     async fn read(&self, path: &str, machine: Option<String>) -> Answer {
         let line = on(format!("Read {}", first_line(path).unwrap_or_default()), machine.as_deref());
         let item = self.turn.start_item(ItemKind::ToolCall, &line);
-        let read = match (self.folder(), &machine) {
-            (Ok(folder), None) => {
-                viewer::read_within(folder, path.to_owned(), self.daemon.store().home().userdata()).await
+        let read = match (self.thread(), &machine) {
+            (Ok(thread), None) => {
+                viewer::read_within(thread.folder(), path.to_owned(), self.daemon.store().home().userdata()).await
             }
-            (Ok(folder), Some(machine)) => elsewhere::read(&self.daemon, &folder, machine, path).await,
+            (Ok(thread), Some(machine)) => elsewhere::read(&self.daemon, thread.project(), machine, path).await,
             (Err(why), _) => Err(why),
         };
         let said = match &read {

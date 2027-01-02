@@ -53,8 +53,7 @@ pub struct ProjectEnvironment {
     pub choices: EnvironmentChoices,
     pub candidates: Vec<String>,
     pub status: BTreeMap<String, String>,
-    /// None where another machine cannot clone it: it has no Git remote, or one only this machine can reach. An older
-    /// daemon also says none.
+    /// On older machines a project without a Git remote has no source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<ProjectSource>,
 }
@@ -73,7 +72,10 @@ pub fn is_dotenv(path: &str) -> bool {
 /// What another machine clones to have the project.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectSource {
-    /// Carries no credentials.
+    /// Absent on older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<crate::SendId>,
+    /// Carries no credentials. Empty for a folder Git cannot clone.
     pub remote: String,
     /// The project's folder below the repository's top, where it is not the top itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]

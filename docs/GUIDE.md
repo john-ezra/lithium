@@ -22,13 +22,12 @@ Press `Leader p t` to turn that folder into a project. Lithium uses the thread's
 
 ### Working without Git
 
-A project doesn't have to be a Git repository. Conversations, embedded terminals, the file viewer, subagent delegation, Linear issues, and scheduled tasks all work in any folder.
+A project doesn't have to be a Git repository. Conversations, embedded terminals, the file viewer, subagent delegation, Linear issues, scheduled tasks and workflows all work in any folder. You can [link an existing folder on another machine](MACHINES.md#adding-a-project-to-another-machine) to share the project’s settings, workflows, Linear teams and selected private files.
 
 These features need a Git repository. Lithium dims them or explains why they can't run.
 
 - **Changes**, including per-turn and whole-thread diffs.
 - Branches, worktrees, Git actions, and GitHub pull requests.
-- Syncing private files between checkouts.
 - Cloning a project to another machine from its Git remote.
 
 ### Moving or renaming a project folder
@@ -389,7 +388,7 @@ Fresh worktrees and newly cloned checkouts often need dependencies installed and
 
 ### Share private files
 
-**Private files** are Git-ignored, untracked files that shouldn't be committed to your repository, such as `.env` files or local configs. Select a project under **Settings > Projects**, then open **Environment** to pick which private files to share. Lithium syncs chosen files up to 1 MiB between opted-in checkouts and copies them into every new worktree before your setup command runs.
+**Private files** include `.env` files and local configuration. In a Git repository each file must be untracked and ignored. In a plain folder, Lithium suggests common environment files and you can name other files yourself. Select a project under **Settings > Projects**, then open **Environment** to pick which private files to share. Lithium syncs chosen files up to 1 MiB between opted-in checkouts and copies them into every new worktree before your setup command runs.
 
 ### Run a setup command
 
@@ -397,7 +396,7 @@ Your **setup command** runs in your login shell inside each new worktree and new
 
 ### Save a secret
 
-When an agent needs an API key or secret for a project, Lithium opens a masked **project secrets** dialog instead of asking for the value in chat. Saving writes the value to a Git-ignored `.env`, `.env.*`, or `.dev.vars` file without recording it in conversation history or daemon logs. Commands and agents with file access can still read that file on disk.
+When an agent needs an API key or secret for a project, Lithium opens a masked **project secrets** dialog instead of asking for the value in chat. Saving writes the value to a private `.env`, `.env.*`, or `.dev.vars` file without recording it in conversation history or daemon logs. In a repository Git must ignore the file. Commands and agents with file access can still read that file on disk.
 
 ## Git actions
 
@@ -545,7 +544,7 @@ The [script reference](TECHNICAL.md#workflow-scripts) explains every call.
 2. Type the task and send it. The script gets your message as its task.
 3. Follow it like any other thread. **Details** shows its steps under **Tasks**, and each agent it started under **Agents**. On an iPhone, the line above the message box says which step the run is on, and tapping it lists them all. Open an agent's line in the conversation to see its reply, and its verdict if the script asked for one.
 
-When the run asks you something, press `Tab` to answer. You can pick a choice or type your own answer. What a typed answer does is up to the script.
+When the run asks you something, press `Tab` to answer. You can pick a choice or type your own answer. Typing a choice, such as `no` for **No**, is the same as picking it. What anything else you type does is up to the script.
 
 `Leader t x` stops the run and every agent it has working. Files they already changed stay changed.
 
@@ -585,7 +584,7 @@ A script can read files in the thread's folder without asking, and none outside 
 
 ### Working on another machine
 
-In a [group](MACHINES.md), a workflow can start an agent, run a command, or read a file on another machine. Ask for it by the machine's name: "then run the tests on build-box too," or "have an agent on build-box fix what fails there." The machine must take work from agents on other machines: one with limited access always does, and one with full access does while that [work switch](MACHINES.md#access-and-work-switches) is on. It also needs the project: [add the project to it](MACHINES.md#cloning-a-project-to-another-machine) first.
+In a [group](MACHINES.md), a workflow can start an agent, run a command, or read a file on another machine. Ask for it by the machine's name: "then run the tests on build-box too," or "have an agent on build-box fix what fails there." The machine must take work from agents on other machines: one with limited access always does, and one with full access does while that [work switch](MACHINES.md#access-and-work-switches) is on. It also needs the project: [add the project to it](MACHINES.md#adding-a-project-to-another-machine) first.
 
 The command runs, and the agent works, in that machine's own copy of the project, in the project's folder as it is there. Lithium sends the command and brings back what it printed, gives the agent its brief and brings back its reply, and copies no files between the two. So a change made on one machine reaches the other only if the workflow moves it, usually with Git: commit and push on the first, fetch on the second. Installed packages and other files Git ignores belong to each machine.
 
@@ -606,7 +605,7 @@ If the project already has a workflow of that name, you choose whether to replac
 
 **Remove** takes a workflow out of the project. Like a change to the script, it leaves runs already started alone.
 
-In a [group](MACHINES.md), a project's workflows are on every machine with full access, and each keeps its own copy. You can run or change one while the other machines are out of reach, and the change reaches them when they reconnect. Lithium matches projects by their Git remote, so the workflows of a folder without one stay on that machine. A workflow never starts by arriving.
+In a [group](MACHINES.md), a project's workflows are on every machine with full access, and each keeps its own copy. You can run or change one while the other machines are out of reach, and the change reaches them when they reconnect. Workflows follow the project even when it has no Git remote. A workflow never starts by arriving.
 
 - **Changed on two machines while apart.** Both versions stay. The later one keeps its place and the other is listed beside it with a number after its name, as in "Fix and review 2". Ask an agent to combine them, or remove one in **Settings > Projects > Workflows**, where the earlier one says what it is an earlier version of.
 - **Removed on one machine and changed on another while apart.** The changed workflow stays.

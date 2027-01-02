@@ -1,4 +1,4 @@
-//! Only the checkout can decide whether a file is private. Check its index and ignore rules again for each access.
+//! Check Git’s index and ignore rules on each access when there is a repository. In a plain folder the user chooses.
 
 mod dotenv;
 #[cfg(all(test, unix))]
@@ -41,7 +41,28 @@ pub(crate) fn validate(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+// A broken repository or missing Git executable must never relax the protections on tracked files.
+fn plain(root: &Path) -> bool {
+    root.ancestors().all(
+        |path| matches!(path.join(".git").symlink_metadata(), Err(error) if error.kind() == io::ErrorKind::NotFound),
+    )
+}
+
 pub(crate) async fn candidates(git: &Git, root: &Path) -> Result<Vec<String>, String> {
+    if plain(root) {
+        let root = root.to_owned();
+        return blocking(move || {
+            let folder = directory(&root)?;
+            let mut names: Vec<_> = std::fs::read_dir(root)?
+                .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                .filter(|name| suggested_file(name) && validate(name).is_ok() && shareable(&folder, name))
+                .take(200)
+                .collect();
+            names.sort();
+            Ok(names)
+        })
+        .await;
+    }
     let _reading = git.reading.acquire().await.expect("the reads are never closed");
     let args = ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory"];
     let output = git.output(root, Purpose::Read, LIMIT, args).await?;
@@ -87,16 +108,18 @@ async fn access<T: Send + 'static>(
     work: impl FnOnce(&File, &str) -> io::Result<T> + Send + 'static,
 ) -> Result<T, String> {
     validate(path)?;
-    let _reading = git.reading.acquire().await.expect("the reads are never closed");
-    let ignored = git.run(root, Purpose::Read, PRINTED, ["check-ignore", "-q", "--", path]).await?;
-    if ignored.code != Some(0) {
-        return Err("Choose an untracked file ignored by Git in this checkout.".into());
-    }
-    // check-ignore can miss a tracked file under another capitalization on a case-insensitive volume.
-    let literal = format!(":(icase,literal){path}");
-    let tracked = git.run(root, Purpose::Read, PRINTED, ["ls-files", "--cached", "-z", "--", &literal]).await?;
-    if tracked.code != Some(0) || !tracked.stdout.is_empty() {
-        return Err("Choose a file that Git does not track under any capitalization.".into());
+    if !plain(root) {
+        let _reading = git.reading.acquire().await.expect("the reads are never closed");
+        let ignored = git.run(root, Purpose::Read, PRINTED, ["check-ignore", "-q", "--", path]).await?;
+        if ignored.code != Some(0) {
+            return Err("Choose an untracked file ignored by Git in this checkout.".into());
+        }
+        // check-ignore can miss a tracked file under another capitalization on a case-insensitive volume.
+        let literal = format!(":(icase,literal){path}");
+        let tracked = git.run(root, Purpose::Read, PRINTED, ["ls-files", "--cached", "-z", "--", &literal]).await?;
+        if tracked.code != Some(0) || !tracked.stdout.is_empty() {
+            return Err("Choose a file that Git does not track under any capitalization.".into());
+        }
     }
     let root = root.to_owned();
     let path = path.to_owned();

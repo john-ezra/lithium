@@ -147,6 +147,9 @@ pub(crate) async fn assign_checkout(
     let name = machines.limited_name(&limited)?;
     let mut far = reach(machines, &name).await.map_err(|error| error.reason)?;
     far.check_owner(Some(&limited)).map_err(|error| error.reason)?;
+    if asked.register && !far.offers(lithium_protocol::PROJECT_IDENTITY) {
+        return Err(format!("Update Lithium on {name} before linking an existing folder."));
+    }
     let mut files = asked.files.clone();
     let from = asked.from.clone();
     let lost = || format!("The link to {name} dropped. Check the project's environment before running setup.");
@@ -636,14 +639,26 @@ pub(crate) async fn project_checkout(
     parent: &Thread,
     machine: &str,
     folder: Option<String>,
+    register: bool,
 ) -> Result<Vec<ProjectFolder>, Refusal> {
     let mut far = reach(&daemon.machines, machine).await.map_err(ReachFailure::refusal)?;
     let project =
         daemon.project(parent.project()).ok_or_else(|| Refusal::new("target_required", "Choose a project."))?;
-    let Some(remote) = daemon.git().checkout_remote(std::path::Path::new(&project.folder)).await else {
-        return Err(Refusal::new("target_required", "This project needs a Git remote such as HTTPS or SSH."));
+    if register && (folder.is_none() || !far.offers(lithium_protocol::PROJECT_IDENTITY)) {
+        return Err(Refusal::new("target_required", "Linking requires an existing folder and an updated destination."));
+    }
+    let remote = if register || (folder.is_none() && far.offers(lithium_protocol::PROJECT_IDENTITY)) {
+        String::new()
+    } else {
+        let Some(remote) = daemon.git().checkout_remote(std::path::Path::new(&project.folder)).await else {
+            return Err(Refusal::new(
+                "target_required",
+                "To link an existing project folder, pass register: true. Cloning requires a Git remote.",
+            ));
+        };
+        remote.url
     };
-    let asked = request::ProjectCheckout { remote: remote.url, folder };
+    let asked = request::ProjectCheckout { remote, folder, register, identity: project.identity };
     far.call(asked, None)
         .await
         .map_err(|_| {
@@ -821,7 +836,7 @@ fn starts_on(there: &Workspace, defaults: &Defaults) -> Option<(String, Selectio
     Some((ProxyConnection::preferred_agent(&there.proxies, &there.accounts, agent), started))
 }
 
-/// That machine's project of the repository `parent` works in.
+/// The project of `parent` on that machine.
 async fn matching(
     daemon: &Daemon,
     parent: &Thread,
@@ -830,18 +845,18 @@ async fn matching(
     projects: &[Project],
 ) -> Result<Project, Refusal> {
     let dropped = |_| Refusal::new("orchestration_error", format!("The link to {machine} dropped."));
-    match counterpart(daemon, &parent.folder(), far, projects).await.map_err(dropped)? {
+    match counterpart(daemon, parent.project(), far, projects).await.map_err(dropped)? {
         Counterpart::One(project) => Ok(project),
-        Counterpart::NoRepository => {
+        Counterpart::Unknown => {
             let message = format!(
-                "Pass target.projectId: this thread's folder has no repository to match on {machine}. Its projects: {}.",
+                "Pass target.projectId: this thread's project has no known folder on {machine}. Its projects: {}.",
                 named(projects)
             );
             Err(Refusal::new("target_required", message))
         }
         Counterpart::None => {
             let message = format!(
-                "No project on {machine} has this repository. Use project_checkout with environmentId and folder to \
+                "This project has no folder on {machine}. Use project_checkout with environmentId and folder to \
                  clone or register it, or pass target.projectId for another project. Its projects: {}.",
                 named(projects)
             );
@@ -849,7 +864,7 @@ async fn matching(
         }
         Counterpart::Several(several) => {
             let message = format!(
-                "Several projects on {machine} have this repository: {}. Pass target.projectId.",
+                "Several folders on {machine} belong to this project: {}. Pass target.projectId.",
                 named(&several)
             );
             Err(Refusal::new("invalid_request", message))
@@ -857,30 +872,41 @@ async fn matching(
     }
 }
 
-/// The far machine's project of the repository a folder here has.
+/// The project's folder on the destination machine.
 pub(crate) enum Counterpart {
     One(Project),
-    /// The folder here has none to go by.
-    NoRepository,
+    Unknown,
     None,
     Several(Vec<Project>),
 }
 
-/// Of `projects`, which are the far machine's, by the repository `folder` has here.
+/// Match the project even from a worktree. An independently added clone may be waiting on
+/// its first catalogue exchange. A Git hint never supersedes an established project relationship.
 pub(crate) async fn counterpart(
     daemon: &Daemon,
-    folder: &str,
+    project: ProjectId,
     far: &mut RemoteDaemon,
     projects: &[Project],
 ) -> io::Result<Counterpart> {
-    let Some(repository) = daemon.git().repository(std::path::Path::new(folder)).await else {
-        return Ok(Counterpart::NoRepository);
-    };
-    let listed: Vec<ProjectRepository> = far.call(request::Repositories {}, None).await?.unwrap_or_default();
-    let same = |project: &&Project| {
-        listed.iter().any(|of| of.project == project.id && of.repository.as_ref() == Some(&repository))
-    };
-    let matches: Vec<&Project> = projects.iter().filter(same).collect();
+    let Some(here) = daemon.project(project) else { return Ok(Counterpart::Unknown) };
+    let known = daemon.machines.matching_folders(project, &far.member);
+    let mut matches: Vec<_> = projects
+        .iter()
+        .filter(|p| known.contains(&p.id) || (here.identity.is_some() && here.identity == p.identity))
+        .collect();
+    if matches.is_empty() && projects.iter().any(|p| !here.linked || !p.linked) {
+        let Some(repository) = daemon.git().repository(std::path::Path::new(&here.folder)).await else {
+            return Ok(Counterpart::Unknown);
+        };
+        let listed: Vec<ProjectRepository> = far.call(request::Repositories {}, None).await?.unwrap_or_default();
+        matches = projects
+            .iter()
+            .filter(|p| {
+                (!here.linked || !p.linked)
+                    && listed.iter().any(|of| of.project == p.id && of.repository.as_ref() == Some(&repository))
+            })
+            .collect();
+    }
     Ok(match matches[..] {
         [project] => Counterpart::One(project.clone()),
         [] => Counterpart::None,

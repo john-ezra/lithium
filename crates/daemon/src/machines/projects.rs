@@ -11,7 +11,7 @@ use crate::projects::{ProjectSettings, Projects, SharedProject};
 use crate::workflows::Workflows;
 use lithium_protocol::machines::MachineAccess;
 use lithium_protocol::request::{EditProject, ProjectChange};
-use lithium_protocol::{Project, ProjectId, ProjectRepository};
+use lithium_protocol::{MemberId, Project, ProjectId, ProjectRepository, SendId};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -26,6 +26,9 @@ struct Checkout {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Definition {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<SendId>,
+    // Only an initial hint when independently added Git checkouts first meet.
     repository: Option<String>,
     folders: Vec<Checkout>,
     preferred: Option<Checkout>,
@@ -54,12 +57,14 @@ impl Definitions {
         });
     }
 
-    pub(super) fn repositories(&self, owner: PublicKey) -> impl Iterator<Item = (ProjectId, &String)> {
-        self.0.iter().filter_map(move |definition| Some((definition, definition.repository.as_ref()?))).flat_map(
-            move |(definition, repository)| {
-                definition.folders.iter().filter(move |at| at.owner == owner).map(move |at| (at.project, repository))
-            },
-        )
+    fn identities(&self, owner: PublicKey) -> impl Iterator<Item = (ProjectId, SendId)> + '_ {
+        self.0.iter().flat_map(move |definition| {
+            definition
+                .folders
+                .iter()
+                .filter(move |at| at.owner == owner)
+                .filter_map(|at| definition.identity.map(|identity| (at.project, identity)))
+        })
     }
 
     pub(super) fn register(&mut self, owner: PublicKey, projects: &[Project], repositories: &[ProjectRepository]) {
@@ -70,32 +75,28 @@ impl Definitions {
                 .iter()
                 .find(|entry| entry.project == project.id)
                 .and_then(|entry| entry.repository.as_deref());
-            let current = self.0.iter().position(|definition| definition.folders.contains(&at));
-            let matching =
-                repository.and_then(|repo| self.0.iter().position(|d| d.repository.as_deref() == Some(repo)));
-            if let Some(current) = current {
-                let held = &mut self.0[current];
-                // A Git lookup can fail temporarily. Do not split a known checkout on a missing answer.
-                if repository.is_none() || matching == Some(current) || (matching.is_none() && held.folders.len() == 1)
-                {
-                    if let Some(repo) = repository {
-                        if held.repository.as_deref() != Some(repo) {
-                            held.environment = environment::Sharing::default();
-                        }
-                        held.repository = Some(repo.to_owned());
-                    }
-                    held.adopt(at, project);
-                    continue;
-                }
-                self.retain(|known| known != &at);
+            // A cached listing can precede this machine's upgrade. The first live owner of an old
+            // definition supplies the ID, and all of its other owners adopt that one.
+            if let Some(known) = self.0.iter_mut().find(|d| d.folders.contains(&at)) {
+                known.identity = known.identity.or(project.identity);
+                known.adopt(at, project);
+                continue;
             }
-            let matching =
-                repository.and_then(|repo| self.0.iter_mut().find(|d| d.repository.as_deref() == Some(repo)));
-            if let Some(held) = matching {
+            let by_identity = project.identity.and_then(|id| self.0.iter().position(|d| d.identity == Some(id)));
+            let first = || {
+                let remote = repository.filter(|_| !project.linked)?;
+                let mut candidates = self.0.iter().enumerate().filter(|(_, d)| d.repository.as_deref() == Some(remote));
+                let (index, _) = candidates.next()?;
+                candidates.next().is_none().then_some(index)
+            };
+            if let Some(index) = by_identity.or_else(first) {
+                let held = &mut self.0[index];
+                held.identity = held.identity.or(project.identity);
                 held.folders.push(at);
                 held.adopt(at, project);
             } else {
                 self.0.push(Definition {
+                    identity: project.identity,
                     repository: repository.map(str::to_owned),
                     folders: vec![at],
                     preferred: (!project.checkout).then_some(at),
@@ -138,6 +139,22 @@ impl Definition {
 }
 
 impl Machines {
+    /// Limited members receive no catalogue. Use this machine's group record to recognize their checkouts.
+    pub(crate) fn matching_folders(&self, project: ProjectId, member: &MemberId) -> Vec<ProjectId> {
+        let (Ok(roster), Ok(key)) = (self.roster(), self.key()) else { return Vec::new() };
+        let Some(group) = roster.authority else { return Vec::new() };
+        let here = Checkout { owner: key.public(), project };
+        group
+            .projects
+            .0
+            .iter()
+            .filter(|d| d.folders.contains(&here))
+            .flat_map(|d| &d.folders)
+            .filter(|at| at.owner.member_id() == *member)
+            .map(|at| at.project)
+            .collect()
+    }
+
     pub(crate) fn attach_projects(&self, projects: &Arc<Projects>, workflows: &Arc<Workflows>) {
         let _ = self.project_view.set(Arc::downgrade(projects));
         let _ = self.workflows.set(workflows.clone());
@@ -157,8 +174,8 @@ impl Machines {
         }
         let Some(projects) = self.project_view.get().and_then(std::sync::Weak::upgrade) else { return };
         let Some(authority) = &roster.authority else { return };
-        let known = authority.projects.repositories(own).filter(|(project, _)| projects.get(*project).is_some());
-        if workflows.know(known.map(|(project, repository)| (project, repository.clone())).collect()) {
+        let known = authority.projects.identities(own).filter(|(project, _)| projects.get(*project).is_some());
+        if workflows.know(known.map(|(project, identity)| (project, identity.to_string())).collect()) {
             self.share_changes();
         }
     }
@@ -177,7 +194,24 @@ impl Machines {
                 for &at in definition.folders.iter().filter(|at| at.owner == own) {
                     let preferred = definition.preferred == Some(at);
                     let settings = definition.settings.clone();
-                    shared.insert(at.project, SharedProject { settings, preferred });
+                    shared.insert(at.project, SharedProject { identity: definition.identity, settings, preferred });
+                }
+            }
+        }
+        if self.standing().access.has_full_access() {
+            let changes = shared
+                .iter()
+                .filter_map(|(id, known)| {
+                    let previous = projects.get(*id)?.identity?;
+                    let identity = known.identity?;
+                    (previous != identity).then_some((previous, identity))
+                })
+                .collect::<Vec<_>>();
+            if !changes.is_empty() {
+                match self.linear.adopt(&changes) {
+                    Ok(true) => self.linear_changed(),
+                    Ok(false) => {}
+                    Err(why) => eprintln!("lithiumd: cannot associate the project's Linear teams: {why}"),
                 }
             }
         }
@@ -192,6 +226,8 @@ impl Machines {
             let at = Checkout { owner, project: project.id };
             if let Some(definition) = authority.projects.0.iter().find(|entry| entry.folders.contains(&at)) {
                 definition.settings.apply_to(project);
+                project.identity = definition.identity.or(project.identity);
+                project.linked |= definition.identity.is_some();
                 project.checkout = !eligible || definition.preferred != Some(at);
             }
         }

@@ -1,6 +1,4 @@
-//! Which projects are one: those its daemons say are of one repository, whichever machine each is on, and every
-//! machine's project of threads without one. A project's repository is what its daemon last said of it; until it says,
-//! the project is a group of its own.
+//! Group by project identity across machines. Only older listings need a repository lookup.
 
 use crate::daemons::{Offers, Ticket};
 use crate::machine::{Machine, ProjectAt, Roster};
@@ -18,6 +16,7 @@ pub const NO_PROJECT: &str = "No project";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GroupKey {
     Own(ProjectAt),
+    Project(lithium_protocol::SendId),
     Repository(Repository),
     /// The project that holds its machine's threads without a project; every machine's shares this key.
     NoProject,
@@ -54,6 +53,13 @@ impl Grouping {
     /// `offers` says each machine's folder for threads without a project.
     pub(crate) fn new(offers: Offers) -> Self {
         Self { record: Rc::default(), offers }
+    }
+
+    pub fn project_key(&self, at: ProjectAt, project: &Project) -> GroupKey {
+        if self.offers.scratch_is(at.machine, &project.folder) {
+            return GroupKey::NoProject;
+        }
+        project.identity.map_or_else(|| self.key_of(at, &project.folder), GroupKey::Project)
     }
 
     /// Of the project at `at`, whose folder is `folder`.
@@ -131,7 +137,7 @@ impl<'a> Group<'a> {
     pub fn title(&self) -> &'a str {
         match self.key {
             GroupKey::NoProject => NO_PROJECT,
-            GroupKey::Own(_) | GroupKey::Repository(_) => &self.first().1.title,
+            GroupKey::Own(_) | GroupKey::Repository(_) | GroupKey::Project(_) => &self.first().1.title,
         }
     }
 

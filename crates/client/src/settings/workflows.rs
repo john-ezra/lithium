@@ -484,7 +484,7 @@ impl<T: Copy + Eq> Workflows<T> {
         match &self.showing {
             Showing::List => {
                 if let Some(Sharing::Only(machine)) = sharing {
-                    let why = format!("These stay on {machine}, as the project has no Git remote to share them by.");
+                    let why = format!("These stay on {machine} until the project is linked.");
                     say(&mut lines, fit, &why);
                 }
                 lines.push(choice(WorkflowRow::Import, "Import a workflow", "From a file on this machine"));
