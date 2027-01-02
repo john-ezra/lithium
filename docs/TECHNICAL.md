@@ -805,7 +805,7 @@ An agent or a workflow that fails, a command the user does not allow, a file tha
 
 ### The result
 
-What the function given to `workflow` returns is the run's result: text or a number, shown to the user as the run's last message. After it may come a table of named values for a workflow that runs this one: `return report, {merged = true}`, or `return nil, {merged = true}` where there is nothing to read. Returning a table as the result, or [what cannot be a value](#running-another-workflow) in the table after it, fails the run.
+What the function given to `workflow` returns is the run's result: text or a number, shown to the user as the run's last message. After it may come a table of named values for a workflow that runs this one: `return report, {merged = true}`, or `return nil, {merged = true}` where there is nothing to read. Returning a table as the result, or anything after it but a table of [what can be a value](#running-another-workflow), fails the run. Lua's `gsub` gives a count after its text, so put a call to it in parentheses to return the text alone: `return (report:gsub("\n+", "\n"))`.
 
 - A workflow that runs this one is given exactly what was returned, and nothing where nothing was. It never sees what `say` showed. Return what its script needs to go on as values, such as whether the work succeeded, and leave the result for people to read: a script that looks for a word in it will misread it sooner or later.
 - Nobody else is given the values. They are dropped where a person, a schedule or an agent started the run, so say in the result whatever those should know.

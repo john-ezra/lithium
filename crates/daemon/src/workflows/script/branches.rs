@@ -225,13 +225,9 @@ impl<'a> Branches<'a> {
 /// By what the script's function returned.
 fn finished(mut returned: MultiValue) -> Result<Ending, String> {
     let result = result(returned.pop_front().unwrap_or(Value::Nil))?;
-    let values = match returned.pop_front().unwrap_or(Value::Nil) {
-        // `string.gsub` gives a count after its text, which a script that returns what it gives never meant.
-        Value::Integer(_) => None,
-        given => values::read(given).map_err(|why| {
-            format!("The workflow returned something after its result that no other workflow can be given: {why}.")
-        })?,
-    };
+    let values = values::read(returned.pop_front().unwrap_or(Value::Nil)).map_err(|why| {
+        format!("The workflow returned something after its result that no other workflow can be given: {why}.")
+    })?;
     Ok(Ending::Finished { result, values })
 }
 

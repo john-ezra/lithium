@@ -99,7 +99,10 @@ impl Reading {
         let named = pairs.into_iter().map(|(name, value)| Some((name.as_string()?.to_str().ok()?.to_owned(), value)));
         // In the order of their names, so that of two mistakes the same one is told each time.
         let Some(named) = named.collect::<Option<BTreeMap<String, Value>>>() else {
-            return Err(format!("{at} must be a list with no nil in it, or a table whose every name is text"));
+            return Err(match depth {
+                0 => format!("{NAMED}, and every name in it text"),
+                _ => format!("{at} must be a list with no nil in it, or a table whose every name is text"),
+            });
         };
         let mut values = Values::new();
         for (name, value) in named {
