@@ -74,7 +74,7 @@ impl Machines {
         let view = self.source(caller, &request)?;
         let mark = view.local.copies.get(&request.file).and_then(|copy| copy.at(request.token)).ok_or(CHANGED)?;
         let git = &self.environments.git;
-        view.verify(git).await?;
+        view.verify(self)?;
         let bytes = private_files::read(git, Path::new(&view.folder), &request.file).await?.ok_or(CHANGED)?;
         if mark.digest != digest(&bytes) {
             return Err(CHANGED.into());
@@ -197,7 +197,7 @@ impl Machines {
             {
                 return Ok((CONFLICT, None));
             }
-            view.verify(git).await?;
+            view.verify(self)?;
             written = Some(private_files::write(git, root, file, bytes.as_deref(), &incoming).await?);
         }
         let base = Mark { token: revision.token, digest: digest(&incoming) };
@@ -301,7 +301,7 @@ impl Machines {
         }
         let _guard = self.environments.editing(id).await;
         let mut view = self.environment_view(id, &self.roster()?)?;
-        let verified = view.verify(&self.environments.git).await.is_ok();
+        let verified = view.verify(self).is_ok();
         let mut offline = BTreeSet::new();
         for (file, mut observed) in dirty {
             if !view.shares(file) {

@@ -30,7 +30,7 @@ impl Machines {
             .ok_or(CHANGED.into())
     }
 
-    /// The daemon with full access waits for both checkouts to be registered under the same repository before asking
+    /// The daemon with full access waits for both checkouts to be registered under the same project before asking
     /// the hub.
     pub(crate) async fn assign_files(
         &self,
@@ -52,7 +52,7 @@ impl Machines {
             }
             self.limited_name(&to.member)?;
             if let Some(definition) = group.projects.0.iter().find(|definition| {
-                definition.repository.is_some()
+                definition.identity.is_some()
                     && [from, to].iter().all(|id| definition.folders.iter().any(|at| at.id() == **id))
             }) {
                 let expected = definition.environment.plan.clone();
@@ -196,7 +196,7 @@ impl Machines {
     async fn missing(self: &Arc<Self>, project: ProjectId) -> Result<BTreeMap<String, String>, String> {
         let _guard = self.environments.editing(project).await;
         let mut view = self.environment_view(project, &self.roster()?)?;
-        view.verify(&self.environments.git).await?;
+        view.verify(self)?;
         let mut offline = BTreeSet::new();
         let mut missing = BTreeMap::new();
         for file in view.sharing.plan.files.clone() {

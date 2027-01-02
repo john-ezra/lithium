@@ -493,6 +493,48 @@ fn with_another_machine(
     (run, folder, there)
 }
 
+/// A matching local project number and folder name on another machine can belong to unrelated work.
+#[test]
+fn a_workflow_reads_from_the_linked_project_even_with_no_git_and_a_namesake() {
+    let (here, far) = (SocketPath::new(), SocketPath::new());
+    let script = r#"workflow("Holds", {steps = {"Read"}}, function()
+        say(read("marker", {machine = "build-box"}))
+    end)"#;
+    let (run, folder) = holds(&here, Agents::new, &["Read"], script);
+    start_daemon_listening(&far, Agents::new(), "127.0.0.1:0".parse().unwrap());
+    let finished = run.block_on(async {
+        let mut other = Client::join(&far.0).await;
+        let decoy = far.folder().join("project");
+        other.call(request::AddProject { folder: decoy.to_str().unwrap().to_owned() }).await.unwrap();
+        std::fs::write(decoy.join("marker"), "unrelated").unwrap();
+        let target = far.folder().join("copy");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("marker"), "linked").unwrap();
+        let (code, address) = code_from(&far, "origin").await;
+        let pair =
+            MachinesRequest::Pair { access: None, name: "build-box".to_owned(), address, alternates: vec![], code };
+        assert_eq!(Client::ask_machines(&here.0, &pair).await, MachinesAnswer::Done);
+        let home = Client::join(&here.0)
+            .await
+            .workspace()
+            .await
+            .projects
+            .into_iter()
+            .find(|p| Path::new(&p.folder) == folder)
+            .unwrap();
+        let asked = request::ProjectCheckout {
+            identity: home.identity,
+            register: true,
+            remote: String::new(),
+            folder: Some(target.to_str().unwrap().to_owned()),
+        };
+        Client::join_on(&here.0, "build-box").await.call(asked).await.unwrap();
+        ended(&here, begin(&here, &folder, "go").await).await
+    });
+    assert!(run.stop());
+    assert_eq!(last_said(&finished), Some("linked"));
+}
+
 /// The run's daemon dies while the command runs on the other machine, which goes on with it.
 #[test]
 fn a_command_on_another_machine_runs_there_once_though_the_runs_daemon_restarts_meanwhile() {

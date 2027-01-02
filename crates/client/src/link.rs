@@ -1051,6 +1051,12 @@ fn unsupported(hello: &Hello, line: &ClientLine) -> Option<Replied> {
             Some(ask.replier(line.id).reply(Err(reason)))
         }
         ClientMessage::AddCheckout(ask)
+            if ask.register && !hello.capabilities.iter().any(|name| name == lithium_protocol::PROJECT_IDENTITY) =>
+        {
+            let reason = Failure::refused("Update Lithium on that machine to link an existing folder.");
+            Some(ask.replier(line.id).reply(Err(reason)))
+        }
+        ClientMessage::AddCheckout(ask)
             if !hello
                 .capabilities
                 .iter()

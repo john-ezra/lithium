@@ -204,7 +204,7 @@ impl Read for Listed {
             true => before.told.clone(),
             false => {
                 let list = list.read();
-                let groups = list.projects.iter().map(|(at, project)| (*at, grouping.key_of(*at, &project.folder)));
+                let groups = list.projects.iter().map(|(at, project)| (*at, grouping.project_key(*at, project)));
                 let groups = groups.collect();
                 let any_project = daemons.any_project();
                 Arc::new(Told { revisions, list, family: OnceLock::new(), groups, any_project })

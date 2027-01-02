@@ -8,7 +8,7 @@ use crate::machines::Standing;
 use crate::store::{Worktree, replace};
 use crate::thread::{ListChange, ListSender};
 use lithium_protocol::request::{ProjectChange, ProjectCheckout};
-use lithium_protocol::{Defaults, Project, ProjectAction, ProjectFolder, ProjectId, ProjectRepository};
+use lithium_protocol::{Defaults, Project, ProjectAction, ProjectFolder, ProjectId, ProjectRepository, SendId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
@@ -89,6 +89,7 @@ impl ProjectSettings {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct SharedProject {
+    pub(crate) identity: Option<SendId>,
     pub(crate) settings: ProjectSettings,
     pub(crate) preferred: bool,
 }
@@ -134,7 +135,19 @@ impl Projects {
         let mut held = ProjectsFile::read(&path)?;
         // So that the first listing already says which folders are gone.
         held.missing = held.projects.iter().filter(|kept| !is_there(&kept.folder)).map(|kept| kept.id).collect();
-        Ok(Self { path, held: Mutex::new(held), registration: Mutex::new(()), list, standing })
+        let projects = Self { path, held: Mutex::new(held), registration: Mutex::new(()), list, standing };
+        {
+            let mut held = projects.lock();
+            if held.projects.iter().any(|project| project.identity.is_none()) {
+                for project in &mut held.projects {
+                    if project.identity.is_none() {
+                        project.identity = Some(SendId::new()?);
+                    }
+                }
+                projects.write(&held)?;
+            }
+        }
+        Ok(projects)
     }
 
     fn cannot_host(&self) -> bool {
@@ -145,6 +158,8 @@ impl Projects {
         let Some(shared) = held.shared.get(&kept.id) else { return self.local_project(held, kept) };
         let mut project = kept.clone();
         shared.settings.apply_to(&mut project);
+        project.identity = shared.identity.or(project.identity);
+        project.linked |= shared.identity.is_some();
         project.checkout = !shared.preferred || self.cannot_host();
         project.missing = held.missing.contains(&kept.id);
         project
@@ -185,6 +200,20 @@ impl Projects {
 
     pub(crate) fn apply(&self, shared: BTreeMap<ProjectId, SharedProject>) {
         let mut held = self.lock();
+        // Keep the association even with no hub, after leaving the group or after a Git remote changes.
+        let mut changed = false;
+        for project in &mut held.projects {
+            if let Some(identity) = shared.get(&project.id).and_then(|record| record.identity)
+                && (project.identity != Some(identity) || !project.linked)
+            {
+                project.identity = Some(identity);
+                project.linked = true;
+                changed = true;
+            }
+        }
+        if changed && let Err(error) = self.write(&held) {
+            eprintln!("lithiumd: could not save project identities: {error}");
+        }
         let previous = std::mem::replace(&mut held.shared, shared);
         for project in &held.projects {
             if previous.get(&project.id) != held.shared.get(&project.id) {
@@ -221,23 +250,38 @@ impl Projects {
     /// Each of `folders` must be absolute, with its links resolved. The file keeps a new project before it is told of,
     /// and where it cannot, none is made. With the list's number that holds them all.
     pub(crate) fn of_folders<'a>(&self, folders: impl IntoIterator<Item = &'a str>) -> io::Result<(Vec<Project>, u64)> {
-        self.titled(folders.into_iter().map(|folder| (folder, title_of(folder))))
+        self.titled(folders.into_iter().map(|folder| (folder, title_of(folder))), None)
     }
 
     pub(crate) fn of_folder_titled(&self, folder: &str, title: &str) -> io::Result<(Project, u64)> {
-        self.titled([(folder, title.to_owned())]).map(|(mut found, listed)| (found.remove(0), listed))
+        self.titled([(folder, title.to_owned())], None).map(|(mut found, listed)| (found.remove(0), listed))
     }
 
-    fn titled<'a>(&self, folders: impl IntoIterator<Item = (&'a str, String)>) -> io::Result<(Vec<Project>, u64)> {
+    fn titled<'a>(
+        &self,
+        folders: impl IntoIterator<Item = (&'a str, String)>,
+        identity: Option<SendId>,
+    ) -> io::Result<(Vec<Project>, u64)> {
         let mut held = self.lock();
         let (mut found, mut made) = (Vec::new(), Vec::new());
         let mut next = held.next;
         for (folder, title) in folders {
             let had = held.projects.iter().chain(&made).find(|project| project.folder == folder).cloned();
-            let project = had.unwrap_or_else(|| {
+            let project = if let Some(project) = had {
+                let known = self.listed_as(&held, &project);
+                if identity.is_some() && identity != known.identity {
+                    return Err(io::Error::other("This folder already belongs to another project."));
+                }
+                project
+            } else {
                 let (folder, added) = (folder.to_owned(), Some(now()));
                 let project = Project {
                     id: ProjectId(next),
+                    identity: Some(match identity {
+                        Some(held) => held,
+                        None => SendId::new()?,
+                    }),
+                    linked: identity.is_some(),
                     title,
                     folder,
                     added,
@@ -250,7 +294,7 @@ impl Projects {
                 next += 1;
                 made.push(project.clone());
                 project
-            });
+            };
             found.push(self.listed_as(&held, &project));
         }
         if made.is_empty() {
@@ -285,6 +329,28 @@ impl Projects {
             .map_err(|error| format!("the daemon cannot keep the project: {error}"))
     }
 
+    /// The caller has resolved the path, which must name an existing folder.
+    pub(crate) fn register_linked(&self, folder: &str, identity: SendId) -> Result<(ProjectId, u64), String> {
+        self.standing.borrow().require_agents()?;
+        self.titled([(folder, title_of(folder))], Some(identity))
+            .map(|(found, listed)| (found[0].id, listed))
+            .map_err(|error| format!("The daemon cannot register the folder: {error}"))
+    }
+
+    pub(crate) async fn link_existing(
+        self: &Arc<Self>,
+        folder: String,
+        identity: Option<SendId>,
+    ) -> Result<Cloned, String> {
+        let identity = identity.ok_or("Update Lithium on the source machine before linking an existing folder.")?;
+        self.off("linking the folder", move |projects| {
+            let folder = resolve_folder(&typed_folder(&folder)?)?;
+            let (project, listed) = projects.register_linked(&folder, identity)?;
+            Ok(Cloned { at: ProjectFolder { project, folder: folder.clone() }, top: folder, new: false, listed })
+        })
+        .await
+    }
+
     pub(crate) async fn checkout(
         self: &Arc<Self>,
         git: &Git,
@@ -292,6 +358,15 @@ impl Projects {
     ) -> Result<(Vec<ProjectFolder>, u64), String> {
         self.standing.borrow().require_agents()?;
         let Some(folder) = asked.folder else {
+            if let Some(identity) = asked.identity {
+                let (all, listed) = self.listed(|| self.list.count());
+                let matches = all
+                    .into_iter()
+                    .filter(|p| p.identity == Some(identity))
+                    .map(|project| ProjectFolder { project: project.id, folder: project.folder })
+                    .collect();
+                return Ok((matches, listed));
+            }
             let remote = given_remote(&asked.remote)?;
             let matches = self.repositories(git).await.into_iter().filter_map(|entry| {
                 if entry.repository.as_ref() != Some(&remote.repository) {
@@ -302,7 +377,11 @@ impl Projects {
             });
             return Ok((matches.collect(), self.list.count()));
         };
-        let cloned = self.clone_from(git, &asked.remote, None, folder, &Stopping::never(), &|_| {}).await?;
+        let cloned = if asked.register {
+            self.link_existing(folder, asked.identity).await?
+        } else {
+            self.clone_from(git, &asked.remote, None, (folder, asked.identity), &Stopping::never(), &|_| {}).await?
+        };
         Ok((vec![cloned.at], cloned.listed))
     }
 
@@ -313,7 +392,7 @@ impl Projects {
         git: &Git,
         remote: &str,
         within: Option<&str>,
-        folder: String,
+        (folder, identity): (String, Option<SendId>),
         stop: &Stopping,
         say: &(dyn Fn(String) + Sync),
     ) -> Result<Cloned, String> {
@@ -333,7 +412,10 @@ impl Projects {
                         format!("The repository is in {top}, but its default branch has no {within} folder.")
                     })?,
             };
-            let (project, listed) = projects.register(&folder)?;
+            let (project, listed) = match identity {
+                Some(identity) => projects.register_linked(&folder, identity)?,
+                None => projects.register(&folder)?,
+            };
             Ok(Cloned { at: ProjectFolder { project, folder }, top, new, listed })
         })
         .await

@@ -64,6 +64,8 @@ async fn add_checkout(worker: bool) {
 
     let mut initiator = if worker { here } else { Client::join(&far.0).await };
     let asked = request::AddCheckout {
+        identity: given.identity,
+        register: false,
         assign_to,
         remote: given.remote,
         within: given.within,

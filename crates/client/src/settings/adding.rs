@@ -24,6 +24,7 @@ pub enum Add {
     Open(ProjectAt),
     To(Machine),
     Folder,
+    Register,
     Setup,
     /// The files the project shares already, all of them or none.
     Shared,
@@ -78,14 +79,13 @@ pub struct Offer {
 }
 
 /// The machines that take work, are up and have no checkout of the project, where a checkout of it is up to add it
-/// from, which comes with them: the preferred one first. A project without a Git remote is not one that another machine
-/// can clone, so there are none for it.
+/// from, which comes with them: the preferred one first.
 pub fn targets<'a>(
     group: &Group<'a>,
     roster: &Roster,
     up: &dyn Fn(Machine) -> bool,
 ) -> Option<((ProjectAt, &'a Project), Vec<Machine>)> {
-    if !matches!(group.key, GroupKey::Repository(_)) {
+    if !matches!(group.key, GroupKey::Project(_) | GroupKey::Repository(_)) {
         return None;
     }
     let from = group.members().find(|(at, _)| !roster.is_limited(at.machine) && up(at.machine))?;
@@ -112,6 +112,7 @@ pub struct Adding<T> {
     /// What the checkout it is added from says of itself.
     source: Option<(CheckoutId, ProjectSource)>,
     folder: String,
+    register: bool,
     /// The folder, while it is typed.
     input: Option<Input>,
     sets_up: bool,
@@ -143,6 +144,7 @@ impl<T: Copy + Eq> Adding<T> {
             to: 0,
             source: None,
             folder: String::new(),
+            register: false,
             input: None,
             sets_up: offer.setup.is_some(),
             shared: Vec::new(),
@@ -208,10 +210,12 @@ impl<T: Copy + Eq> Adding<T> {
                     .collect();
                 self.source = status.source.clone().map(|source| (status.here.clone(), source));
                 self.folder = self.source.as_ref().map(|(_, source)| source.folder.clone()).unwrap_or_default();
+                self.register = self.source.as_ref().is_some_and(|(_, source)| source.remote.is_empty());
+                if self.register {
+                    self.sets_up = false;
+                }
                 Stage::Choosing(self.source.is_none().then(|| {
-                    "Another machine cannot clone this project. Check that its Git remote is an https:// or git@ \
-                     address, and that Lithium is up to date on the machine that has it."
-                        .to_owned()
+                    "Update Lithium on the machine that has the project to link an existing folder.".to_owned()
                 }))
             }
             (_, Some(Response::Refused(why) | Response::Machines(MachinesResponse::Unanswered(why)))) => failed(why),
@@ -309,6 +313,16 @@ impl<T: Copy + Eq> Adding<T> {
                 *cursor = Some(Add::Folder);
                 return Step::Anew;
             }
+            Add::Register => {
+                if self
+                    .source
+                    .as_ref()
+                    .is_some_and(|(_, source)| source.identity.is_some() && !source.remote.is_empty())
+                {
+                    self.register = !self.register;
+                    self.sets_up = !self.register && self.offer.setup.is_some();
+                }
+            }
             Add::Setup => self.sets_up = !self.sets_up,
             Add::Shared => {
                 self.takes_part = !self.takes_part;
@@ -336,6 +350,8 @@ impl<T: Copy + Eq> Adding<T> {
         let files: BTreeSet<_> = self.files.iter().filter(|(_, comes)| *comes).map(|(path, _)| path.clone()).collect();
         AddCheckout {
             assign_to: None,
+            identity: source.identity,
+            register: self.register,
             remote: source.remote,
             within: source.within,
             folder: self.folder.clone(),
@@ -364,7 +380,7 @@ impl<T: Copy + Eq> Adding<T> {
             Add::Go => Some("add"),
             Add::To(_) => Some("choose"),
             Add::Folder => Some("change"),
-            Add::Setup | Add::Shared | Add::File(_) => Some("toggle"),
+            Add::Register | Add::Setup | Add::Shared | Add::File(_) => Some("toggle"),
             Add::Stop => Some("stop"),
             Add::Start => Some("start"),
             Add::Open(_) | Add::Submit | Add::Back => None,
@@ -381,10 +397,11 @@ impl<T: Copy + Eq> Adding<T> {
         Some(vec![
             InputRow::Heading(format!("Folder on {}", self.target().name)),
             InputRow::Field { typed, placeholder: None },
-            InputRow::Help(
-                "The repository goes in this folder itself, which is made if it is not there. ~ is the home folder."
-                    .into(),
-            ),
+            InputRow::Help(if self.register {
+                "Choose an existing folder that holds this project. ~ is the home folder.".into()
+            } else {
+                "The repository goes in this folder itself, which is made if needed. ~ is the home folder.".into()
+            }),
         ])
     }
 
@@ -437,13 +454,23 @@ impl<T: Copy + Eq> Adding<T> {
         said: &dyn Fn(&str) -> Vec<Line<A>>,
     ) {
         let machine = &self.target().name;
-        lines.push(choice(Add::Go, &format!("Add to {machine}"), "Clone the repository there and set it up", false));
+        let how =
+            if self.register { "Link the existing project folder" } else { "Clone the repository there and set it up" };
+        lines.push(choice(Add::Go, &format!("Add to {machine}"), how, false));
         lines.push(Line::Heading("Machine".into()));
         for (at, target) in self.offer.targets.iter().enumerate() {
             lines.push(choice(Add::To(target.machine), &beginning(&target.name), "", at == self.to));
         }
         lines.push(Line::Heading("Folder".into()));
         lines.push(choice(Add::Folder, &self.folder, "", false));
+        if self.source.as_ref().is_some_and(|(_, source)| source.identity.is_some() && !source.remote.is_empty()) {
+            lines.push(choice(
+                Add::Register,
+                "Use existing folder",
+                "Link it without cloning or checking Git",
+                self.register,
+            ));
+        }
         if let Some(setup) = &self.offer.setup {
             lines.push(Line::Heading("Setup command".into()));
             lines.push(choice(Add::Setup, "Run it there", setup, self.sets_up));
@@ -452,10 +479,7 @@ impl<T: Copy + Eq> Adding<T> {
             return;
         }
         lines.push(Line::Heading("Private files".into()));
-        lines.extend(said(
-            "Git ignores these, so a clone leaves them out. Each one chosen is shared, and stays the same on every \
-             machine that takes part.",
-        ));
+        lines.extend(said("Each file chosen is shared and stays the same on every machine that takes part."));
         if !self.shared.is_empty() {
             lines.push(choice(Add::Shared, "Files shared already", &self.shared.join(", "), self.takes_part));
         }

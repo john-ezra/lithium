@@ -228,6 +228,8 @@ fn a_reply_at_a_streams_first_count_waits_for_its_opening() {
 
 fn holding(project: ProjectId) -> Workspace {
     let project = Project {
+        identity: None,
+        linked: false,
         id: project,
         title: "project".to_owned(),
         folder: "/work/project".to_owned(),

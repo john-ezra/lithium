@@ -14,9 +14,9 @@ pub(crate) use asked::answer;
 pub(crate) use api::{Api, Reason, Refusal};
 
 use crate::projects::now;
-use lithium_protocol::ProjectRepository;
 use lithium_protocol::machines::{RECOVERED_REMOVAL, latest_group_time};
 use lithium_protocol::{Binding, LinearStatus, ProjectId, Team};
+use lithium_protocol::{Project, SendId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -29,7 +29,7 @@ use std::time::Duration;
 pub const ENDPOINT: &str = "https://api.linear.app/graphql";
 
 const FORMAT: &str = "lithium-linear";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const LEGACY: u64 = 1;
 const CONFLICT: u64 = 2;
 
@@ -52,7 +52,7 @@ struct LinearFile {
     version: u32,
     #[serde(flatten)]
     shared: Shared,
-    // Only projects without a matching remote. Project numbers never cross a group connection.
+    // Before project identities, folders without a remote stored a local selection here.
     projects: Vec<Binding>,
 }
 
@@ -139,14 +139,12 @@ impl Shared {
 }
 
 impl LinearFile {
-    fn bindings(&self, projects: &[ProjectRepository]) -> Vec<Binding> {
+    fn bindings(&self, projects: &[Project]) -> Vec<Binding> {
         let mut bindings = Vec::new();
         for entry in projects {
-            let project = entry.project;
-            let teams = match &entry.repository {
-                Some(repository) => self.shared.repositories.get(repository).map(|choice| &choice.teams),
-                None => self.projects.iter().find(|b| b.project == project).map(|b| &b.teams),
-            };
+            let project = entry.id;
+            let teams =
+                entry.identity.and_then(|id| self.shared.repositories.get(&id.to_string())).map(|choice| &choice.teams);
             if let Some(teams) = teams.filter(|teams| !teams.is_empty()) {
                 bindings.push(Binding { project, teams: teams.clone() });
             }
@@ -223,7 +221,7 @@ impl Linear {
             Ok(bytes) => bytes,
         };
         let mut kept: LinearFile = serde_json::from_slice(&bytes).map_err(|_| unreadable())?;
-        if kept.format != FORMAT || !matches!(kept.version, 1 | VERSION) {
+        if kept.format != FORMAT || !matches!(kept.version, 1..=VERSION) {
             return Err(unreadable());
         }
         kept.shared.repair_timestamps();
@@ -244,19 +242,45 @@ impl Linear {
         if kept.version == VERSION {
             return Ok(());
         }
+        if kept.version == 1 {
+            kept.shared.stamp = LEGACY;
+            kept.shared.reset = LEGACY;
+        }
         kept.version = VERSION;
-        kept.shared.stamp = LEGACY;
-        kept.shared.reset = LEGACY;
+        let mut choices = BTreeMap::new();
         for binding in std::mem::take(&mut kept.projects) {
-            let Some(project) = daemon.project(binding.project) else { continue };
-            match daemon.git().repository(std::path::Path::new(&project.folder)).await {
-                Some(repo) => {
-                    kept.shared.repositories.insert(repo, Choice { stamp: LEGACY, teams: binding.teams });
-                }
-                None => kept.projects.push(binding),
+            if let Some(identity) = daemon.project(binding.project).and_then(|p| p.identity) {
+                choices.insert(identity.to_string(), Choice { stamp: LEGACY, teams: binding.teams });
             }
         }
+        if !kept.shared.repositories.is_empty() {
+            for entry in daemon.projects().repositories(daemon.git()).await {
+                let Some(identity) = daemon.project(entry.project).and_then(|p| p.identity) else { continue };
+                if let Some(choice) = entry.repository.and_then(|remote| kept.shared.repositories.get(&remote)) {
+                    choices.insert(identity.to_string(), choice.clone());
+                }
+            }
+        }
+        kept.shared.repositories.extend(choices);
         self.write(&kept)
+    }
+
+    /// A folder with choices of its own has joined a project. Keep the newer choice as for any other exchange.
+    pub(crate) fn adopt(&self, changes: &[(SendId, SendId)]) -> Result<bool, String> {
+        let _writing = self.writing.lock().expect("the file's writer is consistent");
+        let mut kept = self.read()?;
+        let mut changed = false;
+        for (previous, identity) in changes {
+            let Some(choice) = kept.shared.repositories.get(&previous.to_string()).cloned() else { continue };
+            if kept.shared.repositories.get(&identity.to_string()).is_none_or(|held| *held < choice) {
+                kept.shared.repositories.insert(identity.to_string(), choice);
+                changed = true;
+            }
+        }
+        if changed {
+            self.write(&kept)?;
+        }
+        Ok(changed)
     }
 
     pub(crate) fn key_generation(&self) -> Option<u64> {
@@ -291,7 +315,7 @@ impl Linear {
         Ok(true)
     }
 
-    pub(crate) fn connected(&self, projects: &[ProjectRepository]) -> Result<LinearConnection, Refusal> {
+    pub(crate) fn connected(&self, projects: &[Project]) -> Result<LinearConnection, Refusal> {
         self.require_access().map_err(|detail| Refusal { reason: Reason::Unauthenticated, detail })?;
         let kept = self.read().map_err(Refusal::failed)?;
         if kept.shared.stamp == CONFLICT {
@@ -322,7 +346,7 @@ impl Linear {
     }
 
     /// Asks Linear who the key is.
-    pub(crate) fn status(&self, projects: &[ProjectRepository]) -> LinearStatus {
+    pub(crate) fn status(&self, projects: &[Project]) -> LinearStatus {
         if let Err(detail) = self.require_access() {
             return LinearStatus { detail: Some(detail), ..LinearStatus::default() };
         }
@@ -341,7 +365,7 @@ impl Linear {
         status
     }
 
-    pub(crate) fn connect(&self, key: &str, projects: &[ProjectRepository]) -> Result<LinearStatus, String> {
+    pub(crate) fn connect(&self, key: &str, projects: &[Project]) -> Result<LinearStatus, String> {
         self.require_access()?;
         let key = key.trim();
         if key.is_empty() || key.chars().count() > LONGEST_KEY {
@@ -391,9 +415,9 @@ impl Linear {
         Ok(LinearStatus::default())
     }
 
-    pub(crate) fn bind(&self, entry: &ProjectRepository, teams: Vec<String>) -> Result<(), String> {
+    pub(crate) fn bind(&self, entry: &Project, teams: Vec<String>) -> Result<(), String> {
         self.require_access()?;
-        let project = entry.project;
+        let identity = entry.identity.ok_or("This project has no identity.")?.to_string();
         let _writing = self.writing.lock().expect("the file's writer is consistent");
         let mut kept = self.read()?;
         if kept.shared.key.is_none() || kept.shared.stamp == CONFLICT {
@@ -405,15 +429,9 @@ impl Linear {
                 keys.push(team);
             }
         }
-        kept.projects.retain(|binding| binding.project != project);
-        if let Some(repo) = &entry.repository {
-            let choices = &mut kept.shared.repositories;
-            let stamp = next(choices.get(repo).map_or(0, |choice| choice.stamp));
-            choices.insert(repo.clone(), Choice { stamp, teams: keys });
-        } else if !keys.is_empty() {
-            kept.projects.push(Binding { project, teams: keys });
-            kept.projects.sort_by_key(|binding| binding.project);
-        }
+        let choices = &mut kept.shared.repositories;
+        let stamp = next(choices.get(&identity).map_or(0, |choice| choice.stamp));
+        choices.insert(identity, Choice { stamp, teams: keys });
         self.write(&kept).map_err(|_| "The project binding could not be saved.".to_owned())
     }
 }
