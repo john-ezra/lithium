@@ -233,7 +233,7 @@ mod tests {
             title: None,
             worktree: true,
             role: None,
-            agent: None,
+            agent: delegation::TaskAgent::Parents,
             model: Default::default(),
             mode: None,
             plan: None,

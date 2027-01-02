@@ -528,6 +528,7 @@ You can follow a script without knowing Lua. Look for these words:
 | `run("npm test")` | Lithium runs that command. |
 | `read("report.md")` | Lithium reads that file. |
 | `{machine = "build-box"}` after a command or a file | It is run, or read, on that machine of your [group](MACHINES.md). |
+| `machine = "build-box"` in an `agent{...}` | The agent works on that machine. |
 | `ask{...}` | The run waits for your answer. |
 | `for _ = 1, 3 do` | What follows repeats, at most three times. |
 | `error(...)` | The run ends as failed. |
@@ -567,7 +568,7 @@ You can resume a thread's last run only, and only if it failed. One you stopped,
 
 #### If the daemon restarts
 
-The run goes on by itself. Lithium keeps the result of every agent, command, and answer, so nothing that had finished is done twice. Work that was cut off starts again: an agent gets its brief again in the same conversation, unless it had already handed in the verdict it was asked for, and a command runs again from its beginning. A command on [another machine](#working-on-another-machine) was not cut off, and is waited for. If a command would do harm run twice, such as one that sends an email, tell the agent that writes the workflow. A question you had not answered is asked again.
+The run goes on by itself. Lithium keeps the result of every agent, command, and answer, so nothing that had finished is done twice. Work that was cut off starts again: an agent gets its brief again in the same conversation, unless it had already handed in the verdict it was asked for, and a command runs again from its beginning. A command or an agent on [another machine](#working-on-another-machine) was not cut off, and is waited for. If a command would do harm run twice, such as one that sends an email, tell the agent that writes the workflow. A question you had not answered is asked again.
 
 #### Limits
 
@@ -583,13 +584,15 @@ A script can read files in the thread's folder without asking, and none outside 
 
 ### Working on another machine
 
-In a [group](MACHINES.md), a workflow can run a command or read a file on another machine. Ask for it by the machine's name: "then run the tests on build-box too." The machine must be one that runs work, a Worker or a Both, and needs the project: [add the project to it](MACHINES.md#cloning-a-project-to-another-machine) first.
+In a [group](MACHINES.md), a workflow can start an agent, run a command, or read a file on another machine. Ask for it by the machine's name: "then run the tests on build-box too," or "have an agent on build-box fix what fails there." The machine must be one that runs work, a Worker or a Both, and needs the project: [add the project to it](MACHINES.md#cloning-a-project-to-another-machine) first.
 
-The command runs in that machine's own copy of the project, in the project's folder as it is there. Lithium sends the command and brings back what it printed, and copies no files between the two. So a change made on one machine reaches the other only if the workflow moves it, usually with Git: commit and push on the first, fetch on the second. Installed packages and other files Git ignores belong to each machine.
+The command runs, and the agent works, in that machine's own copy of the project, in the project's folder as it is there. Lithium sends the command and brings back what it printed, gives the agent its brief and brings back its reply, and copies no files between the two. So a change made on one machine reaches the other only if the workflow moves it, usually with Git: commit and push on the first, fetch on the second. Installed packages and other files Git ignores belong to each machine.
 
 You are asked before each command unless the run has **Full access**, and the request names the machine. **Allow for session** covers that command on that machine.
 
-If the link between the machines drops, the command keeps running and the run picks up its result when the link is back. The same is true if Lithium restarts on the machine running the workflow. If it restarts on the other machine, the command starts again from its beginning.
+An agent on another machine gets the permissions you gave the run's thread, as the run's other agents do. It runs on the agent and model a new thread of the project would start on there, unless the workflow names others. **Agents** in **Details** lists it with its machine's name. A workflow cannot yet ask such an agent for a fixed verdict, only for its reply. Have the check that decides be a command, on either machine, or an agent on the machine that runs the workflow.
+
+If the link between the machines drops, the command or the agent keeps working and the run picks up its result when the link is back. The same is true if Lithium restarts on the machine running the workflow. If it restarts on the other machine, a command starts again from its beginning. An agent there was cut off, so the run fails unless the script says otherwise: [resume it](#resuming-a-failed-run), and the agent gets its brief again in the same conversation.
 
 ### Sharing workflows
 
