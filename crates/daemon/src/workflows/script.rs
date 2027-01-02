@@ -95,6 +95,11 @@ pub(crate) struct AgentCall {
     /// not, as in the records of runs from before it could.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) answer: Option<Shape>,
+    /// The machine the agent works on, as the group names it on the run's machine: where a new one starts, or where
+    /// `thread` is. None is the run's own. Left out of the digest where it is none, as in the records of runs from
+    /// before a call could name one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) machine: Option<String>,
 }
 
 impl AgentCall {
@@ -111,6 +116,10 @@ pub(crate) enum Answer {
     Agent {
         reply: String,
         thread: ThreadId,
+        /// The machine `thread` is of, where that is another than the run's. Threads are numbered by each machine
+        /// alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
         /// In the shape the script asked for, where it asked for one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         answer: Option<serde_json::Value>,
@@ -450,10 +459,15 @@ fn read_call(name: &str, first: Value, second: Value) -> Result<Asked, String> {
             })
         }
         _ => {
-            const TAKES: [&str; 7] = ["brief", "answer", "thread", "agent", "model", "options", "title"];
+            const TAKES: [&str; 8] = ["brief", "answer", "thread", "machine", "agent", "model", "options", "title"];
             let asked = Fields::new("agent", table(first)?, &TAKES)?;
             let brief = asked.text("brief")?.filter(|brief| !brief.trim().is_empty());
             let brief = brief.ok_or("agent needs a brief, which is the message the agent is given")?;
+            let machine = asked.text("machine")?;
+            if machine.as_ref().is_some_and(|machine| machine.trim().is_empty()) {
+                return Err("agent's machine is the name of a machine of the group, and this one is empty".to_owned());
+            }
+            let (thread, there) = asked.thread("thread")?.unzip();
             let options = match asked.value("options")? {
                 Value::Nil => None,
                 Value::Table(options) => {
@@ -464,12 +478,13 @@ fn read_call(name: &str, first: Value, second: Value) -> Result<Asked, String> {
             };
             let call = AgentCall {
                 brief,
-                thread: asked.thread("thread")?,
+                thread,
                 agent: asked.text("agent")?,
                 model: asked.text("model")?,
                 options,
                 title: asked.text("title")?,
                 answer: asked.shape("answer")?,
+                machine,
             };
             let chosen = call.agent.is_some() || call.model.is_some() || call.options.is_some() || call.title.is_some();
             if call.runs_a_workflow() {
@@ -477,16 +492,27 @@ fn read_call(name: &str, first: Value, second: Value) -> Result<Asked, String> {
                     "agent starts an agent. Use run_workflow{name = \"...\", task = \"...\"} for a workflow".to_owned()
                 );
             }
-            if call.thread.is_some() && chosen {
+            if call.thread.is_some() && (chosen || call.machine.is_some()) {
                 return Err(
-                    "agent takes only brief and answer with thread: a thread keeps the agent, model and title it started \
-                            with"
+                    "agent takes only brief and answer with thread: a thread keeps the machine, agent, model and title it \
+                     started with"
                         .to_owned(),
                 );
             }
-            Call::Agent(call)
+            // A thread names its own machine, which the script cannot say beside it.
+            Call::Agent(AgentCall { machine: call.machine.or(there.flatten()), ..call })
         }
     }))
+}
+
+/// How a script holds the thread of an agent it started, which is text it passes on and never reads: the thread's
+/// number, and after an `@` the name of its machine where that is another than the run's. A thread of the run's own
+/// machine is so written as it was before a thread could be of another, and the records of runs from then still read.
+pub(super) fn handle(thread: ThreadId, machine: Option<&str>) -> String {
+    match machine {
+        Some(machine) => format!("{}@{machine}", thread.0),
+        None => thread.0.to_string(),
+    }
 }
 
 /// A table of named fields. One it does not take is refused by name, since a misspelled one would otherwise do nothing
@@ -542,10 +568,16 @@ impl Fields {
         }
     }
 
-    fn thread(&self, key: &str) -> Result<Option<ThreadId>, String> {
+    /// With the machine it is of, where [`handle`] wrote one.
+    fn thread(&self, key: &str) -> Result<Option<(ThreadId, Option<String>)>, String> {
         let wrong = format!("{}: {key} is the thread of an earlier agent's answer, as first.thread", self.of);
-        let Some(thread) = self.text(key).map_err(|_| wrong.clone())? else { return Ok(None) };
-        thread.parse().map(|id| Some(ThreadId(id))).map_err(|_| wrong)
+        let Some(held) = self.text(key).map_err(|_| wrong.clone())? else { return Ok(None) };
+        let (number, machine) = match held.split_once('@') {
+            Some((_, "")) => return Err(wrong),
+            Some((number, machine)) => (number, Some(machine.to_owned())),
+            None => (&*held, None),
+        };
+        number.parse().map(|id| Some((ThreadId(id), machine))).map_err(|_| wrong)
     }
 
     fn shape(&self, key: &str) -> Result<Option<Shape>, String> {

@@ -5,7 +5,7 @@
 //! The daemon reaches a thread there as any client of that machine does, with the requests a client sends, so
 //! that machine keeps the thread and decides what it takes.
 
-use super::{DelegationRequest, Questions, Refusal, inline, kept, result, title};
+use super::{DelegationRequest, Questions, Refusal, TaskAgent, inline, kept, result, send_id_of, title};
 use crate::connection::{Lines, Writer};
 use crate::daemon::Daemon;
 use crate::machines::{Machines, NoAgentWork, NoLink};
@@ -13,11 +13,11 @@ use crate::store::Store;
 use crate::thread::{TaskStart, Thread};
 use lithium_protocol::runs::ListedThread;
 use lithium_protocol::{
-    ARCHIVE_SUBAGENTS, Call, ClientLine, ClientMessage, Commits, DaemonLine, Delivered, Ended, Failure, FailureKind,
-    Hello, Incoming, ItemId, Joined, MemberId, ModelList, OrganizeAction, Project, ProjectFolder, ProjectId,
-    ProjectRepository, Reads, Reply, RequestId, Selection, SendId, Source, StreamNumbers, Streamed, Subscription, Task,
-    TaskOutcome, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadUpdate, WORKFLOW_AGENT, Workspace,
-    WorkspaceUpdate, decode, request,
+    ARCHIVE_SUBAGENTS, Call, ClientLine, ClientMessage, Commits, DaemonLine, DefaultModel, Defaults, Delivered, Ended,
+    Failure, FailureKind, Hello, Incoming, ItemId, Joined, MemberId, ModelList, OrganizeAction, Project, ProjectFolder,
+    ProjectId, ProjectRepository, ProxyConnection, Reads, RememberedChoice, Reply, RequestId, Selection, SendId, Source,
+    StreamNumbers, Streamed, Subscription, Task, TaskOutcome, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId,
+    ThreadUpdate, WORKFLOW_AGENT, Workspace, WorkspaceUpdate, decode, request,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::io;
@@ -455,25 +455,36 @@ impl Reached {
     /// task has ended, starts a new task as one to a child on this machine does, followed to its end as the first was.
     /// Only this machine can make it one, since the thread's parent is here.
     pub(crate) async fn send(
-        mut self,
+        self,
         daemon: &Daemon,
         parent: &Arc<Thread>,
         text: String,
         steer: Option<ItemId>,
         restart: bool,
     ) -> Result<Option<(Delivered, Option<u32>)>, Refusal> {
-        let unsent =
-            |why: io::Error| Refusal::new("internal_error", format!("Lithium could not send the message: {why}"));
+        let message = SendId::new().map_err(unsent)?;
+        self.send_as(daemon, parent, text, message, steer, restart).await
+    }
+
+    /// As [`Self::send`], of the message named `message`, which the thread has yet to hold.
+    async fn send_as(
+        mut self,
+        daemon: &Daemon,
+        parent: &Arc<Thread>,
+        text: String,
+        message: SendId,
+        steer: Option<ItemId>,
+        restart: bool,
+    ) -> Result<Option<(Delivered, Option<u32>)>, Refusal> {
         let send = request::Send {
             thread: self.thread.thread.id,
             text,
-            send_id: SendId::new().map_err(unsent)?,
+            send_id: message,
             agent: None,
             selection: None,
             attachments: Vec::new(),
             steer,
         };
-        let message = send.send_id;
         let open = self.task_of(parent).filter(|task| task.ended.is_none()).map(|task| task.id);
         let Some(delivered) = self.commit(request::AgentSend { send, restart }).await? else { return Ok(None) };
         // One that found the thread at work is part of the work the task open then stood for, which may have ended, and
@@ -519,6 +530,51 @@ impl Reached {
         tokio::spawn(follow(machines, store, parent.clone(), task.id));
         Some(task.id)
     }
+}
+
+fn unsent(why: io::Error) -> Refusal {
+    Refusal::new("internal_error", format!("Lithium could not send the message: {why}"))
+}
+
+/// Names a start or a message that a call of `parent`'s sends another machine, which takes each once however often it
+/// comes. A call named `request` names what it sends the same each time it is made, so that one made again, after a
+/// daemon that stopped part way, finds there what it had sent. The name is made from the id `parent` was started by,
+/// which no other thread of any machine has: thread numbers are each machine's own, and two machines' calls would
+/// otherwise name theirs alike. It is random where the call has no name, or the thread is from before threads kept
+/// that id.
+fn sent_as(parent: &Thread, request: Option<&str>, part: &str) -> io::Result<SendId> {
+    match (parent.started_by(), request) {
+        (Some(thread), Some(request)) => Ok(send_id_of(&format!("{thread}:{part}:{request}"))),
+        _ => SendId::new(),
+    }
+}
+
+/// Sends the thread of `machine` that `parent` delegated to a later message of `parent`'s, for the call named
+/// `request`, and returns the task the message is part of, as [`Reached::send`] says. The call made again is answered
+/// with that task and sends nothing: a daemon here that stops leaves the thread there at work, so what the message
+/// began is waited for, where a thread of this machine would be given it again.
+pub(crate) async fn send_once(
+    daemon: &Daemon,
+    parent: &Arc<Thread>,
+    (machine, thread): (&str, ThreadId),
+    text: String,
+    request: &str,
+) -> Result<Task, Refusal> {
+    let gone = || Refusal::new("thread_not_found", format!("{machine} has no thread {}.", thread.0));
+    let last = parent.tasks().last_on(machine, thread).ok_or_else(gone)?;
+    let message = sent_as(parent, Some(request), "message").map_err(unsent)?;
+    let begun = parent.tasks().begun_by(Some(machine), thread, message);
+    if let Some(task) = begun.and_then(|task| parent.tasks().get(task)) {
+        return Ok(task);
+    }
+    let reached = Reached::open(&daemon.machines, machine, thread, last.member.as_ref()).await?;
+    let task = match reached.thread().holds(message) {
+        // The daemon stopped after the thread took the message and before that was a task of `parent`.
+        true => reached.follow_up(daemon, parent, last, message),
+        false => reached.send_as(daemon, parent, text, message, None, false).await?.ok_or_else(gone)?.1,
+    };
+    let not_kept = || Refusal::new("internal_error", "Lithium could not keep the task.");
+    task.and_then(|task| parent.tasks().get(task)).ok_or_else(not_kept)
 }
 
 pub(crate) async fn read(
@@ -591,58 +647,73 @@ pub(crate) async fn delegate(
     }
     let (parent_agent, _) = parent.runs_on();
     let held = parent.selection().unwrap_or_default();
-    let agent = asked.agent.unwrap_or_else(|| parent_agent.clone());
+    let named = match asked.agent {
+        TaskAgent::Named(agent) => Some(agent),
+        TaskAgent::Parents => Some(parent_agent.clone()),
+        TaskAgent::Projects => None,
+    };
     let (mode, plan) = (asked.mode.unwrap_or(held.mode), asked.plan.unwrap_or(held.plan));
     super::within(&held, mode, plan)?;
 
     let mut far = reach(&daemon.machines, &machine).await.map_err(ReachFailure::refusal)?;
     let dropped = |_: io::Error| Refusal::new("orchestration_error", format!("The link to {machine} dropped."));
-    let Workspace { agents, choosing, projects, accounts, .. } = far.workspace().await.map_err(dropped)?;
-    if agent == WORKFLOW_AGENT {
+    let there = far.workspace().await.map_err(dropped)?;
+    if named.as_deref() == Some(WORKFLOW_AGENT) {
         let message = "A workflow runs on the machine of the thread that delegates to it. Omit target.environmentId, or \
                        delegate to an agent there and have it run the workflow.";
         return Err(Refusal::new("invalid_request", message));
     }
-    if !agents.contains(&agent) {
+    if let Some(agent) = named.as_ref().filter(|agent| !there.agents.contains(agent)) {
         let message = format!(
             "{machine} has no agent named {agent:?}. It has {}. Use orchestrator_capabilities for that machine and set target.agent to its agent ID. Separate accounts have machine-specific IDs.",
-            agents.join(", ")
+            there.agents.join(", ")
         );
         return Err(Refusal::new("invalid_request", message));
     }
-    let folder = match project {
-        Some(id) => projects.iter().find(|project| project.id == id).map(|project| project.folder.clone()),
-        None => None,
+    let project = match project {
+        Some(id) => there.projects.iter().find(|project| project.id == id).cloned().ok_or_else(|| {
+            let message = format!("{machine} has no project {}. Its projects: {}.", id.0, named_projects(&there.projects));
+            Refusal::new("invalid_request", message)
+        })?,
+        None => matching(daemon, &parent, &mut far, &machine, &there.projects).await?,
     };
-    let folder = match (project, folder) {
-        (_, Some(folder)) => folder,
-        (Some(id), None) => {
-            let message = format!("{machine} has no project {}. Its projects: {}.", id.0, named(&projects));
-            return Err(Refusal::new("invalid_request", message));
+    let (agent, asked_model) = match named {
+        Some(agent) => (agent, asked.model),
+        None => {
+            let (agent, started) = starts_on(&there, &project.defaults).ok_or_else(|| {
+                let message = format!("{machine} offers no agent. Enable a provider in that machine's settings.");
+                Refusal::new("invalid_request", message)
+            })?;
+            let speed = super::held_speed(daemon, &there.accounts, &agent);
+            let model = asked.model.or_started(started, speed.as_ref());
+            (agent, model)
         }
-        (None, None) => matching(daemon, &parent, &mut far, &machine, &projects).await?,
     };
-    let list = match asked.model.needs_list() {
+    let list = match asked_model.needs_list() {
         true => far.models(&agent).await.map_err(dropped)?,
         false => daemon.agents().held_models(&agent),
     };
-    let (same_agent, speed) = ((agent == parent_agent).then_some(&held), super::held_speed(daemon, &accounts, &agent));
-    let (model, options) = asked.model.settle(same_agent, list.as_ref(), speed)?;
-    let selection = choosing.contains(&agent).then_some(Selection { model, mode, plan, options });
+    let same_agent = (agent == parent_agent).then_some(&held);
+    let speed = super::held_speed(daemon, &there.accounts, &agent);
+    let (model, options) = asked_model.settle(same_agent, list.as_ref(), speed)?;
+    let selection = there.choosing.contains(&agent).then_some(Selection { model, mode, plan, options });
     let title = title(asked.title.as_deref(), &asked.task);
     let prompt = match asked.role.as_deref() {
         None | Some("general") => asked.task,
         Some(role) => format!("Act as the {role} sub-agent for this task.\n\n{}", asked.task),
     };
 
-    let unsent = |why: String| Refusal::new("internal_error", format!("Lithium could not start the task: {why}"));
-    let (start, message) = (SendId::new().map_err(|error| unsent(error.to_string()))?, SendId::new());
-    let message = message.map_err(|error| unsent(error.to_string()))?;
+    // A call made again after the daemon stopped between the thread's start there and the task's keeping here finds
+    // that thread, and the message in it, and starts no second one.
+    let unstarted = |why: io::Error| Refusal::new("internal_error", format!("Lithium could not start the task: {why}"));
+    let request = asked.request.as_deref();
+    let start = sent_as(&parent, request, "start").map_err(unstarted)?;
+    let message = sent_as(&parent, request, "message").map_err(unstarted)?;
     let first = Some(prompt.clone());
     let starting = request::Start {
         agent: Some(agent.clone()),
         selection: selection.clone(),
-        folder,
+        folder: project.folder,
         worktree: None,
         first,
         send_id: start,
@@ -705,17 +776,32 @@ pub(crate) async fn delegate(
     Ok(task)
 }
 
+/// What a thread of a project with `defaults` starts on there where nothing names an agent, as [`Daemon::starts_on`]
+/// decides it for a project of this machine, from what that machine tells a client of itself: the project's default,
+/// or else the agent last used or the first offered, with the model and options last chosen for it, through the proxy
+/// connection the machine prefers. `None` where it offers no agent.
+fn starts_on(there: &Workspace, defaults: &Defaults) -> Option<(String, Selection)> {
+    let offered = |agent: &String| there.agents.contains(agent);
+    if let Some(DefaultModel { agent, model, options }) = defaults.model.clone().filter(|own| offered(&own.agent)) {
+        return Some((agent, Selection { model: Some(model), options, ..Selection::default() }));
+    }
+    let agent = there.last_agent.clone().filter(offered).or_else(|| there.agents.first().cloned())?;
+    let started = there.remembered.get(&agent).map(RememberedChoice::selection).unwrap_or_default();
+    Some((ProxyConnection::preferred_agent(&there.proxies, &there.accounts, agent), started))
+}
+
+/// That machine's project of the repository `parent` works in.
 async fn matching(
     daemon: &Daemon,
     parent: &Thread,
     far: &mut RemoteDaemon,
     machine: &str,
     projects: &[Project],
-) -> Result<String, Refusal> {
+) -> Result<Project, Refusal> {
     let Some(repository) = daemon.git().repository(std::path::Path::new(&parent.folder())).await else {
         let message = format!(
             "Pass target.projectId: this thread's folder has no repository to match on {machine}. Its projects: {}.",
-            named(projects)
+            named_projects(projects)
         );
         return Err(Refusal::new("target_required", message));
     };
@@ -727,12 +813,12 @@ async fn matching(
     };
     let matches: Vec<&Project> = projects.iter().filter(same).collect();
     match matches[..] {
-        [project] => Ok(project.folder.clone()),
+        [project] => Ok(project.clone()),
         [] => {
             let message = format!(
                 "No project on {machine} has this repository. Use project_checkout with environmentId and folder to \
                  clone or register it, or pass target.projectId for another project. Its projects: {}.",
-                named(projects)
+                named_projects(projects)
             );
             Err(Refusal::new("invalid_request", message))
         }
@@ -740,14 +826,14 @@ async fn matching(
             let several: Vec<Project> = matches.into_iter().cloned().collect();
             let message = format!(
                 "Several projects on {machine} have this repository: {}. Pass target.projectId.",
-                named(&several)
+                named_projects(&several)
             );
             Err(Refusal::new("invalid_request", message))
         }
     }
 }
 
-fn named(projects: &[Project]) -> String {
+fn named_projects(projects: &[Project]) -> String {
     let named: Vec<String> = projects.iter().map(|project| format!("{} ({})", project.title, project.id.0)).collect();
     if named.is_empty() { "none".to_owned() } else { named.join(", ") }
 }

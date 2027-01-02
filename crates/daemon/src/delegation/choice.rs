@@ -20,6 +20,23 @@ impl ModelRequest {
         self.options.as_ref().is_some_and(|options| !options.is_empty())
     }
 
+    /// As asked of a thread that starts on `started`, its project's own choice, and on nothing of its caller's: the
+    /// model asked for, or else the project's, with its options there unless others are asked for. The `speed` the
+    /// thread is held to is left out of the project's, so that it is held to it without a word, where asking for the
+    /// speed the project keeps would be refused.
+    pub(super) fn or_started(self, started: Selection, speed: Option<&StandardSpeed>) -> Self {
+        if self.model.is_some() {
+            return self;
+        }
+        let mut held = option_ids(&started.options);
+        if let Some((speed, _)) = speed {
+            held.remove(speed.as_str());
+        }
+        let held: BTreeMap<String, String> =
+            held.into_iter().map(|(id, value)| (id.to_owned(), value.to_owned())).collect();
+        Self { model: started.model, options: self.options.or(Some(held)).filter(|options| !options.is_empty()) }
+    }
+
     /// `held` is what the caller runs on, where that is the same agent.
     pub(crate) async fn settle_here(
         self,

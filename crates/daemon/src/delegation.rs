@@ -24,6 +24,7 @@ use lithium_protocol::{
     At, Attachment, Ended, Item, ItemId, ItemKind, ModelList, NewWorktree, RuntimeMode, Selection, SendId, Streamed,
     Task, TaskOutcome, TaskStatus, Thread as Snapshot, ThreadId, ThreadOutline, ThreadState, WORKFLOW_AGENT, Workflow,
 };
+use sha2::{Digest, Sha256};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,8 +41,7 @@ pub(crate) struct DelegationRequest {
     pub title: Option<String>,
     pub worktree: bool,
     pub role: Option<String>,
-    /// None means the parent's.
-    pub agent: Option<String>,
+    pub agent: TaskAgent,
     pub model: ModelRequest,
     /// None means the parent's.
     pub mode: Option<RuntimeMode>,
@@ -49,6 +49,17 @@ pub(crate) struct DelegationRequest {
     pub plan: Option<bool>,
     /// So that the call made again is answered with the task it started.
     pub request: Option<String>,
+}
+
+/// The agent a task is to run on.
+pub(crate) enum TaskAgent {
+    Named(String),
+    /// The one that delegates the task.
+    Parents,
+    /// The one a thread of the task's project starts on, on the machine the task runs on, where the user names none.
+    /// The model and options that go with it there are the task's too, as [`ModelRequest::or_started`] says. A
+    /// workflow's agents start so, since a workflow is no agent that another thread could run on.
+    Projects,
 }
 
 pub(crate) struct Refusal {
@@ -72,7 +83,19 @@ pub(crate) async fn delegate(
     let parent = daemon.thread(parent).ok_or_else(gone)?;
     let (parent_agent, _) = parent.runs_on();
     let held = parent.selection().unwrap_or_default();
-    let agent = asked.agent.unwrap_or_else(|| parent_agent.clone());
+    let (agent, model) = match asked.agent {
+        TaskAgent::Named(agent) => (agent, asked.model),
+        TaskAgent::Parents => (parent_agent.clone(), asked.model),
+        TaskAgent::Projects => {
+            let refused = |why: String| Refusal::new("invalid_request", why);
+            let project = daemon.project(parent.project());
+            let project = project.ok_or_else(|| refused("This thread's project is gone.".to_owned()))?;
+            let (agent, started) = daemon.starts_on(project, None).map_err(refused)?;
+            let speed = held_speed(daemon, &daemon.accounts().listed(daemon.agents()), &agent);
+            let model = asked.model.or_started(started, speed.as_ref());
+            (agent, model)
+        }
+    };
     if !daemon.agents().names().contains(&agent) {
         let told = daemon.accounts().told_agents(daemon.agents(), &parent_agent).join(", ");
         let message = format!("Lithium has no agent named \"{agent}\"; it has {told}.");
@@ -81,7 +104,7 @@ pub(crate) async fn delegate(
     let mode = asked.mode.unwrap_or(held.mode);
     let plan = asked.plan.unwrap_or(held.plan);
     within(&held, mode, plan)?;
-    let (mut title, mut model) = (asked.title, asked.model);
+    let (mut title, mut model) = (asked.title, model);
     if agent == WORKFLOW_AGENT {
         let workflow = workflow(daemon, &parent, model.model.as_deref())?;
         title = title.or(Some(workflow.name));
@@ -439,6 +462,14 @@ pub(crate) async fn kept(store: &Store, thread: ThreadId, text: String) -> Attac
 }
 
 const MEDIA_TYPE: &str = "text/markdown";
+
+/// The id a start or a message is sent under where it has to be the same each time it is sent: made from `name`, which
+/// says what it is of.
+pub(crate) fn send_id_of(name: &str) -> SendId {
+    let hash = Sha256::digest(name);
+    let digits: String = hash.iter().take(16).map(|byte| format!("{byte:02x}")).collect();
+    digits.parse().expect("sixteen bytes are 32 hexadecimal digits")
+}
 
 pub(crate) fn inline(text: String) -> Attachment {
     Attachment::Inline { media_type: MEDIA_TYPE.to_owned(), text }

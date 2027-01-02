@@ -1,5 +1,7 @@
-use crate::client::{Client, Run, SocketPath, until};
+use crate::client::{Client, Run, SocketPath, code_from, start_daemon_listening, until};
+use crate::repository::{empty_repository, git, text};
 use crate::tools::{self, Bridged, HOLD};
+use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
 use lithium_protocol::{
     Item, ItemKind, ItemState, Model, ModelList, ProjectId, Selection, Setting, Settings, Thread, ThreadId, TodoState,
     WORKFLOW_AGENT, request,
@@ -453,4 +455,108 @@ fn a_run_that_could_not_go_on_after_a_restart_is_not_taken_up_by_the_next_messag
         assert_eq!(until("what it says", said).await, "next, answered");
     });
     assert!(run.stop());
+}
+
+/// What the daemon of a run knows the other machine by.
+const THERE: &str = "build-box";
+
+/// Pairs the daemon at `path` with the one listening at `far`, and gives that one a project of the repository `folder`
+/// is made a checkout of, which is how a run's agent finds where to work there.
+async fn pair(path: &SocketPath, far: &SocketPath, folder: &Path) {
+    let there = empty_repository(far, "project");
+    git(folder, &["init", "--quiet"]);
+    for checkout in [folder, &there] {
+        git(checkout, &["remote", "add", "origin", "git@example.test:org/project.git"]);
+    }
+    let added = Client::join(&far.0).await.call(request::AddProject { folder: text(&there).to_owned() }).await;
+    added.unwrap_or_else(|failure| panic!("{}", failure.message));
+    let (code, address) = code_from(far, "laptop").await;
+    let pair = MachinesRequest::Pair { kind: None, name: THERE.to_owned(), address, alternates: vec![], code };
+    assert_eq!(Client::ask_machines(&path.0, &pair).await, MachinesAnswer::Done);
+}
+
+/// Each machine numbers its threads alone, so the second agent started there has the number of the one started here.
+/// A brief that went by the number alone would be answered by the wrong agent, and nothing would say so.
+#[test]
+fn an_agent_on_another_machine_is_given_its_briefs_there_and_the_script_has_its_replies() {
+    let (path, far) = (SocketPath::new(), SocketPath::new());
+    let (here, there) = (Briefs::default(), Briefs::default());
+    start_daemon_listening(&far, agents(&there), "127.0.0.1:0".parse().unwrap());
+    let script = format!(
+        r#"workflow("Holds", {{steps = {{"Agents"}}}}, function()
+          local here = agent{{agent = "holding", brief = "here"}}
+          agent{{machine = "{THERE}", brief = "one"}}
+          local two = agent{{machine = "{THERE}", agent = "holding", brief = "two"}}
+          local again = agent{{thread = two.thread, brief = "two again"}}
+          say(again.reply .. "; " .. agent{{thread = here.thread, brief = "here again"}}.reply)
+        end)"#
+    );
+    let (run, folder) = holds(&path, || agents(&here), &["Agents"], &script);
+    let (ended, started_there) = run.block_on(async {
+        pair(&path, &far, &folder).await;
+        let ended = ended(&path, begin(&path, &folder, "go").await).await;
+        (ended, Client::join(&far.0).await.workspace().await.threads.len())
+    });
+    assert!(run.stop());
+
+    assert_eq!(last_said(&ended), Some("two again, answered; here again, answered"), "{:?}", ended.items);
+    assert_eq!(*here.lock().unwrap(), ["here", "here again"]);
+    assert_eq!(*there.lock().unwrap(), ["one", "two", "two again"]);
+    assert_eq!(started_there, 2);
+}
+
+/// Answers a brief once it is let go.
+struct Gated(Briefs, Arc<tokio::sync::Semaphore>);
+
+impl Agent for Gated {
+    fn run_turn<'a>(&'a mut self, start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        let TurnStart::Message(brief) = start else { unreachable!("it is never woken") };
+        self.0.lock().unwrap().push(brief.to_owned());
+        Box::pin(async move {
+            turn.taken_up();
+            self.1.acquire().await.expect("the gate stays open").forget();
+            turn.say(ItemKind::AssistantText, &format!("{brief}, answered"));
+            Ok(())
+        })
+    }
+}
+
+/// An agent there works on while the daemon here is away, so its brief given again would have it do the work twice.
+#[test]
+fn an_agent_on_another_machine_is_not_given_a_brief_again_when_the_daemon_of_its_run_restarts() {
+    let (path, far) = (SocketPath::new(), SocketPath::new());
+    let (briefs, let_go) = (Briefs::default(), Arc::new(tokio::sync::Semaphore::new(0)));
+    let gated = {
+        let (briefs, let_go) = (briefs.clone(), let_go.clone());
+        Agents::new().register("gated", move |_, _| Box::new(Gated(briefs.clone(), let_go.clone())))
+    };
+    start_daemon_listening(&far, gated, "127.0.0.1:0".parse().unwrap());
+    let script = format!(
+        r#"workflow("Holds", {{steps = {{"Agents"}}}}, function()
+          local first = agent{{machine = "{THERE}", agent = "gated", brief = "first"}}
+          say(first.reply .. "; " .. agent{{thread = first.thread, brief = "second"}}.reply)
+        end)"#
+    );
+    let here = || agents(&Briefs::default());
+    let (mut run, folder) = holds(&path, here, &["Agents"], &script);
+    let id = run.block_on(async {
+        pair(&path, &far, &folder).await;
+        begin(&path, &folder, "go").await
+    });
+    for held in 1..=2 {
+        run.block_on(until("the brief it holds there, as a task of the run", async || {
+            let tasks = thread(&path, id).await.tasks.len();
+            (briefs.lock().unwrap().len() == held && tasks == held).then_some(())
+        }));
+        run.kill();
+        run = Run::start(&path, here());
+        let_go.add_permits(1);
+    }
+    // A brief given again is answered too, so that it shows below and holds up nothing.
+    let_go.add_permits(2);
+    let ended = run.block_on(ended(&path, id));
+    assert!(run.stop());
+
+    assert_eq!(*briefs.lock().unwrap(), ["first", "second"]);
+    assert_eq!(last_said(&ended), Some("first, answered; second, answered"), "{:?}", ended.items);
 }

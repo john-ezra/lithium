@@ -13,7 +13,7 @@ use crate::agent::{
 use crate::attachments::with_paths;
 use crate::child::watched::{Stopping, failure, watched};
 use crate::daemon::Daemon;
-use crate::delegation::{self, Author, DelegationRequest, ModelRequest, Taken, held_speed, option_ids};
+use crate::delegation::{self, Author, DelegationRequest, ModelRequest, Taken, TaskAgent, remote};
 use crate::setup::shell_command;
 use crate::store::RecordFailure;
 use crate::thread::{SentMessage, Thread};
@@ -23,7 +23,6 @@ use lithium_protocol::{
     TaskEnd, TaskStatus, ThreadEvent, ThreadId, Todo, TodoState,
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::future::poll_fn;
 use std::pin::{Pin, pin};
@@ -245,7 +244,8 @@ impl<'a> Run<'a> {
                 Call::Agent(call) | Call::Workflow(call) => Some(call),
                 _ => None,
             };
-            let sent_to = agent.and_then(|call| call.thread);
+            // A thread is told from one of the same number on another machine by that machine.
+            let sent_to = agent.and_then(|call| Some((call.machine.clone(), call.thread?)));
             let in_turn = sent_to.is_none_or(|thread| busy.insert(thread));
             agents += usize::from(agent.is_some() && in_turn);
             if open.begun {
@@ -311,6 +311,8 @@ struct Stopped;
 struct Replied {
     reply: String,
     thread: ThreadId,
+    /// As [`Answer::Agent`] says.
+    machine: Option<String>,
     answer: Option<Value>,
 }
 
@@ -504,16 +506,32 @@ impl Hands<'_> {
         }
     }
 
+    /// The machine a call names, where it is another than this one. This machine's own name in its group means here, so
+    /// that a workflow the group shares runs wherever it is started.
+    fn elsewhere(&self, machine: Option<&str>) -> Option<String> {
+        let machine = machine?;
+        (self.daemon.machines.own_name().as_deref() != Some(machine)).then(|| machine.to_owned())
+    }
+
     /// As the user knows the agent, or why the one the call names cannot be sent to.
     fn named(&self, call: &AgentCall) -> Result<String, String> {
-        match call.thread {
-            Some(child) => Ok(self.child(child)?.title()),
-            None if call.runs_a_workflow() => Ok(call.title.clone().or(call.model.clone()).unwrap_or_default()),
-            None => Ok(delegation::title(call.title.as_deref(), &call.brief)),
+        match (call.thread, self.elsewhere(call.machine.as_deref())) {
+            (Some(child), None) => Ok(self.child(child)?.title()),
+            // A thread of another machine is known here by the tasks delegated to it, titled as it was then.
+            (Some(child), Some(machine)) => {
+                let own = self.daemon.thread(self.turn.thread()).ok_or("The run's thread is gone.")?;
+                Ok(own.tasks().last_on(&machine, child).ok_or(NOT_STARTED)?.title)
+            }
+            (None, _) if call.runs_a_workflow() => Ok(call.title.clone().or(call.model.clone()).unwrap_or_default()),
+            (None, _) => Ok(delegation::title(call.title.as_deref(), &call.brief)),
         }
     }
 
     async fn agent(&self, call: &AgentCall, at: &[u32]) -> Result<Answer, Stopped> {
+        let machine = self.elsewhere(call.machine.as_deref());
+        if let (Some(machine), Some(_)) = (&machine, &call.answer) {
+            return Ok(Answer::Refused(no_answer_from(machine)));
+        }
         let named = match self.named(call) {
             Ok(named) => named,
             Err(why) => return Ok(Answer::Refused(why)),
@@ -521,7 +539,7 @@ impl Hands<'_> {
         let (what, given) = if call.runs_a_workflow() { ("Workflow", "task") } else { ("Agent", "brief") };
         let item = self.turn.start_item(ItemKind::ToolCall, &format!("{what} {named}"));
         self.turn.give_input(&item, ItemInput::Tool(json!({given: call.brief}).to_string())).await;
-        let replied = match self.agent_reply(call, at).await {
+        let replied = match self.agent_reply(call, machine.as_deref(), at).await {
             Ok(replied) => replied,
             Err(Stopped) => {
                 self.turn.fail(item);
@@ -540,9 +558,9 @@ impl Hands<'_> {
             let _ = self.turn.attach(&item, "text/markdown", said.clone().into_bytes()).await;
         }
         Ok(match replied {
-            Ok(Replied { reply, thread, answer }) => {
+            Ok(Replied { reply, thread, machine, answer }) => {
                 self.turn.complete(item);
-                Answer::Agent { reply, thread, answer }
+                Answer::Agent { reply, thread, machine, answer }
             }
             Err(why) => {
                 self.turn.fail(item);
@@ -565,9 +583,17 @@ impl Hands<'_> {
     /// answer, which it does last, is not. One whose call is made again as the run is resumed has its message again there
     /// too. An agent that ends without an answer it was asked for is asked again, and its reply stays the one it gave to
     /// the brief.
-    async fn agent_reply(&self, call: &AgentCall, at: &[u32]) -> Result<Result<Replied, String>, Stopped> {
+    ///
+    /// `machine` is the one the agent works on, where that is another than this: the daemon's stopping cuts nothing
+    /// off there, so its task is waited for again and it is given nothing twice.
+    async fn agent_reply(
+        &self,
+        call: &AgentCall,
+        machine: Option<&str>,
+        at: &[u32],
+    ) -> Result<Result<Replied, String>, Stopped> {
         let own = self.turn.thread();
-        let mut child = call.thread.or_else(|| self.made_for(call, at));
+        let mut child = call.thread.or_else(|| self.made_for(call, machine, at));
         let mut message = match &call.answer {
             Some(shape) => format!("{}\n\n{}", call.brief, hand_in(shape)),
             None => call.brief.clone(),
@@ -582,9 +608,9 @@ impl Hands<'_> {
                 (shape, self.daemon.workflows().awaited.wait_for(own, agent))
             });
             let task = match child {
-                None => self.delegate(call, message.clone(), key).await.map(Some),
+                None => self.delegate(call, machine, message.clone(), key).await.map(Some),
                 Some(child) if call.runs_a_workflow() => self.take_up(child, &message, &key).await,
-                Some(child) => self.send_on(child, &message, &key),
+                Some(child) => self.send_on(machine, child, &message, &key).await,
             };
             let task = match task {
                 Ok(Some(task)) => task,
@@ -635,7 +661,7 @@ impl Hands<'_> {
             };
             let said = reply.take().unwrap_or(said);
             let Some(shape) = call.answer.as_ref().filter(|_| answer.is_none()) else {
-                return Ok(Ok(Replied { reply: said, thread: task.child, answer }));
+                return Ok(Ok(Replied { reply: said, thread: task.child, machine: task.machine, answer }));
             };
             if reminders == REMINDERS {
                 return Ok(Err(format!(
@@ -686,8 +712,12 @@ impl Hands<'_> {
     }
 
     /// Whether the daemon recorded that its own stopping ended the task. Any other failure is the script's to hear of, so
-    /// only a restart leads to another attempt.
+    /// only a restart leads to another attempt. It ends no task on another machine, whose thread this daemon does not
+    /// keep: the thread here of the same number is no part of it.
     fn cut_by_the_stop(&self, task: &Task, end: &TaskEnd) -> bool {
+        if task.machine.is_some() {
+            return false;
+        }
         let stopped = || Some(self.daemon.thread(task.child)?.stopped_since(task.child_message?));
         end.unmade || stopped().unwrap_or(false)
     }
@@ -697,8 +727,9 @@ impl Hands<'_> {
         key(self.turn.opening(), at, attempt)
     }
 
-    /// The thread the same call was given before the run failed on it.
-    fn made_for(&self, call: &AgentCall, at: &[u32]) -> Option<ThreadId> {
+    /// The thread the same call was given before the run failed on it, on the machine the call is for. One of
+    /// another machine is taken to be there still, which only sending to it tells.
+    fn made_for(&self, call: &AgentCall, machine: Option<&str>, at: &[u32]) -> Option<ThreadId> {
         let own = self.daemon.thread(self.turn.thread())?;
         let asked =
             digest(&if call.runs_a_workflow() { Call::Workflow(call.clone()) } else { Call::Agent(call.clone()) });
@@ -706,7 +737,8 @@ impl Hands<'_> {
         let made = same
             .flat_map(|earlier| earlier.turns.iter().rev())
             .filter_map(|turn| (0..).map_while(|attempt| own.tasks().asked_as(&key(*turn, at, attempt))).last());
-        made.map(|task| task.child).find(|child| self.child(*child).is_ok())
+        let mut there = made.filter(|task| task.machine.as_deref() == machine).map(|task| task.child);
+        there.find(|child| machine.is_some() || self.child(*child).is_ok())
     }
 
     /// Has a workflow this run started go on in its thread: from where its run failed, and from the top where that run
@@ -721,8 +753,8 @@ impl Hands<'_> {
         let (fails, runs) = thread
             .read(|held| (held.allows(Action::ResumeRun), held.running_turn.is_some()))
             .ok_or("The workflow's thread was deleted.")?;
-        if !fails && !runs || own.tasks().begun_by(child, send_id(own.id(), key)).is_some() {
-            return self.send_on(child, task, key);
+        if !fails && !runs || own.tasks().begun_by(None, child, send_id(own.id(), key)).is_some() {
+            return self.send_on(None, child, task, key).await;
         }
         if fails {
             // Boxed, as the run it takes up may take up others.
@@ -732,56 +764,62 @@ impl Hands<'_> {
         delegation::take_up(&self.daemon, &own, &thread, key).map(Some)
     }
 
-    async fn delegate(&self, call: &AgentCall, message: String, request: String) -> Result<Task, String> {
+    /// Starts the call's agent, on `machine` where it names one: in that machine's project of the run's repository, in
+    /// the project's own folder as it stands.
+    async fn delegate(
+        &self,
+        call: &AgentCall,
+        machine: Option<&str>,
+        message: String,
+        request: String,
+    ) -> Result<Task, String> {
         let own = self.daemon.thread(self.turn.thread()).ok_or("The run's thread is gone.")?;
         // Whatever was renamed or removed since a restart, what was started before it is what the call stands for.
         if let Some(task) = own.tasks().asked_as(&request) {
             return Ok(task);
         }
+        let asked = ModelRequest { model: call.model.clone(), options: call.options.clone() };
         let (agent, model) = match &call.agent {
             Some(agent) if call.runs_a_workflow() => {
                 let id = self.daemon.workflows().named(own.project(), call.model.as_deref().unwrap_or_default())?;
-                (agent.clone(), ModelRequest { model: Some(id.to_string()), options: None })
+                (TaskAgent::Named(agent.clone()), ModelRequest { model: Some(id.to_string()), options: None })
             }
-            Some(agent) => (agent.clone(), ModelRequest { model: call.model.clone(), options: call.options.clone() }),
-            // Lithium starts the agent here, so it runs on what a thread of the project would.
-            None => {
-                let project = self.daemon.project(own.project()).ok_or("The run's project is gone.")?;
-                let (agent, started) = self.daemon.starts_on(project, None)?;
-                let mut options = option_ids(&started.options);
-                // The child is held to standard speed without a word, where asking for the speed kept would be refused.
-                let accounts = self.daemon.accounts().listed(self.daemon.agents());
-                if let Some((speed, _)) = held_speed(&self.daemon, &accounts, &agent) {
-                    options.remove(speed.as_str());
-                }
-                let held = options.into_iter().map(|(id, value)| (id.to_owned(), value.to_owned())).collect();
-                let model = match call.model.is_some() {
-                    true => ModelRequest { model: call.model.clone(), options: call.options.clone() },
-                    false => ModelRequest {
-                        model: started.model,
-                        options: call.options.clone().or(Some(held)).filter(|options| !options.is_empty()),
-                    },
-                };
-                (agent, model)
-            }
+            Some(agent) => (TaskAgent::Named(agent.clone()), asked),
+            // Lithium starts the agent, so it runs on what a thread of the project would, where it starts.
+            None => (TaskAgent::Projects, asked),
         };
         let asked = DelegationRequest {
             task: message,
             title: call.title.clone(),
             worktree: false,
             role: None,
-            agent: Some(agent),
+            agent,
             model,
             mode: None,
             plan: None,
             request: Some(request),
         };
-        delegation::delegate(&self.daemon, own.id(), asked).await.map_err(|refusal| refusal.message)
+        let begun = match machine {
+            Some(machine) => remote::delegate(&self.daemon, own, machine.to_owned(), None, asked).await,
+            None => delegation::delegate(&self.daemon, own.id(), asked).await,
+        };
+        begun.map_err(|refusal| refusal.message)
     }
 
-    /// The task the brief is part of, or `None` where the child holds it and no task has it.
-    fn send_on(&self, child: ThreadId, brief: &str, key: &str) -> Result<Option<Task>, String> {
+    /// The task the brief is part of, or `None` where the child holds it and no task has it. A thread of `machine`,
+    /// where it names one, always has a task for it.
+    async fn send_on(
+        &self,
+        machine: Option<&str>,
+        child: ThreadId,
+        brief: &str,
+        key: &str,
+    ) -> Result<Option<Task>, String> {
         let own = self.daemon.thread(self.turn.thread()).ok_or("The run's thread is gone.")?;
+        if let Some(machine) = machine {
+            let sent = remote::send_once(&self.daemon, &own, (machine, child), brief.to_owned(), key).await;
+            return sent.map(Some).map_err(|refusal| refusal.message);
+        }
         let child = self.child(child)?;
         let send_id = send_id(own.id(), key);
         let sent = SentMessage {
@@ -797,19 +835,29 @@ impl Hands<'_> {
         let task = match delegation::send(&self.daemon, &child, sent, Author::Thread(own.id()))? {
             Some(Taken { task, .. }) => Some(task.ok_or("Lithium could not keep the agent's task.")?),
             None => {
-                let begun = own.tasks().begun_by(child.id(), send_id);
+                let begun = own.tasks().begun_by(None, child.id(), send_id);
                 begun.or_else(|| own.tasks().open_of(None, child.id()))
             }
         };
         Ok(task.and_then(|task| own.tasks().get(task)))
     }
 
-    /// A thread an agent of this thread's runs started in, which is all a script can name.
+    /// A thread of this machine that an agent of this thread's runs started in, which is all a script can name here.
     fn child(&self, id: ThreadId) -> Result<Arc<Thread>, String> {
         let child = self.daemon.thread(id).ok_or("The agent's thread was deleted.")?;
         let ours = child.delegated_from().is_some_and(|from| from.thread == self.turn.thread());
-        ours.then_some(child).ok_or_else(|| "That thread is not one this workflow started.".to_owned())
+        ours.then_some(child).ok_or_else(|| NOT_STARTED.to_owned())
     }
+}
+
+const NOT_STARTED: &str = "That thread is not one this workflow started.";
+
+/// An agent hands its answer in to the daemon of its own machine, which knows of no run on another.
+fn no_answer_from(machine: &str) -> String {
+    format!(
+        "agent does not take answer for an agent on another machine yet, and this one is on {machine}. Leave answer \
+         out and go by reply, or start the agent on this machine."
+    )
 }
 
 /// Names one attempt at a call of the run in the turn that `turn` opened.
@@ -862,9 +910,7 @@ async fn ended(daemon: &Arc<Daemon>, parent: ThreadId, task: u32) -> (TaskEnd, b
 
 /// Made from what it names, so that the message sent again after a restart is known to be the same one.
 fn send_id(thread: ThreadId, key: &str) -> SendId {
-    let hash = Sha256::digest(format!("{}:{key}", thread.0));
-    let digits: String = hash.iter().take(16).map(|byte| format!("{byte:02x}")).collect();
-    digits.parse().expect("sixteen bytes are 32 hexadecimal digits")
+    delegation::send_id_of(&format!("{}:{key}", thread.0))
 }
 
 /// The end of what a command printed, without the newline it ends with.
