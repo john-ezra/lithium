@@ -287,3 +287,81 @@ pub(super) fn write_reachable(directory: &Path, own: Own) -> io::Result<()> {
     let file = ReachableFile { format, version: REACHABLE_VERSION, access: own.access, by: own.by, lan: own.lan };
     crate::store::replace(&directory.join(REACHABLE), &encode(&file))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::tests::TestDirectory;
+
+    const BOTH_ON: MachineAccess = MachineAccess::Full(WorkSwitches::BOTH);
+    const BOTH_OFF: MachineAccess = MachineAccess::Full(WorkSwitches::NEITHER);
+
+    /// A group's file as a daemon from before access wrote it, on a hub set to Both, named `ohub`, whose group also
+    /// held a Controller, `octl`, and a Worker, `owrk`.
+    const GROUP_BEFORE_ACCESS: &str = include_str!("../../tests/fixtures/machines/group-before-access.json");
+
+    /// What a machine that keeps `text` in the file of that name reads from it.
+    fn kept<T>(name: &str, text: &str, read: fn(&Path) -> io::Result<T>) -> io::Result<T> {
+        let directory = TestDirectory::new();
+        let machines = directory.beside("machines");
+        std::fs::create_dir_all(&machines).unwrap();
+        std::fs::write(machines.join(name), text).unwrap();
+        read(&machines)
+    }
+
+    fn members(group: &str) -> io::Result<Vec<(String, MachineAccess)>> {
+        let roster = serde_json::to_value(kept(GROUP, group, read_group)?).unwrap();
+        let member = |kept: &serde_json::Value| {
+            (kept["name"].as_str().unwrap().to_owned(), serde_json::from_value(kept["access"].clone()).unwrap())
+        };
+        Ok(roster["members"].as_array().unwrap().iter().map(member).collect())
+    }
+
+    /// An upgrade asks the user nothing, so what each machine is trusted with afterwards is whatever this reads. Read
+    /// wrong, a machine that only took work would open the whole group, or the machines the user works at would stop
+    /// running threads.
+    #[test]
+    fn a_group_kept_before_access_gives_each_member_the_access_its_kind_was() {
+        let named = |access: [MachineAccess; 3]| {
+            Vec::from_iter(["ohub", "octl", "owrk"].into_iter().map(str::to_owned).zip(access))
+        };
+        assert_eq!(members(GROUP_BEFORE_ACCESS).unwrap(), named([BOTH_ON, BOTH_OFF, MachineAccess::Limited]));
+
+        // Before kinds a member did what one set to Both did later, but one that had said it listens nowhere.
+        let mut earlier: serde_json::Value = serde_json::from_str(GROUP_BEFORE_ACCESS).unwrap();
+        for member in earlier["members"].as_array_mut().unwrap() {
+            member.as_object_mut().unwrap().remove("kind");
+        }
+        earlier["members"][1]["listens"]["at"] = serde_json::json!([]);
+        for version in [1, 2] {
+            earlier["version"] = version.into();
+            assert_eq!(members(&earlier.to_string()).unwrap(), named([BOTH_ON, BOTH_OFF, BOTH_ON]), "{version}");
+        }
+
+        // Nothing the file does not say outright is taken for full access.
+        let unknown = GROUP_BEFORE_ACCESS.replace(r#""is":"worker""#, r#""is":"owner""#);
+        assert!(members(&unknown).is_err());
+        earlier["version"] = GROUP_VERSION.into();
+        assert!(members(&earlier.to_string()).is_err());
+    }
+
+    #[test]
+    fn what_a_machine_kept_of_itself_before_access_reads_as_the_access_its_kind_was() {
+        let own = |text: &str| kept(REACHABLE, text, read_reachable).map(Option::unwrap);
+        let with_kind =
+            |kind: &str| format!(r#"{{"format":"lithium-reachable","version":2,"kind":"{kind}","by":"code"}}"#);
+        let before_kinds = |by: &str| format!(r#"{{"format":"lithium-reachable","version":1,"by":"{by}"}}"#);
+        let by_code = Own { by: Some(ReachableBy::Code), ..Own::FRESH };
+
+        assert_eq!(own(&with_kind("worker")).unwrap(), Own { access: MachineAccess::Limited, ..by_code });
+        assert_eq!(own(&with_kind("controller")).unwrap(), Own { access: BOTH_OFF, ..by_code });
+        assert_eq!(own(&with_kind("both")).unwrap(), Own { access: BOTH_ON, ..by_code });
+        assert_eq!(own(&before_kinds("code")).unwrap(), Own { access: BOTH_ON, ..by_code });
+        assert_eq!(own(&before_kinds("nobody")).unwrap(), Own { access: BOTH_OFF, closed: true, ..Own::FRESH });
+
+        // Nothing the file does not say outright is taken for full access.
+        assert!(own(&with_kind("owner")).is_err());
+        assert!(own(r#"{"format":"lithium-reachable","version":3,"by":"code"}"#).is_err());
+        assert!(own(r#"{"format":"lithium-reachable","version":4,"access":"limited"}"#).is_err());
+    }
+}

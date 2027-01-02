@@ -897,14 +897,15 @@ async fn a_linked_checkout_cannot_register_another_repository_as_this_project() 
     assert!(!there.workspace().await.projects.iter().any(|p| p.folder == text(&target)));
 }
 
-/// The kinds of two machines alone decide where an agent works: a machine that waited on something switched on would
-/// take none of the work it is in the group for, and an agent that reached out of a worker or into a controller would
-/// work where the user set that none does.
+/// The access of two machines alone decides where an agent works, and a machine's work switches what it starts and for
+/// whom. A machine that took no task though its switch is on would do none of the work it is in the group for. An agent
+/// that reached out of limited access, or into a machine whose switch is off, would work where the user set that none
+/// does, and so would a user's thread started on a machine set to run none.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_agent_works_on_a_member_that_is_both_or_a_worker_and_is_refused_out_of_a_worker_and_into_a_controller() {
+async fn agents_work_out_of_full_access_alone_and_a_machine_takes_only_the_work_its_switches_allow() {
     let (here, far) = (SocketPath::new(), SocketPath::new());
     let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
-    // Both listen, so that the worker's agent is refused by its kind and not for want of somewhere to dial.
+    // Both listen, so that an agent with limited access is refused for that and not for want of somewhere to dial.
     let (agents_here, _claude) = agents(&here, Duration::from_millis(5));
     crate::client::start_daemon_listening(&here, agents_here, loopback);
     crate::client::start_daemon_listening(&far, agents(&far, Duration::from_millis(5)).0, loopback);
@@ -913,15 +914,29 @@ async fn an_agent_works_on_a_member_that_is_both_or_a_worker_and_is_refused_out_
     assert_eq!(Client::ask_machines(&far.0, &pair).await, MachinesAnswer::Done);
     wait_for_address(&here, "Mac mini").await;
     let added = async |path: &SocketPath| {
-        let project = Client::join(&path.0).await.call(request::AddProject { folder: temp_folder() }).await;
-        project.expect("no project").0
+        let folder = temp_folder();
+        let project = Client::join(&path.0).await.call(request::AddProject { folder: folder.clone() }).await;
+        (project.expect("no project").0, folder)
     };
-    let (project_here, project_there) = (added(&here).await, added(&far).await);
+    let ((project_here, _), (project_there, folder_there)) = (added(&here).await, added(&far).await);
     let task = |machine: &str, project: u64| json!({"task": "Say hello.", "target": {"environmentId": machine, "projectId": project, "agent": "test"}});
-    let offered = async |bridge: &mut Bridged| {
+    // Whether the agent is offered the other machine and its task is taken there.
+    let works = async |bridge: &mut Bridged, machine: &str, project: u64| {
         let answer = bridge.ask("tools/call", json!({"name": "environment_links", "arguments": {}})).await;
         let links = answer["result"]["structuredContent"]["links"].as_array().cloned().unwrap_or_default();
-        links.iter().map(|link| link["environmentId"].as_str().unwrap_or_default().to_owned()).collect::<Vec<_>>()
+        let offered = links.iter().any(|link| link["environmentId"] == machine);
+        (offered, bridge.delegate(task(machine, project)).await["isError"] == false)
+    };
+    // Asked of the far machine itself through this one's link to it: a task as this daemon hands one over for an
+    // agent, and a thread as this machine's interface starts one for the user.
+    let starts_there = async |delegated: bool| {
+        let mut linked = Client::join_on(&here.0, "Mac mini").await;
+        let (agent, folder, send_id) = (Some("test".to_owned()), folder_there.clone(), SendId::new().unwrap());
+        let start = request::Start { agent, selection: None, folder, worktree: None, first: None, send_id };
+        match delegated {
+            true => linked.opened(request::StartTask(start)).await.is_ok(),
+            false => linked.opened(start).await.is_ok(),
+        }
     };
     let (_client, _thread) = sent(&here.0, HOLD).await;
     let mut bridge = Bridged::start(&server(&here).await);
@@ -929,38 +944,37 @@ async fn an_agent_works_on_a_member_that_is_both_or_a_worker_and_is_refused_out_
     let (_client_there, _thread_there) = sent(&far.0, HOLD).await;
     let mut from_far = Bridged::start(&server(&far).await);
     from_far.initialize().await;
-    let made = async |access| {
-        let made = MachinesRequest::SetAccess { machine: Some("Mac mini".to_owned()), access };
-        Client::ask_machines(&here.0, &made).await
-    };
-    let is = |access| MachinesAnswer::Access { machine: Some("Mac mini".to_owned()), access };
 
-    // The far machine dials this one once it has heard where this one listens.
-    let sent_out = until("the far machine's agent worked here while it was both", async || {
-        Some(from_far.delegate(task("Framework", project_here)).await).filter(|answer| answer["isError"] == false)
-    })
-    .await;
-    let into_both = (offered(&mut bridge).await, bridge.delegate(task("Mac mini", project_there)).await);
-    let worker = made(MachineAccess::Limited).await;
-    // The hub decides the kind. The far machine hears of it a moment later, and then drops the connections it had.
-    until("the far machine heard that it is a worker", async || {
-        let standing = Client::ask_machines(&far.0, &MachinesRequest::Reachability).await;
-        matches!(standing, MachinesAnswer::Reachability { access: MachineAccess::Limited, .. }).then_some(())
-    })
-    .await;
-    let into_worker = (offered(&mut bridge).await, bridge.delegate(task("Mac mini", project_there)).await);
-    let out_of_worker = (offered(&mut from_far).await, from_far.delegate(task("Framework", project_here)).await);
-    let controller = made(MachineAccess::Full(WorkSwitches::NEITHER)).await;
-    let into_controller = (offered(&mut bridge).await, bridge.delegate(task("Mac mini", project_there)).await);
-
-    let (there, nowhere) = (vec!["Mac mini".to_owned()], Vec::<String>::new());
-    assert_eq!(sent_out["isError"], false, "{sent_out}");
-    assert_eq!((&into_both.0, &into_both.1["isError"]), (&there, &json!(false)), "{}", into_both.1);
-    assert_eq!(worker, is(MachineAccess::Limited));
-    assert_eq!((&into_worker.0, &into_worker.1["isError"]), (&there, &json!(false)), "{}", into_worker.1);
-    assert_eq!((&out_of_worker.0, &out_of_worker.1["isError"]), (&nowhere, &json!(true)), "{}", out_of_worker.1);
-    assert_eq!(controller, is(MachineAccess::Full(WorkSwitches::NEITHER)));
-    assert_eq!((&into_controller.0, &into_controller.1["isError"]), (&nowhere, &json!(true)), "{}", into_controller.1);
+    let full = |run_threads, take_work| MachineAccess::Full(WorkSwitches { run_threads, take_work });
+    // The far machine's access, then whether this machine's agents work on it, and whether it starts a thread there
+    // for the user.
+    for (access, takes_work, runs_threads) in [
+        (full(true, true), true, true),
+        (MachineAccess::Limited, true, false),
+        (full(false, false), false, false),
+        (full(true, false), false, true),
+        (full(false, true), true, false),
+    ] {
+        let set = MachinesRequest::SetAccess { machine: Some("Mac mini".to_owned()), access };
+        let held = MachinesAnswer::Access { machine: Some("Mac mini".to_owned()), access };
+        assert_eq!(Client::ask_machines(&here.0, &set).await, held);
+        // The hub decides. The far machine hears of it a moment later, and then drops the connections it had.
+        until("the far machine heard its access", async || {
+            let standing = Client::ask_machines(&far.0, &MachinesRequest::Reachability).await;
+            matches!(standing, MachinesAnswer::Reachability { access: heard, .. } if heard == access).then_some(())
+        })
+        .await;
+        // It dials this machine again once it has full access, so its agent's work here is waited for.
+        let sends = access.has_full_access();
+        until("the far machine's agent worked here only out of full access", async || {
+            (works(&mut from_far, "Framework", project_here).await == (sends, sends)).then_some(())
+        })
+        .await;
+        let into = works(&mut bridge, "Mac mini", project_there).await;
+        assert_eq!(into, (takes_work, takes_work), "this machine's agent, with {access:?} there");
+        assert_eq!(starts_there(true).await, takes_work, "a task handed to the machine itself, with {access:?}");
+        assert_eq!(starts_there(false).await, runs_threads, "a thread of the user's, with {access:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
