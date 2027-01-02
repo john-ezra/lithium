@@ -28,7 +28,7 @@ use crate::thread::{ListChange, ListSender};
 use answers::Awaited;
 use lithium_protocol::{
     Failure, Model, ModelList, ProjectId, SendId, ThreadId, WORKFLOW_AGENT, WORKFLOW_SCRIPT_MOST, Workflow,
-    WorkflowAnswer, WorkflowAsk,
+    WorkflowAnswer, WorkflowAsk, request,
 };
 use runner::Runner;
 use serde::{Deserialize, Serialize};
@@ -195,6 +195,11 @@ impl Workflows {
         answer: Map<String, Value>,
     ) -> Result<(), String> {
         self.awaited.hand_in(daemon, agent, answer).await
+    }
+
+    /// For a run on another machine, the next answer its agent here hands in, as [`request::AwaitAnswer`] says.
+    pub(crate) async fn next_answer(&self, asked: request::AwaitAnswer) -> Map<String, Value> {
+        self.awaited.next_for(asked.message, asked.last).await
     }
 
     pub(crate) fn of(&self, project: ProjectId) -> Vec<Workflow> {

@@ -20,6 +20,7 @@ use lithium_protocol::{
     Source, StreamNumbers, Streamed, Subscription, Task, TaskOutcome, TaskStatus, Thread as Snapshot, ThreadEvent,
     ThreadId, ThreadUpdate, WORKFLOW_AGENT, Workspace, WorkspaceUpdate, decode, request,
 };
+use serde::de::DeserializeOwned;
 use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::sync::Arc;
@@ -150,7 +151,7 @@ pub(crate) async fn assign_checkout(
     let from = asked.from.clone();
     let lost = || format!("The link to {name} dropped. Check the project's environment before running setup.");
     let stream = far.send(asked).await.map_err(|_| lost())?;
-    far.reply_to(stream).await.map_err(|_| lost())?.map_err(|failure| failure.message)?;
+    far.reply::<()>(stream).await.map_err(|_| lost())?.map_err(|failure| failure.message)?;
     loop {
         let Some(line) = far.next().await.map_err(|_| lost())? else { return Err(lost()) };
         let DaemonLine::Stream { stream: of, line } = line else { continue };
@@ -284,7 +285,7 @@ impl RemoteDaemon {
         asked: S,
     ) -> io::Result<Result<FarThread, Failure>> {
         let stream = self.send(asked).await?;
-        if let Err(refused) = self.reply_to(stream).await? {
+        if let Err(refused) = self.reply::<()>(stream).await? {
             return Ok(Err(refused));
         }
         self.until(None, |line| match line {
@@ -300,7 +301,8 @@ impl RemoteDaemon {
         .await
     }
 
-    async fn reply_to(&mut self, request: RequestId) -> io::Result<Result<(), Failure>> {
+    /// The reply to a request [`Self::send`] sent before.
+    pub(crate) async fn reply<T: DeserializeOwned>(&mut self, request: RequestId) -> io::Result<Result<T, Failure>> {
         self.until(None, |line| match line {
             DaemonLine::Reply(replied) if replied.request == request => Some(replied.read()),
             _ => None,
@@ -561,6 +563,22 @@ fn sent_as(parent: &Thread, request: Option<&str>, part: &str) -> io::Result<Sen
     }
 }
 
+/// The name of the message that `parent`'s call named `request` sends another machine, by [`delegate`] to a thread it
+/// starts there and by [`send_once`] to one it started before.
+pub(crate) fn message_of(parent: &Thread, request: &str) -> io::Result<SendId> {
+    sent_as(parent, Some(request), "message")
+}
+
+/// Waits before `machine` is tried again: until its link is back, or for `wait`, which is longer each time up to the
+/// longest.
+pub(crate) async fn before_retry(machines: &Machines, machine: &str, wait: &mut Duration) {
+    if tokio::time::timeout(*wait, machines.reconnected(machine)).await.is_ok() {
+        *wait = FIRST_RETRY;
+    } else {
+        *wait = (*wait * 2).min(LONGEST_RETRY);
+    }
+}
+
 /// Sends the thread of `machine` that `parent` delegated to a later message of `parent`'s, for the call named
 /// `request`, and returns the task the message is part of, as [`Reached::send`] says. The call made again is answered
 /// with that task and sends nothing: a daemon here that stops leaves the thread there at work, so what the message
@@ -574,7 +592,7 @@ pub(crate) async fn send_once(
 ) -> Result<Task, Refusal> {
     let gone = || Refusal::new("thread_not_found", format!("{machine} has no thread {}.", thread.0));
     let last = parent.tasks().last_on(machine, thread).ok_or_else(gone)?;
-    let message = sent_as(parent, Some(request), "message").map_err(unsent)?;
+    let message = message_of(parent, request).map_err(unsent)?;
     let begun = parent.tasks().begun_by(Some(machine), thread, message);
     if let Some(task) = begun.and_then(|task| parent.tasks().get(task)) {
         return Ok(task);
@@ -730,7 +748,8 @@ pub(crate) async fn delegate(
         first,
         send_id: start,
     };
-    let started = far.subscribe(request::StartTask(starting)).await.map_err(dropped)?;
+    let for_workflow = parent_agent == WORKFLOW_AGENT;
+    let started = far.subscribe(request::StartTask { start: starting, for_workflow }).await.map_err(dropped)?;
     let child = started.map_err(|failure| {
         let reason = failure.message;
         Refusal::new("invalid_request", format!("{machine} did not start the task's thread: {reason}"))
@@ -911,11 +930,7 @@ pub(crate) async fn follow(machines: Arc<Machines>, store: Store, parent: Arc<Th
             Err(ReachFailure { lasting: false, .. }) => {}
         }
         parent.tasks().progress(task, "Connection lost, waiting to reconnect".to_owned(), false);
-        if tokio::time::timeout(wait, machines.reconnected(&machine)).await.is_ok() {
-            wait = FIRST_RETRY;
-            continue;
-        }
-        wait = (wait * 2).min(LONGEST_RETRY);
+        before_retry(&machines, &machine, &mut wait).await;
     };
     // A thread told to stop as its machine is switched off settles here too, and its task ends as that says,
     // whichever of the two ends it.

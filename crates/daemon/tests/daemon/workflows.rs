@@ -1,6 +1,6 @@
 use crate::client::{Client, Run, SocketPath, code_from, start_daemon_listening, until};
 use crate::repository::{empty_repository, git};
-use crate::tools::{self, Bridged, HOLD};
+use crate::tools::{self, Bridged, HOLD, WAIT};
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
 use lithium_protocol::{
     Item, ItemKind, ItemState, Model, ModelList, ProjectId, Selection, Setting, Settings, Thread, ThreadId, TodoState,
@@ -542,6 +542,46 @@ fn an_agent_on_another_machine_is_given_its_briefs_there_and_the_script_has_its_
     assert_eq!(*here.lock().unwrap(), ["here", "here again"]);
     assert_eq!(*there.lock().unwrap(), ["one", "two", "two again"]);
     assert_eq!(started_there, 2);
+}
+
+/// The agent hands in to the daemon of its own machine, which has no run of its own that waits: the run's daemon asks
+/// it for the answer. The run's daemon dies once it has taken the answer and before the agent's turn has ended.
+#[test]
+fn an_answer_handed_in_on_another_machine_reaches_the_run_and_outlives_its_daemon() {
+    let (path, far) = (SocketPath::new(), SocketPath::new());
+    let script = format!(
+        r#"workflow("Holds", {{steps = {{"Agents"}}}}, function()
+          local shape = {{verdict = {{"ship", "revise"}}}}
+          local asked = agent{{machine = "build-box", agent = "claude", brief = "{WAIT}", answer = shape}}
+          say(asked.answer.verdict .. ", " .. asked.reply)
+        end)"#
+    );
+    let there = tools::agents(&far, Duration::ZERO).0;
+    let (run, folder, _) = with_another_machine((&path, Agents::new), (&far, there), &["Agents"], &script);
+    let id = run.block_on(async {
+        let id = begin(&path, &folder, "go").await;
+        let mut agent = Bridged::start(&tools::server(&far).await);
+        agent.initialize().await;
+        for (verdict, refused) in [("perhaps", true), ("revise", false)] {
+            let call = serde_json::json!({"name": "submit_answer", "arguments": {"answer": {"verdict": verdict}}});
+            let said = agent.ask("tools/call", call).await;
+            assert_eq!(said["result"]["isError"], refused, "{said}");
+        }
+        id
+    });
+    run.kill();
+    let run = Run::start(&path, Agents::new());
+    tools::let_go(&far);
+    let (ended, briefs) = run.block_on(async {
+        let ended = ended(&path, id).await;
+        let held = Client::join(&far.0).await.workspace().await.threads[0].id;
+        let briefs = thread(&far, held).await.items.into_iter().filter(|item| item.kind == ItemKind::UserMessage);
+        (ended, briefs.count())
+    });
+    assert!(run.stop());
+
+    assert_eq!(last_said(&ended), Some("revise, Done."), "{:?}", ended.items);
+    assert_eq!(briefs, 1, "the agent was given its brief again");
 }
 
 /// Answers a brief once it is let go.

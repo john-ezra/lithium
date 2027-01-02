@@ -30,16 +30,17 @@ impl<W> Connection<'_, W> {
         self.daemon.machines.standing().require_agents_work().map_err(Failure::refused)
     }
 
-    fn start_thread(&self, request: RequestId, asked: request::Start, delegated: bool) -> Replying {
-        let reply = asked.replier(request);
+    /// `for_workflow` as [`request::StartTask::for_workflow`] says, which only another machine's daemon says.
+    fn start_thread(&self, request: RequestId, start: request::Start, delegated: bool, for_workflow: bool) -> Replying {
+        let reply = start.replier(request);
         let standing = self.daemon.machines.standing();
         // An agent on another machine reads the first refusal, and the user the second.
         let allowed = if delegated { standing.require_agents_work() } else { standing.require_threads() };
         if let Err(why) = allowed {
             return Replying::Now(reply.reply(Err(Failure::refused(why))));
         }
-        let streamer = asked.streamer(request);
-        let start = Start::Thread(asked, AskedBy::User);
+        let streamer = start.streamer(request);
+        let start = Start::Thread { start, asked_by: AskedBy::User, for_workflow: delegated && for_workflow };
         Replying::Start(Starting { reply, streamer, start })
     }
 
@@ -48,8 +49,10 @@ impl<W> Connection<'_, W> {
     pub(super) async fn dispatch(&mut self, request: RequestId, message: ClientMessage) -> io::Result<Replying> {
         let daemon = self.daemon;
         Ok(match message {
-            ClientMessage::Start(asked) => self.start_thread(request, asked, false),
-            ClientMessage::StartTask(asked) => self.start_thread(request, asked.0, self.caller.is_linked()),
+            ClientMessage::Start(asked) => self.start_thread(request, asked, false, false),
+            ClientMessage::StartTask(asked) => {
+                self.start_thread(request, asked.start, self.caller.is_linked(), asked.for_workflow)
+            }
             ClientMessage::Fork(asked) => {
                 let (reply, streamer) = (asked.replier(request), asked.streamer(request));
                 let request::Fork { thread, reply: at, send_id } = asked;
@@ -507,6 +510,14 @@ impl<W> Connection<'_, W> {
                 }
                 let daemon = daemon.clone();
                 Replying::read(reply, async move { Hosted::read(&daemon, asked).await.map_err(Failure::refused) })
+            }
+            ClientMessage::AwaitAnswer(asked) => {
+                let reply = asked.replier(request);
+                if let Err(refused) = self.for_a_run_elsewhere() {
+                    return Ok(Replying::Now(reply.reply(Err(refused))));
+                }
+                let daemon = daemon.clone();
+                Replying::read(reply, async move { Ok(daemon.workflows().next_answer(asked).await) })
             }
             ClientMessage::Models(asked) => {
                 let (reply, models) = (asked.replier(request), daemon.agents().models(asked.agent));

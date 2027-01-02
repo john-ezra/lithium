@@ -590,9 +590,9 @@ The command runs, and the agent works, in that machine's own copy of the project
 
 You are asked before each command unless the run has **Full access**, and the request names the machine. **Allow for session** covers that command on that machine.
 
-An agent on another machine gets the permissions you gave the run's thread, as the run's other agents do. It runs on the agent and model a new thread of the project would start on there, unless the workflow names others. **Agents** in **Details** lists it with its machine's name. A workflow cannot yet ask such an agent for a fixed verdict, only for its reply. Have the check that decides be a command, on either machine, or an agent on the machine that runs the workflow.
+An agent on another machine gets the permissions you gave the run's thread, as the run's other agents do. It runs on the agent and model a new thread of the project would start on there, unless the workflow names others. **Agents** in **Details** lists it with its machine's name. A workflow can ask it for a fixed verdict, as it can an agent on its own machine.
 
-If the link between the machines drops, the command or the agent keeps working and the run picks up its result when the link is back. The same is true if Lithium restarts on the machine running the workflow. If it restarts on the other machine, a command starts again from its beginning. An agent there was cut off, so the run fails unless the script says otherwise: [resume it](#resuming-a-failed-run), and the agent gets its brief again in the same conversation.
+If the link between the machines drops, the command or the agent keeps working and the run picks up its result when the link is back. An agent that finishes meanwhile may be unable to hand in a verdict it was asked for, and the run then asks it once more when the link is back. The same is true if Lithium restarts on the machine running the workflow. If it restarts on the other machine, a command starts again from its beginning. An agent there was cut off, so the run fails unless the script says otherwise: [resume it](#resuming-a-failed-run), and the agent gets its brief again in the same conversation.
 
 ### Sharing workflows
 

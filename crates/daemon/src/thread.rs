@@ -2857,7 +2857,7 @@ mod tests {
     async fn a_message_handed_over_as_the_daemon_stopped_is_never_given_again_and_says_so() {
         let made = Worktree { path: "/".to_owned(), branch: "lithium-1".to_owned(), repository: "/.git".to_owned() };
         let started_at = Some("0123456789abcdef0123456789abcdef01234567".to_owned());
-        for origin in [Origin::default(), Origin { worktree: Some(made), started_at, project: None }] {
+        for origin in [Origin::default(), Origin { worktree: Some(made), started_at, ..Origin::default() }] {
             let worktree = origin.worktree.as_ref();
             let directory = TestDirectory::new();
             let store = Store::open(&directory.0).unwrap();

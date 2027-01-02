@@ -102,8 +102,17 @@ struct PendingStart(watch::Receiver<Option<Result<Arc<Thread>, String>>>);
 
 #[derive(Clone)]
 pub(crate) enum Start {
-    Thread(request::Start, AskedBy),
-    Fork { send_id: SendId, thread: ThreadId, at: ForkAt },
+    /// `for_workflow` as [`Origin::for_workflow`] says.
+    Thread {
+        start: request::Start,
+        asked_by: AskedBy,
+        for_workflow: bool,
+    },
+    Fork {
+        send_id: SendId,
+        thread: ThreadId,
+        at: ForkAt,
+    },
 }
 
 /// Dropped however the making ends, a panic included, so that the start is never left under way.
@@ -423,7 +432,7 @@ impl Daemon {
             first: first.map(str::to_owned),
             send_id,
         };
-        self.start_once(Start::Thread(start, AskedBy::User)).await
+        self.start_once(Start::Thread { start, asked_by: AskedBy::User, for_workflow: false }).await
     }
 
     /// A start whose `send_id` started a thread the daemon still has, or is under way, is a start sent again, answered
@@ -432,7 +441,7 @@ impl Daemon {
     /// worktree whatever `worktree` asks. Must be called inside a Tokio runtime.
     pub(crate) async fn start_once(&self, making: Start) -> Result<Arc<Thread>, String> {
         let send_id = match &making {
-            Start::Thread(start, _) => start.send_id,
+            Start::Thread { start, .. } => start.send_id,
             Start::Fork { send_id, .. } => {
                 self.machines.standing().require_threads()?;
                 *send_id
@@ -465,7 +474,9 @@ impl Daemon {
             if let Some(telling) = claimed {
                 let ending = StartGuard { daemon: self, send_id, under_way: &under_way, telling };
                 let outcome = match making {
-                    Start::Thread(start, asked_by) => self.make(start, &under_way, asked_by).await,
+                    Start::Thread { start, asked_by, for_workflow } => {
+                        self.make(start, &under_way, asked_by, for_workflow).await
+                    }
                     Start::Fork { thread, at, .. } => self.make_fork(send_id, &under_way, thread, at).await,
                 };
                 ending.tell(&outcome);
@@ -486,6 +497,7 @@ impl Daemon {
         start: request::Start,
         under_way: &Arc<PendingStart>,
         asked_by: AskedBy,
+        for_workflow: bool,
     ) -> Result<Arc<Thread>, String> {
         self.machines.standing().require_agents()?;
         let request::Start { agent, selection, folder, worktree, first, send_id } = start;
@@ -518,7 +530,7 @@ impl Daemon {
         };
         let own = alone.then(|| folder.clone());
         let (path, mut origin, made) = self.place(folder, worktree, project, asked_by).await?;
-        origin.project = Some(project);
+        (origin.project, origin.for_workflow) = (Some(project), for_workflow);
         let store = self.store.clone();
         // Made before the thread's file is, so that a making that fails in the agent's own code leaves no thread.
         let seating = seating(&self.agents, &self.accounts);
@@ -623,7 +635,8 @@ impl Daemon {
             first: message.as_ref().map(|(text, _)| text.clone()),
             send_id: start,
         };
-        let thread = self.start_once(Start::Thread(start, asked_by)).await.map_err(LaunchFailure::Unstarted)?;
+        let starting = Start::Thread { start, asked_by, for_workflow: false };
+        let thread = self.start_once(starting).await.map_err(LaunchFailure::Unstarted)?;
         if let Some((text, send_id)) = message {
             let sent = SentMessage {
                 text,
@@ -754,7 +767,7 @@ impl Daemon {
             return Err(self.git.undone(&made, why).await);
         }
         let (worktree, started_at) = (Some(made.worktree.clone()), Some(made.commit().to_owned()));
-        let origin = Origin { worktree, started_at, project: None };
+        let origin = Origin { worktree, started_at, ..Origin::default() };
         Ok((made.folder.clone(), origin, Some(made)))
     }
 

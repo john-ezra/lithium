@@ -168,6 +168,10 @@ pub const RESUME_RUNS: &str = "resume_runs";
 /// carry out a workflow's calls that name it from a run on another machine.
 pub const WORKFLOW_CALLS: &str = "workflow_calls";
 
+/// Offered by a daemon that takes [`request::AwaitAnswer`], which carries what an agent here hands in to a workflow's
+/// run on another machine.
+pub const WORKFLOW_ANSWERS: &str = "workflow_answers";
+
 /// Reads a daemon's long lines in the parts [`Outgoing`] cuts them into, which let shorter ones go between.
 pub const PARTS: &str = "parts";
 
@@ -211,6 +215,7 @@ impl Hello {
                 SCHEDULED_WORKFLOWS.into(),
                 RESUME_RUNS.into(),
                 WORKFLOW_CALLS.into(),
+                WORKFLOW_ANSWERS.into(),
                 PROXIES.into(),
                 PROXY_ROUTING.into(),
                 PARTS.into(),
@@ -404,6 +409,7 @@ requests! {
         RunCommand => CommandEnd,
         EndCommand => (),
         ReadWithin => Option<String>,
+        AwaitAnswer => serde_json::Map<String, serde_json::Value>,
     }
     // Each replied to once, then the stream it opens carries the first type, and the second is what it comes to.
     streamed {

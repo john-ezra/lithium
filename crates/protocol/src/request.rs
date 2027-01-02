@@ -38,8 +38,14 @@ pub struct Start {
 /// A linked agent may delegate work to a machine that takes it even though that machine runs none of the user's own
 /// threads.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct StartTask(pub Start);
+pub struct StartTask {
+    #[serde(flatten)]
+    pub start: Start,
+    /// The thread is to be the agent of a workflow that runs on the machine that asks. Its agent is then served the
+    /// tool that hands in an answer, which such a run may ask of it as [`AwaitAnswer`] says.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub for_workflow: bool,
+}
 
 /// The thread's stream: the thread as it stands, then each of its events, and the thread whole again under the next
 /// number wherever the connection fell too far behind its events to be sent them. It ends as deleted once the thread
@@ -867,4 +873,17 @@ pub struct EndCommand {
 pub struct ReadWithin {
     pub folder: String,
     pub path: String,
+}
+
+/// From another machine's daemon, for a workflow's run there that asked an agent here for an answer in a shape: the
+/// next answer handed in by the thread the run sent the message named `message`. The run checks it against the shape,
+/// which only it has, and the agent waits to hear: `last` says how the answer this gave before fared, taken or
+/// refused with what is wrong in words, and the agent is then told so. An answer given to a run that has said nothing
+/// of it is given again, as to one whose link dropped before it had it. While no run asks, an agent that hands in is
+/// told that no step waits. Only of a daemon that offers [`crate::WORKFLOW_ANSWERS`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwaitAnswer {
+    pub message: SendId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<Result<(), String>>,
 }

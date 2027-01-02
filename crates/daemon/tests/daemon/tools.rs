@@ -27,6 +27,8 @@ use tokio::sync::Notify;
 const BRIDGE: &str = env!("CARGO_BIN_EXE_lithiumd");
 
 pub const HOLD: &str = "Hold the turn.";
+/// Holds the turn until [`let_go`], and then ends it.
+pub const WAIT: &str = "Wait to be let go.";
 const TAKE_IN: &str = "Take in what is sent.";
 const EXIT: &str = "Exit after the turn.";
 const STOP: &str = "Stop in the middle of the turn.";
@@ -60,6 +62,7 @@ while read -r message; do
     uuid=${uuid%%\"*}
     printf '{"type":"system","subtype":"init","claude_code_version":"2.1.332","session_id":"s","model":"stand-in-model","permissionMode":"default","user_message_uuids":["%s"]}\n' "$uuid"
     case "$message" in *"Hold the turn."*) read -r _ || exit 0 ;; esac
+    case "$message" in *"Wait to be let go."*) until_made "$OPTIONS.let-go" ;; esac
     case "$message" in *"Take in what is sent."*)
         while read -r sent; do
             case "$sent" in *'"priority":"next"'*) ;; *) break ;; esac
@@ -138,6 +141,11 @@ fn stand_in(script: &'static str, path: &SocketPath) -> impl Fn() -> Command + S
 
 fn options_file(path: &SocketPath) -> PathBuf {
     path.folder().join("options")
+}
+
+/// Lets the turn that [`WAIT`] holds for the daemon at `path` go on to its end.
+pub fn let_go(path: &SocketPath) {
+    std::fs::write(options_file(path).with_extension("let-go"), "").unwrap();
 }
 
 fn effort(id: &str) -> OptionValue {
@@ -934,7 +942,7 @@ async fn agents_work_out_of_full_access_alone_and_a_machine_takes_only_the_work_
         let (agent, folder, send_id) = (Some("test".to_owned()), folder_there.clone(), SendId::new().unwrap());
         let start = request::Start { agent, selection: None, folder, worktree: None, first: None, send_id };
         match delegated {
-            true => linked.opened(request::StartTask(start)).await.is_ok(),
+            true => linked.opened(request::StartTask { start, for_workflow: false }).await.is_ok(),
             false => linked.opened(start).await.is_ok(),
         }
     };
@@ -2622,14 +2630,15 @@ async fn a_full_members_agent_uses_the_team_of_the_matching_repository_even_when
     let pair = MachinesRequest::Pair { access: None, name: "home".to_owned(), address, alternates: vec![], code };
     assert_eq!(Client::ask_machines(&member.0, &pair).await, MachinesAnswer::Done);
     wait_for_address(&home, "member").await;
-    let task = request::StartTask(request::Start {
+    let start = request::Start {
         agent: Some("claude".into()),
         selection: None,
         folder: clone(&member),
         worktree: None,
         first: None,
         send_id: SendId::new().unwrap(),
-    });
+    };
+    let task = request::StartTask { start, for_workflow: false };
     let thread = Client::join_on(&home.0, "member").await.opened(task).await.unwrap();
     let mut there = Client::join(&member.0).await;
     let thread = there.open(thread.id).await;
