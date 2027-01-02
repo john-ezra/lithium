@@ -12,7 +12,7 @@ use super::presence::Snapshot;
 use super::roster::{Roster, Shared};
 use super::{Machines, NOT_A_MEMBER, lock};
 use crate::{linear, workflows};
-use lithium_protocol::machines::{ANSWERED_WITHIN, GROUP, MachineKind, PairingRequest, ReleaseAction, ReleaseStatus};
+use lithium_protocol::machines::{ANSWERED_WITHIN, GROUP, MachineAccess, PairingRequest, ReleaseAction, ReleaseStatus};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -66,18 +66,19 @@ pub(super) enum Request {
 }
 
 impl Request {
-    /// All a Worker may ask: to follow the group, report its own listing, take the library chosen for it, answer the
-    /// hub's call, and leave. Whoever answers one of these still judges it as it would a full member's.
-    fn open_to_worker(&self, roster: &Roster, worker: PublicKey) -> bool {
+    /// All a machine with limited access may ask: to follow the group, report its own listing, take the library
+    /// chosen for it, answer the hub's call, and leave. Whoever answers one of these still judges it as it would one
+    /// from a member with full access.
+    fn open_to_limited(&self, roster: &Roster, caller: PublicKey) -> bool {
         match self {
             Self::Roster(_) | Self::Observe { .. } | Self::Catalogue { .. } | Self::CallBack => true,
             Self::Hub { operation } => match &**operation {
                 // One that slept through a move still has to find its hub.
                 Operation::Locate { .. } => true,
-                Operation::Change { change: Change::Remove { key }, .. } => *key == worker,
+                Operation::Change { change: Change::Remove { key }, .. } => *key == caller,
                 _ => false,
             },
-            Self::Library { packet } => roster.receives_library(worker) && packet.report_only(),
+            Self::Library { packet } => roster.receives_library(caller) && packet.report_only(),
             _ => false,
         }
     }
@@ -87,7 +88,7 @@ impl Request {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Answer {
     Pairing {
-        result: Result<MachineKind, String>,
+        result: Result<MachineAccess, String>,
     },
     Hub {
         result: Result<super::hub::Outcome, String>,
@@ -310,7 +311,7 @@ impl Machines {
         self.share_changes();
     }
 
-    /// For what full members share beside the roster: the hub is told, or tells the others.
+    /// For what members with full access share beside the roster: the hub is told, or tells the others.
     pub(crate) fn share_changes(&self) {
         self.exchanges.revise();
         self.changed.send_replace(());
@@ -322,7 +323,7 @@ impl Machines {
         if self.linear.set_allowed(full) {
             self.list.send(crate::thread::ListChange::LinearChanged);
         }
-        if roster.worker(own) {
+        if roster.limited(own) {
             for key in roster.member_keys() {
                 self.catalogue.forget(&self.directory, key);
             }
@@ -330,7 +331,7 @@ impl Machines {
         self.apply_workflows(roster, own);
     }
 
-    /// Of what only full members hold, and only the hub passes on.
+    /// Of what only members with full access hold, and only the hub passes on.
     fn shares_with(&self, member: &PublicKey) -> Result<bool, String> {
         let roster = self.roster()?;
         let own = super::files::read_key(&self.directory).map_err(super::said)?.ok_or(NOT_A_MEMBER)?.public();
@@ -401,7 +402,7 @@ impl Machines {
         }
     }
 
-    /// Even a controller with no listening address can learn about changes. Keep
+    /// Even a machine with no listening address can learn about changes. Keep
     /// one subscription to the designated hub, never a mesh of idle work links.
     async fn follow_hub(self: &Arc<Self>) {
         let mut changed = self.follow();
@@ -546,8 +547,8 @@ impl Machines {
                     if let Err(error) = self.share_catalogue(key, &mut connection).await {
                         eprintln!("lithiumd: could not synchronize the group catalogue: {error}");
                     }
-                    // A Worker takes the library only where the hub says one is chosen for it.
-                    let own_library = self.configuration.participating() && self.standing().kind != MachineKind::Worker;
+                    // A machine with limited access takes the library only where the hub says one is chosen for it.
+                    let own_library = self.configuration.participating() && self.standing().access.has_full_access();
                     if !library && !own_library {
                         self.configuration.peer_status().disabled(key);
                     } else if self.share_library(key, opened, &mut connection).await.is_err() {
@@ -774,10 +775,10 @@ impl Machines {
                 Ok(Ok(None)) => None,
                 Ok(Err(_)) | Err(_) => return,
             };
-            // Its kind is read for each request, since the hub can change it between two on one connection. A request
-            // of a type this daemon does not know is not one a Worker may make.
+            // Its access is read for each request, since the hub can change it between two on one connection. A
+            // request of a type this daemon does not know is not one a machine with limited access may make.
             let Ok(roster) = self.roster() else { return };
-            if roster.worker(caller) && !request.as_ref().is_some_and(|asked| asked.open_to_worker(&roster, caller)) {
+            if roster.limited(caller) && !request.as_ref().is_some_and(|asked| asked.open_to_limited(&roster, caller)) {
                 return;
             }
             let answered = match request {
@@ -853,7 +854,7 @@ impl Machines {
         let roster = self.take(caller, members)?;
         let mut answer = roster.told_to(&caller);
         if roster.enabled(caller) {
-            answer.library = if roster.worker(caller) {
+            answer.library = if roster.limited(caller) {
                 roster.receives_library(caller)
             } else {
                 self.configuration.participating()

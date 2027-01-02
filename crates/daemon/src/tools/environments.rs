@@ -2,9 +2,8 @@ use super::Caller;
 use super::arguments::{invalid, text};
 use super::mcp::{Access, CallFuture, Failure, Tool};
 use crate::delegation::remote;
-use crate::machines::agent_work;
 use crate::setup::AskedBy;
-use lithium_protocol::machines::MachineKind;
+use lithium_protocol::machines::agents_may_work;
 use serde_json::{Map, Value, json};
 use tokio::task::JoinSet;
 
@@ -61,15 +60,15 @@ fn checkout(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     })
 }
 
-const NOT_LISTED: &str = "Not listed: a controller, which takes no work from another machine, and a machine that is \
-                          not in this machine's group yet, which the user adds with `lithium pair`.";
+const NOT_LISTED: &str = "Not listed: a machine that takes no work from agents on other machines, and a machine that \
+                          is not in this machine's group yet, which the user adds with `lithium pair`.";
 
 fn call(caller: Caller, _arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let machines = caller.daemon.machines.clone();
-        let own = machines.reachability().0.kind;
+        let own = machines.reachability().0.access;
         let reaches: Vec<_> = match machines.members() {
-            Ok(members) => members.into_iter().filter(|member| agent_work(own, member.kind).is_ok()).collect(),
+            Ok(members) => members.into_iter().filter(|member| agents_may_work(own, member.access).is_ok()).collect(),
             Err(reason) => return Err(Failure { code: "orchestration_error", message: reason }),
         };
         // Each asked at once, so that a machine away holds up no other.
@@ -95,10 +94,7 @@ fn call(caller: Caller, _arguments: Map<String, Value>) -> CallFuture {
             links.push((at, link));
         }
         links.sort_by_key(|(at, _)| *at);
-        let not_listed = match own {
-            MachineKind::Worker => remote::FROM_WORKER,
-            MachineKind::Controller | MachineKind::Both => NOT_LISTED,
-        };
+        let not_listed = if own.has_full_access() { NOT_LISTED } else { remote::FROM_LIMITED };
         Ok(json!({"links": links.into_iter().map(|(_, link)| link).collect::<Vec<_>>(), "notListed": not_listed}))
     })
 }

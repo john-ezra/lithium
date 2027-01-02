@@ -19,7 +19,7 @@ Lithium supports Linux x86-64, Linux ARM64, and Apple silicon Macs. [Windows x86
 
 ### What each machine needs
 
-A controller-only machine needs nothing beyond Lithium. Machines that run agents or hold checkouts need the tools you plan to use on the daemon's `PATH`:
+A machine with both [work switches](MACHINES.md#access-and-work-switches) off needs nothing beyond Lithium. Machines that run agents or hold checkouts need the tools you plan to use on the daemon's `PATH`:
 
 | Tool | Required for |
 | --- | --- |
@@ -186,7 +186,7 @@ lithium update [--yes]
 ### Uninstalling
 
 > [!WARNING]
-> Run a full uninstall from your own shell, never from a thread terminal or agent, because stopping the daemon ends running turns, thread terminals, and browser sessions. On a hub machine, transfer the hub to another full member first.
+> Run a full uninstall from your own shell, never from a thread terminal or agent, because stopping the daemon ends running turns, thread terminals, and browser sessions. On a hub machine, transfer the hub to another machine with full access first.
 
 ```sh
 lithium uninstall [--tui | --desktop] [--dry-run | --yes]
@@ -358,7 +358,7 @@ Under **Settings > This machine > Interface > Sidebar**, **Thread grouping** off
 
 ### Shared preferences
 
-Shared preferences keep conversation and sidebar settings consistent across every machine in a group, while named presets group overrides for machines that share a role.
+Shared preferences keep conversation and sidebar settings consistent across every machine in a group, while named presets group overrides for machines you use alike.
 
 Preferences resolve from most specific to least specific: machine override, named preset, then group default. Edit them in **Settings > This machine > Interface** and **Settings > Group > Interface defaults**, or from the CLI.
 
@@ -426,7 +426,7 @@ Configure a setup command under **Settings > Projects**. The daemon runs it in y
 
 ### Linear and scheduled tasks
 
-- **Linear.** Connect one personal API key for full members under **Settings > Group > Linear**, then press `Leader p i` and `t` to assign teams per project. Checkouts match across machines by primary Git remote.
+- **Linear.** Connect one personal API key for machines with full access under **Settings > Group > Linear**, then press `Leader p i` and `t` to assign teams per project. Checkouts match across machines by primary Git remote.
 - **Scheduled tasks.** Configure recurring prompts under **Settings > Scheduled tasks**. The minimum interval is 1 minute, or `60000` ms.
 
 ## Agent skills and paths
@@ -510,7 +510,7 @@ Lithium counts only work it runs, including Claude and Codex subagents, and excl
 | `used[].tokens` | Non-overlapping `input`, `cache_read`, `cache_write`, `output`, plus optional `thinking` inside `output`. |
 | `used[].cost` | Estimated billionths of a USD: `input`, `cache_read`, `cache_write`, `output`, `unsplit` for provider-reported cost that no per-token price splits, and non-cost cache `saved`. Omitted when unpriced. |
 | `cached` | Other group machines included, with `machine` name and `confirmed` Unix timestamp of the last report. |
-| `missing` | Other group machines with no cached figures on this daemon, including all peers on a Worker. |
+| `missing` | Other group machines with no cached figures on this daemon, including all peers on a machine with limited access. |
 
 ## The thread browser
 
@@ -909,7 +909,7 @@ agent{thread = builder.thread, brief = "Commit what you changed and push it, and
 - The script has `string`, `table`, `math` and `utf8`, and the basics such as `pairs`, `pcall` and `tostring`. It has no `os`, `io`, `require`, `load`, `print`, `coroutine` or random numbers: whatever it needs from outside comes from `read`, `run`, `agent`, `run_workflow` or `ask`. `pairs` goes over keys in order.
 - Lithium can restart in the middle. It runs the script again from the top and gives it every answer it had, so nothing that finished is done twice. A workflow this one runs goes on in the same way, and its result is waited for. An agent or a command that was at work is given its brief or started again, except an agent whose `answer` was accepted, so write commands that can be run twice. A command or an agent on another machine goes on there meanwhile, and is not started or given its brief again.
 - A script that works for 10 seconds without calling one of these functions, or uses more than 64 MB, is stopped.
-- In a group, the project's other full machines receive each workflow saved here. Do not write in a folder or program that only this machine has. Where two machines changed one while apart, both are kept, and the earlier is listed with `copyOf`. Combine the two with the user, then delete it.
+- In a group, the project's other machines with full access receive each workflow saved here. Do not write in a folder or program that only this machine has. Where two machines changed one while apart, both are kept, and the earlier is listed with `copyOf`. Combine the two with the user, then delete it.
 - Saving checks the script and refuses one that does not load, saying why. It runs only what stands outside the function given to `workflow`, where plain Lua such as tables and helper functions may stand.
 - The user can resume a thread's last run where it failed, with `/resume`. No tool does this. The script saved by then runs from the top with every answer the failed run had, except that the last call before the failure is made again, and in `parallel` the last call of each function that failed. So to mend a run that failed, change only what comes after the calls that went well: where the script no longer makes those calls with the same arguments and in the same order, the run cannot be resumed. An error in the script itself can be mended without any call made again. A new message in the thread starts the workflow again from the top.
 - A run keeps the script it started with. Saving a change takes effect from the next run, or when a failed run is resumed.
@@ -924,7 +924,7 @@ Toggle **Start server at login** under **Settings > This machine > Connection & 
 
 | Command | Effect |
 | --- | --- |
-| `lithium service install [--kind (controller \| worker \| both)]` | Start the daemon now and at login. Captures `LITHIUM_LISTEN`, `LITHIUM_HOME`, `LITHIUM_SOCKET`, and `LITHIUM_SERVICE` from your current shell and drops any that aren't set. Passing `--kind` on a fresh machine with Tailscale installed enables Tailscale pairing requests. |
+| `lithium service install [--access (limited \| full)]` | Start the daemon now and at login. Captures `LITHIUM_LISTEN`, `LITHIUM_HOME`, `LITHIUM_SOCKET`, and `LITHIUM_SERVICE` from your current shell and drops any that aren't set. `--access full` also takes `--run-threads (on \| off)` and `--take-work (on \| off)`. Passing `--access` on a fresh machine with Tailscale installed enables Tailscale pairing requests. |
 | `lithium service install --keep-settings [--keep-work]` | Take over an existing service while keeping its saved `LITHIUM_*` values and login-startup state. Add `--keep-work` to abort if turns or terminals are running. |
 | `lithium service restart` | Restart the installed service. Ends active turns, thread terminals, and browser sessions. |
 | `lithium service uninstall` | Stop and remove the login service. |
@@ -946,35 +946,41 @@ Toggle **Start server at login** under **Settings > This machine > Connection & 
 Use `lithium pair` to connect computers and phones. To use the app instead, see [Pairing machines](MACHINES.md#pairing-machines).
 
 > [!WARNING]
-> Pair only your own machines and phones. Full members, **Controller** or **Both**, can open conversations, files, terminals, and browser sessions on other machines and run agents under those machines' provider logins.
+> Pair only your own machines and phones. A machine with full access can open conversations, files, terminals, and browser sessions on other machines and run agents under those machines' provider logins.
 
-One full member is the **hub**. It manages group membership, machine roles, shared preferences, and metadata, and introduces peers so they connect directly over encrypted links. Conversations, files, worktrees, terminals, and browser sessions stay on their owning machine. Open links survive a hub outage, while new connections and reconnections need the hub online.
+One machine with full access is the **hub**. It manages group membership, each machine's access, shared preferences, and metadata, and introduces peers so they connect directly over encrypted links. Conversations, files, worktrees, terminals, and browser sessions stay on their owning machine. Open links survive a hub outage, while new connections and reconnections need the hub online.
 
 ### What a machine is for
 
-| Role (`--kind`) | Hosts projects and threads | Accepts delegated tasks | Sends work to other machines |
+| Access (`--access`) | Opens other machines' conversations, files, and terminals | Sends work to other machines | Manages the group |
 | --- | --- | --- | --- |
-| `both` | Yes | Yes | Yes |
-| `controller` | No (opens remote projects) | No | Yes |
-| `worker` | No (delegated tasks only) | Yes | No |
+| `limited` | No | No | No |
+| `full` | Yes | Yes | Yes |
 
-New members default to `worker`. Change a machine's role from any full member in **Settings > Group > Members & roles** or with `lithium pair --kind <kind> [--of <name>]`. Transfer the hub before changing it to `worker`. Workers can't manage the group, read other members' thread lists, or receive the group Linear API key.
+A machine with full access has two work switches that say what runs on the machine itself. A machine with limited access hosts no projects and always takes delegated tasks.
+
+| Work switch | Flag | On | Off |
+| --- | --- | --- | --- |
+| **Run threads on this machine** | `--run-threads (on \| off)` | Hosts projects and starts your threads. | Hosts no projects and isn't offered as a place to start a thread. |
+| **Take work from agents on other machines** | `--take-work (on \| off)` | Agents on other machines with full access can delegate tasks to it and read its threads. | No other machine's agent is offered it, can delegate to it, or can read its threads. |
+
+With both switches off, the machine starts no agent turn. New members default to `limited`. Change a machine's access from any machine with full access in **Settings > Group > Members & access** or with `lithium pair --access <access> [--of <name>]`. A work switch you leave out keeps what the machine has, and starts on for a machine that has none yet. Transfer the hub before giving it limited access. Machines with limited access can't manage the group, read other members' thread lists, or receive the group Linear API key.
 
 ### Pairing CLI
 
-Manage machines in **Settings > Group > Members & roles** or with `lithium pair`.
+Manage machines in **Settings > Group > Members & access** or with `lithium pair`. Where a command takes `<access>`, write `limited` or `full`, and after `full` add `--run-threads (on | off)` or `--take-work (on | off)` to set a work switch.
 
 #### Joining a group
 
 | Command | Effect |
 | --- | --- |
-| `lithium pair --allow <name> [--as <kind>]` | Create a one-use, five-minute invitation link and code. Defaults to `worker`. |
+| `lithium pair --allow <name> [--as <access>]` | Create a one-use, five-minute invitation link and code. Defaults to `limited`. |
 | `lithium pair --requests` | List pending Tailscale pairing requests. |
-| `lithium pair --approve <id> [--as <kind>]` | Approve a pending Tailscale request and assign its role. |
-| `lithium pair <name> <ip:port> <code> [--kind <kind>]` | Pair by IP address, port, and code. Append `--kind` to require that assigned role. |
-| `lithium pair <name> <pairing-link> [--kind <kind>]` | Pair by pairing link. Append `--kind` to require that assigned role. |
+| `lithium pair --approve <id> [--as <access>]` | Approve a pending Tailscale request and grant its access. Defaults to `limited`. |
+| `lithium pair <name> <ip:port> <code> [--access <access>]` | Pair by IP address, port, and code. Append `--access` to require that the invitation grants limited or full access. |
+| `lithium pair <name> <pairing-link> [--access <access>]` | Pair by pairing link. Append `--access` to require that the invitation grants limited or full access. |
 | `lithium pair --tailscale` | List devices signed in to your Tailscale account. |
-| `lithium pair --tailscale <device> [<name>] [--port <port>] [--kind <kind>]` | Request pairing with a Tailscale device, optionally setting a local name, port, or required role. |
+| `lithium pair --tailscale <device> [<name>] [--port <port>] [--access <access>]` | Request pairing with a Tailscale device, optionally setting a local name, port, or the access to ask for. |
 
 #### Managing the group
 
@@ -982,8 +988,8 @@ Manage machines in **Settings > Group > Members & roles** or with `lithium pair`
 | --- | --- |
 | `lithium pair --hub` | Show the current hub and any membership notices that need attention. |
 | `lithium pair --create-group` | Create a group with this machine as the hub. |
-| `lithium pair --move-hub <name>` | Transfer hub authority to another online full member, or resume an interrupted move. |
-| `lithium pair --recover-hub --confirm` | Replace a permanently lost group from this surviving full member. |
+| `lithium pair --move-hub <name>` | Transfer hub authority to another online machine with full access, or resume an interrupted move. |
+| `lithium pair --recover-hub --confirm` | Replace a permanently lost group from this surviving machine with full access. |
 | `lithium pair --join-replacement <name> <link>` | Leave the old group and join its replacement hub with a pairing link. |
 
 #### Managing machines
@@ -991,8 +997,8 @@ Manage machines in **Settings > Group > Members & roles** or with `lithium pair`
 | Command | Effect |
 | --- | --- |
 | `lithium pair --list` | Show machines, connection state, and unused pairing codes with their numbers. |
-| `lithium pair --kind` | Show every machine's role in the group. |
-| `lithium pair --kind (controller \| worker \| both) [--of <name>]` | Set this machine's role or another machine's role. |
+| `lithium pair --access` | Show every machine's access in the group. |
+| `lithium pair --access <access> [--of <name>]` | Set this machine's access or another machine's access. |
 | `lithium pair --lan (on \| off)` | Remember whether to listen on a trusted local network. |
 | `lithium pair --reachable-by (code \| tailscale)` | Require a pairing link or also accept Tailscale approval requests. |
 | `lithium pair --revoke <number>` | Revoke an unused pairing code by its number from `--list`. |
@@ -1009,7 +1015,7 @@ Manage machines in **Settings > Group > Members & roles** or with `lithium pair`
 | `lithium pair --forget-phone <name>` | Remove a phone and end its connection immediately. |
 
 > [!NOTE]
-> On headless daemon-only machines, `lithiumd pair` supports `--requests`, `--approve <id> [--as <kind>]`, `--allow <name> [--as <kind>]`, `--revoke <number>`, `--reachable-by (code | tailscale)`, `--lan (on | off)`, `--hub`, `--kind <kind> [--of <name>]`, `--move-hub <name>`, `--recover-hub --confirm`, `--join-replacement <name> <link>`, `--forget <name>`, `--phone [<name>]`, `--phones`, and `--forget-phone <name>`. It doesn't include direct link/code joining, `--tailscale`, `--list`, `--create-group`, bare `--kind`, `--switch-off`, or `--switch-on`.
+> On headless daemon-only machines, `lithiumd pair` supports `--requests`, `--approve <id> [--as <access>]`, `--allow <name> [--as <access>]`, `--revoke <number>`, `--reachable-by (code | tailscale)`, `--lan (on | off)`, `--hub`, `--access <access> [--of <name>]`, `--move-hub <name>`, `--recover-hub --confirm`, `--join-replacement <name> <link>`, `--forget <name>`, `--phone [<name>]`, `--phones`, and `--forget-phone <name>`. It doesn't include direct link/code joining, `--tailscale`, `--list`, `--create-group`, bare `--access`, `--switch-off`, or `--switch-on`.
 
 ### How a machine can be reached
 
@@ -1023,13 +1029,13 @@ Listening addresses:
 
 If pairing fails, verify that `lithiumd` is running on both machines, TCP port `7300` or your chosen port is reachable, the hub is online, and both machines run compatible versions on the same release channel.
 
-### Approvals, roles, and hub recovery
+### Approvals, access, and hub recovery
 
-- **Invitations and approvals.** `--allow <name> [--as <kind>]` prints a five-minute one-use link. Paste links into the app to keep codes out of shell history. Appending `--kind <kind>` when joining rejects any other assigned role. On a headless full member, run `lithiumd pair --requests`, match the device and ID, and approve with `lithiumd pair --approve <id> [--as <kind>]`.
-- **Demoting members and hub backups.** Demoting a member drops its active work links once the hub notifies peers; revoke and replace any shared Linear key afterward. Restoring a hub backup reverts group membership and flags newer peers in **Members & roles** and `lithiumd pair --hub` until you inspect them.
+- **Invitations and approvals.** `--allow <name> [--as <access>]` prints a five-minute one-use link. Paste links into the app to keep codes out of shell history. An invitation carries the access it grants, work switches included. Appending `--access <access>` when joining rejects an invitation that grants the other access. On a headless machine with full access, run `lithiumd pair --requests`, match the device and ID, and approve with `lithiumd pair --approve <id> [--as <access>]`. A request for full access carries the work switches the machine asked for, and `--approve` keeps them unless you name others.
+- **Limiting members and hub backups.** Giving a member limited access drops its active work links once the hub notifies peers; revoke and replace any shared Linear key afterward. Restoring a hub backup reverts group membership and flags newer peers in **Members & access** and `lithiumd pair --hub` until you inspect them.
 - **Planned hub move.** Choose **Transfer hub** in Settings or run `lithium pair --move-hub <name>` or `lithiumd pair --move-hub <name>` on the current hub. Both machines must be online with all member links enabled. The destination must accept connections. Repeat if interrupted.
-- **Permanent hub loss.** On a surviving full member that accepts connections, run `lithium pair --recover-hub --confirm`. Set up library sharing again. For each returning machine, including a former hub, run `lithium pair --allow <name> --as <kind>` on the new hub and `lithium pair --join-replacement <hub-name> <pairing-link>` on the returning machine. Without `--as`, returning machines become Workers. On headless machines, use `lithiumd pair`.
-- **Phone pairing CLI.** Generate a five-minute one-use link and QR code from **Settings > This machine > Connection & startup > Pair a phone** (or under **Remote machines** from any Controller or Both machine in the group), or run `lithium pair --phone [<name>]` on the machine. Cancel an unused link with `lithium pair --revoke <number>`, list paired phones with `lithium pair --phones`, and disconnect one immediately from Settings, with `lithium pair --forget-phone <name>`, or with **Forget this machine** in the iPhone app. See [Pairing a phone](MACHINES.md#pairing-a-phone) for capabilities, restrictions, and setup steps.
+- **Permanent hub loss.** On a surviving machine with full access that accepts connections, run `lithium pair --recover-hub --confirm`. Set up library sharing again. For each returning machine, including a former hub, run `lithium pair --allow <name> --as <access>` on the new hub and `lithium pair --join-replacement <hub-name> <pairing-link>` on the returning machine. Without `--as`, returning machines get limited access. On headless machines, use `lithiumd pair`.
+- **Phone pairing CLI.** Generate a five-minute one-use link and QR code from **Settings > This machine > Connection & startup > Pair a phone** (or under **Remote machines** from any machine with full access to the group), or run `lithium pair --phone [<name>]` on the machine. Cancel an unused link with `lithium pair --revoke <number>`, list paired phones with `lithium pair --phones`, and disconnect one immediately from Settings, with `lithium pair --forget-phone <name>`, or with **Forget this machine** in the iPhone app. See [Pairing a phone](MACHINES.md#pairing-a-phone) for capabilities, restrictions, and setup steps.
 
 ## Building and releasing
 

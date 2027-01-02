@@ -7,7 +7,7 @@
 use crate::link::{Link, Route};
 use crate::models::Catalog;
 use crate::revision::Revision;
-use lithium_protocol::machines::{MachineKind, Member};
+use lithium_protocol::machines::{MachineAccess, Member};
 use lithium_protocol::{MemberId, ProjectId, Task, ThreadId};
 use std::cell::{Ref, RefCell};
 use std::collections::BTreeMap;
@@ -121,18 +121,19 @@ pub(crate) fn child_model(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Linked {
     pub name: String,
-    pub kind: MachineKind,
+    pub access: MachineAccess,
 }
 
 impl Linked {
-    pub fn both(name: &str) -> Self {
-        Self { name: name.to_owned(), kind: MachineKind::Both }
+    /// With full access and both work switches on.
+    pub fn full(name: &str) -> Self {
+        Self { name: name.to_owned(), access: MachineAccess::STANDALONE }
     }
 }
 
 pub fn linked_to(members: &[Member]) -> Vec<Linked> {
     let linked = members.iter().filter(|member| !member.off);
-    linked.map(|member| Linked { name: member.name.clone(), kind: member.kind }).collect()
+    linked.map(|member| Linked { name: member.name.clone(), access: member.access }).collect()
 }
 
 pub(crate) const THIS_MACHINE: &str = "this machine";
@@ -161,7 +162,7 @@ pub struct Roster {
 struct Named {
     machine: Machine,
     name: String,
-    kind: MachineKind,
+    access: MachineAccess,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -172,7 +173,8 @@ pub(crate) struct MachinesChange {
 
 impl Machines {
     pub fn new(linked: Vec<Linked>) -> Self {
-        let here = Named { machine: Machine::HERE, name: THIS_MACHINE.to_owned(), kind: MachineKind::Both };
+        // As a machine in no group stands, until its daemon says, which it does before anything is offered.
+        let here = Named { machine: Machine::HERE, name: THIS_MACHINE.to_owned(), access: MachineAccess::STANDALONE };
         let roster = Roster { named: vec![here], ..Roster::default() };
         let machines = Self(Rc::new(RefCell::new(Registry { roster, next: 1, revision: Revision::default() })));
         machines.pair_with(linked);
@@ -183,7 +185,7 @@ impl Machines {
         Self::new(Vec::new())
     }
 
-    /// The machines this one links to, in the order an app lists them, and this machine's kind, as this machine's
+    /// The machines this one links to, in the order an app lists them, and this machine's access, as this machine's
     /// daemon says on a connection of its own. To a phone, this machine is the one it is paired with, by its name.
     pub async fn of_group(route: &Route) -> io::Result<Self> {
         let mut link = Link::connect_for_machines(route.clone()).await?;
@@ -191,7 +193,7 @@ impl Machines {
         if let Some(name) = route.paired_with() {
             machines.0.borrow_mut().roster.named[0].name = name.to_owned();
         }
-        machines.here_is(link.own_kind().await?);
+        machines.here_has(link.own_access().await?);
         Ok(machines)
     }
 
@@ -208,24 +210,24 @@ impl Machines {
         let mut went = Vec::new();
         for held in registry.roster.named.iter_mut().skip(1) {
             match linked.iter().position(|linked| linked.name == held.name) {
-                Some(at) => held.kind = linked.remove(at).kind,
+                Some(at) => held.access = linked.remove(at).access,
                 None => went.push((held.machine, held.name.clone())),
             }
         }
         let mut came = Vec::new();
-        for Linked { name, kind } in linked {
+        for Linked { name, access } in linked {
             let machine = Machine(registry.next);
             registry.next += 1;
             came.push((machine, name.clone()));
-            registry.roster.named.push(Named { machine, name, kind });
+            registry.roster.named.push(Named { machine, name, access });
         }
         MachinesChange { came, went }
     }
 
-    /// This machine's kind, as its daemon said it.
-    pub fn here_is(&self, kind: MachineKind) {
+    /// This machine's access, as its daemon said it.
+    pub fn here_has(&self, access: MachineAccess) {
         let mut registry = self.0.borrow_mut();
-        registry.roster.named[0].kind = kind;
+        registry.roster.named[0].access = access;
         registry.revision.bump();
     }
 
@@ -257,8 +259,8 @@ impl Machines {
         self.read().all()
     }
 
-    /// Each machine with its name and kind, this machine first, as the registry stood when asked.
-    pub(crate) fn every(&self) -> Vec<(Machine, String, MachineKind)> {
+    /// Each machine with its name and access, this machine first, as the registry stood when asked.
+    pub(crate) fn every(&self) -> Vec<(Machine, String, MachineAccess)> {
         self.read().every()
     }
 
@@ -294,16 +296,16 @@ impl Machines {
         self.read().avoided()
     }
 
-    pub fn is_worker(&self, machine: Machine) -> bool {
-        self.read().is_worker(machine)
+    pub fn is_limited(&self, machine: Machine) -> bool {
+        self.read().is_limited(machine)
     }
 
     pub fn hosts_projects(&self, machine: Machine) -> bool {
         self.read().hosts_projects(machine)
     }
 
-    pub fn is_controller(&self, machine: Machine) -> bool {
-        self.read().is_controller(machine)
+    pub fn runs_no_work(&self, machine: Machine) -> bool {
+        self.read().runs_no_work(machine)
     }
 }
 
@@ -312,9 +314,9 @@ impl Roster {
         self.named.iter().map(|held| held.machine).collect()
     }
 
-    /// Each machine with its name and kind, this machine first.
-    pub(crate) fn every(&self) -> Vec<(Machine, String, MachineKind)> {
-        self.named.iter().map(|held| (held.machine, held.name.clone(), held.kind)).collect()
+    /// Each machine with its name and access, this machine first.
+    pub(crate) fn every(&self) -> Vec<(Machine, String, MachineAccess)> {
+        self.named.iter().map(|held| (held.machine, held.name.clone(), held.access)).collect()
     }
 
     pub fn has(&self, machine: Machine) -> bool {
@@ -377,34 +379,39 @@ impl Roster {
     /// Machines that cannot host a new conversation.
     pub fn avoided(&self) -> Vec<Machine> {
         let remote = self.remote_work();
-        let avoided = |held: &&Named| !held.kind.is_both() || (held.machine != Machine::HERE && !remote);
+        let avoided = |held: &&Named| !held.access.runs_threads() || (held.machine != Machine::HERE && !remote);
         self.named.iter().filter(avoided).map(|held| held.machine).collect()
     }
 
-    /// Whether the app may open this workspace. A Worker still follows its hub for group membership.
+    /// Whether the app may open this workspace. A machine with limited access still follows its hub for group
+    /// membership.
     pub fn permits_link(&self, machine: Machine) -> bool {
         machine == Machine::HERE || self.remote_work()
     }
 
+    /// Whether this machine opens the other members' work, which only full access lets it.
     pub(crate) fn remote_work(&self) -> bool {
-        !self.is_worker(Machine::HERE)
+        !self.is_limited(Machine::HERE)
     }
 
-    /// Whether it is a worker, which is not offered where the machines a thread could run on are listed, nor named as
-    /// a place a project lives.
-    pub fn is_worker(&self, machine: Machine) -> bool {
-        self.is_of(machine, MachineKind::Worker)
+    /// Whether it has limited access, so that it is not offered where the machines a thread could run on are listed,
+    /// nor named as a place a project lives.
+    pub fn is_limited(&self, machine: Machine) -> bool {
+        self.is(machine, |access| !access.has_full_access())
     }
 
+    /// Whether it runs the user's threads, and this machine may open them there.
     pub fn hosts_projects(&self, machine: Machine) -> bool {
-        (machine == Machine::HERE || self.remote_work()) && self.is_of(machine, MachineKind::Both)
+        (machine == Machine::HERE || self.remote_work()) && self.is(machine, MachineAccess::runs_threads)
     }
 
-    pub fn is_controller(&self, machine: Machine) -> bool {
-        self.is_of(machine, MachineKind::Controller)
+    /// Whether both its work switches are off, so that it starts no agent turn and offers no provider.
+    pub fn runs_no_work(&self, machine: Machine) -> bool {
+        self.is(machine, |access| !access.runs_agents())
     }
 
-    fn is_of(&self, machine: Machine, kind: MachineKind) -> bool {
-        self.named.iter().any(|held| held.machine == machine && held.kind == kind)
+    /// Of a machine the group holds. One it does not hold is none of these.
+    fn is(&self, machine: Machine, so: impl Fn(MachineAccess) -> bool) -> bool {
+        self.named.iter().any(|held| held.machine == machine && so(held.access))
     }
 }

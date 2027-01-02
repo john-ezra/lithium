@@ -86,7 +86,7 @@ mod worktree;
 mod writer;
 
 use interface::Interface;
-use lithium_client::data::{MachineKind, Project};
+use lithium_client::data::Project;
 use lithium_client::inbox::Inbox;
 use lithium_client::launch::Request;
 use lithium_client::link::{Link, Links};
@@ -218,7 +218,7 @@ fn open((on, request): (Option<String>, Request)) -> ExitCode {
     }
 }
 
-fn pair(command: (machines::PairCommand, Option<MachineKind>)) -> ExitCode {
+fn pair(command: (machines::PairCommand, Option<lithium_client::pairing::AccessAsked>)) -> ExitCode {
     machine_command(machines::run(command, &local_socket_path()))
 }
 

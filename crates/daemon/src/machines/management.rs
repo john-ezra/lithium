@@ -1,9 +1,9 @@
 //! Only the hub can pass a management request between members. The origin and destination
 //! are keys, never names chosen on a different machine. Project files and account credentials
-//! have no representation here, and neither has a machine's kind, which the hub alone decides.
+//! have no representation here, and neither has a machine's access, which the hub alone decides.
 
+use super::access::DENIED;
 use super::exchange::{Answer, ExchangeFailure};
-use super::kind::DENIED;
 use super::phones::PhoneAction;
 use super::{Machines, NOT_A_MEMBER, PublicKey, Roster};
 use lithium_protocol::configuration::{Configuration, Configure, PersonalSkills};
@@ -105,7 +105,7 @@ impl Route {
             return Err(DISABLED);
         }
         // A hop the receiving gate never sees, as when the target called the hub back, still holds the origin to
-        // the role the hub gave it.
+        // the access the hub gave it.
         if !roster.full(self.origin) {
             return Err(DENIED);
         }

@@ -1,10 +1,10 @@
 //! The hub introduces two members once. The machines then authenticate each other
 //! directly and share the connection, including across a restart of the hub.
 //! Either end opens streams on it, so what a machine may do is decided for each
-//! stream, by the kind the hub last gave its opener, and never by who made the connection.
+//! stream, by the access the hub last gave its opener, and never by who made the connection.
 
+use super::access::DENIED;
 use super::dial::{self, Fault, LINKED_WITHIN};
-use super::kind::DENIED;
 use super::link::{Channel, NoLink, StandingLink, Why};
 use super::management::{Managed, Management};
 use super::noise::{self, PrivateKey, PublicKey};
@@ -305,9 +305,10 @@ impl Channel {
     pub(super) async fn admitted(&mut self, machines: &Machines) -> io::Result<Option<u8>> {
         let purpose = tokio::time::timeout(super::HANDSHAKE_WITHIN, self.stream.read_u8()).await??;
         let Ok(roster) = machines.roster() else { return Ok(None) };
-        // Reusing a link in reverse does not make an outgoing-only controller a server.
+        // Reusing a link in reverse does not make a machine that only dials out a server.
         let serves = roster.enabled(self.key) && machines.standing().by.is_some();
-        // Conversations, files and terminals. A Worker opens none, on whoever's connection it asks.
+        // Conversations, files and terminals. A machine with limited access opens none, on whoever's connection it
+        // asks.
         Ok((serves && (purpose != THREADS || roster.full(self.key))).then_some(purpose))
     }
 

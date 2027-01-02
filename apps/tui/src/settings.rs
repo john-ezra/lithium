@@ -1405,7 +1405,7 @@ mod tests {
     #[test]
     fn choosing_a_preferred_checkout_sends_only_the_target_to_the_local_daemon() {
         let (app, machines, sent) =
-            among_linked(100, 34, thread_page(earlier()), vec![Linked::both("mini")], |_| Machine::HERE);
+            among_linked(100, 34, thread_page(earlier()), vec![Linked::full("mini")], |_| Machine::HERE);
         let mini = machines.named("mini").unwrap();
         let (here, there) = ("/home/someone/atlas", "/Users/someone/atlas");
         let setup = ProjectAction {

@@ -3,12 +3,13 @@
 
 use crate::fit::printable_line;
 use lithium_client::data::{
-    HubAction, MachineKind, Member, PairedPhone, PairingCode, ReachableBy, TailnetDevice, UnusedCode,
+    HubAction, MachineAccess, Member, PairedPhone, PairingCode, ReachableBy, TailnetDevice, UnusedCode, WorkSwitches,
 };
 use lithium_client::link::Link;
 use lithium_client::pairing::{
-    ADDRESS_FAULT, NOT_ASKED, PairingLink, a_kind, answered, availability, connections, forgot, forgot_phone, kind_set,
-    lasting, paired, pairing_link, phone_invitation, read_pairing_link, revoked, switched,
+    ACCESS_WORDS, ADDRESS_FAULT, AccessAsked, NOT_ASKED, PairingLink, access_set, answered, availability, connections,
+    does, forgot, forgot_phone, lasting, paired, pairing_link, phone_invitation, read_pairing_link, removed_word,
+    revoked, switched,
 };
 use lithium_client::response::Response;
 use lithium_client::response::machines::MachinesResponse;
@@ -21,46 +22,50 @@ pub const HELP: &str = "\
 Usage: lithium pair <action>
 
 Join a group:
-  --allow <name> [--as <kind>] Create a one-use, five-minute invitation
-  --requests                   List pending Tailscale requests
-  --approve <id> [--as <kind>] Approve a pending request and its role
-  <name> <ip:port> <code>      Pair by code
-  <name> <link>                Pair by link
-  --tailscale                  List your Tailscale devices
+  --allow <name> [--as <access>]   Create a one-use, five-minute invitation
+  --requests                       List pending Tailscale requests
+  --approve <id> [--as <access>]   Approve a pending request and its access
+  <name> <ip:port> <code>          Pair by code
+  <name> <link>                    Pair by link
+  --tailscale                      List your Tailscale devices
   --tailscale <device> [<name>] [--port <port>]
 
-New members default to worker. Grant controller or both only to trusted machines.
-Both full roles can access group conversations, files and terminals.
-Append --kind <kind> when joining to require that role.
+New members default to limited access. Only grant full access to machines you
+trust with the group's conversations, files and terminals.
+Append --access <access> when joining to require that access.
 
 Manage the group:
-  --hub                        Show the current hub and what needs attention
-  --create-group               Create a group with this machine as hub
-  --move-hub <name>            Transfer authority, or resume the move
-  --recover-hub --confirm      Replace a lost group from this machine
+  --hub                            Show the current hub and what needs attention
+  --create-group                   Create a group with this machine as hub
+  --move-hub <name>                Transfer authority, or resume the move
+  --recover-hub --confirm          Replace a lost group from this machine
   --join-replacement <name> <link>
-                               Leave the old group and join its replacement
+                                   Leave the old group and join its replacement
 
 Manage machines:
-  --list                       Show machines, connections and unused codes
-  --kind                       Show machine roles
-  --kind <kind> [--of <name>]  Set the role here or on another machine
-  --lan on|off                 Remember whether to listen on the local network
-  --reachable-by <mode>        Choose how machines can pair with this one
-  --revoke <number>            Revoke an unused code from --list
-  --switch-off <name>          Unlink locally and stop work sent from here
-  --switch-on <name>           Reconnect locally
-  --forget <name>              Remove a machine from the whole group
+  --list                           Show machines, connections and unused codes
+  --access                         Show each machine's access
+  --access <access> [--of <name>]  Set the access here or of another machine
+  --lan on|off                     Remember whether to listen on the local network
+  --reachable-by <mode>            Choose how machines can pair with this one
+  --revoke <number>                Revoke an unused code from --list
+  --switch-off <name>              Unlink locally and stop work sent from here
+  --switch-on <name>               Reconnect locally
+  --forget <name>                  Remove a machine from the whole group
 
 Manage phones:
-  --phone [<name>]             Show a one-use, five-minute link and its QR code
-  --phones                     List paired phones
-  --forget-phone <name>        Remove a phone and end its connection
+  --phone [<name>]                 Show a one-use, five-minute link and its QR code
+  --phones                         List paired phones
+  --forget-phone <name>            Remove a phone and end its connection
 
 Without a name, a phone is listed under its own.
 A phone reads and starts threads as you do here. It changes no settings.
 
-Kinds: controller (send), worker (receive), both
+<access> is limited or full. Full access has two work switches, each on or off:
+  --run-threads on|off             Whether the machine runs your threads
+  --take-work on|off               Whether agents on other machines may work on it
+A switch you leave out keeps what the machine has, and starts on for a machine
+that has none yet.
 Modes: code, tailscale
 Use --lan on for links on a trusted network without Tailscale.
 Tailscale devices signed in as you can request approval without a code.";
@@ -69,7 +74,7 @@ Tailscale devices signed in as you can request approval without a code.";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PairCommand {
     Hub(HubAction),
-    Allow(String, MachineKind),
+    Allow(String, MachineAccess),
     Pair {
         name: String,
         link: PairingLink,
@@ -93,20 +98,19 @@ pub enum PairCommand {
     },
     SetReachability(ReachableBy),
     SetLan(bool),
-    /// Of every machine in the group.
-    Kinds,
-    SetKind {
-        machine: Option<String>,
-        kind: MachineKind,
+    /// Sets the access the command line names with it, on this machine where `of` is `None`. Where it names none,
+    /// shows that of every machine in the group.
+    Access {
+        of: Option<String>,
     },
 }
 
 impl PairCommand {
-    async fn ask(self, link: &mut Link, kind: Option<MachineKind>) -> Response {
+    async fn ask(self, link: &mut Link, access: Option<MachineAccess>) -> Response {
         match self {
             Self::Hub(action) => link.hub(action).await,
-            Self::Allow(name, kind) => link.make_pairing_code(name, kind).await,
-            Self::Pair { name, link: invitation } => link.pair_machine(name, invitation, kind).await,
+            Self::Allow(name, access) => link.make_pairing_code(name, access).await,
+            Self::Pair { name, link: invitation } => link.pair_machine(name, invitation, access).await,
             Self::List => link.list_machines().await,
             Self::Forget(name) => link.forget_machine(name).await,
             Self::Switch { name, on } => link.switch_machine(name, on).await,
@@ -115,11 +119,13 @@ impl PairCommand {
             Self::Phones => link.list_phones().await,
             Self::ForgetPhone(name) => link.forget_phone(name).await,
             Self::Tailnet => link.list_tailnet().await,
-            Self::PairTailnet { device, name, port } => link.pair_tailnet_device(device, name, port, kind).await,
+            Self::PairTailnet { device, name, port } => link.pair_tailnet_device(device, name, port, access).await,
             Self::SetLan(on) => link.set_lan(on).await,
             Self::SetReachability(by) => link.set_reachability(by).await,
-            Self::Kinds => link.list_machines().await,
-            Self::SetKind { machine, kind } => link.set_kind(machine, kind).await,
+            Self::Access { of } => match access {
+                Some(access) => link.set_access(of, access).await,
+                None => link.list_machines().await,
+            },
         }
     }
 
@@ -139,27 +145,33 @@ const NO_ADDRESS: &str = "No address to share. Start Tailscale or use lithium pa
 /// Follows the member's name. For a member with no known address.
 const CANNOT_BE_DIALED: &str = "cannot be dialed";
 
-fn kind_name(kind: MachineKind) -> &'static str {
-    match kind {
-        MachineKind::Controller => "controller",
-        MachineKind::Worker => "worker",
-        MachineKind::Both => "both",
-    }
-}
-
 use lithium_client::amounts::clock;
 
-pub fn command(args: &[&str]) -> Result<(PairCommand, Option<MachineKind>), String> {
-    let (args, kind) = match args {
-        [_, .., "--kind"] => return Err("--kind requires controller, worker or both when pairing".to_owned()),
-        [args @ .., "--kind", kind] if !args.is_empty() => (args, Some(kind.parse()?)),
-        _ => (args, None),
-    };
-    let command = parse(args)?;
-    if kind.is_some() && !matches!(command, PairCommand::Pair { .. } | PairCommand::PairTailnet { .. }) {
-        return Err("Append --kind only when joining. Use --as to choose the invited machine's role.".to_owned());
+/// The command, and the access its line names for a machine that has one already or asks for one: the machine joining,
+/// or the one `--access` sets. A work switch the line leaves out is settled once the daemon says what that machine has.
+pub fn command(args: &[&str]) -> Result<(PairCommand, Option<AccessAsked>), String> {
+    let (args, switches) = AccessAsked::switches(args);
+    let read = |access: &str| AccessAsked::read(access, &switches);
+    match *args.as_slice() {
+        ["--kind", ..] | [.., "--kind"] | [.., "--kind", _] => Err(removed_word("--kind").to_owned()),
+        ["--allow", allowed, "--as", access] => {
+            Ok((PairCommand::Allow(allowed.to_owned(), read(access)?.settle(WorkSwitches::BOTH)), None))
+        }
+        ["--access", access] => Ok((PairCommand::Access { of: None }, Some(read(access)?))),
+        ["--access", access, "--of", name] => {
+            Ok((PairCommand::Access { of: Some(name.to_owned()) }, Some(read(access)?)))
+        }
+        ["--access", _, "--of"] => Err("--of requires a machine name".to_owned()),
+        [_, .., "--access"] => Err("--access requires limited or full when pairing".to_owned()),
+        [ref joining @ .., "--access", access] if !joining.is_empty() => match parse(joining)? {
+            command @ (PairCommand::Pair { .. } | PairCommand::PairTailnet { .. }) => {
+                Ok((command, Some(read(access)?)))
+            }
+            _ => Err("Append --access only when joining. Use --as to choose the invited machine's access.".to_owned()),
+        },
+        _ if !switches.is_empty() => Err(ACCESS_WORDS.to_owned()),
+        ref args => Ok((parse(args)?, None)),
     }
-    Ok((command, kind))
 }
 
 fn parse(args: &[&str]) -> Result<PairCommand, String> {
@@ -169,23 +181,18 @@ fn parse(args: &[&str]) -> Result<PairCommand, String> {
         ["--move-hub", name] => Ok(PairCommand::Hub(HubAction::Move { name: name.into() })),
         ["--recover-hub", "--confirm"] => Ok(PairCommand::Hub(HubAction::Recover)),
         ["--join-replacement", name, link] => Ok(PairCommand::Hub(HubAction::join_replacement(name, link)?)),
-        ["--allow", allowed] => Ok(PairCommand::Allow(allowed.to_owned(), MachineKind::Worker)),
-        ["--allow", allowed, "--as", kind] => Ok(PairCommand::Allow(allowed.to_owned(), kind.parse()?)),
+        ["--allow", allowed] => Ok(PairCommand::Allow(allowed.to_owned(), MachineAccess::Limited)),
         ["--list"] => Ok(PairCommand::List),
         ["--forget", removed] => Ok(PairCommand::Forget(removed.to_owned())),
         ["--lan", "on"] => Ok(PairCommand::SetLan(true)),
         ["--lan", "off"] => Ok(PairCommand::SetLan(false)),
         ["--lan", ..] => Err("lithium pair --lan takes on or off".to_owned()),
         ["--reachable-by", by] => Ok(PairCommand::SetReachability(reachable_by(by)?)),
-        ["--kind"] => Ok(PairCommand::Kinds),
-        ["--kind", kind] => Ok(PairCommand::SetKind { machine: None, kind: kind.parse()? }),
-        ["--kind", kind, "--of", name] => {
-            Ok(PairCommand::SetKind { machine: Some(name.to_owned()), kind: kind.parse()? })
-        }
+        ["--access"] => Ok(PairCommand::Access { of: None }),
         ["--switch-off", switched] => Ok(PairCommand::Switch { name: switched.to_owned(), on: false }),
         ["--switch-on", switched] => Ok(PairCommand::Switch { name: switched.to_owned(), on: true }),
         [gone @ ("--agents" | "--agents-on" | "--agents-off" | "--from" | "--here"), ..] => {
-            Err(format!("{gone} was removed. Use 'lithium pair --kind' to manage machine roles."))
+            Err(format!("{gone} was removed. Use 'lithium pair --access' to set a machine's access."))
         }
         ["--revoke", number] => {
             let code = number.parse().map_err(|_| "lithium pair --revoke takes a code's number, as --list shows it")?;
@@ -212,7 +219,6 @@ fn parse(args: &[&str]) -> Result<PairCommand, String> {
         }
         ["--revoke"] => Err("--revoke requires a code number from 'lithium pair --list'".to_owned()),
         ["--reachable-by"] => Err("--reachable-by requires code or tailscale".to_owned()),
-        ["--kind", _, "--of"] => Err("--of requires a machine name".to_owned()),
         [flag] if flag.starts_with('-') => Err("unknown pairing option".to_owned()),
         [_] => Err("give a pairing link or an address and code after the name".to_owned()),
         _ => Err("unexpected pairing arguments".to_owned()),
@@ -227,23 +233,24 @@ fn reachable_by(word: &str) -> Result<ReachableBy, String> {
     }
 }
 
-/// `by` is `None` where it was never set and the daemon was started with no place to listen.
-fn reachability(kind: MachineKind, by: Option<ReachableBy>, listening: &[SocketAddr]) -> String {
-    let role = a_kind(kind);
+fn standing(access: MachineAccess) -> String {
+    format!("This machine has {}. It {}.", access.name(), does(access))
+}
+
+/// How another machine pairs with this one and where it is reached. `by` is `None` where it was never set and the
+/// daemon was started with no place to listen.
+fn reachability(by: Option<ReachableBy>, listening: &[SocketAddr]) -> String {
     let addresses: Vec<_> = listening.iter().map(SocketAddr::to_string).collect();
     let listens = match addresses.is_empty() {
         true => "No listener is active. Check the daemon log and Tailscale or LITHIUM_LISTEN.".to_owned(),
         false => format!("Its daemon listens for other machines at {}.", addresses.join(", ")),
     };
-    let pairing = by.map(|by| match by {
-        ReachableBy::Code => "pairing requires a code",
-        ReachableBy::Tailscale => "your Tailscale devices can request pairing for you to approve",
-    });
-    match pairing {
-        None => format!(
-            "This machine is {role}. To accept connections, use lithium pair --reachable-by tailscale or lithium pair --lan on."
-        ),
-        Some(pairing) => format!("This machine is {role} and {pairing}. {listens}"),
+    match by {
+        None => "To accept connections, use lithium pair --reachable-by tailscale or lithium pair --lan on.".to_owned(),
+        Some(ReachableBy::Code) => format!("Pairing with it requires a code. {listens}"),
+        Some(ReachableBy::Tailscale) => {
+            format!("Your Tailscale devices can request pairing for you to approve. {listens}")
+        }
     }
 }
 
@@ -257,7 +264,7 @@ fn tailnet_pairing(args: &[&str]) -> Result<PairCommand, String> {
                 port = Some(given.parse().ok().filter(|port| *port != 0).ok_or("a port is a number from 1 to 65535")?);
             }
             flag if flag.starts_with('-') => {
-                return Err("unknown option for --tailscale. Use --port or --kind".to_owned());
+                return Err("unknown option for --tailscale. Use --port or --access".to_owned());
             }
             _ => named.push(arg),
         }
@@ -270,21 +277,26 @@ fn tailnet_pairing(args: &[&str]) -> Result<PairCommand, String> {
     Ok(PairCommand::PairTailnet { device: device.to_owned(), name, port })
 }
 
-pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Path) -> Result<String, String> {
+pub async fn run((command, asked): (PairCommand, Option<AccessAsked>), path: &Path) -> Result<String, String> {
     let mut link = Link::connect_for_machines(path).await.map_err(|error| error.to_string())?;
-    let mut answer = answered(command.clone().ask(&mut link, kind).await)?;
+    let access = match (&command, asked) {
+        (PairCommand::Access { of }, Some(asked)) => Some(settled(&mut link, of.as_deref(), asked).await?),
+        (_, Some(asked)) => Some(settled(&mut link, None, asked).await?),
+        (_, None) => None,
+    };
+    let mut answer = answered(command.clone().ask(&mut link, access).await)?;
     if let MachinesResponse::PairingPending { id } = answer {
         eprintln!(
-            "Waiting for approval of request {id}. In Settings > Group > Members & roles on the other machine or any Controller or Both in its group, approve within five minutes. Press Ctrl+C to cancel."
+            "Waiting for approval of request {id}. In Settings > Group > Members & access on the other machine or any machine with full access to its group, approve within five minutes. Press Ctrl+C to cancel."
         );
         answer = answered(link.finish_pairing().await)?;
     }
     match (command, answer) {
         (PairCommand::Hub(_), MachinesResponse::Hub(summary)) => Ok(summary),
-        (PairCommand::Allow(name, kind), MachinesResponse::Code { id, code, seconds, listening }) => {
-            let (minutes, name) = (seconds / 60, printable_line(&name));
+        (PairCommand::Allow(name, access), MachinesResponse::Code { id, code, seconds, listening }) => {
+            let (minutes, name, grants) = (seconds / 60, printable_line(&name), access.described().to_lowercase());
             let mut said = format!(
-                "Code {id} for {name} as {kind:?}, good once and for {minutes} minutes\n\n    {}\n\n",
+                "Code {id} for {name} with {grants}, good once and for {minutes} minutes\n\n    {}\n\n",
                 code.written()
             );
             if listening.is_empty() {
@@ -332,47 +344,68 @@ pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Pat
                 }
             })
         }
-        (PairCommand::SetReachability(_), MachinesResponse::Reachability { kind, by, listening, .. }) => {
-            Ok(reachability(kind, by, &listening))
+        (PairCommand::SetReachability(_), MachinesResponse::Reachability { access, by, listening, .. }) => {
+            Ok(format!("{} {}", standing(access), reachability(by, &listening)))
         }
-        (PairCommand::SetKind { machine, kind: asked }, MachinesResponse::Kind { machine: of, kind })
-            if machine == of =>
+        (PairCommand::Access { of }, MachinesResponse::Access { machine, access: held })
+            if of == machine
+                && let Some(asked) = access =>
         {
-            let mut set = kind_set(machine.as_deref().map(printable_line).as_deref(), asked, kind)?;
-            if machine.is_none()
-                && let Ok(MachinesResponse::Reachability { kind, by, listening, .. }) =
+            let mut set = access_set(of.as_deref().map(printable_line).as_deref(), asked, held)?;
+            if of.is_none()
+                && let Ok(MachinesResponse::Reachability { by, listening, .. }) =
                     answered(link.read_reachability().await)
             {
                 set.push('\n');
-                set.push_str(&reachability(kind, by, &listening));
+                set.push_str(&reachability(by, &listening));
             }
             Ok(with_notices(set, &mut link).await)
         }
         (PairCommand::Tailnet, MachinesResponse::Tailnet(devices)) => Ok(tailnet_listed(&devices)),
         (
-            what @ (PairCommand::List | PairCommand::Kinds),
+            what @ (PairCommand::List | PairCommand::Access { of: None }),
             MachinesResponse::Machines { members, dialed_at, codes, trust },
         ) => {
-            let MachinesResponse::Reachability { needs_kind, kind, by, listening, .. } =
+            let MachinesResponse::Reachability { needs_access, access, by, listening, .. } =
                 answered(link.read_reachability().await)?
             else {
                 return Err(NOT_ASKED.to_owned());
             };
             let mut lines = trust.notices();
-            if needs_kind && members.is_empty() {
+            if needs_access && members.is_empty() {
                 lines.push("This machine is local only. Use lithium pair --help to connect another machine.".into());
-            } else if what == PairCommand::Kinds {
-                lines.push(kinds_listed(kind, needs_kind, &members));
+            } else if what != PairCommand::List {
+                lines.push(access_listed(access, needs_access, &members));
             } else {
                 let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_secs());
                 lines.push(listed(&members, &dialed_at));
                 lines.extend(unused(&codes, now));
-                lines.push(reachability(kind, by, &listening));
+                lines.push(format!("{} {}", standing(access), reachability(by, &listening)));
             }
             Ok(lines.join("\n"))
         }
         _ => Err(NOT_ASKED.to_owned()),
     }
+}
+
+/// What `asked` comes to, with each work switch it leaves out as `machine` has it, or this machine where `None`. A
+/// machine the group does not hold is the daemon's to refuse.
+async fn settled(link: &mut Link, machine: Option<&str>, asked: AccessAsked) -> Result<MachineAccess, String> {
+    if !asked.leaves_a_switch() {
+        return Ok(asked.settle(WorkSwitches::BOTH));
+    }
+    let has = match machine {
+        None => link.read_reachability().await,
+        Some(_) => link.list_machines().await,
+    };
+    let kept = match (machine, answered(has)?) {
+        (None, MachinesResponse::Reachability { access, .. }) => access.work(),
+        (Some(name), MachinesResponse::Machines { members, .. }) => {
+            members.iter().find(|member| member.name == name).map_or(WorkSwitches::BOTH, |member| member.access.work())
+        }
+        _ => return Err(NOT_ASKED.to_owned()),
+    };
+    Ok(asked.settle(kept))
 }
 
 async fn with_notices(mut set: String, link: &mut Link) -> String {
@@ -398,18 +431,17 @@ fn phones_listed(phones: &[PairedPhone]) -> String {
     listed
 }
 
-fn kinds_listed(here: MachineKind, needs_kind: bool, members: &[Member]) -> String {
-    let mut listed = if needs_kind {
-        format!("Choose a kind for this machine. It currently acts as {}.", a_kind(here))
-    } else {
-        format!("This machine is {}.", a_kind(here))
-    };
+fn access_listed(here: MachineAccess, needs_access: bool, members: &[Member]) -> String {
+    let mut listed = standing(here);
+    if needs_access {
+        listed += " Nobody chose that yet: set it with lithium pair --access.";
+    }
     if !members.is_empty() {
         listed += "\nThe other machines of its group, each as the hub last gave it:";
         let names: Vec<String> = members.iter().map(|member| printable_line(&member.name)).collect();
         let width = names.iter().map(|name| name.chars().count()).max().unwrap_or(0);
         for (name, member) in names.iter().zip(members) {
-            listed += &format!("\n    {name:width$}  {}", kind_name(member.kind));
+            listed += &format!("\n    {name:width$}  {}", member.access.described());
         }
     }
     listed
@@ -433,14 +465,14 @@ fn listed(members: &[Member], dialed_at: &[SocketAddr]) -> String {
             {
                 status += &format!("  Last direct connection {}", clock(at));
             }
-            [printable_line(&member.name), kind_name(member.kind).to_owned(), addresses, status]
+            [printable_line(&member.name), member.access.described(), addresses, status]
         })
         .collect();
     let width = |column: usize| rows.iter().map(|row| row[column].chars().count()).max().unwrap_or(0);
-    let (names, kinds, addresses) = (width(0), width(1), width(2));
+    let (names, access, addresses) = (width(0), width(1), width(2));
     let mut listed = "This machine's group holds:".to_owned();
     for row in &rows {
-        let line = format!("    {:names$}  {:kinds$}  {:addresses$}  {}", row[0], row[1], row[2], row[3]);
+        let line = format!("    {:names$}  {:access$}  {:addresses$}  {}", row[0], row[1], row[2], row[3]);
         listed += &format!("\n{}", line.trim_end());
     }
     if rows.is_empty() {
@@ -462,7 +494,8 @@ fn unused(codes: &[UnusedCode], now: u64) -> Option<String> {
         .filter(|code| code.expires > now)
         .map(|code| {
             let left = lasting(code.expires - now);
-            format!("    {}  for {} as {:?}, expires in {left}", code.id, printable_line(&code.name), code.kind)
+            let grants = code.access.described().to_lowercase();
+            format!("    {}  for {} with {grants}, expires in {left}", code.id, printable_line(&code.name))
         })
         .collect();
     (!good.is_empty()).then(|| {

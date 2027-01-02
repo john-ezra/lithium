@@ -214,7 +214,7 @@ impl MachinePicker {
 
     /// Agent editors require live offers. Merely viewing a machine's overview never opens its work link.
     pub fn connect(&mut self, app: &App, machine: Machine, cx: &mut dyn Context) {
-        if !cx.daemons().machines().is_controller(machine) {
+        if !cx.daemons().machines().runs_no_work(machine) {
             cx.daemons().connect(machine);
         }
         self.follow(app, machine, cx);

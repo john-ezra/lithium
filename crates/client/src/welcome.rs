@@ -55,8 +55,8 @@ pub struct FirstLaunch<'a> {
     pub any_project: bool,
     /// On this machine, whatever its group holds.
     pub any_thread: bool,
-    /// A controller is set up by joining a group, which its home offers.
-    pub controller: bool,
+    /// A machine that runs no work is set up by joining a group, which its home offers.
+    pub runs_no_work: bool,
     /// What its daemon offers, where it has said.
     pub accounts: Option<&'a [Account]>,
 }
@@ -71,7 +71,7 @@ impl FirstLaunch<'_> {
             .accounts
             .is_some_and(|accounts| !accounts.is_empty() && !accounts.iter().any(|account| account.enabled));
         let empty = !self.any_project && !self.any_thread;
-        if self.plain && !self.covered && empty && !self.controller && unchosen {
+        if self.plain && !self.covered && empty && !self.runs_no_work && unchosen {
             Some(Setup::Welcome)
         } else if self.any_thread {
             None
@@ -300,7 +300,7 @@ impl<T: Copy + PartialEq> Welcome<T> {
     }
 
     fn enabled(&mut self) -> Step {
-        // A worker can only take work from another machine.
+        // A machine that runs no threads can only take work from another machine.
         if self.first_launch() && !self.hosts_projects {
             self.page = Page::Welcome;
             self.cursor = 1;

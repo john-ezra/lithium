@@ -1,5 +1,5 @@
-//! An agent works on another machine only where the two machines' kinds let it, and [`reach`] is the one way an
-//! agent's call comes to a machine. A task delegated there before a kind changed is this daemon's own work, so
+//! An agent works on another machine only where the two machines' access lets it, and [`reach`] is the one way an
+//! agent's call comes to a machine. A task delegated there before either changed is this daemon's own work, so
 //! following and stopping it reach the machine all the same.
 //!
 //! The daemon reaches a thread there as any client of that machine does, with the requests a client sends, so
@@ -8,9 +8,10 @@
 use super::{DelegationRequest, Questions, Refusal, TaskAgent, inline, kept, result, send_id_of, title};
 use crate::connection::{Lines, Writer};
 use crate::daemon::Daemon;
-use crate::machines::{Machines, NoAgentWork, NoLink};
+use crate::machines::{Machines, NoLink};
 use crate::store::Store;
 use crate::thread::{TaskStart, Thread};
+use lithium_protocol::machines::{NoAgentWork, TAKE_WORK};
 use lithium_protocol::runs::ListedThread;
 use lithium_protocol::{
     ARCHIVE_SUBAGENTS, Call, ClientLine, ClientMessage, Commits, DaemonLine, DefaultModel, Defaults, Delivered, Ended,
@@ -90,27 +91,27 @@ impl ReachFailure {
 }
 
 pub(crate) async fn reach(machines: &Arc<Machines>, machine: &str) -> Result<RemoteDaemon, ReachFailure> {
-    let reason = match machines.agent_work(machine) {
+    let reason = match machines.agents_may_work(machine) {
         Ok(Ok(())) => return connect(machines, machine).await,
-        Ok(Err(NoAgentWork::FromWorker)) => FROM_WORKER.to_owned(),
-        Ok(Err(NoAgentWork::IntoController)) => controller(machine),
+        Ok(Err(NoAgentWork::FromLimited)) => FROM_LIMITED.to_owned(),
+        Ok(Err(NoAgentWork::TakesNone)) => takes_none(machine),
         Err(reason) => return Err(ReachFailure { reason, lasting: false }),
     };
     Err(ReachFailure { reason, lasting: true })
 }
 
-pub(crate) const FROM_WORKER: &str = "This machine is a worker: it takes work from the other machines of its group and \
-                                      sends none, so no agent here is offered another machine, delegates a task to \
-                                      one, or reads a thread on one.";
+pub(crate) const FROM_LIMITED: &str = "This machine has limited access to its group: it takes work from the other \
+                                       machines and sends none, so no agent here is offered another machine, \
+                                       delegates a task to one, or reads a thread on one.";
 
-fn controller(machine: &str) -> String {
+fn takes_none(machine: &str) -> String {
     format!(
-        "{machine} is a controller: the user sits at it and sends work from it, and it takes none from another \
-         machine, so no agent may be delegated to it. environment_links lists the machines agents here may work on."
+        "{machine} takes no work from agents on other machines: its switch \"{TAKE_WORK}\" is off, so no agent may be \
+         delegated to it or read a thread on it. environment_links lists the machines agents here may work on."
     )
 }
 
-/// Whatever the kinds say; an agent's call goes through [`reach`].
+/// Whatever the two machines' access says; an agent's call goes through [`reach`].
 async fn connect(machines: &Arc<Machines>, machine: &str) -> Result<RemoteDaemon, ReachFailure> {
     let unlinked = |none: NoLink| ReachFailure { reason: none.for_agent(), lasting: none.lasting() };
     let channel = machines.link(machine).await.map_err(unlinked)?;
@@ -135,16 +136,17 @@ async fn connect(machines: &Arc<Machines>, machine: &str) -> Result<RemoteDaemon
     })
 }
 
-/// A Worker identifies its new checkout, but only the initiating daemon knows which project and files were selected.
+/// A machine with limited access identifies its new checkout, but only the initiating daemon knows which project and
+/// files were selected.
 pub(crate) async fn assign_checkout(
     machines: &Arc<Machines>,
-    worker: MemberId,
+    limited: MemberId,
     asked: request::AddCheckout,
     tell: &tokio::sync::watch::Sender<crate::adding::Told>,
 ) -> Result<lithium_protocol::environment::CheckoutAdded, String> {
-    let name = machines.worker_name(&worker)?;
+    let name = machines.limited_name(&limited)?;
     let mut far = reach(machines, &name).await.map_err(|error| error.reason)?;
-    far.check_owner(Some(&worker)).map_err(|error| error.reason)?;
+    far.check_owner(Some(&limited)).map_err(|error| error.reason)?;
     let mut files = asked.files.clone();
     let from = asked.from.clone();
     let lost = || format!("The link to {name} dropped. Check the project's environment before running setup.");
@@ -163,7 +165,7 @@ pub(crate) async fn assign_checkout(
                 if let Some(project) = project
                     && let Some(files) = files.take()
                 {
-                    let to = lithium_protocol::environment::CheckoutId { member: worker.clone(), project };
+                    let to = lithium_protocol::environment::CheckoutId { member: limited.clone(), project };
                     machines.assign_files(&from, &to, files).await?;
                 }
             }

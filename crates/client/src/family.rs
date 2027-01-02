@@ -157,7 +157,7 @@ mod tests {
     fn a_linked_parent_opens_the_same_child_the_sidebar_groups_even_when_names_and_thread_numbers_collide() {
         use crate::machine::ChildLocator;
         use lithium_protocol::{MemberId, Task};
-        let machines = Machines::new(vec![Linked::both("parent"), Linked::both("build")]);
+        let machines = Machines::new(vec![Linked::full("parent"), Linked::full("build")]);
         let on = machines.named("parent").unwrap();
         let other = machines.named("build").unwrap();
         let here = MemberId("here".into());
@@ -195,7 +195,7 @@ mod tests {
 
     #[test]
     fn a_grouped_command_and_question_are_current_only_on_the_connection_that_reported_them() {
-        let machines = Machines::new(vec![Linked::both("build")]);
+        let machines = Machines::new(vec![Linked::full("build")]);
         let id = ThreadId(1);
         let top = ThreadAt::new(Machine::HERE, id);
         let far = machines.named("build").unwrap();

@@ -16,7 +16,7 @@ use gpui::{
 };
 use lithium_client::client::{Notice, Part};
 use lithium_client::daemons::{MachinesListed, Page};
-use lithium_client::home::{Aside, BUILD_IN, Headline, NewPage, Placing, READ_GUIDE, controller_setup};
+use lithium_client::home::{Aside, BUILD_IN, Headline, NewPage, Placing, READ_GUIDE, needs_peer};
 use lithium_client::machine::ProjectAt;
 use lithium_client::search::capitalized;
 use lithium_client::unsent::DraftOf;
@@ -132,7 +132,7 @@ impl Render for Home {
         let column = div().size_full().flex().flex_col().justify_end().items_center().px(MARGIN * 2.).pb(BELOW_PROMPT);
         let snapshot = Daemons::global(cx).snapshot();
         let (listed, roster) = (snapshot.machines_listed(), snapshot.roster());
-        let pairing = controller_setup(listed.as_ref(), &roster);
+        let pairing = needs_peer(listed.as_ref(), &roster);
         let Some(asking) = self.asking(project.as_deref(), pairing, cx) else { return column };
         let (headline, chooses, aside) = (asking.headline(), asking.chooses(), asking.aside());
         let first = !asking.starting

@@ -319,7 +319,7 @@ impl Screen {
                 self.list_changed(app);
             }
             Act::Chose(Choice::Connect(machine)) => {
-                if !self.machines.is_controller(machine) {
+                if !self.machines.runs_no_work(machine) {
                     self.daemons.connect(machine);
                 }
             }

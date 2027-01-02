@@ -3,12 +3,14 @@
 //! words as the app shows it: each app makes it printable on one line first.
 
 use crate::daemons::MachinesListed;
-use crate::data::{Availability, MachineKind, Member, PairingCode, PairingGoal, PairingPlan};
+use crate::data::{Availability, MachineAccess, Member, PairingCode, PairingGoal, PairingPlan, WorkSwitches};
 use crate::keys::Command;
 use crate::response::Response;
 use crate::response::machines::MachinesResponse;
 use crate::welcome::Setup;
-pub use lithium_protocol::machines::{ADDRESS_FAULT, PairingLink, is_pairing_link, read_pairing_link};
+pub use lithium_protocol::machines::{
+    ACCESS_WORDS, ADDRESS_FAULT, AccessAsked, PairingLink, is_pairing_link, read_pairing_link, removed_word,
+};
 use std::net::SocketAddr;
 
 pub fn available(command: Command, group: Option<&MachinesListed>) -> bool {
@@ -25,10 +27,10 @@ pub(crate) fn after_pairing(plan: &PairingPlan, name: String) -> Option<Setup> {
     match plan.goal {
         PairingGoal::Add => None,
         PairingGoal::Join => Some(Setup::Later),
-        PairingGoal::FormHere | PairingGoal::FormThere if plan.kind == MachineKind::Worker => Some(Setup::Later),
-        PairingGoal::FormHere | PairingGoal::FormThere => Some(if plan.peer_kind() == MachineKind::Both {
+        PairingGoal::FormHere | PairingGoal::FormThere if !plan.access.has_full_access() => Some(Setup::Later),
+        PairingGoal::FormHere | PairingGoal::FormThere => Some(if plan.peer_access().runs_threads() {
             Setup::Workspace(Some(name))
-        } else if plan.kind == MachineKind::Both {
+        } else if plan.access.runs_threads() {
             Setup::Workspace(None)
         } else {
             Setup::Later
@@ -90,25 +92,31 @@ pub fn answered(response: Response) -> Result<MachinesResponse, String> {
 
 pub const THIS_MACHINE: &str = "This machine";
 
-/// A hub can approve a role while the target or another member is offline.
-pub fn kind_set(name: Option<&str>, asked: MachineKind, kind: MachineKind) -> Result<String, String> {
+/// A hub can approve a change of access while the target or another member is offline.
+pub fn access_set(name: Option<&str>, asked: MachineAccess, access: MachineAccess) -> Result<String, String> {
     let name = name.unwrap_or(THIS_MACHINE);
-    if kind != asked {
-        return Err(format!("{name} could not keep the change and is still {}", a_kind(kind)));
+    if access != asked {
+        return Err(format!("{name} could not keep the change and still has {}", access.described().to_lowercase()));
     }
-    let work = match kind {
-        MachineKind::Controller => "sends work and hosts no projects",
-        MachineKind::Worker => "takes delegated work and hosts no projects",
-        MachineKind::Both => "sends and takes work and can host projects",
-    };
-    Ok(format!("{name} is set to {}. It {work}.", a_kind(kind)))
+    Ok(format!("{name} has {}. It {}.", access.name(), does(access)))
 }
 
-pub fn a_kind(kind: MachineKind) -> &'static str {
-    match kind {
-        MachineKind::Controller => "a controller",
-        MachineKind::Worker => "a worker",
-        MachineKind::Both => "both",
+/// What a machine with that access does, to end "It ".
+pub fn does(access: MachineAccess) -> &'static str {
+    match access {
+        MachineAccess::Limited => "does the work it is handed and sees nothing else of the group",
+        MachineAccess::Full(WorkSwitches { run_threads: true, take_work: true }) => {
+            "runs your threads and takes work from agents on other machines"
+        }
+        MachineAccess::Full(WorkSwitches { run_threads: true, take_work: false }) => {
+            "runs your threads, and agents on other machines cannot work on it"
+        }
+        MachineAccess::Full(WorkSwitches { run_threads: false, take_work: true }) => {
+            "takes work from agents on other machines and hosts no projects"
+        }
+        MachineAccess::Full(WorkSwitches { run_threads: false, take_work: false }) => {
+            "starts no agent turn and hosts no projects"
+        }
     }
 }
 

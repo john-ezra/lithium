@@ -10,7 +10,7 @@ use crate::machine;
 use crate::pairing::PairingLink;
 use crate::response::Response;
 use crate::response::machines::{self, MachinesResponse};
-use lithium_protocol::machines::{MachineKind, MachinesRequest, Phones, ReachableBy};
+use lithium_protocol::machines::{MachineAccess, MachinesRequest, Phones, ReachableBy};
 use std::io;
 
 impl Daemons {
@@ -67,12 +67,12 @@ impl Daemons {
 
     /// A code good once and for five minutes, for the machine to be known by `name`. Refused where a member has that
     /// name.
-    pub fn make_pairing_code(&self, name: String, kind: MachineKind) -> Ticket {
-        self.ask_group(MachinesRequest::Allow { name, kind })
+    pub fn make_pairing_code(&self, name: String, access: MachineAccess) -> Ticket {
+        self.ask_group(MachinesRequest::Allow { name, access })
     }
 
-    pub fn approve_pairing(&self, id: u32, kind: MachineKind) -> Ticket {
-        self.ask_group(MachinesRequest::Approve { id, kind })
+    pub fn approve_pairing(&self, id: u32, access: MachineAccess) -> Ticket {
+        self.ask_group(MachinesRequest::Approve { id, access })
     }
 
     /// The members, where this machine is dialed, and the codes still good and unused.
@@ -107,9 +107,9 @@ impl Daemons {
         self.ask_group(MachinesRequest::SetReachability { by })
     }
 
-    /// The group hub can approve a role change while the affected member is offline. `None` names this machine.
-    pub fn set_kind(&self, machine: Option<String>, kind: MachineKind) -> Ticket {
-        self.ask_group(MachinesRequest::SetKind { machine, kind })
+    /// The group hub can approve a change of access while the affected member is offline. `None` names this machine.
+    pub fn set_access(&self, machine: Option<String>, access: MachineAccess) -> Ticket {
+        self.ask_group(MachinesRequest::SetAccess { machine, access })
     }
 
     /// Here alone, and kept across restarts. Off, the machine is told to stop each task this machine delegated there,
@@ -124,7 +124,7 @@ impl Daemons {
         self.ask_group(MachinesRequest::Revoke { machine, code })
     }
 
-    /// The phones of this machine, or of the member named, which answers a full member alone: at once where `known`
+    /// The phones of this machine, or of the member named, which answers a member with full access alone: at once where `known`
     /// is not what it holds, and else once that changes or after half a minute, so that asking again with each answer
     /// follows them.
     pub fn phones(&self, machine: Option<String>, known: Option<Phones>) -> Ticket {
@@ -162,13 +162,13 @@ impl Link {
         }
     }
 
-    pub async fn make_pairing_code(&mut self, name: String, kind: MachineKind) -> Response {
-        self.ask_group(MachinesRequest::Allow { name, kind }).await
+    pub async fn make_pairing_code(&mut self, name: String, access: MachineAccess) -> Response {
+        self.ask_group(MachinesRequest::Allow { name, access }).await
     }
 
-    pub async fn pair_machine(&mut self, name: String, link: PairingLink, kind: Option<MachineKind>) -> Response {
+    pub async fn pair_machine(&mut self, name: String, link: PairingLink, access: Option<MachineAccess>) -> Response {
         let PairingLink { address, alternates, code } = link;
-        self.ask_group(MachinesRequest::Pair { name, kind, address, alternates, code }).await
+        self.ask_group(MachinesRequest::Pair { name, access, address, alternates, code }).await
     }
 
     pub async fn list_machines(&mut self) -> Response {
@@ -184,10 +184,10 @@ impl Link {
         }
     }
 
-    /// This machine's kind, as its daemon keeps it.
-    pub async fn own_kind(&mut self) -> io::Result<MachineKind> {
+    /// This machine's access, as its daemon keeps it.
+    pub async fn own_access(&mut self) -> io::Result<MachineAccess> {
         match self.read_reachability().await {
-            Response::Machines(MachinesResponse::Reachability { kind, .. }) => Ok(kind),
+            Response::Machines(MachinesResponse::Reachability { access, .. }) => Ok(access),
             Response::Machines(MachinesResponse::Unanswered(reason)) => Err(io::Error::other(reason)),
             _ => Err(answered_otherwise()),
         }
@@ -215,9 +215,9 @@ impl Link {
         device: String,
         name: Option<String>,
         port: Option<u16>,
-        kind: Option<MachineKind>,
+        access: Option<MachineAccess>,
     ) -> Response {
-        self.ask_group(MachinesRequest::PairTailnet { device, name, kind, port }).await
+        self.ask_group(MachinesRequest::PairTailnet { device, name, access, port }).await
     }
 
     pub async fn read_reachability(&mut self) -> Response {
@@ -232,8 +232,8 @@ impl Link {
         self.ask_group(MachinesRequest::SetReachability { by }).await
     }
 
-    pub async fn set_kind(&mut self, machine: Option<String>, kind: MachineKind) -> Response {
-        self.ask_group(MachinesRequest::SetKind { machine, kind }).await
+    pub async fn set_access(&mut self, machine: Option<String>, access: MachineAccess) -> Response {
+        self.ask_group(MachinesRequest::SetAccess { machine, access }).await
     }
 
     pub async fn switch_machine(&mut self, name: String, on: bool) -> Response {

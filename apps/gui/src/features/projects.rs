@@ -38,7 +38,7 @@ enum Mode {
 
 pub(super) fn add_project(snapshot: &Snapshot) -> Ask {
     let unpaired = snapshot.machines_listed().is_some_and(|group| group.members.is_empty());
-    if unpaired && snapshot.roster().is_controller(Machine::HERE) {
+    if unpaired && snapshot.roster().runs_no_work(Machine::HERE) {
         return Ask::Run(Command::Pair);
     }
     match machines(snapshot)[..] {

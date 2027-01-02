@@ -1,6 +1,6 @@
 //! Adds a project of another machine's to this one: its repository cloned, its private files brought and its setup
-//! command run. A Worker waits for the initiating daemon to approve private files at the hub. Both daemons keep
-//! going if the app closes.
+//! command run. A machine with limited access waits for the initiating daemon to approve private files at the hub.
+//! Both daemons keep going if the app closes.
 
 use crate::child::watched::{Stopping, failure, watched};
 use crate::daemon::Daemon;
@@ -41,11 +41,11 @@ impl Adding {
 
 /// Where it stands, from now to its end. Follows what is already under way for the folder.
 pub(crate) fn begin(daemon: &Arc<Daemon>, mut asked: AddCheckout) -> watch::Receiver<Told> {
-    if let Some(worker) = asked.assign_to.take() {
+    if let Some(limited) = asked.assign_to.take() {
         let (tell, told) = watch::channel(Told::Item(CheckoutStep::default()));
         let machines = daemon.machines.clone();
         tokio::spawn(async move {
-            let added = remote::assign_checkout(&machines, worker, asked, &tell).await;
+            let added = remote::assign_checkout(&machines, limited, asked, &tell).await;
             let ended = added.map_or_else(|why| Ended::Failed(Failure::failed(why)), Ended::Completed);
             tell.send_replace(Streamed::End(ended));
         });

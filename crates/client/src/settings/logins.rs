@@ -120,7 +120,7 @@ pub fn available(account: &Account) -> bool {
 
 fn groups(hosts: &[Host]) -> impl Iterator<Item = Group> {
     let mut groups = BTreeMap::new();
-    for account in hosts.iter().filter(|host| !host.controller).flat_map(|host| host.accounts.iter().flatten()) {
+    for account in hosts.iter().filter(|host| !host.runs_no_work).flat_map(|host| host.accounts.iter().flatten()) {
         let signs_in = account.through.is_none() && (account.enabled || account.isolated);
         if matches!(account.provider.as_str(), "claude" | "codex") && signs_in {
             let group = Group::of(account);
@@ -133,7 +133,7 @@ fn groups(hosts: &[Host]) -> impl Iterator<Item = Group> {
 
 // Labels are shared by the group. Sign-in checks are confined to the selected machine.
 fn selected(hosts: &[Host], machine: Option<Machine>) -> impl Iterator<Item = &Host> {
-    hosts.iter().filter(move |host| !host.controller && machine.is_none_or(|m| host.machine == m))
+    hosts.iter().filter(move |host| !host.runs_no_work && machine.is_none_or(|m| host.machine == m))
 }
 
 fn target(group: &Group, host: &Host) -> Result<Target, &'static str> {
@@ -466,7 +466,7 @@ impl<T: Copy + Eq> Dialog<T> {
         if matches!(self.state, State::Finished(_)) {
             return;
         }
-        let host = hosts.iter().find(|host| host.machine == self.target.machine && !host.controller && host.up);
+        let host = hosts.iter().find(|host| host.machine == self.target.machine && !host.runs_no_work && host.up);
         let Some(accounts) = host.and_then(|host| host.accounts.as_ref()) else {
             if let State::Running(ticket, _) = self.state {
                 cx.stop(ticket);
@@ -581,7 +581,7 @@ mod tests {
         Host {
             machine,
             name: String::new(),
-            controller: false,
+            runs_no_work: false,
             dormant: false,
             up: true,
             accounts: Some(vec![Account {
@@ -603,7 +603,7 @@ mod tests {
 
     #[test]
     fn opening_accounts_on_one_machine_checks_sign_ins_only_there() {
-        let other = Machines::new(vec![Linked::both("Workshop")]).named("Workshop").unwrap();
+        let other = Machines::new(vec![Linked::full("Workshop")]).named("Workshop").unwrap();
         let mut link = Link::default();
         let mut page = Logins::default();
         page.set_machine(Some(other));
@@ -614,7 +614,7 @@ mod tests {
 
     #[test]
     fn a_late_screen_from_a_cancelled_sign_in_cannot_receive_the_next_accounts_input() {
-        let other = Machines::new(vec![Linked::both("Workshop")]).named("Workshop").unwrap();
+        let other = Machines::new(vec![Linked::full("Workshop")]).named("Workshop").unwrap();
         let screen = |session| {
             Response::Agent(AgentResponse::LoginScreen(LoginScreen { session, text: String::new(), link: None }))
         };

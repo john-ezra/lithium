@@ -265,7 +265,7 @@ pub(crate) fn among(
     paired: &[&str],
     on: impl FnOnce(&Machines) -> Machine,
 ) -> (TestApp, Machines, SentTo) {
-    among_linked(width, height, start, paired.iter().map(|name| Linked::both(name)).collect(), on)
+    among_linked(width, height, start, paired.iter().map(|name| Linked::full(name)).collect(), on)
 }
 
 pub(crate) fn among_linked(

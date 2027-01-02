@@ -1,4 +1,4 @@
-use super::{Daemon, MachineKind, MachinesAnswer, MachinesRequest, paired, paired_to};
+use super::{Daemon, MachineAccess, MachinesAnswer, MachinesRequest, WorkSwitches, paired, paired_to};
 use lithium_protocol::configuration::{
     Configuration, Configure, PeerPlan, ResolutionChoice, Resolve, SkillDistribution, SkillSelection,
 };
@@ -284,7 +284,7 @@ async fn moving_the_hub_preserves_shared_files_even_when_neither_hub_uses_them()
 
     let (hub, source, address) = paired_to(Daemon::without_library()).await;
     let next = Daemon::serving();
-    next.ask(MachinesRequest::SetKind { machine: None, kind: MachineKind::Both }).await;
+    next.ask(MachinesRequest::SetAccess { machine: None, access: MachineAccess::Full(WorkSwitches::BOTH) }).await;
     assert_eq!(next.pair("hub", address, &hub.allow("next").await).await, MachinesAnswer::Done);
     next.sync("hub").await;
     let root = source.create_library().await;
@@ -681,13 +681,13 @@ async fn a_concurrent_edit_survives_group_deletion_and_is_available_for_resoluti
 }
 
 #[tokio::test]
-async fn a_worker_catches_up_on_new_skills_until_the_group_switch_is_off() {
+async fn a_machine_with_limited_access_catches_up_on_new_skills_until_the_group_switch_is_off() {
     let (hub, worker, _) = paired().await;
     let serving = tokio::spawn(worker.machines.keep_listening(
         vec![super::ListenAddress::At("127.0.0.1:0".parse().unwrap())],
         tokio::sync::mpsc::unbounded_channel().0,
     ));
-    worker.ask(MachinesRequest::SetKind { machine: None, kind: MachineKind::Worker }).await;
+    worker.ask(MachinesRequest::SetAccess { machine: None, access: MachineAccess::Limited }).await;
     let library = hub.create_library().await;
     let source = hub.machines.key().unwrap().public().member_id();
     let enabled = [source.clone(), worker.machines.key().unwrap().public().member_id()].into();

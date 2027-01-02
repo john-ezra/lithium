@@ -378,7 +378,7 @@ impl<T: Copy + Eq> AgentSettings<T> {
     pub fn lines<A: From<Action>>(&self, fit: &dyn Fit, hosts: &[Host]) -> Vec<Line<A>> {
         // Inspecting a library needs no work link. Open one only if the user asks an agent to merge.
         let can_run = hosts.iter().any(|host| {
-            host.machine == self.machine() && !host.controller && (host.dormant || host.accounts.is_some())
+            host.machine == self.machine() && !host.runs_no_work && (host.dormant || host.accounts.is_some())
         });
         let mut lines = Vec::new();
         self.write(fit, &mut lines, can_run);
@@ -481,7 +481,7 @@ impl<T: Copy + Eq> AgentSettings<T> {
         lines.push(Line::Status { name: "Folder".into(), said: fit.one_line(&folder.path) });
         if self.choosing_directory()
             && let Target::Selected(target) = &self.target
-            && !target.worker
+            && !target.limited
             && !distribution.is_some_and(|d| target.source(d))
             && !folder.unavailable
         {

@@ -29,8 +29,8 @@ pub(super) const DELEGATE: Tool = Tool {
                   conversation reaches it. It works in this thread's folder, or with `isolation` 'worktree' in a \
                   checkout of its own, or with `target.environmentId` on another machine, in its project of this \
                   repository or the one `target.projectId` names. Returns its `taskId` at once unless `mode` is 'wait'. \
-                  The result comes back to this thread. Workers have no Linear access. Include needed issue context \
-                  and handle updates here. Put no secrets in `task`.",
+                  The result comes back to this thread. A machine with limited access has no Linear access. Include \
+                  needed issue context and handle updates here. Put no secrets in `task`.",
     input: delegate_input,
     access: Access::Acts,
     open_world: false,

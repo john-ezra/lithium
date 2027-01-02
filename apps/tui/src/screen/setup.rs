@@ -46,7 +46,7 @@ impl Screen {
                     covered: self.stack().covered(),
                     any_project: self.daemons.any_project(),
                     any_thread: self.list.read().threads.keys().any(|at| at.machine == Machine::HERE),
-                    controller: self.machines.is_controller(Machine::HERE),
+                    runs_no_work: self.machines.runs_no_work(Machine::HERE),
                     accounts: offered.as_ref().map(|offer| &offer.accounts[..]),
                 };
                 let begins = first.begins();

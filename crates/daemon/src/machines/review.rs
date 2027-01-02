@@ -7,21 +7,21 @@ use super::reachable::PreparedPairing;
 use super::roster::MemberName;
 use super::{Machines, PAIRED_WITHIN, lock, named, pre_shared_key, said};
 use lithium_protocol::machines::{
-    GroupPreview, MachineKind, MachinesAnswer, PairingGoal, PairingPlan, PairingPreview, ReachableBy,
+    GroupPreview, MachineAccess, MachinesAnswer, PairingGoal, PairingPlan, PairingPreview, ReachableBy,
 };
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::net::SocketAddr;
 
-pub(super) const CODE: u8 = 0x34;
+pub(super) const CODE: u8 = 0x44;
 pub(super) const CHANGED: &str = "The machine or group changed. Review the invitation again.";
 pub(super) const BUSY: &str = "A group change is already in progress.";
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 struct Description {
     name: Option<String>,
-    kind: MachineKind,
-    invited_as: Option<MachineKind>,
+    access: MachineAccess,
+    invited_as: Option<MachineAccess>,
     group: Option<GroupPreview>,
     can_pair: bool,
 }
@@ -51,7 +51,7 @@ fn agreement(
 
 impl Contact {
     async fn description(&mut self, by_code: bool) -> Result<PairingPreview, String> {
-        let Description { name, kind, invited_as, mut group, can_pair } =
+        let Description { name, access, invited_as, mut group, can_pair } =
             receive::<Description>(&mut self.stream, &mut self.transport)
                 .await
                 .map_err(said)?
@@ -76,7 +76,7 @@ impl Contact {
         Ok(PairingPreview {
             peer: self.peer.key.0,
             name,
-            kind,
+            access,
             invited_as,
             group,
             address,
@@ -109,8 +109,8 @@ impl Machines {
             };
         Ok(Description {
             name,
-            kind: standing.kind,
-            invited_as: invitation.map(|i| i.kind),
+            access: standing.access,
+            invited_as: invitation.map(|i| i.access),
             group: roster.group_preview(),
             can_pair,
         })
@@ -168,7 +168,7 @@ impl Machines {
         if let Some(settings) = settings {
             settings.apply().await.map_err(|why| {
                 format!(
-                    "This machine joined the group, but Lithium could not apply its role and network settings. {why}"
+                    "This machine joined the group, but Lithium could not apply its access and network settings. {why}"
                 )
             })?;
         }
@@ -223,7 +223,7 @@ impl Machines {
             return Err("Enable listening on this network before making this machine the hub.".into());
         }
         send(&mut stream, &mut transport, &Decision::Confirm { goal: plan.goal, caller, port }).await.map_err(said)?;
-        let consent = Consent::Calling { kind: Some(plan.kind), invitee: plan.invitee, progress };
+        let consent = Consent::Calling { access: Some(plan.access), invitee: plan.invitee, progress };
         let name = self.admit(&mut stream, &mut transport, peer, consent, agreement).await?;
         Ok((MachinesAnswer::Paired { name, address }, settings))
     }

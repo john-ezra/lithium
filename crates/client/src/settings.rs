@@ -147,7 +147,7 @@ impl Section {
             Section::ScheduledTasks => "Scheduled tasks",
             Section::Projects => "Projects",
             Section::SourceControl => "Linear",
-            Section::Environments => "Members & roles",
+            Section::Environments => "Members & access",
             Section::Archive => "Archive",
         }
     }
@@ -311,8 +311,12 @@ impl Section {
                 "machines",
                 "hub",
                 "members",
-                "worker",
-                "controller",
+                "access",
+                "limited access",
+                "full access",
+                "work switches",
+                "run threads",
+                "take work",
                 "add machine",
                 "join group",
                 "environments",
@@ -616,8 +620,8 @@ pub fn search_on<A: Copy + Eq + From<Choice>>(
     if query.is_empty() {
         return sections();
     }
-    let controller = hosts.iter().any(|host| host.machine == Machine::HERE && host.controller);
-    let entries = Section::all().filter(|section| !controller || !AGENTS.contains(section)).flat_map(|section| {
+    let idle = hosts.iter().any(|host| host.machine == Machine::HERE && host.runs_no_work);
+    let entries = Section::all().filter(|section| !idle || !AGENTS.contains(section)).flat_map(|section| {
         let lines = if section.read_before_opening() { page(section) } else { Vec::new() };
         [index::section(section)].into_iter().chain(index::settings(section, &lines))
     });

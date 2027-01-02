@@ -452,7 +452,7 @@ Link issues to a thread or start a conversation from an issue.
 
 ### Connect Linear
 
-Create a [personal API key in Linear](https://linear.app/settings/account/security). Paste it in **Settings > Group > Linear**. [Full members](MACHINES.md#machine-roles) share this connection. Worker machines never receive the key.
+Create a [personal API key in Linear](https://linear.app/settings/account/security). Paste it in **Settings > Group > Linear**. Machines with [full access](MACHINES.md#access-and-work-switches) share this connection. Machines with limited access never receive the key.
 
 ### Assign teams and link issues
 
@@ -584,7 +584,7 @@ A script can read files in the thread's folder without asking, and none outside 
 
 ### Working on another machine
 
-In a [group](MACHINES.md), a workflow can start an agent, run a command, or read a file on another machine. Ask for it by the machine's name: "then run the tests on build-box too," or "have an agent on build-box fix what fails there." The machine must be one that runs work, a Worker or a Both, and needs the project: [add the project to it](MACHINES.md#cloning-a-project-to-another-machine) first.
+In a [group](MACHINES.md), a workflow can start an agent, run a command, or read a file on another machine. Ask for it by the machine's name: "then run the tests on build-box too," or "have an agent on build-box fix what fails there." The machine must take work from agents on other machines: one with limited access always does, and one with full access does while that [work switch](MACHINES.md#access-and-work-switches) is on. It also needs the project: [add the project to it](MACHINES.md#cloning-a-project-to-another-machine) first.
 
 The command runs, and the agent works, in that machine's own copy of the project, in the project's folder as it is there. Lithium sends the command and brings back what it printed, gives the agent its brief and brings back its reply, and copies no files between the two. So a change made on one machine reaches the other only if the workflow moves it, usually with Git: commit and push on the first, fetch on the second. Installed packages and other files Git ignores belong to each machine.
 
@@ -605,7 +605,7 @@ If the project already has a workflow of that name, you choose whether to replac
 
 **Remove** takes a workflow out of the project. Like a change to the script, it leaves runs already started alone.
 
-In a [group](MACHINES.md), a project's workflows are on every Controller and Both machine, and each keeps its own copy. You can run or change one while the other machines are out of reach, and the change reaches them when they reconnect. Lithium matches projects by their Git remote, so the workflows of a folder without one stay on that machine. A workflow never starts by arriving.
+In a [group](MACHINES.md), a project's workflows are on every machine with full access, and each keeps its own copy. You can run or change one while the other machines are out of reach, and the change reaches them when they reconnect. Lithium matches projects by their Git remote, so the workflows of a folder without one stay on that machine. A workflow never starts by arriving.
 
 - **Changed on two machines while apart.** Both versions stay. The later one keeps its place and the other is listed beside it with a number after its name, as in "Fix and review 2". Ask an agent to combine them, or remove one in **Settings > Projects > Workflows**, where the earlier one says what it is an earlier version of.
 - **Removed on one machine and changed on another while apart.** The changed workflow stays.

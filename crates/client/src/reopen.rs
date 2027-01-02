@@ -346,7 +346,7 @@ mod tests {
         let inbox = Inbox::new(Arc::new(Idle));
         let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let links = Links::new(runtime, folder.path().into(), Arc::new(inbox.clone()));
-        let machines = Machines::new(vec![Linked::both("Laptop")]);
+        let machines = Machines::new(vec![Linked::full("Laptop")]);
         let laptop = machines.member("Laptop").unwrap();
         let mut daemons = Daemons::new(Box::new(links), inbox, machines);
         let draft = DraftOf::Thread(ThreadAt::new(laptop, ThreadId(7)));

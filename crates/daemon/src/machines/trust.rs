@@ -2,14 +2,14 @@
 
 use super::noise::{self, PublicKey, read_frame, read_handshake, remote};
 use super::{Machines, Roster, files, lock};
-use lithium_protocol::machines::{GROUP_BEFORE_KINDS, GroupTrust, HANDSHAKE_FRAME};
+use lithium_protocol::machines::{GroupTrust, HANDSHAKE_FRAME};
 use std::collections::BTreeSet;
 use std::io;
 use tokio::net::TcpStream;
 
 #[derive(Default)]
 pub(super) struct Noticed {
-    /// Members whose daemon seems to predate the hub deciding kinds, until a handshake of this version with them.
+    /// Members whose daemon seems to predate this one's group exchange, until a handshake of this version with them.
     outdated: BTreeSet<PublicKey>,
     /// Kept until this daemon restarts, since nothing later can tell that the owner has looked.
     behind: bool,
@@ -30,11 +30,11 @@ impl Machines {
         }
     }
 
-    /// `stream` opened as an earlier daemon opens a group exchange. It is sent nothing. Its first message still
-    /// names the member, so that the owner can be told which machine to update.
-    pub(super) async fn hear_outdated(&self, mut stream: TcpStream) -> io::Result<()> {
+    /// `stream` opened with `earlier`, as an earlier daemon opens a group exchange. It is sent nothing. Its first
+    /// message still names the member, so that the owner can be told which machine to update.
+    pub(super) async fn hear_outdated(&self, earlier: u8, mut stream: TcpStream) -> io::Result<()> {
         let Some(own) = files::read_key(&self.directory)? else { return Ok(()) };
-        let mut handshake = noise::known_handshake(GROUP_BEFORE_KINDS, &own, None)?;
+        let mut handshake = noise::known_handshake(earlier, &own, None)?;
         let frame = read_frame(&mut stream, HANDSHAKE_FRAME).await?;
         if read_handshake(&mut handshake, &frame).is_ok() {
             let caller = remote(&handshake)?;
@@ -45,7 +45,7 @@ impl Machines {
         Ok(())
     }
 
-    /// This hub held an older group than a full member did, which only a hub that lost its own copy can.
+    /// This hub held an older group than a member with full access did, which only a hub that lost its own copy can.
     pub(super) fn fell_behind(&self) {
         if !std::mem::replace(&mut lock(&self.noticed).behind, true) {
             self.changed.send_replace(());

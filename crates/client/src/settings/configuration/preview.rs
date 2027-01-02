@@ -407,7 +407,7 @@ fn review<A: From<Action>, T>(
     {
         let sharing = if !selection.skills.includes(&plan.choice.name) {
             "Peer updates exclude this skill. The import stays in the selected library."
-        } else if peers.worker || selection.receive_only {
+        } else if peers.limited || selection.receive_only {
             "Peer updates are receive-only. This import stays in the selected library."
         } else {
             "The hub keeps a copy and shares this skill with machines that include it."

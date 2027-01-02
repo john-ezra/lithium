@@ -1,4 +1,5 @@
-//! A full machine can join its own checkout to a project's shared files. Workers wait for a full machine to assign
+//! A machine with full access can join its own checkout to a project's shared files. One with limited access waits
+//! for a machine with full access to assign
 //! their checkout, and never publish a copy they already have.
 
 use super::{CHANGED, Change, EnvironmentAction, Machines, View, hub};
@@ -20,16 +21,17 @@ const LOOKED_AGAIN: Duration = Duration::from_millis(500);
 const TRIES: usize = 5;
 
 impl Machines {
-    pub(crate) fn worker_name(&self, worker: &MemberId) -> Result<String, String> {
+    pub(crate) fn limited_name(&self, member: &MemberId) -> Result<String, String> {
         let roster = self.roster()?;
         roster
             .members()
-            .find(|(entry, local)| !local.off && entry.key.member_id() == *worker && roster.worker(entry.key))
+            .find(|(entry, local)| !local.off && entry.key.member_id() == *member && roster.limited(entry.key))
             .map(|(_, local)| local.name.clone())
             .ok_or(CHANGED.into())
     }
 
-    /// The full daemon waits for both checkouts to be registered under the same repository before asking the hub.
+    /// The daemon with full access waits for both checkouts to be registered under the same repository before asking
+    /// the hub.
     pub(crate) async fn assign_files(
         &self,
         from: &CheckoutId,
@@ -48,7 +50,7 @@ impl Machines {
             if !roster.full(own) || !roster.full(source) || (own != source && !roster.enabled(source)) {
                 return Err(CHANGED.into());
             }
-            self.worker_name(&to.member)?;
+            self.limited_name(&to.member)?;
             if let Some(definition) = group.projects.0.iter().find(|definition| {
                 definition.repository.is_some()
                     && [from, to].iter().all(|id| definition.folders.iter().any(|at| at.id() == **id))
@@ -92,11 +94,12 @@ impl Machines {
         from: &CheckoutId,
         files: &BTreeSet<String>,
     ) -> Result<BTreeMap<String, String>, String> {
-        if self.roster()?.worker(self.key()?.public()) {
+        if self.roster()?.limited(self.key()?.public()) {
             self.until(project, |view| {
                 let plan = &view.sharing.plan;
                 let assigned = plan.participants.contains(&view.here.id()) && files.is_subset(&plan.files);
-                (!assigned).then(|| "A full machine must assign these files to the Worker.".to_owned())
+                (!assigned)
+                    .then(|| "A machine with full access to the group must assign these files to this one.".to_owned())
             })
             .await?;
             return self.wait_for_files(project, BTreeMap::new()).await;

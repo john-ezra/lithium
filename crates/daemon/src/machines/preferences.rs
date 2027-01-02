@@ -27,10 +27,10 @@ pub(super) struct Report {
 }
 
 impl Preferences {
-    pub(super) fn for_worker(&mut self, worker: PublicKey) {
-        self.assigned.retain(|key, _| *key == worker);
-        self.reported.retain(|key, _| *key == worker);
-        self.presets.retain(|name, _| Some(name) == self.assigned.get(&worker));
+    pub(super) fn for_limited(&mut self, limited: PublicKey) {
+        self.assigned.retain(|key, _| *key == limited);
+        self.reported.retain(|key, _| *key == limited);
+        self.presets.retain(|name, _| Some(name) == self.assigned.get(&limited));
     }
 
     pub(super) fn forget(&mut self, key: PublicKey) {

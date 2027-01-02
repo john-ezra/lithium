@@ -1,4 +1,4 @@
-//! Tailscale verifies who owns the requesting device. The accepting user approves its role.
+//! Tailscale verifies who owns the requesting device. The accepting user approves its access.
 //! Once paired, only the keys prove a link. Tailscale IDs let discovery recognize a member
 //! even when it never accepts connections.
 
@@ -8,7 +8,7 @@ use super::roster::{MemberName, TAKEN};
 use super::{HANDSHAKE_WITHIN, Machines, PAIRED_WITHIN, lock, named};
 use crate::tailscale::{self, Device, Owner};
 use lithium_protocol::machines::{
-    HANDSHAKE_FRAME, JOIN, JOIN_AT, MachineKind, MachinesAnswer, ONLY_BACK, PairingPreview, SHARED_PORT,
+    HANDSHAKE_FRAME, JOIN, JOIN_AT, MachineAccess, MachinesAnswer, ONLY_BACK, PairingPreview, SHARED_PORT,
     TAILNET_PAIRING, TailnetDevice,
 };
 use std::collections::VecDeque;
@@ -20,7 +20,7 @@ use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-pub(super) const REVIEW: u8 = 0x35;
+pub(super) const REVIEW: u8 = 0x45;
 const DISCOVERING_AT_ONCE: usize = 24;
 
 // Every check ends with its handshake. Limiting starts over that whole interval bounds both
@@ -148,7 +148,7 @@ impl Machines {
         device: &str,
         name: Option<String>,
         port: u16,
-        kind: Option<MachineKind>,
+        access: Option<MachineAccess>,
         progress: Option<super::PairingProgress>,
     ) -> Result<MachinesAnswer, String> {
         let status = tailscale::status().await.map_err(|why| why.to_string())?;
@@ -203,7 +203,7 @@ impl Machines {
                 &mut stream,
                 &mut transport,
                 peer,
-                Consent::Calling { kind, invitee: MachineKind::Worker, progress },
+                Consent::Calling { access, invitee: MachineAccess::Limited, progress },
                 false,
             ),
         )

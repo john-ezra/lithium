@@ -246,12 +246,12 @@ pub(super) const TOPICS: &[Page] = &[
         rows: &[
             Row::new(
                 "Pair your machines",
-                "Link your own machines over Tailscale or your local network. Review access in Settings > Group > Members & roles.",
+                "Link your own machines over Tailscale or your local network. Review access in Settings > Group > Members & access.",
                 Some(Command::Pair),
             ),
             Row::new(
-                "Choose a role",
-                "A Controller directs remote work. A Worker only takes delegated tasks. Choose Both to run agents locally and work across machines.",
+                "Choose access",
+                "Limited access does the work it is handed and sees nothing else. Full access opens the whole group, and its two work switches say whether the machine runs your threads and takes work from agents on other machines.",
                 None,
             ),
             Row::new(

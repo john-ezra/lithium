@@ -219,9 +219,9 @@ impl Placing {
     }
 }
 
-/// A controller with no peers needs a machine before it can offer a project, so home asks for one.
-pub fn controller_setup<'a>(listed: Option<&'a MachinesListed>, machines: &Roster) -> Option<&'a MachinesListed> {
-    listed.filter(|group| group.members.is_empty() && machines.is_controller(Machine::HERE))
+/// A machine that runs no work and has no peers needs another before it can offer a project, so home asks for one.
+pub fn needs_peer<'a>(listed: Option<&'a MachinesListed>, machines: &Roster) -> Option<&'a MachinesListed> {
+    listed.filter(|group| group.members.is_empty() && machines.runs_no_work(Machine::HERE))
 }
 
 /// Whether pairing would join this machine to a group, where it is alone and no hub, rather than add one to its own.
@@ -242,7 +242,7 @@ pub enum Headline {
     WorkOn,
     /// Nothing, while the projects a new thread could go to are still to be listed.
     Waiting,
-    /// In no folder at all: add a project, or, on a controller with no peers, join a group or add a machine.
+    /// In no folder at all: add a project, or, on a machine that runs no work and has no peers, join a group or add a machine.
     Unplaced(&'static str),
     /// In the project of that name.
     BuildIn(String),
@@ -269,7 +269,7 @@ pub struct NewPage<'a> {
     pub awaiting: bool,
     /// The name of the project it is in.
     pub project: Option<&'a str>,
-    /// Of a controller with no peers.
+    /// Of a machine that runs no work and has no peers.
     pub pairing: Option<&'a MachinesListed>,
 }
 
@@ -296,8 +296,8 @@ impl NewPage<'_> {
         }
     }
 
-    /// What choosing the headline does: the project it names or asks for is chosen, or, on a controller with no peers,
-    /// a machine is joined or added.
+    /// What choosing the headline does: the project it names or asks for is chosen, or, on a machine that runs no work
+    /// and has no peers, a machine is joined or added.
     pub fn chooses(&self) -> Option<Command> {
         match self.headline() {
             Headline::Unplaced(_) if self.pairing.is_some() => Some(Command::Pair),

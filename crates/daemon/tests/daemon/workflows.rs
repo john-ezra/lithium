@@ -487,7 +487,7 @@ fn with_another_machine(
         Client::join(&far.0).await.call(added).await.unwrap_or_else(|failure| panic!("{}", failure.message));
         let (code, address) = code_from(far, "origin").await;
         let pair =
-            MachinesRequest::Pair { kind: None, name: "build-box".to_owned(), address, alternates: vec![], code };
+            MachinesRequest::Pair { access: None, name: "build-box".to_owned(), address, alternates: vec![], code };
         assert_eq!(Client::ask_machines(&here.0, &pair).await, MachinesAnswer::Done);
     });
     (run, folder, there)

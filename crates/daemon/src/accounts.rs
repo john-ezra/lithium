@@ -520,7 +520,7 @@ impl File {
 struct Held {
     accounts: Vec<LoadedAccount>,
     enabled: BTreeSet<String>,
-    takes_work: bool,
+    runs_agents: bool,
     missing: HashMap<String, Vec<String>>,
 }
 
@@ -550,7 +550,7 @@ impl Held {
 
     /// Whether the provider is switched on here and can run.
     fn runs(&self, kind: &str) -> bool {
-        self.takes_work && self.enabled.contains(kind) && !self.missing.contains_key(kind)
+        self.runs_agents && self.enabled.contains(kind) && !self.missing.contains_key(kind)
     }
 
     fn apply(&self, kind: &str, setup: &LaunchSetup) {
@@ -599,7 +599,7 @@ impl Accounts {
         subscriptions: Arc<Subscriptions>,
         agents: &Agents,
         list: ListSender,
-        takes_work: bool,
+        runs_agents: bool,
         used: impl FnOnce() -> HashSet<String>,
     ) -> io::Result<Self> {
         let previous = File::read(&path)?;
@@ -655,8 +655,8 @@ impl Accounts {
         let held = Held {
             accounts,
             enabled: file.enabled_providers,
-            takes_work,
-            missing: missing_programs(agents, takes_work),
+            runs_agents,
+            missing: missing_programs(agents, runs_agents),
         };
         for (kind, _, setup) in agents.providers() {
             held.apply(kind, setup);
@@ -702,7 +702,7 @@ impl Accounts {
     pub(crate) fn enabled_harnesses(&self) -> BTreeSet<lithium_protocol::configuration::Harness> {
         use lithium_protocol::configuration::Harness;
         let held = self.lock();
-        Harness::ALL.into_iter().filter(|h| held.takes_work && held.enabled.contains(h.id())).collect()
+        Harness::ALL.into_iter().filter(|h| held.runs_agents && held.enabled.contains(h.id())).collect()
     }
 
     pub(crate) fn profile_homes(&self) -> Vec<(String, String, PathBuf)> {
@@ -740,7 +740,7 @@ impl Accounts {
                     id: stored.id.clone(),
                     provider: stored.provider.clone(),
                     name: stored.name.clone(),
-                    enabled: held.takes_work && held.enabled.contains(&stored.provider),
+                    enabled: held.runs_agents && held.enabled.contains(&stored.provider),
                     isolated: stored.home.is_some(),
                     #[cfg(unix)]
                     preferences: self.preferences.listed(&stored.id),
@@ -845,7 +845,7 @@ impl Accounts {
     }
 
     pub(crate) async fn refresh_providers(&self, daemon: &Arc<crate::Daemon>) -> Result<(Vec<String>, u64), String> {
-        daemon.machines.standing().require_work()?;
+        daemon.machines.standing().require_agents()?;
         let _guard = self.refreshing.try_lock().map_err(|_| "A provider refresh is already running.")?;
         self.refresh(daemon.agents(), daemon.remembered(), true);
         // Not waited for: a proxy that is slow or gone would hold the accounts' own answers up.
@@ -866,17 +866,17 @@ impl Accounts {
         Ok((unavailable, self.list.count()))
     }
 
-    fn refresh(&self, agents: &Agents, remembered: &Remembered, takes_work: bool) {
-        let missing = missing_programs(agents, takes_work);
+    fn refresh(&self, agents: &Agents, remembered: &Remembered, runs_agents: bool) {
+        let missing = missing_programs(agents, runs_agents);
         let mut held = self.lock();
-        let role_changed = std::mem::replace(&mut held.takes_work, takes_work) != takes_work;
-        if !role_changed && missing == held.missing {
+        let work_changed = std::mem::replace(&mut held.runs_agents, runs_agents) != runs_agents;
+        if !work_changed && missing == held.missing {
             return;
         }
         let before = std::mem::replace(&mut held.missing, missing);
         let mut changed = Vec::new();
         for (kind, _, setup) in agents.providers() {
-            if role_changed || before.get(kind) != held.missing.get(kind) {
+            if work_changed || before.get(kind) != held.missing.get(kind) {
                 held.apply(kind, setup);
                 changed.push(kind);
             }
@@ -899,8 +899,9 @@ impl Accounts {
                     return Err(format!("unknown provider {provider}"));
                 };
                 if *enabled {
-                    if !held.takes_work {
-                        return Err("A controller cannot run providers.".to_owned());
+                    if !held.runs_agents {
+                        return Err("This machine runs no work, so it runs no provider. Turn on one of its work switches first."
+                            .to_owned());
                     }
                     let missing = harness.missing_programs();
                     if !missing.is_empty() {
@@ -928,7 +929,7 @@ impl Accounts {
                 let isolated = matches!(change, AccountChange::AddProfile { .. });
                 let name = held.named(name, kind, isolated, None)?;
                 let (id, home) = if isolated {
-                    if !matches!(kind, "claude" | "codex") || !held.takes_work || !held.enabled.contains(kind) {
+                    if !matches!(kind, "claude" | "codex") || !held.runs_agents || !held.enabled.contains(kind) {
                         return Err("Enable Claude Code or Codex on this machine before adding an account.".into());
                     }
                     // No later account or preset may take over a removed account's threads, even if its folder is gone.
@@ -1012,8 +1013,8 @@ impl Accounts {
     }
 }
 
-fn missing_programs(agents: &Agents, takes_work: bool) -> HashMap<String, Vec<String>> {
-    if !takes_work {
+fn missing_programs(agents: &Agents, runs_agents: bool) -> HashMap<String, Vec<String>> {
+    if !runs_agents {
         return HashMap::new();
     }
     agents
@@ -1029,15 +1030,15 @@ fn missing_programs(agents: &Agents, takes_work: bool) -> HashMap<String, Vec<St
 pub(crate) async fn detect(daemon: Arc<crate::Daemon>) {
     let mut standing = daemon.machines.follow_reachability();
     loop {
-        let takes_work = standing.borrow_and_update().takes_work();
-        daemon.accounts().refresh(daemon.agents(), daemon.remembered(), takes_work);
+        let runs_agents = standing.borrow_and_update().runs_agents();
+        daemon.accounts().refresh(daemon.agents(), daemon.remembered(), runs_agents);
         #[cfg(unix)]
-        if takes_work {
+        if runs_agents {
             let daemon = daemon.clone();
             let _ = tokio::task::spawn_blocking(move || daemon.accounts().preferences.refresh(&daemon)).await;
         }
         tokio::select! {
-            _ = tokio::time::sleep(std::time::Duration::from_secs(10)), if takes_work => {}
+            _ = tokio::time::sleep(std::time::Duration::from_secs(10)), if runs_agents => {}
             _ = standing.changed() => {}
         }
     }

@@ -323,7 +323,7 @@ impl<T: Copy + Eq> Group<T> {
         let Some(mut change) = self.report().and_then(LibraryReport::review_distribution) else { return false };
         let Some(source) = self.find(machine) else { return false };
         let Some(id) = source.target.id.clone() else { return false };
-        if source.target.worker || source.folder().is_none() {
+        if source.target.limited || source.folder().is_none() {
             return false;
         }
         if change.expected.source.is_none() {
@@ -349,7 +349,7 @@ impl<T: Copy + Eq> Group<T> {
         let plan = self.report().and_then(|report| report.distribution.as_ref());
         let source = self.source(plan.and_then(|p| p.source.as_ref()));
         let catalogue = source
-            .or_else(|| self.rows.iter().find(|r| r.folder().is_some() && !r.target.worker))
+            .or_else(|| self.rows.iter().find(|r| r.folder().is_some() && !r.target.limited))
             .and_then(Row::folder)
             .map_or(&[][..], |f| f.skills.as_slice());
         match &self.page {
@@ -386,7 +386,7 @@ impl<T: Copy + Eq> Group<T> {
                 } else {
                     lines.push(row(Edit::Folders, "Set skill directory", "Choose a folder", false));
                     for r in &self.rows {
-                        if !r.target.worker
+                        if !r.target.limited
                             && r.folder().is_some()
                             && let Some(machine) = r.target.machine
                         {
@@ -412,7 +412,7 @@ impl<T: Copy + Eq> Group<T> {
             Page::Folders => {
                 lines.push(Line::Heading("Where is your skill directory?".into()));
                 for r in &self.rows {
-                    if r.target.worker {
+                    if r.target.limited {
                         continue;
                     }
                     let name = fit.one_line(&r.target.name);

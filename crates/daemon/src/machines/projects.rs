@@ -9,6 +9,7 @@ use super::roster::Roster;
 use super::{Machines, NOT_A_MEMBER, files};
 use crate::projects::{ProjectSettings, Projects, SharedProject};
 use crate::workflows::Workflows;
+use lithium_protocol::machines::MachineAccess;
 use lithium_protocol::request::{EditProject, ProjectChange};
 use lithium_protocol::{Project, ProjectId, ProjectRepository};
 use serde::{Deserialize, Serialize};
@@ -151,7 +152,7 @@ impl Machines {
     /// Called under the roster write lock, as [`Self::apply_projects`] is.
     pub(super) fn apply_workflows(&self, roster: &Roster, own: PublicKey) {
         let Some(workflows) = self.workflows.get() else { return };
-        if roster.worker(own) {
+        if roster.limited(own) {
             return workflows.withdraw();
         }
         let Some(projects) = self.project_view.get().and_then(std::sync::Weak::upgrade) else { return };
@@ -186,7 +187,7 @@ impl Machines {
 
     pub(super) fn projected_projects(roster: &Roster, owner: PublicKey, projects: &mut [Project]) {
         let Some(authority) = &roster.authority else { return };
-        let eligible = roster.of(&owner).is_some_and(|kept| kept.entry.kind().is_both());
+        let eligible = roster.access_of(owner).is_some_and(MachineAccess::runs_threads);
         for project in projects {
             let at = Checkout { owner, project: project.id };
             if let Some(definition) = authority.projects.0.iter().find(|entry| entry.folders.contains(&at)) {
@@ -213,7 +214,7 @@ impl Machines {
             if !roster.full(owner)
                 && projects.iter().any(|p| !p.checkout || !p.actions.is_empty() || !p.defaults.is_empty())
             {
-                return Err("The project owner's role changed during registration.".into());
+                return Err("The project owner's access changed during registration.".into());
             }
             roster.authority_mut(own)?.projects.register(owner, projects, repositories);
             Ok(())

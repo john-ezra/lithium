@@ -141,7 +141,7 @@ async fn dispatch(daemon: &Daemon, task: &ScheduledTask, sent: SendId) -> Result
         })?;
         return Ok(id);
     }
-    daemon.machines.standing().require_host()?;
+    daemon.machines.standing().require_threads()?;
     let project = daemon.project(task.project).ok_or_else(|| no_such_project(task.project))?;
     if runs_no_workflow(daemon, task.project, &task.agent, task.selection.as_ref()) {
         return Err("This project no longer has the workflow this task runs. Delete the task, or ask an \

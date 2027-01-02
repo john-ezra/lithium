@@ -1,6 +1,6 @@
-//! Group membership, pairing and the connection settings of one machine: the group's
-//! members, this machine's kind and how it can be reached, a member's connections and switches, and adding a machine by
-//! a Tailscale device or a code. What it shows, what its keys do, what it asks and the words of each are the client
+//! Group membership, pairing and the connection settings of one machine: the group's members, this machine's access
+//! and how it can be reached, a member's connections and switches, and adding a machine by a Tailscale device or a
+//! code. What it shows, what its keys do, what it asks and the words of each are the client
 //! library's ([`lithium_client::machines_page`]); this draws its lines, hands it the keys, and asks the shell to
 //! confirm what cannot be taken back.
 //!
@@ -69,8 +69,8 @@ impl Asking for Asks<'_> {
         match asked {
             Asked::Refresh => client.refresh_machines(),
             Asked::Devices => client.list_tailnet(),
-            Asked::Allow(name, kind) => client.make_pairing_code(name, kind),
-            Asked::Approve(request, kind) => client.approve_pairing(request.id, kind),
+            Asked::Allow(name, access) => client.make_pairing_code(name, access),
+            Asked::Approve(request, access) => client.approve_pairing(request.id, access),
             Asked::InspectPairing { name, link } => client.inspect_pairing(name, link),
             Asked::Discover => client.discover(),
             Asked::ConfirmPairing(plan) => client.confirm_pairing(plan),
@@ -79,7 +79,7 @@ impl Asking for Asks<'_> {
             Asked::Switch { name, on } => client.switch_machine(name, on),
             Asked::SetLan(on) => client.set_lan(on),
             Asked::SetReachability(by) => client.set_reachability(by),
-            Asked::SetKind { machine, kind } => client.set_kind(machine, kind),
+            Asked::SetAccess { machine, access } => client.set_access(machine, access),
             Asked::Revoke(machine, code) => client.revoke_pairing_code(machine, code),
             Asked::AllowPhone(machine) => client.make_phone_code(machine, None),
             Asked::ForgetPhone(machine, name) => client.forget_phone(machine, name),
@@ -237,10 +237,8 @@ impl Machines {
                 let on = dialog::lit(*chosen);
                 let value = cells.first();
                 let control = match mark {
-                    Mark::Row(action) if let Some(enabled) = self.model.switch(action) => {
-                        Some(parts::switch(enabled, cx))
-                    }
-                    Mark::Row(Row::Reachable | Row::Kind | Row::Switch(Switch::Kind)) => {
+                    mark if let Some(enabled) = self.model.switch(mark) => Some(parts::switch(enabled, cx)),
+                    Mark::Row(Row::Reachable | Row::Access | Row::Switch(Switch::Access)) => {
                         value.map(|state| select(state.text.clone(), false, cx))
                     }
                     Mark::Row(Row::Switch(Switch::Remove)) => None,

@@ -34,7 +34,6 @@ use gpui::{
 };
 use gpui_component::input::{InputEvent, InputState};
 use lithium_client::client::{Notice, Part, Ticket};
-use lithium_client::data::MachineKind;
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::settings::adding::Add;
 use lithium_client::settings::configuration::Action as ConfigAction;
@@ -416,7 +415,7 @@ pub(super) fn load_agent_settings(on: Machine, cx: &App) {
             .snapshot()
             .machines()
             .iter()
-            .any(|host| host.machine == on && host.dormant && host.kind != MachineKind::Controller)
+            .any(|host| host.machine == on && host.dormant && host.access.runs_agents())
     {
         client.connect(on);
     }
@@ -436,7 +435,7 @@ pub(super) fn hosts(cx: &App) -> Vec<Host> {
             Host {
                 machine: state.machine,
                 name: if state.machine == Machine::HERE { "This machine".to_owned() } else { state.name.clone() },
-                controller: state.kind == MachineKind::Controller,
+                runs_no_work: !state.access.runs_agents(),
                 dormant: state.dormant,
                 up,
                 accounts: offer.as_ref().map(|offer| offer.accounts.clone()),

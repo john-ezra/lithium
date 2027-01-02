@@ -50,7 +50,7 @@ pub(in crate::machines) struct Transfer {
 impl Machines {
     fn source(&self, caller: PublicKey, request: &Transfer) -> Result<View, String> {
         let roster = self.roster()?;
-        if roster.group_id() != Some(request.group) || !self.standing().takes_work() {
+        if roster.group_id() != Some(request.group) || !self.standing().runs_agents() {
             return Err(CHANGED.into());
         }
         let view = self.environment_view(request.from, &roster)?;
@@ -167,7 +167,7 @@ impl Machines {
         if !view.shares(file) {
             return bytes.is_some().then_some(("Local only", None)).ok_or_else(|| "Missing local file".into());
         }
-        self.standing().require_work()?;
+        self.standing().require_agents()?;
         let revision = view.sharing.versions.get(file);
         let token = revision.map(|r| r.token);
         // A matching hub revision also confirms a publish whose reply was lost.

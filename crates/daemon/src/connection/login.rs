@@ -98,7 +98,7 @@ impl Source<LoginScreen, LoginStatus> for Login {
 }
 
 fn target(daemon: &Daemon, agent: &str) -> Result<(String, LaunchSetup), Failure> {
-    daemon.machines.standing().require_work().map_err(Failure::refused)?;
+    daemon.machines.standing().require_agents().map_err(Failure::refused)?;
     daemon
         .accounts()
         .login(agent)

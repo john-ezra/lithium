@@ -148,7 +148,7 @@ impl<T> SignIns<T> {
     /// again.
     pub fn follow(&mut self, hosts: &[Host], mut ask: impl FnMut(Machine, Revealed) -> Option<T>) {
         let Some(machine) = self.shown else { return };
-        let host = hosts.iter().find(|host| host.machine == machine && host.up && !host.controller);
+        let host = hosts.iter().find(|host| host.machine == machine && host.up && !host.runs_no_work);
         let pooling = pooling(self.reveal, host.map_or(&[], |host| host.proxies.as_slice()));
         if !pooling.clone().map(|connection| &connection.id).eq(self.pooled.iter().map(|pooled| &pooled.connection)) {
             return self.hide();
@@ -286,7 +286,7 @@ mod tests {
 
     #[test]
     fn a_late_reply_cannot_replace_another_machines_account_for_the_same_provider() {
-        let other = Machines::new(vec![Linked::both("Workshop")]).named("Workshop").unwrap();
+        let other = Machines::new(vec![Linked::full("Workshop")]).named("Workshop").unwrap();
         let accounts = [Account {
             id: "codex".into(),
             provider: "codex".into(),
@@ -325,7 +325,7 @@ mod tests {
         let host = |reading| Host {
             machine: Machine::HERE,
             name: "This machine".into(),
-            controller: false,
+            runs_no_work: false,
             dormant: false,
             up: true,
             accounts: Some(Vec::new()),

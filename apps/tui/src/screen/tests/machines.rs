@@ -295,7 +295,7 @@ fn a_machine_removed_leaves_each_other_machine_acted_on_at_its_own_daemon() {
         let b = Member {
             name: "B".to_owned(),
             addresses,
-            kind: Default::default(),
+            access: MachineAccess::STANDALONE,
             off: false,
             connected: true,
             other_links: Some(Vec::new()),

@@ -7,7 +7,7 @@ use super::projects::Definitions;
 use super::roster::{MemberName, Roster, Shared};
 use super::{Machines, NOT_A_MEMBER, files, lock, named, said};
 use lithium_protocol::configuration::{DistributionChange, Publication, SkillDistribution};
-use lithium_protocol::machines::{GroupPreview, HubAction, MachineKind, MachinesAnswer};
+use lithium_protocol::machines::{GroupPreview, HubAction, MachineAccess, MachinesAnswer};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -44,7 +44,7 @@ fn unselected(distribution: &SkillDistribution) -> bool {
 #[derive(Serialize, Deserialize)]
 pub(super) struct Candidate {
     pub key: PublicKey,
-    pub kind: MachineKind,
+    pub access: MachineAccess,
     pub name: String,
     pub address: Option<SocketAddr>,
     pub device: Option<String>,
@@ -80,9 +80,10 @@ pub(super) enum Change {
         candidate: Candidate,
         expected: GroupPreview,
     },
-    Kind {
+    /// A member's access and its work switches, whole.
+    Access {
         key: PublicKey,
-        kind: MachineKind,
+        access: MachineAccess,
     },
     Remove {
         key: PublicKey,
@@ -91,7 +92,7 @@ pub(super) enum Change {
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Operation {
-    ApprovePairing { group: [u8; 16], id: u32, kind: MachineKind },
+    ApprovePairing { group: [u8; 16], id: u32, access: MachineAccess },
     Change { group: [u8; 16], change: Change },
     Locate { group: [u8; 16] },
     Prepare { roster: Box<Shared> },
@@ -137,7 +138,12 @@ impl Roster {
         Ok(())
     }
 
-    fn check_distribution(&self, own: PublicKey, kind: MachineKind, desired: &SkillDistribution) -> Result<(), String> {
+    fn check_distribution(
+        &self,
+        own: PublicKey,
+        access: MachineAccess,
+        desired: &SkillDistribution,
+    ) -> Result<(), String> {
         if unselected(desired) {
             return Ok(());
         }
@@ -146,16 +152,19 @@ impl Roster {
             .as_ref()
             .filter(|id| desired.enabled.contains(id))
             .ok_or("Include the machine that holds the source library.")?;
-        let kinds: BTreeMap<_, _> = self
+        let members: BTreeMap<_, _> = self
             .members()
-            .map(|(entry, _)| (entry.key.member_id(), entry.kind()))
-            .chain([(own.member_id(), kind)])
+            .map(|(entry, _)| (entry.key.member_id(), entry.access))
+            .chain([(own.member_id(), access)])
             .collect();
-        if !desired.enabled.iter().all(|id| kinds.contains_key(id)) {
+        if !desired.enabled.iter().all(|id| members.contains_key(id)) {
             return Err("Group membership changed. Refresh and review the machines again.".into());
         }
-        if kinds[source] == MachineKind::Worker {
-            return Err("A worker can only receive skills. Choose a controller or a machine set to Both.".into());
+        if !members[source].has_full_access() {
+            return Err(
+                "A machine with limited access can only receive skills. Choose a machine with full access to the group."
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -199,7 +208,7 @@ impl Roster {
             }
             Change::Project { owner, project, change } => authority.projects.edit(owner, project, change)?,
             Change::Admit(candidate) | Change::Approve { candidate, .. } => {
-                let Candidate { key, kind, name, address, device } = candidate;
+                let Candidate { key, access, name, address, device } = candidate;
                 named(&name)?;
                 if key == own {
                     return Err("The hub is already in this group.".into());
@@ -207,25 +216,25 @@ impl Roster {
                 let existing = self.is_member(&key);
                 self.join(key, MemberName::Found(name), address)?;
                 if !existing {
-                    self.is_kind(key, kind);
+                    self.grant(key, access);
                 }
                 if let Some(id) = device {
                     self.identify(key, &id);
                 }
             }
-            Change::Kind { key, kind } => {
+            Change::Access { key, access } => {
                 if key != own && !members.contains(&key) {
                     return Err(NOT_A_MEMBER.into());
                 }
-                if kind == MachineKind::Worker {
+                if !access.has_full_access() {
                     if key == own {
-                        return Err("Move the hub before making it a Worker.".into());
+                        return Err("Move the hub to another machine before giving this one limited access.".into());
                     }
                     if authority.distribution.source.as_ref() == Some(&key.member_id()) {
                         authority.distribution = SkillDistribution::default();
                     }
                 }
-                self.is_kind(key, kind);
+                self.grant(key, access);
             }
             Change::Remove { key } => {
                 if key == own {
@@ -297,8 +306,10 @@ impl Machines {
             }
             HubAction::Create => {
                 self.require_listener()?;
-                if self.standing().kind == MachineKind::Worker {
-                    return Err("A Worker cannot be the hub. Set this machine to Both or Controller first.".into());
+                if !self.standing().access.has_full_access() {
+                    return Err(
+                        "A machine with limited access cannot be the hub. Give this machine full access first.".into(),
+                    );
                 }
                 let own = self.key()?.public();
                 self.change(|roster| {
@@ -307,7 +318,7 @@ impl Machines {
                     }
                     roster.authority = Some(self.new_group(own)?);
                     roster.identify_self(own, "");
-                    roster.is_kind(own, self.standing().kind);
+                    roster.grant(own, self.standing().access);
                     Ok(())
                 })?;
                 "Created a group with this machine as hub.".into()
@@ -318,7 +329,7 @@ impl Machines {
                 let own = self.key()?.public();
                 self.change(|roster| {
                     if !roster.full(own) {
-                        return Err(super::kind::DENIED.into());
+                        return Err(super::access::DENIED.into());
                     }
                     let mut authority = roster.authority.clone().ok_or("No synchronized group to recover.")?;
                     if authority.hub == own {
@@ -334,7 +345,7 @@ impl Machines {
                     roster.leave_for_replacement();
                     roster.authority = Some(authority);
                     roster.identify_self(own, "");
-                    roster.is_kind(own, self.standing().kind);
+                    roster.grant(own, self.standing().access);
                     Ok(())
                 })?;
                 lock(&self.codes).clear();
@@ -392,13 +403,13 @@ impl Machines {
             if roster.group_id() != Some(group) || !(caller == own || roster.enabled(caller)) {
                 return Err(NOT_A_MEMBER.into());
             }
-            // A Worker changes nothing in the group but its own membership, which it may end.
+            // A machine with limited access changes nothing in the group but its own membership, which it may end.
             let leaving = matches!(change, Change::Remove { key } if key == caller);
             if !roster.full(caller) && !leaving {
-                return Err(super::kind::DENIED.into());
+                return Err(super::access::DENIED.into());
             }
             if let Change::Distribute(change) = &change {
-                roster.check_distribution(own, self.standing().kind, &change.desired)?;
+                roster.check_distribution(own, self.standing().access, &change.desired)?;
             }
             self.check_local_library(own, &change)?;
             if let Change::Project { owner, change, .. } = &change {
@@ -407,12 +418,12 @@ impl Machines {
                 }
                 if matches!(change, lithium_protocol::request::ProjectChange::Prefer) {
                     let eligible = if *owner == own {
-                        self.standing().kind.is_both()
+                        self.standing().access.runs_threads()
                     } else {
-                        roster.of(owner).is_some_and(|kept| kept.entry.kind().is_both())
+                        roster.access_of(*owner).is_some_and(MachineAccess::runs_threads)
                     };
                     if !eligible {
-                        return Err("Choose a machine set to Both to start new threads.".into());
+                        return Err("Choose a machine that runs threads to start new threads.".into());
                     }
                 }
             }
@@ -437,9 +448,9 @@ impl Machines {
             return Err(NOT_A_MEMBER.into());
         }
         match operation {
-            Operation::ApprovePairing { group, id, kind } => {
+            Operation::ApprovePairing { group, id, access } => {
                 roster.check_pairing(own, group, caller)?;
-                self.decide(Some(group), id, kind)?;
+                self.decide(Some(group), id, access)?;
                 Ok(Outcome::Ready)
             }
             Operation::Change { group, change } => {
@@ -509,7 +520,7 @@ impl Machines {
         let frozen = self
             .rewrite(|roster| {
                 if !roster.full(next) || !roster.full(own) {
-                    return Err("Only a full machine can become the hub.".into());
+                    return Err("Only a machine with full access to the group can become the hub.".into());
                 }
                 if let Some(target) = roster.moving {
                     if target != next {

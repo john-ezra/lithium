@@ -1,7 +1,7 @@
 use crate::client::{Client, SocketPath, code_from, start_daemon_listening_with, until};
 use crate::repository::{git, repository, text};
 use lithium_protocol::environment::EnvironmentAction;
-use lithium_protocol::machines::{MachineKind, MachinesAnswer, MachinesRequest};
+use lithium_protocol::machines::{MachineAccess, MachinesAnswer, MachinesRequest};
 use lithium_protocol::request;
 use lithiumd::{Agents, Git};
 
@@ -30,7 +30,7 @@ async fn add_checkout(worker: bool) {
         start_daemon_listening_with(path, Agents::new(), "127.0.0.1:0".parse().unwrap(), git);
     }
     let (code, address) = code_from(&home, "Mac mini").await;
-    let pair = MachinesRequest::Pair { kind: None, name: "Framework".to_owned(), address, alternates: vec![], code };
+    let pair = MachinesRequest::Pair { access: None, name: "Framework".to_owned(), address, alternates: vec![], code };
     assert_eq!(Client::ask_machines(&far.0, &pair).await, MachinesAnswer::Done);
     let assign_to = if worker {
         until("learned the destination address", async || {
@@ -41,10 +41,10 @@ async fn add_checkout(worker: bool) {
             members.iter().any(|member| member.can_be_dialed()).then_some(())
         })
         .await;
-        let kind = MachinesRequest::SetKind { machine: Some("Mac mini".into()), kind: MachineKind::Worker };
+        let kind = MachinesRequest::SetAccess { machine: Some("Mac mini".into()), access: MachineAccess::Limited };
         assert!(matches!(
             Client::ask_machines(&home.0, &kind).await,
-            MachinesAnswer::Kind { kind: MachineKind::Worker, .. }
+            MachinesAnswer::Access { access: MachineAccess::Limited, .. }
         ));
         let inspect =
             MachinesRequest::Configure { machine: None, action: lithium_protocol::configuration::Configure::Inspect };

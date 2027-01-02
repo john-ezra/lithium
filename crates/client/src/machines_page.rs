@@ -15,8 +15,8 @@ mod trust;
 use self::group::{Flow, Stage};
 use crate::daemons::{MachinesListed, Reachability};
 use crate::data::{
-    Availability, HubAction, MachineKind, Member, PairingCode, PairingGoal, PairingPlan, PairingRequest, PhoneCode,
-    Phones, ReachableBy, ReleaseStatus, UnusedCode,
+    Availability, HubAction, MachineAccess, Member, PairingCode, PairingGoal, PairingPlan, PairingRequest, PhoneCode,
+    Phones, ReachableBy, ReleaseStatus, UnusedCode, WorkSwitches,
 };
 use crate::down;
 use crate::home::{joining, pairing_title};
@@ -30,6 +30,7 @@ use crate::response::Response;
 use crate::response::machines::MachinesResponse;
 use crate::revision::Revision;
 use crate::settings::Fit;
+use lithium_protocol::machines::{RUN_THREADS, TAKE_WORK};
 pub use lithium_remote::qr::{Qr, Stretch};
 use std::net::SocketAddr;
 
@@ -59,8 +60,8 @@ pub trait Asking {
 pub enum Asked {
     Refresh,
     Devices,
-    Allow(String, MachineKind),
-    Approve(PairingRequest, MachineKind),
+    Allow(String, MachineAccess),
+    Approve(PairingRequest, MachineAccess),
     InspectPairing { name: String, link: PairingLink },
     Discover,
     ConfirmPairing(Box<PairingPlan>),
@@ -69,7 +70,7 @@ pub enum Asked {
     Switch { name: String, on: bool },
     SetReachability(ReachableBy),
     SetLan(bool),
-    SetKind { machine: Option<String>, kind: MachineKind },
+    SetAccess { machine: Option<String>, access: MachineAccess },
     Revoke(Option<String>, u64),
     AllowPhone(Option<String>),
     ForgetPhone(Option<String>, String),
@@ -80,7 +81,7 @@ impl Asked {
     fn done(&self, fit: &dyn Fit) -> Option<String> {
         match self {
             Asked::Forget(name) => Some(pairing::forgot(&fit.one_line(name))),
-            Asked::Approve(request, kind) => Some(request.approved_as(*kind)),
+            Asked::Approve(request, access) => Some(request.approved_as(*access)),
             Asked::Revoke(_, code) => Some(pairing::revoked(*code)),
             Asked::ForgetPhone(machine, name) => {
                 let machine = machine.as_deref().map(|machine| fit.one_line(machine));
@@ -120,7 +121,7 @@ pub enum Row {
     CreateGroup,
     TransferHub,
     Open(Destination),
-    Kind,
+    Access,
     Reachable,
     Startup,
     /// A phone paired with the machine the page shows, by the name it is kept under, which no other has there.
@@ -145,7 +146,7 @@ pub enum Row {
     ExistingLink,
     HubHere,
     HubThere,
-    UseAs(MachineKind),
+    UseAs(AccessRow),
     PeerName,
     Review,
 }
@@ -157,28 +158,85 @@ pub enum Mark {
     Choice(Choosing),
 }
 
-/// What is chosen among, with the choice the cursor is on. A kind is this machine's, or a member's by its name.
+/// What is chosen among, with the choice the cursor is on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Choosing {
     Reach(ReachableBy),
-    Kind(Option<String>, MachineKind),
-    Grant { name: String, request: Option<u32>, kind: MachineKind },
+    /// The access of this machine, or of a member by its name, as the hub holds it: each change is asked as it is made.
+    Access(Option<String>, AccessRow),
+    /// The access a link grants, or a request is approved with, which nothing holds yet. Choosing limited or full
+    /// goes on, and `work` is how the work switches stand for full.
+    Grant {
+        name: String,
+        request: Option<u32>,
+        work: WorkSwitches,
+        on: AccessRow,
+    },
 }
 
-impl Choosing {
-    fn among(&self, group: Option<&MachinesListed>) -> Vec<Self> {
-        let hub = group.is_some_and(|group| match self {
-            Choosing::Kind(None, _) => group.is_hub,
-            Choosing::Kind(Some(name), _) => !group.is_hub && group.hub == *name,
-            Choosing::Reach(_) | Choosing::Grant { .. } => false,
-        });
-        let kinds = KINDS.into_iter().filter(|kind| !hub || *kind != MachineKind::Worker);
+/// A row of where access is chosen: limited or full, then the two work switches of full access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessRow {
+    Limited,
+    Full,
+    RunThreads,
+    TakeWork,
+}
+
+impl AccessRow {
+    const ALL: [Self; 4] = [Self::Limited, Self::Full, Self::RunThreads, Self::TakeWork];
+
+    fn of(access: MachineAccess) -> Self {
+        if access.has_full_access() { Self::Full } else { Self::Limited }
+    }
+
+    /// How the work switch it is stands in `work`. Limited and full are no switch.
+    fn switch(self, work: WorkSwitches) -> Option<bool> {
         match self {
-            Choosing::Reach(_) => REACHES.into_iter().map(Choosing::Reach).collect(),
-            Choosing::Kind(machine, _) => kinds.map(|kind| Choosing::Kind(machine.clone(), kind)).collect(),
-            Choosing::Grant { name, request, .. } => {
-                KINDS.into_iter().map(|kind| Choosing::Grant { name: name.clone(), request: *request, kind }).collect()
+            Self::RunThreads => Some(work.run_threads),
+            Self::TakeWork => Some(work.take_work),
+            Self::Limited | Self::Full => None,
+        }
+    }
+
+    /// `work` with the work switch it is turned the other way.
+    fn turned(self, work: WorkSwitches) -> Option<WorkSwitches> {
+        match self {
+            Self::RunThreads => Some(WorkSwitches { run_threads: !work.run_threads, ..work }),
+            Self::TakeWork => Some(WorkSwitches { take_work: !work.take_work, ..work }),
+            Self::Limited | Self::Full => None,
+        }
+    }
+
+    /// What choosing it among the rows for a machine that has `kept` gives the machine: limited, full with the work
+    /// switches it has, or full with one of them turned.
+    fn chosen(self, kept: MachineAccess) -> Option<MachineAccess> {
+        match self {
+            Self::Limited => Some(MachineAccess::Limited),
+            Self::Full => Some(MachineAccess::Full(kept.work())),
+            switch => switch.turned(kept.work()).filter(|_| kept.has_full_access()).map(MachineAccess::Full),
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Limited => MachineAccess::Limited.title(),
+            Self::Full => MachineAccess::STANDALONE.title(),
+            Self::RunThreads => RUN_THREADS,
+            Self::TakeWork => TAKE_WORK,
+        }
+    }
+
+    fn means(self) -> &'static str {
+        match self {
+            Self::Limited => {
+                "Does the work it is handed. Other machines’ conversations, files and terminals stay private."
             }
+            Self::Full => {
+                "Opens the group’s conversations, files and terminals, sends work to other machines and manages the group."
+            }
+            Self::RunThreads => "Hosts projects and starts your threads.",
+            Self::TakeWork => "Agents on other machines can delegate tasks to it and read its threads.",
         }
     }
 }
@@ -186,13 +244,11 @@ impl Choosing {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Switch {
     On,
-    Kind,
+    Access,
     Remove,
 }
 
 const REACHES: [ReachableBy; 2] = [ReachableBy::Code, ReachableBy::Tailscale];
-
-const KINDS: [MachineKind; 3] = [MachineKind::Controller, MachineKind::Worker, MachineKind::Both];
 
 #[derive(Clone, Debug)]
 enum Prompt {
@@ -208,11 +264,11 @@ enum Prompt {
     TransferHub(String),
     TurnOff(Switch, Asked),
     /// Of this machine, or of a member by its name.
-    Kind(Option<String>, MachineKind),
+    Access(Option<String>, MachineAccess),
     Startup(bool),
     /// A code of this machine, or of a member by its name, with who the code is for.
     Revoke(Option<String>, u64, String),
-    Approve(PairingRequest, MachineKind),
+    Approve(PairingRequest, MachineAccess),
     /// A phone of this machine, or of a member by its name.
     RemovePhone(Option<String>, String),
 }
@@ -228,7 +284,7 @@ impl Prompt {
                 | Self::CreateGroup
                 | Self::TransferHub(_)
                 | Self::TurnOff(..)
-                | Self::Kind(..)
+                | Self::Access(..)
                 | Self::Startup(_)
                 | Self::Approve(..)
                 | Self::Revoke(..)
@@ -361,12 +417,13 @@ impl Cell {
     }
 }
 
-/// How wide a setting's name is set: a machine's own settings, as wide as "Dialed by the group at", or a member's
-/// switches, a little wider.
+/// How wide a setting's name is set: a machine's own settings, as wide as "Dialed by the group at", a member's
+/// switches, a little wider, or the work switches of full access, as wide as the longer of their names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Width {
     Label,
     Switch,
+    Work,
 }
 
 impl Width {
@@ -375,6 +432,7 @@ impl Width {
         match self {
             Width::Label => "Dialed by the group at".len(),
             Width::Switch => 24,
+            Width::Work => TAKE_WORK.len(),
         }
     }
 }
@@ -546,12 +604,12 @@ impl<T: Copy + Eq> MachinesPage<T> {
         let changed = match asked {
             Some(Prompt::Approve(request, _)) => !group.pairing_requests.contains(request),
             Some(Prompt::CreateGroup) => !group.can_create_group,
-            Some(Prompt::Kind(machine, _)) => self.group.as_ref().is_some_and(|before| {
+            Some(Prompt::Access(machine, _)) => self.group.as_ref().is_some_and(|before| {
                 before.member_names != group.member_names
                     || machine.as_ref().is_some_and(|name| {
                         !listed(name)
                             .zip(self.member(name))
-                            .is_some_and(|(now, then)| !now.off && now.kind == then.kind)
+                            .is_some_and(|(now, then)| !now.off && now.access == then.access)
                     })
             }),
             Some(Prompt::TransferHub(name)) => {
@@ -587,7 +645,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 }
             }
         }
-        self.choosing.take_if(|choosing| matches!(choosing, Choosing::Kind(Some(name), _) if listed(name).is_none()));
+        self.choosing.take_if(|choosing| matches!(choosing, Choosing::Access(Some(name), _) if listed(name).is_none()));
         self.keeping_cursor(|page| {
             if page.group.is_none() && page.opened.is_none() {
                 page.cursor = Some(initial_row(&group));
@@ -686,6 +744,12 @@ impl<T: Copy + Eq> MachinesPage<T> {
         let rows = self.rows_in_order();
         if !self.cursor.as_ref().is_some_and(|cursor| rows.contains(cursor)) {
             self.cursor = at.and_then(|at| rows.get(at.min(rows.len().saturating_sub(1)))).or(rows.first()).cloned();
+        }
+        // A work switch goes with the full access it belongs to, and the cursor with it to what is in force.
+        if let Some(on) = self.choosing.clone()
+            && !self.among(&on).contains(&on)
+        {
+            self.choosing = self.chosen_now(&on).or_else(|| self.among(&on).into_iter().next());
         }
     }
 
@@ -792,11 +856,11 @@ impl<T: Copy + Eq> MachinesPage<T> {
             }
             return;
         }
-        if let Asked::SetKind { machine, kind } = asked {
+        if let Asked::SetAccess { machine, access } = asked {
             let set = match answer {
-                Ok(MachinesResponse::Kind { machine: of, kind: now }) if of == machine => {
+                Ok(MachinesResponse::Access { machine: of, access: now }) if of == machine => {
                     let name = machine.as_deref().map(|name| fit.one_line(name));
-                    pairing::kind_set(name.as_deref(), kind, now)
+                    pairing::access_set(name.as_deref(), access, now)
                 }
                 Err(reason) => Err(fit.reason(&reason)),
                 Ok(_) => Err(NOT_ASKED.to_owned()),
@@ -808,14 +872,14 @@ impl<T: Copy + Eq> MachinesPage<T> {
                         None => !self.reached_since_asked,
                         Some(_) => !self.listed_since_asked,
                     };
-                    // The group view says when a key needs replacing after this.
-                    if self.group.as_ref().is_some_and(|group| !joining(group)) {
+                    // The group view says when a key needs replacing, which is after a machine lost full access.
+                    if !access.has_full_access() && self.group.as_ref().is_some_and(|group| !joining(group)) {
                         self.back();
                     }
                     self.said = Some((said, false));
                 }
-                (Err(reason), Some(_)) => self.refused = Some((Choosing::Kind(machine, kind), reason)),
-                (Err(reason), None) => self.said = Some((format!("Cannot set the kind: {reason}"), true)),
+                (Err(reason), Some(on)) => self.refused = Some((on.clone(), reason)),
+                (Err(reason), None) => self.said = Some((format!("Cannot set the access: {reason}"), true)),
             }
             return;
         }
@@ -903,8 +967,13 @@ impl<T: Copy + Eq> MachinesPage<T> {
             .filter(|r| !self.lost && r.expires > self.now && r.approved.is_none())
     }
 
+    /// Opens where the access of a machine new to the group is chosen, on limited, with both work switches on for
+    /// full. A request that asked for full access opens on it, with the work switches it asked for.
     fn grant(&mut self, name: String, request: Option<u32>) {
-        self.choosing = Some(Choosing::Grant { name, request, kind: MachineKind::Worker });
+        let asked = request.and_then(|id| self.requests().find(|r| r.id == id)).and_then(|r| r.requested);
+        let work = asked.filter(|asked| asked.has_full_access()).map_or(WorkSwitches::BOTH, MachineAccess::work);
+        let on = AccessRow::of(asked.unwrap_or(MachineAccess::Limited));
+        self.choosing = Some(Choosing::Grant { name, request, work, on });
         self.refused = None;
     }
 
@@ -1093,23 +1162,27 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 let name = self.transfer_target()?.name.clone();
                 self.confirm(Prompt::TransferHub(name));
             }
-            Some(Row::Kind)
-                if self.can_set_kind()
+            Some(Row::Access)
+                if self.can_set_access()
                     && let Some(reachable) = &self.reachable =>
             {
-                (self.choosing, self.refused) = (Some(Choosing::Kind(None, reachable.kind)), None);
+                let on = Choosing::Access(None, AccessRow::of(reachable.access));
+                (self.choosing, self.refused) = (Some(on), None);
             }
-            Some(Row::Kind) => self.explain_kind(),
+            Some(Row::Access) => self.explain_access(),
             Some(Row::Reachable) if let Some(reachable) = &self.reachable => {
                 let on = reachable.by.unwrap_or(ReachableBy::Tailscale);
                 (self.choosing, self.refused) = (Some(Choosing::Reach(on)), None);
             }
             Some(Row::Request(id)) => {
                 let request = self.requests().find(|r| r.id == id)?.clone();
-                if let Some(kind) = request.requested {
-                    self.confirm(Prompt::Approve(request, kind));
-                } else {
-                    self.grant(request.name, Some(id));
+                // Full access comes with work switches the approver may change. Anything else it asked for is
+                // approved as it stands, as is an invitation into the caller's group, which leaves the caller its own.
+                match request.requested {
+                    Some(asked) if request.joining_as.is_some() || !asked.has_full_access() => {
+                        self.confirm(Prompt::Approve(request, asked));
+                    }
+                    _ => self.grant(request.name, Some(id)),
                 }
             }
             Some(Row::Code(id)) => {
@@ -1218,7 +1291,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
 
     fn choice_key(&mut self, press: &Press, asking: &mut impl Asking<Ticket = T>) {
         let Some(on) = self.choosing.clone() else { return };
-        let among = on.among(self.group.as_ref());
+        let among = self.among(&on);
         let at = among.iter().position(|each| *each == on).unwrap_or(0);
         match () {
             () if press.matches("escape") => {
@@ -1232,16 +1305,52 @@ impl<T: Copy + Eq> MachinesPage<T> {
         }
     }
 
-    /// What is in force of what `choosing` chooses among; `None` where nothing is, or it is not known.
+    /// The rows of what `on` chooses among, the cursor on each in turn.
+    fn among(&self, on: &Choosing) -> Vec<Choosing> {
+        match on {
+            Choosing::Reach(_) => REACHES.into_iter().map(Choosing::Reach).collect(),
+            Choosing::Access(machine, _) => {
+                let hub = self.group.as_ref().is_some_and(|group| match machine {
+                    None => group.is_hub,
+                    Some(name) => !group.is_hub && group.hub == *name,
+                });
+                let full = self.access_in_force(machine.as_deref()).is_some_and(MachineAccess::has_full_access);
+                let rows = AccessRow::ALL.into_iter().filter(|row| match row {
+                    AccessRow::Limited => !hub,
+                    AccessRow::Full => true,
+                    AccessRow::RunThreads | AccessRow::TakeWork => full,
+                });
+                rows.map(|row| Choosing::Access(machine.clone(), row)).collect()
+            }
+            Choosing::Grant { name, request, work, .. } => {
+                // A request that asked for full access is approved with it, or not at all.
+                let asked = request.and_then(|id| self.requests().find(|r| r.id == id)).and_then(|r| r.requested);
+                let full = asked.is_some_and(MachineAccess::has_full_access);
+                let rows = AccessRow::ALL.into_iter().filter(|row| !full || *row != AccessRow::Limited);
+                rows.map(|on| Choosing::Grant { name: name.clone(), request: *request, work: *work, on }).collect()
+            }
+        }
+    }
+
+    /// What this machine has, or the member named, as its daemon tells it. A machine that never chose has none in
+    /// force yet.
+    fn access_in_force(&self, machine: Option<&str>) -> Option<MachineAccess> {
+        match machine {
+            None => self.reachable.as_ref().filter(|here| !here.needs_access).map(|here| here.access),
+            Some(name) => Some(self.member(name)?.access),
+        }
+    }
+
+    /// What is in force of what `choosing` chooses among; `None` where nothing is, or it is not known. A work switch
+    /// is never what is in force, since choosing it turns it.
     fn chosen_now(&self, choosing: &Choosing) -> Option<Choosing> {
         match choosing {
             Choosing::Reach(_) => self.reachable.as_ref()?.by.map(Choosing::Reach),
             Choosing::Grant { .. } => None,
-            Choosing::Kind(None, _) => {
-                let here = self.reachable.as_ref()?;
-                (!here.needs_kind).then_some(Choosing::Kind(None, here.kind))
+            Choosing::Access(machine, _) => {
+                let held = self.access_in_force(machine.as_deref())?;
+                Some(Choosing::Access(machine.clone(), AccessRow::of(held)))
             }
-            Choosing::Kind(Some(name), _) => Some(Choosing::Kind(Some(name.clone()), self.member(name)?.kind)),
         }
     }
 
@@ -1251,24 +1360,40 @@ impl<T: Copy + Eq> MachinesPage<T> {
         }
         match on {
             Choosing::Reach(by) => self.ask(Asked::SetReachability(by), asking),
-            Choosing::Grant { name, request, kind } => {
+            Choosing::Grant { name, request, work, on } => {
+                if let Some(work) = on.turned(work) {
+                    self.choosing = Some(Choosing::Grant { name, request, work, on });
+                    return;
+                }
+                let access = if on == AccessRow::Full { MachineAccess::Full(work) } else { MachineAccess::Limited };
                 self.choosing = None;
                 if let Some(id) = request {
                     let current = self.requests().find(|r| r.id == id && r.name == name).cloned();
                     if let Some(request) = current {
-                        self.confirm(Prompt::Approve(request, kind));
+                        self.confirm(Prompt::Approve(request, access));
                     } else {
                         self.said = Some(("This pairing request has expired.".into(), true));
                     }
                 } else {
-                    self.ask(Asked::Allow(name, kind), asking);
+                    self.ask(Asked::Allow(name, access), asking);
                 }
             }
-            Choosing::Kind(..) if !self.can_set_kind() => self.explain_kind(),
-            Choosing::Kind(machine, kind) if self.group.as_ref().is_some_and(|group| !joining(group)) => {
-                self.confirm(Prompt::Kind(machine, kind));
+            Choosing::Access(..) if !self.can_set_access() => self.explain_access(),
+            Choosing::Access(machine, row) => {
+                // A machine that never chose starts from the work switches it has, as every other does.
+                let kept = match &machine {
+                    None => self.reachable.as_ref().map(|here| here.access),
+                    Some(name) => self.member(name).map(|member| member.access),
+                };
+                let Some(access) = kept.and_then(|kept| row.chosen(kept)) else { return };
+                let held = self.access_in_force(machine.as_deref());
+                let grouped = self.group.as_ref().is_some_and(|group| !joining(group));
+                if grouped && trust::costs(held, access) {
+                    self.confirm(Prompt::Access(machine, access));
+                } else {
+                    self.ask(Asked::SetAccess { machine, access }, asking);
+                }
             }
-            Choosing::Kind(machine, kind) => self.ask(Asked::SetKind { machine, kind }, asking),
         }
     }
 
@@ -1277,10 +1402,11 @@ impl<T: Copy + Eq> MachinesPage<T> {
         let name = member.name.clone();
         let request = match switch {
             Switch::On => Asked::Switch { name, on: member.off },
-            Switch::Kind => {
-                match self.can_set_kind() {
-                    true => (self.choosing, self.refused) = (Some(Choosing::Kind(Some(name), member.kind)), None),
-                    false => self.explain_kind(),
+            Switch::Access => {
+                let on = Choosing::Access(Some(name), AccessRow::of(member.access));
+                match self.can_set_access() {
+                    true => (self.choosing, self.refused) = (Some(on), None),
+                    false => self.explain_access(),
                 }
                 return;
             }
@@ -1332,10 +1458,10 @@ impl<T: Copy + Eq> MachinesPage<T> {
             Prompt::TransferHub(name) => Asked::Hub(HubAction::Move { name }),
             Prompt::Startup(on) => return self.request_startup(Some(on), asking),
             Prompt::TurnOff(_, off) => off,
-            Prompt::Kind(machine, kind) if self.can_set_kind() => Asked::SetKind { machine, kind },
-            Prompt::Kind(..) => return,
+            Prompt::Access(machine, access) if self.can_set_access() => Asked::SetAccess { machine, access },
+            Prompt::Access(..) => return,
             Prompt::Revoke(machine, id, _) => Asked::Revoke(machine, id),
-            Prompt::Approve(request, kind) => Asked::Approve(request, kind),
+            Prompt::Approve(request, access) => Asked::Approve(request, access),
             Prompt::RemovePhone(machine, name) => Asked::ForgetPhone(machine, name),
             Prompt::Link | Prompt::Address | Prompt::Code(_) | Prompt::InviteName | Prompt::PeerName => return,
         };
@@ -1351,21 +1477,25 @@ impl<T: Copy + Eq> MachinesPage<T> {
             ),
             Prompt::Tailnet => (
                 "Accept pairing requests on Tailscale?".to_owned(),
-                "Devices signed in as you can request pairing. Any Controller or Both in your group can approve a device and its access.".into(),
+                "Devices signed in as you can request pairing. Any machine with full access to your group can approve a device and its access.".into(),
                 "Enable requests",
             ),
-            Prompt::Approve(request, kind) => {
+            Prompt::Approve(request, access) => {
                 let name = fit.one_line(&request.name);
                 let action = match request.joining_as {
-                    Some(role) => format!("Join the group offered by {name} as {role:?}?"),
-                    None => format!("Add {name} as {kind:?}?"),
+                    Some(offered) => format!("Join the group offered by {name} with {}?", offered.name()),
+                    None => format!("Add {name} with {}?", access.name()),
                 };
-                let access = if *kind == MachineKind::Worker {
-                    "A Worker can receive delegated work and cannot open other machines' conversations, files or terminals."
-                } else {
-                    "Full machines can access group conversations, files, terminals and signed-in agents."
+                let means = match access {
+                    MachineAccess::Limited => {
+                        "A machine with limited access does the work it is handed and cannot open other machines' conversations, files or terminals.".to_owned()
+                    }
+                    MachineAccess::Full(_) => format!(
+                        "A machine with full access can open the group's conversations, files, terminals and signed-in agents. It {}.",
+                        pairing::does(*access)
+                    ),
                 };
-                (action, format!("Check that request {} is the one you made. {access}", request.id), "Approve")
+                (action, format!("Check that request {} is the one you made. {means}", request.id), "Approve")
             }
             Prompt::Review => return self.review_confirmation(fit),
             Prompt::CreateGroup => (
@@ -1400,7 +1530,10 @@ impl<T: Copy + Eq> MachinesPage<T> {
                     ),
                 }
             }
-            Prompt::Kind(machine, kind) => return Some(trust::confirm_kind(fit, machine.as_deref(), *kind)),
+            Prompt::Access(machine, access) => {
+                let held = self.access_in_force(machine.as_deref());
+                return Some(trust::confirm_access(fit, machine.as_deref(), held, *access));
+            }
             Prompt::Revoke(_, id, name) => {
                 let pairs = if self.lists_phone_codes() { "phone" } else { "machine" };
                 (
@@ -1431,7 +1564,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                             .to_owned(),
                         "Switch off",
                     ),
-                    Switch::Kind => return None,
+                    Switch::Access => return None,
                     Switch::Remove => {
                         let removes = "Copy any drafts on its threads first. Every machine in the group loses its link \
                                        to this machine, which keeps a group of its own.";
@@ -1552,7 +1685,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         if member.off {
             rows.push(Row::Switch(Switch::On));
         }
-        rows.push(Row::Switch(Switch::Kind));
+        rows.push(Row::Switch(Switch::Access));
         if self.transfer_target().is_some() {
             rows.push(Row::TransferHub);
         }
@@ -1591,7 +1724,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                     rows.push(Row::CopyLink);
                 }
                 rows.extend(self.unused().map(|code| Row::Code(code.id)));
-                rows.push(Row::Kind);
+                rows.push(Row::Access);
                 rows
             }
             Some(Destination::Member(_)) => self.member_rows().into_iter().chain(self.phone_rows()).collect(),
@@ -1625,7 +1758,13 @@ impl<T: Copy + Eq> MachinesPage<T> {
         let mut keys = Vec::new();
         if let Some(on) = &self.choosing {
             if !self.busy() && self.reachable.is_some() && self.chosen_now(on).as_ref() != Some(on) {
-                keys.push(Hint::own("enter", "set"));
+                let does = match (on, self.switch(&Mark::Choice(on.clone()))) {
+                    (_, Some(true)) => "turn off",
+                    (_, Some(false)) => "turn on",
+                    (Choosing::Grant { .. }, None) => "choose",
+                    (_, None) => "set",
+                };
+                keys.push(Hint::own("enter", does));
             }
             keys.extend(MOVE_KEYS.iter().cloned());
             return keys;
@@ -1635,7 +1774,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 Some(Row::CreateGroup) => Some("create group"),
                 Some(Row::TransferHub) => Some("transfer hub"),
                 Some(Row::Switch(Switch::Remove) | Row::Phone(_)) => Some("remove"),
-                Some(Row::Switch(Switch::Kind) | Row::Kind) => self.can_set_kind().then_some("choose"),
+                Some(Row::Switch(Switch::Access) | Row::Access) => self.can_set_access().then_some("choose"),
                 Some(Row::Switch(Switch::On)) => {
                     Some(if self.shown_member().is_some_and(|member| member.off) { "switch on" } else { "switch off" })
                 }
@@ -1737,19 +1876,18 @@ impl<T: Copy + Eq> MachinesPage<T> {
         for notice in group.trust.notices() {
             lines.said_in(&fit.one_line(&notice), 0, Tone::Warning);
         }
-        let local_kind = self.reachable.as_ref().map(|here| match (here.needs_kind, joining(group)) {
-            (true, true) => "Local only",
-            (true, false) => "Choose a kind",
-            (false, _) => kind_title(here.kind),
+        let local_access = self.reachable.as_ref().map(|here| match (here.needs_access, joining(group)) {
+            (true, true) => Cell::new("Local only", Tone::Muted),
+            (true, false) => Cell::new("Choose access", Tone::Muted),
+            (false, _) => access_cell(here.access, Tone::Muted),
         });
         let here = local_label(fit, group);
-        let local_kind = local_kind.map(|kind| Cell::new(kind, Tone::Muted));
-        lines.machine(Row::Open(Destination::Here), here, local_kind, self.local_availability(group));
+        lines.machine(Row::Open(Destination::Here), here, local_access, self.local_availability(group));
         for member in &group.members {
             lines.machine(
                 Row::Open(Destination::Member(member.name.clone())),
                 fit.one_line(&member.name),
-                Some(Cell::new(kind_title(member.kind), Tone::Muted)),
+                Some(access_cell(member.access, Tone::Muted)),
                 Some(self.member_status(member)),
             );
         }
@@ -1803,26 +1941,24 @@ impl<T: Copy + Eq> MachinesPage<T> {
             let left = lasting(listed.expires - self.now);
             lines.action(
                 Row::Code(listed.id),
-                &format!("Revoke link for {name} · {:?} · expires in {left}", listed.kind),
+                &format!("Revoke link for {name} · {} · expires in {left}", listed.access.title()),
             );
         }
         if self.unused().next().is_some() {
             lines.drawn.push(Line::Gap);
         }
-        let kind = match &self.reachable {
-            Some(Reachability { needs_kind: true, .. }) if joining(group) => {
+        let access = match &self.reachable {
+            Some(Reachability { needs_access: true, .. }) if joining(group) => {
                 vec![
                     Cell::new("Local only", Tone::Foreground),
                     Cell::new("Form or join a group to share work", Tone::Muted),
                 ]
             }
-            Some(Reachability { needs_kind: true, .. }) => vec![Cell::new("Choose a kind", Tone::Foreground)],
-            Some(Reachability { kind, .. }) => {
-                vec![Cell::new(kind_title(*kind), Tone::Foreground), Cell::new(kind_shortly(*kind), Tone::Muted)]
-            }
+            Some(Reachability { needs_access: true, .. }) => vec![Cell::new("Choose access", Tone::Foreground)],
+            Some(Reachability { access, .. }) => access_cells(*access),
             None => vec![Cell::new("Waiting for the daemon", Tone::Muted)],
         };
-        lines.setting(Row::Kind, "Kind", Width::Label, kind);
+        lines.setting(Row::Access, "Access", Width::Label, access);
     }
 
     fn local_connection(&self, lines: &mut Lines) {
@@ -1842,7 +1978,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
             }
         }
         match &self.reachable {
-            Some(Reachability { by, listening, needs_kind, .. }) => {
+            Some(Reachability { by, listening, needs_access, .. }) => {
                 let value = match by {
                     None => Cell::new("No one yet", Tone::Muted),
                     Some(by) => Cell {
@@ -1856,7 +1992,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                     let state = if on { "On" } else { "Off" };
                     lines.setting(Row::Lan, "Local network", Width::Label, vec![Cell::new(state, Tone::Foreground)]);
                 }
-                if listening.is_empty() && (!*needs_kind || group.is_some_and(|group| !group.members.is_empty())) {
+                if listening.is_empty() && (!*needs_access || group.is_some_and(|group| !group.members.is_empty())) {
                     let reason = if by.is_none() {
                         "Other machines cannot manage this one yet. Choose how it can be reached and check Tailscale or the listening address."
                     } else {
@@ -1959,35 +2095,44 @@ impl<T: Copy + Eq> MachinesPage<T> {
             Choosing::Grant { name, .. } => {
                 vec![Cell::new(format!("Access for {}", lines.fit.one_line(name)), Tone::Foreground)]
             }
-            Choosing::Kind(None, _) => vec![Cell::new("Kind of this machine", Tone::Foreground)],
-            Choosing::Kind(Some(name), _) => vec![
-                Cell::new(format!("Kind of {}", lines.fit.one_line(name)), Tone::Foreground),
+            Choosing::Access(None, _) => vec![Cell::new("Access of this machine", Tone::Foreground)],
+            Choosing::Access(Some(name), _) => vec![
+                Cell::new(format!("Access of {}", lines.fit.one_line(name)), Tone::Foreground),
                 Cell::new("decided by the hub", Tone::Muted),
             ],
         };
         lines.drawn.push(Line::Heading { cells: heading, right: None });
         if matches!(on, Choosing::Grant { .. }) {
-            lines.said("Worker accepts delegated work. Controller and Both grant full access to the group's conversations, files and terminals.", 0);
+            lines.said("Limited access does the work it is handed. Full access opens the group's conversations, files and terminals.", 0);
         }
-        if matches!(on, Choosing::Kind(None, _))
-            && self.reachable.as_ref().is_some_and(|here| here.needs_kind && here.by.is_none())
+        if matches!(on, Choosing::Access(None, _))
+            && self.reachable.as_ref().is_some_and(|here| here.needs_access && here.by.is_none())
         {
             lines.said("Setup enables listening on Tailscale if installed. Each device needs your approval.", 0);
         }
         lines.drawn.push(Line::Gap);
         let now = self.chosen_now(on);
-        for choice in on.among(self.group.as_ref()) {
+        let mut switches = false;
+        for choice in self.among(on) {
+            let mark = Mark::Choice(choice.clone());
             let (title, means) = match &choice {
                 Choosing::Reach(by) => (reachable_by(*by), lets_in(*by)),
-                Choosing::Kind(_, kind) => (kind_title(*kind), kind_means(*kind)),
-                Choosing::Grant { kind, .. } => (kind_title(*kind), grant_means(*kind)),
+                Choosing::Access(_, row) | Choosing::Grant { on: row, .. } => (row.title(), row.means()),
             };
-            lines.drawn.push(Line::Value {
-                chosen: *on == choice,
-                in_force: now.as_ref() == Some(&choice),
-                name: title.to_owned(),
-                mark: Mark::Choice(choice.clone()),
-            });
+            match self.switch(&mark) {
+                Some(enabled) => {
+                    if !std::mem::replace(&mut switches, true) {
+                        work_heading(lines, matches!(on, Choosing::Grant { .. }));
+                    }
+                    lines.drawn.push(work_switch(mark, *on == choice, title, enabled));
+                }
+                None => lines.drawn.push(Line::Value {
+                    chosen: *on == choice,
+                    in_force: now.as_ref() == Some(&choice),
+                    name: title.to_owned(),
+                    mark,
+                }),
+            }
             lines.said(means, 6);
             if let Some((_, reason)) = self.refused.as_ref().filter(|(refused, _)| *refused == choice) {
                 lines.said_in(&format!("Cannot set it: {reason}"), 6, Tone::Error);
@@ -1999,7 +2144,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         let fit = lines.fit;
         let name = fit.one_line(&member.name);
         lines.drawn.push(Line::Heading {
-            cells: vec![Cell::new(name.clone(), Tone::Foreground), Cell::new(kind_title(member.kind), Tone::Muted)],
+            cells: vec![Cell::new(name.clone(), Tone::Foreground), access_cell(member.access, Tone::Muted)],
             right: Some(self.member_status(member)),
         });
         if self.origin == Origin::Connection {
@@ -2028,9 +2173,9 @@ impl<T: Copy + Eq> MachinesPage<T> {
                     };
                     ("Link to this machine", Some(value), means)
                 }
-                Switch::Kind => {
-                    let means = self.kind_blocked().unwrap_or_else(|| kind_shortly(member.kind));
-                    ("Kind", Some(kind_title(member.kind)), means)
+                Switch::Access => {
+                    let means = self.access_blocked().unwrap_or_else(|| works(member.access));
+                    ("Access", Some(member.access.title()), means)
                 }
                 Switch::Remove => ("Remove from the group", None, "for every machine in the group"),
             };
@@ -2084,15 +2229,21 @@ impl<T: Copy + Eq> MachinesPage<T> {
         lines.drawn.push(Line::Gap);
     }
 
-    /// Only confirmed values can be drawn as switches. A pending startup change keeps its progress label.
-    pub fn switch(&self, row: &Row) -> Option<bool> {
-        match row {
-            Row::Lan => self.reachable.as_ref()?.lan,
-            Row::Startup => match &self.startup {
+    /// How the switch a line marks stands, for a line that is one. Only confirmed values can be drawn as switches,
+    /// but for the work switches of access that nothing holds yet. A pending startup change keeps its progress label.
+    pub fn switch(&self, mark: &Mark) -> Option<bool> {
+        match mark {
+            Mark::Row(Row::Lan) => self.reachable.as_ref()?.lan,
+            Mark::Row(Row::Startup) => match &self.startup {
                 Some(Startup::Known { enabled, .. }) => Some(*enabled),
                 _ => None,
             },
-            Row::Switch(Switch::On) => Some(is_on(self.shown_member()?, Switch::On)),
+            Mark::Row(Row::Switch(Switch::On)) => Some(is_on(self.shown_member()?, Switch::On)),
+            Mark::Row(Row::UseAs(row)) => row.switch(self.flow.work()?),
+            Mark::Choice(Choosing::Access(machine, row)) => {
+                row.switch(self.access_in_force(machine.as_deref())?.work())
+            }
+            Mark::Choice(Choosing::Grant { work, on, .. }) => on.switch(*work),
             _ => None,
         }
     }
@@ -2204,7 +2355,7 @@ impl Lines<'_> {
 }
 
 fn can_transfer(group: &MachinesListed, member: &Member) -> bool {
-    group.is_hub && !member.off && member.kind != MachineKind::Worker && member.can_be_dialed()
+    group.is_hub && !member.off && member.access.has_full_access() && member.can_be_dialed()
 }
 
 fn initial_row(group: &MachinesListed) -> Row {
@@ -2235,38 +2386,39 @@ fn addresses(addresses: &[SocketAddr]) -> String {
     addresses.iter().map(SocketAddr::to_string).collect::<Vec<_>>().join(", ")
 }
 
-fn kind_title(kind: MachineKind) -> &'static str {
-    match kind {
-        MachineKind::Controller => "Controller",
-        MachineKind::Worker => "Worker",
-        MachineKind::Both => "Both",
+/// What runs on a machine with that access, said beside it.
+fn works(access: MachineAccess) -> &'static str {
+    match access {
+        MachineAccess::Limited => "does the work it is handed",
+        MachineAccess::Full(work) => work.said(),
     }
 }
 
-fn kind_shortly(kind: MachineKind) -> &'static str {
-    match kind {
-        MachineKind::Controller => "sends work, takes none",
-        MachineKind::Worker => "takes work, sends none",
-        MachineKind::Both => "sends and takes work",
-    }
+/// A machine's access with what runs on it, and the same in fewer words where the whole does not fit.
+fn access_cell(access: MachineAccess, tone: Tone) -> Cell {
+    let shorter = match access {
+        MachineAccess::Limited => "Limited".to_owned(),
+        MachineAccess::Full(work) => format!("Full · {}", work.said()),
+    };
+    Cell { text: access.described(), tone, shorter: Some(shorter) }
 }
 
-fn grant_means(kind: MachineKind) -> &'static str {
-    match kind {
-        MachineKind::Worker => "Receive delegated work only.",
-        MachineKind::Controller => "Full access. Send work without hosting projects or agents.",
-        MachineKind::Both => "Full access. Send and receive work.",
-    }
+/// A machine's access, then what runs on it.
+fn access_cells(access: MachineAccess) -> Vec<Cell> {
+    vec![Cell::new(access.title(), Tone::Foreground), Cell::new(works(access), Tone::Muted)]
 }
 
-fn kind_means(kind: MachineKind) -> &'static str {
-    match kind {
-        MachineKind::Controller => "Full group access. Send work to other machines. No projects or agents run here.",
-        MachineKind::Worker => {
-            "Receive delegated work. Other machines’ conversations, files and terminals stay private."
-        }
-        MachineKind::Both => "Full group access. Start conversations here, send work and receive work from the group.",
-    }
+/// Over the two work switches, which are set apart from the choice of access they belong to.
+fn work_heading(lines: &mut Lines, granting: bool) {
+    let with = if granting { "used with full access" } else { "what runs on the machine itself" };
+    lines.drawn.push(Line::Gap);
+    let cells = vec![Cell::new("Work switches", Tone::Foreground), Cell::new(with, Tone::Muted)];
+    lines.drawn.push(Line::Heading { cells, right: None });
+}
+
+fn work_switch(mark: Mark, chosen: bool, name: &str, enabled: bool) -> Line {
+    let state = Cell::new(if enabled { "On" } else { "Off" }, Tone::Foreground);
+    Line::Setting { mark, chosen, name: name.to_owned(), width: Width::Work, cells: vec![state] }
 }
 
 fn reachable_by(by: ReachableBy) -> &'static str {
@@ -2294,7 +2446,7 @@ fn lets_in(by: ReachableBy) -> &'static str {
 fn is_on(member: &Member, switch: Switch) -> bool {
     match switch {
         Switch::On => !member.off,
-        Switch::Kind => false,
+        Switch::Access => false,
         Switch::Remove => true,
     }
 }

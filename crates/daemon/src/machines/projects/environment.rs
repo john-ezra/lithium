@@ -79,12 +79,13 @@ fn validate(files: &BTreeSet<String>) -> Result<(), String> {
 }
 
 impl Definitions {
-    pub(in crate::machines) fn for_worker(&mut self, worker: PublicKey) {
-        // A matching repository is self-reported. Only a full machine can add the checkout to the sharing plan.
-        let worker = worker.member_id();
+    pub(in crate::machines) fn for_limited(&mut self, limited: PublicKey) {
+        // A matching repository is self-reported. Only a machine with full access can add the checkout to the sharing
+        // plan.
+        let limited = limited.member_id();
         self.0.retain_mut(|definition| {
             let selected = &definition.environment.plan.participants;
-            if !selected.iter().any(|at| at.member == worker) {
+            if !selected.iter().any(|at| at.member == limited) {
                 return false;
             }
             definition.folders.retain(|at| selected.contains(&at.id()));
@@ -216,14 +217,14 @@ impl Machines {
             .filter_map(|at| {
                 let id = at.id();
                 if at.owner == view.here.owner {
-                    return Some(EnvironmentCheckout { id, machine: None, available: self.standing().takes_work() });
+                    return Some(EnvironmentCheckout { id, machine: None, available: self.standing().runs_agents() });
                 }
                 let kept = roster.of(&at.owner)?;
                 let local = kept.here.as_ref()?;
                 Some(EnvironmentCheckout {
                     id,
                     machine: Some(local.name.clone()),
-                    available: !local.off && kept.entry.kind() != lithium_protocol::machines::MachineKind::Controller,
+                    available: !local.off && kept.entry.access.runs_agents(),
                 })
             })
             .collect()

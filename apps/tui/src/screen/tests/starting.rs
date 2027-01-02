@@ -390,8 +390,8 @@ fn a_new_installation_keeps_the_first_draft_unsent_until_permissions_are_confirm
                 WholeList { agents: agents.clone(), choosing: agents, accounts: vec![account], ..WholeList::default() };
             app.proxy()
                 .send(GroupUpdate::Reachability {
-                    needs_kind: false,
-                    kind: MachineKind::Both,
+                    needs_access: false,
+                    access: MachineAccess::Full(WorkSwitches::BOTH),
                     by: None,
                     lan: None,
                     listening: Vec::new(),

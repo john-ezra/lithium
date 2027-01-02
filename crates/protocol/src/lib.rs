@@ -135,7 +135,7 @@ pub fn package_info(name: &str) -> String {
 }
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 126;
+pub const PROTOCOL_VERSION: u32 = 127;
 
 pub const PROVIDER_PROFILES: &str = "provider_profiles";
 pub const PROVIDER_PREFERENCES: &str = "provider_preferences";
@@ -788,12 +788,12 @@ pub enum GroupUpdate {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         gone: Vec<String>,
     },
-    /// Whenever this machine's kind or how it is paired with is set, or the daemon listens at another address. Each is
-    /// as [`machines::MachinesAnswer::Reachability`] gives it.
+    /// Whenever this machine's access, a work switch of it or how it is paired with is set, or the daemon listens at
+    /// another address. Each is as [`machines::MachinesAnswer::Reachability`] gives it.
     Reachability {
         #[serde(default)]
-        needs_kind: bool,
-        kind: machines::MachineKind,
+        needs_access: bool,
+        access: machines::MachineAccess,
         by: Option<machines::ReachableBy>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lan: Option<bool>,
@@ -861,8 +861,8 @@ pub struct Project {
     /// In the order the user put them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<ProjectAction>,
-    /// True for a nonpreferred folder or a machine that cannot start new conversations. A machine
-    /// set to Both can also run a new thread here when the user chooses this checkout explicitly.
+    /// True for a nonpreferred folder or a machine that cannot start new conversations. A machine that runs threads
+    /// can also run a new thread here when the user chooses this checkout explicitly.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub checkout: bool,
     /// The folder is not there, as after it was renamed or moved outside Lithium. As the daemon last found it, which

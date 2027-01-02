@@ -238,8 +238,8 @@ pub struct Host {
     pub machine: Machine,
     /// "This machine" for this one.
     pub name: String,
-    /// A controller runs no agents.
-    pub controller: bool,
+    /// With both work switches off it runs no agents.
+    pub runs_no_work: bool,
     /// Whether nothing has asked its daemon for what it offers yet.
     pub dormant: bool,
     pub up: bool,
@@ -251,8 +251,8 @@ pub struct Host {
 
 impl Host {
     fn unavailable(&self) -> Option<&'static str> {
-        if self.controller {
-            Some("Controllers run no agents.")
+        if self.runs_no_work {
+            Some("Both work switches are off, so no agents run here.")
         } else if self.accounts.is_some() || self.dormant {
             None
         } else if self.up {
@@ -334,7 +334,7 @@ pub fn overview<A: From<Choice>>(
                 }
                 if lines.is_empty() {
                     lines.push(Line::Said(
-                        "No remote machines are enabled. Open Group › Members & roles to add or enable one.".into(),
+                        "No remote machines are enabled. Open Group › Members & access to add or enable one.".into(),
                     ));
                 }
                 return lines;
@@ -349,7 +349,7 @@ pub fn overview<A: From<Choice>>(
         return lines;
     };
     lines.push(Line::Heading("Agents".into()));
-    if !host.controller {
+    if !host.runs_no_work {
         for &section in AGENTS {
             if section == Section::Providers {
                 let summary = host.provider_summary();
@@ -470,7 +470,7 @@ impl<T> Providers<'_, T> {
 
     fn options<A: From<Choice>>(&self, host: &Host, fit: &dyn Fit) -> Vec<Line<A>> {
         let mut lines = Vec::new();
-        if host.controller {
+        if host.runs_no_work {
             return lines;
         }
         let Some(accounts) = &host.accounts else { return lines };

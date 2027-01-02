@@ -29,7 +29,8 @@ pub(super) enum Stage {
     Local,
     LinkNetwork(String),
     Hub(Box<PairingPlan>),
-    Kind(Box<PairingPlan>),
+    /// Where limited or full access is chosen, with how the work switches stand for full.
+    Access(Box<PairingPlan>, WorkSwitches),
     Review(Box<PairingPlan>),
 }
 
@@ -75,6 +76,14 @@ impl Flow {
         matches!(self.stage, Stage::Method | Stage::Local | Stage::Tailscale)
     }
 
+    /// How the work switches stand where access is being chosen.
+    pub(super) fn work(&self) -> Option<WorkSwitches> {
+        match &self.stage {
+            Stage::Access(_, work) => Some(*work),
+            _ => None,
+        }
+    }
+
     fn source(&self) -> Stage {
         if self.from_tailscale { Stage::Tailscale } else { Stage::Local }
     }
@@ -110,12 +119,13 @@ impl Flow {
                 .collect(),
             Stage::Local => vec![Row::ByCode, Row::Manual],
             Stage::LinkNetwork(_) => vec![Row::NetworkLink, Row::ExistingLink],
-            Stage::Hub(plan) if plan.preview.kind == MachineKind::Worker => vec![Row::HubHere],
+            Stage::Hub(plan) if !plan.preview.access.has_full_access() => vec![Row::HubHere],
             Stage::Hub(_) => vec![Row::HubThere, Row::HubHere],
-            Stage::Kind(plan) if plan.inviting() && plan.preview.kind == MachineKind::Worker => {
-                vec![Row::UseAs(MachineKind::Worker)]
+            // A machine that stands alone with limited access joins another's group with nothing more.
+            Stage::Access(plan, _) if plan.inviting() && !plan.preview.access.has_full_access() => {
+                vec![Row::UseAs(AccessRow::Limited)]
             }
-            Stage::Kind(_) => KINDS.into_iter().map(Row::UseAs).collect(),
+            Stage::Access(..) => AccessRow::ALL.into_iter().map(Row::UseAs).collect(),
             Stage::Review(_) => [Row::Review].into_iter().chain(self.may_name.then_some(Row::PeerName)).collect(),
         }
     }
@@ -139,7 +149,9 @@ impl<T: Copy + Eq> MachinesPage<T> {
 
     fn show(&mut self, stage: Stage) {
         self.cursor = match &stage {
-            Stage::Kind(plan) => Some(Row::UseAs(if plan.inviting() { plan.invitee } else { plan.kind })),
+            Stage::Access(plan, _) => {
+                Some(Row::UseAs(AccessRow::of(if plan.inviting() { plan.invitee } else { plan.access })))
+            }
             Stage::Hub(plan) if plan.goal == PairingGoal::FormHere => Some(Row::HubHere),
             _ => None,
         };
@@ -147,6 +159,21 @@ impl<T: Copy + Eq> MachinesPage<T> {
         if self.cursor.is_none() {
             self.cursor = self.flow.rows().into_iter().next();
         }
+    }
+
+    /// Where the access of one of the two machines is chosen: the other's where this machine invites it, and else this
+    /// machine's own. The work switches start as chosen before, or as that machine has them.
+    fn choose_access(&mut self, plan: Box<PairingPlan>) {
+        let (chosen, kept) = match plan.inviting() {
+            true => (plan.invitee, plan.preview.access),
+            false => (plan.access, self.own_access()),
+        };
+        let work = if chosen.has_full_access() { chosen.work() } else { kept.work() };
+        self.show(Stage::Access(plan, work));
+    }
+
+    fn own_access(&self) -> MachineAccess {
+        self.reachable.as_ref().map_or(MachineAccess::STANDALONE, |here| here.access)
     }
 
     fn method(&mut self, intent: Intent, asking: &mut impl Asking<Ticket = T>) {
@@ -210,14 +237,14 @@ impl<T: Copy + Eq> MachinesPage<T> {
                     self.cursor = Some(Row::LocalNetwork);
                 }
             }
-            Stage::Review(plan) if plan.inviting() || plan.code.is_none() => self.show(Stage::Kind(plan)),
-            Stage::Review(plan) if plan.goal == PairingGoal::FormThere && plan.kind != MachineKind::Worker => {
+            Stage::Review(plan) if plan.inviting() || plan.code.is_none() => self.choose_access(plan),
+            Stage::Review(plan) if plan.goal == PairingGoal::FormThere && plan.access.has_full_access() => {
                 self.show(Stage::Hub(plan))
             }
-            Stage::Kind(plan) if matches!(plan.goal, PairingGoal::FormHere | PairingGoal::FormThere) => {
+            Stage::Access(plan, _) if matches!(plan.goal, PairingGoal::FormHere | PairingGoal::FormThere) => {
                 self.show(Stage::Hub(plan));
             }
-            Stage::Review(_) | Stage::Kind(_) | Stage::Hub(_) => self.show(self.flow.source()),
+            Stage::Review(_) | Stage::Access(..) | Stage::Hub(_) => self.show(self.flow.source()),
         }
         true
     }
@@ -280,31 +307,35 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 let Stage::Hub(mut plan) = std::mem::take(&mut self.flow.stage) else { return };
                 plan.goal = if row == Row::HubHere { PairingGoal::FormHere } else { PairingGoal::FormThere };
                 if plan.inviting() {
-                    plan.kind = plan
-                        .preview
-                        .invited_as
-                        .unwrap_or_else(|| self.reachable.as_ref().map_or(MachineKind::Both, |r| r.kind));
-                    if plan.kind == MachineKind::Worker {
+                    plan.access = plan.preview.invited_as.unwrap_or_else(|| self.own_access());
+                    if !plan.access.has_full_access() {
                         self.show(Stage::Hub(plan));
-                        self.said = Some(("A Worker cannot be the hub. Choose a Controller or Both.".into(), true));
+                        let none = "The hub needs full access, which this machine would not have. Make the other machine the \
+                                    hub, or use a link that grants full access.";
+                        self.said = Some((none.into(), true));
                         return;
                     }
-                    self.show(Stage::Kind(plan));
+                    self.choose_access(plan);
                 } else if plan.code.is_some() {
-                    self.review_roles(plan);
+                    self.review_access(plan);
                 } else {
-                    plan.kind = MachineKind::Worker;
-                    self.show(Stage::Kind(plan));
+                    plan.access = MachineAccess::Limited;
+                    self.choose_access(plan);
                 }
             }
-            Row::UseAs(kind) => {
-                let Stage::Kind(mut plan) = std::mem::take(&mut self.flow.stage) else { return };
-                if plan.inviting() {
-                    plan.invitee = kind;
-                } else {
-                    plan.kind = kind;
+            Row::UseAs(row) => {
+                let Stage::Access(mut plan, work) = std::mem::take(&mut self.flow.stage) else { return };
+                if let Some(work) = row.turned(work) {
+                    self.flow.stage = Stage::Access(plan, work);
+                    return;
                 }
-                self.review_roles(plan);
+                let access = if row == AccessRow::Full { MachineAccess::Full(work) } else { MachineAccess::Limited };
+                if plan.inviting() {
+                    plan.invitee = access;
+                } else {
+                    plan.access = access;
+                }
+                self.review_access(plan);
             }
             Row::Review => self.confirm(Prompt::Review),
             Row::PeerName => self.asking = Some((Prompt::PeerName, String::new())),
@@ -312,7 +343,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         }
     }
 
-    fn review_roles(&mut self, mut plan: Box<PairingPlan>) {
+    fn review_access(&mut self, mut plan: Box<PairingPlan>) {
         plan.lan = plan.needs_listener()
             && !plan.preview.over_tailscale
             && self.reachable.as_ref().is_some_and(|here| here.lan == Some(false));
@@ -331,7 +362,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         }
         if !preview.can_pair {
             self.cursor = Some(Row::ByCode);
-            self.said = Some(("Use a Controller or Both. On that machine, open Settings > Group > Members & roles and enable Tailscale pairing requests, or create a new pairing link.".into(), true));
+            self.said = Some(("Use a machine with full access to its group. On that machine, open Settings > Group > Members & access and enable Tailscale pairing requests, or create a new pairing link.".into(), true));
             return;
         }
         if matches!(self.flow.stage, Stage::Tailscale) && !preview.over_tailscale {
@@ -351,23 +382,26 @@ impl<T: Copy + Eq> MachinesPage<T> {
         };
         self.flow.from_tailscale = matches!(self.flow.stage, Stage::Tailscale);
         self.flow.may_name = code.is_some() && preview.group.is_none() && preview.name == self.other_name(1);
-        let kind = if goal == PairingGoal::Add {
-            if here.kind == MachineKind::Worker || preview.invited_as.is_some_and(|granted| granted != here.kind) {
-                self.said = Some(("To add a machine, use a Controller or Both and a link that trusts its current role. You can also create a link here and send it to the new machine.".into(), true));
+        let access = if goal == PairingGoal::Add {
+            if !here.access.has_full_access()
+                || preview.invited_as.is_some_and(|granted| !granted.same_access(here.access))
+            {
+                self.said = Some(("To add a machine, use a machine with full access to the group and a link that grants full access. You can also create a link here and send it to the new machine.".into(), true));
                 return;
             }
-            here.kind
+            here.access
         } else {
-            preview.invited_as.unwrap_or(MachineKind::Worker)
+            preview.invited_as.unwrap_or(MachineAccess::Limited)
         };
-        let plan = Box::new(PairingPlan { preview, code, goal, kind, invitee: MachineKind::Worker, lan: false });
+        let invitee = MachineAccess::Limited;
+        let plan = Box::new(PairingPlan { preview, code, goal, access, invitee, lan: false });
         match goal {
-            PairingGoal::FormThere if plan.preview.invited_as != Some(MachineKind::Worker) => {
+            PairingGoal::FormThere if plan.preview.invited_as.is_none_or(MachineAccess::has_full_access) => {
                 self.show(Stage::Hub(plan))
             }
-            PairingGoal::Add => self.show(Stage::Kind(plan)),
-            _ if plan.code.is_some() => self.review_roles(plan),
-            _ => self.show(Stage::Kind(plan)),
+            PairingGoal::Add => self.choose_access(plan),
+            _ if plan.code.is_some() => self.review_access(plan),
+            _ => self.choose_access(plan),
         }
     }
 
@@ -474,9 +508,10 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 lines.said("1. Open Lithium. If you see Welcome, press Esc.", 0);
                 lines.said("2. Open command search and choose Create pairing link.", 0);
                 lines.said("3. If asked, choose Local network and enable access.", 0);
-                lines.said("4. Choose access for the machine that will use the link. Worker is the default.", 0);
+                lines
+                    .said("4. Choose access for the machine that will use the link. Limited access is the default.", 0);
                 if self.flow.intent == Intent::Add {
-                    lines.said("To join this group, trust this machine's current full role. You can also create a link here instead.", 0);
+                    lines.said("To join this group, grant this machine full access, as it has now. You can also create a link here instead.", 0);
                 }
                 lines.said("5. Copy the pairing link. It expires in five minutes.", 0);
                 lines.drawn.push(Line::Gap);
@@ -498,29 +533,39 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 lines.text("Which machine should be the hub?".into());
                 lines.said("The hub manages group membership, shared settings and projects. Choose a machine that stays online. You can transfer this later.", 0);
                 lines.drawn.push(Line::Gap);
-                if plan.preview.kind == MachineKind::Worker {
-                    lines.said("A Worker cannot be the hub.", 0);
+                if !plan.preview.access.has_full_access() {
+                    lines.said("A machine with limited access cannot be the hub.", 0);
                 } else {
                     lines.action(Row::HubThere, &fit.one_line(&plan.preview.name));
                     lines.said(&format!("Other machine · {}", plan.preview.address), 4);
                 }
                 lines.action(Row::HubHere, &local_label(fit, group));
             }
-            Stage::Kind(plan) => {
+            Stage::Access(plan, work) => {
                 if plan.inviting() {
                     lines.text(format!("Access for {}", fit.one_line(&plan.preview.name)));
                 } else {
                     lines.text("Request access for this machine".into());
-                    lines.said("Pairing finishes when you approve this role.", 0);
+                    lines.said("Pairing finishes when you approve this access.", 0);
                 }
                 if let Some(group) = &plan.preview.group {
                     group_details(lines, group);
                 }
                 lines.drawn.push(Line::Gap);
+                let mut switches = false;
                 for row in self.flow.rows() {
-                    let Row::UseAs(kind) = row else { continue };
-                    lines.action(Row::UseAs(kind), kind_title(kind));
-                    lines.said(grant_means(kind), 4);
+                    let Row::UseAs(access) = row else { continue };
+                    match access.switch(*work) {
+                        Some(enabled) => {
+                            if !std::mem::replace(&mut switches, true) {
+                                work_heading(lines, true);
+                            }
+                            let chosen = lines.chosen(&row);
+                            lines.drawn.push(work_switch(Mark::Row(row), chosen, access.title(), enabled));
+                        }
+                        None => lines.action(row, access.title()),
+                    }
+                    lines.said(access.means(), 4);
                 }
             }
             Stage::Review(plan) => {
@@ -546,15 +591,13 @@ impl<T: Copy + Eq> MachinesPage<T> {
                         _ => name.clone(),
                     };
                     lines.said(&format!("Hub · {hub}"), 0);
-                    lines.said(&format!("{name} · {}", kind_title(plan.peer_kind())), 0);
+                    lines.said(&format!("{name} · {}", plan.peer_access().described()), 0);
                 }
-                lines.said(&format!("This machine · {}", kind_title(plan.kind)), 0);
+                lines.said(&format!("This machine · {}", plan.access.described()), 0);
                 if let Some(change) = self.listener_change(plan) {
                     lines.said_in(change, 0, Tone::Warning);
-                } else if plan.kind == MachineKind::Controller
-                    && self.reachable.as_ref().is_some_and(|here| here.by.is_none())
-                {
-                    lines.said("This controller will initiate connections to the group.", 0);
+                } else if !plan.access.runs_agents() && self.reachable.as_ref().is_some_and(|here| here.by.is_none()) {
+                    lines.said("This machine runs no work, so it only opens connections to the group.", 0);
                 }
                 if self.flow.pending.is_some() {
                     return;
@@ -617,7 +660,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                         member_names(lines, group, 4);
                     } else {
                         lines.action(row, &fit.one_line(&peer.name));
-                        lines.said(&format!("{} · {}", kind_title(peer.kind), peer.address), 4);
+                        lines.said(&format!("{} · {}", peer.access.title(), peer.address), 4);
                     }
                     if !peer.can_pair {
                         lines.said_in("Requires permission on the other machine or a pairing link.", 4, Tone::Warning);
@@ -663,7 +706,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
             PairingGoal::Add => format!("Add {name} to this group?"),
         };
         let mut says = String::from(
-            "Full machines can use group conversations, files, terminals and signed-in agents. Workers receive delegated work only.",
+            "A machine with full access can use the group's conversations, files, terminals and signed-in agents. One with limited access does the work it is handed.",
         );
         if plan.code.is_none() {
             says.push(' ');
@@ -679,9 +722,9 @@ impl<T: Copy + Eq> MachinesPage<T> {
 
 fn approval_instructions(goal: PairingGoal) -> &'static str {
     if goal == PairingGoal::Join {
-        "Approve the matching request in Settings > Group > Members & roles on any Controller or Both in the group."
+        "Approve the matching request in Settings > Group > Members & access on any machine with full access to the group."
     } else {
-        "Approve the matching request in Settings > Group > Members & roles on the other machine."
+        "Approve the matching request in Settings > Group > Members & access on the other machine."
     }
 }
 

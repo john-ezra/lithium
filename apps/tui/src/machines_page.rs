@@ -55,8 +55,8 @@ impl Asking for Asks<'_> {
         let ticket = match asked {
             Asked::Refresh => daemons.refresh_machines(),
             Asked::Devices => daemons.list_tailnet(),
-            Asked::Allow(name, kind) => daemons.make_pairing_code(name, kind),
-            Asked::Approve(request, kind) => daemons.approve_pairing(request.id, kind),
+            Asked::Allow(name, access) => daemons.make_pairing_code(name, access),
+            Asked::Approve(request, access) => daemons.approve_pairing(request.id, access),
             Asked::InspectPairing { name, link } => daemons.inspect_pairing(name, link),
             Asked::Discover => daemons.discover(),
             Asked::ConfirmPairing(plan) => daemons.confirm_pairing(plan),
@@ -65,7 +65,7 @@ impl Asking for Asks<'_> {
             Asked::Switch { name, on } => daemons.switch_machine(name, on),
             Asked::SetLan(on) => daemons.set_lan(on),
             Asked::SetReachability(by) => daemons.set_reachability(by),
-            Asked::SetKind { machine, kind } => daemons.set_kind(machine, kind),
+            Asked::SetAccess { machine, access } => daemons.set_access(machine, access),
             Asked::Revoke(machine, code) => daemons.revoke_pairing_code(machine, code),
             Asked::AllowPhone(machine) => daemons.make_phone_code(machine, None),
             Asked::ForgetPhone(machine, name) => daemons.forget_phone(machine, name),
@@ -251,6 +251,11 @@ struct Lines<'a> {
 
 type Part = (String, Option<Color>);
 
+/// What a cell beside a machine's name says, in its shorter words where the whole would cut the names.
+fn beside_said(beside: &Cell, brief: bool) -> &str {
+    beside.shorter.as_deref().filter(|_| brief).unwrap_or(&beside.text)
+}
+
 impl Lines<'_> {
     fn part(&self, cell: &Cell) -> Part {
         (cell.text.clone(), self.color(cell.tone))
@@ -279,16 +284,22 @@ impl Lines<'_> {
             Line::Machine { right, .. } => right.as_ref(),
             _ => None,
         });
-        let besides = widest(|line| match line {
-            Line::Machine { beside, .. } => beside.as_ref(),
-            _ => None,
-        });
+        let besides = |brief: bool| {
+            let said = lines.iter().filter_map(|line| match line {
+                Line::Machine { beside, .. } => beside.as_ref(),
+                _ => None,
+            });
+            said.map(|beside| columns(app, beside_said(beside, brief))).max().unwrap_or(0)
+        };
         let mut room = self.inside.saturating_sub(4);
         let minimum = names.min(lithium_client::pairing::THIS_MACHINE.len());
         let show_right = rights > 0 && room >= minimum + 3 + rights;
         if show_right {
             room -= 3 + rights;
         }
+        // What is said beside a name gives way before the name does.
+        let brief = room < names + 3 + besides(false);
+        let besides = besides(brief);
         let show_beside = besides > 0 && room >= minimum + 3 + besides;
         if show_beside {
             room -= 3 + besides;
@@ -298,7 +309,8 @@ impl Lines<'_> {
             match line {
                 Line::Machine { mark, chosen, name, beside, right } => {
                     let mut parts = vec![(pad(app, &cut_end(app, name, width), width), None)];
-                    parts.extend(beside.as_ref().filter(|_| show_beside).map(|beside| self.part(beside)));
+                    let beside = beside.as_ref().filter(|_| show_beside);
+                    parts.extend(beside.map(|beside| (beside_said(beside, brief).to_owned(), self.color(beside.tone))));
                     let right = right.as_ref().filter(|_| show_right).map(|right| self.part(right));
                     self.add(mark.as_ref().map(|_| *chosen), &parts, right);
                     if let Some(mark) = mark {
@@ -568,7 +580,7 @@ mod tests {
     use crate::testing::{Reconnected, in_settings, settled, starting};
     use lithium_client::link::{Disconnected, Outage};
     use lithium_protocol::GroupUpdate;
-    use lithium_protocol::machines::{MachineKind, Member, ReachableBy};
+    use lithium_protocol::machines::{MachineAccess, Member, ReachableBy, WorkSwitches};
 
     fn line<'a>(frame: &'a str, text: &str) -> &'a str {
         frame.lines().find(|line| line.contains(text)).unwrap_or_else(|| panic!("no {text:?} in\n{frame}"))
@@ -579,7 +591,7 @@ mod tests {
         Member {
             name: name.to_owned(),
             addresses,
-            kind: MachineKind::Both,
+            access: MachineAccess::Full(WorkSwitches::BOTH),
             off: false,
             connected: false,
             other_links: Some(Vec::new()),
@@ -636,8 +648,8 @@ mod tests {
         in_settings(&app, &["This machine", "Connection & startup"]);
         app.proxy().send(listed(vec![member("hs420")])).unwrap();
         let said = |by| GroupUpdate::Reachability {
-            needs_kind: false,
-            kind: MachineKind::Both,
+            needs_access: false,
+            access: MachineAccess::Full(WorkSwitches::BOTH),
             by: Some(by),
             lan: None,
             listening: Vec::new(),

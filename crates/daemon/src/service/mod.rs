@@ -16,7 +16,7 @@ mod manager;
 pub use login::take_login_environment;
 
 use crate::machines::Own;
-use lithium_protocol::machines::{MachineKind, ReachableBy, SHARED_PORT};
+use lithium_protocol::machines::{AccessAsked, ReachableBy, SHARED_PORT, removed_word};
 use lithium_protocol::{canonical, started_as};
 use lithium_update::command_name;
 use manager::Manager;
@@ -33,14 +33,17 @@ fn help(lithium: &str) -> String {
         "\
 Usage: {lithium} service <command>
 
-  install [--kind <kind>]  Start the daemon now and at login
-  install --keep-settings  Take over the installed service, settings kept
-          [--keep-work]    Only when that ends no running work
-  restart                  Restart the installed service
-  uninstall                Stop and remove the service
+  install [--access <access>]  Start the daemon now and at login
+  install --keep-settings      Take over the installed service, settings kept
+          [--keep-work]        Only when that ends no running work
+  restart                      Restart the installed service
+  uninstall                    Stop and remove the service
 
-Kinds: controller (send), worker (receive), both
-Your Tailscale devices can discover a fresh service. Giving --kind on a
+<access> is limited or full. Limited does the work it is handed and sees
+nothing else of a group. Full has two work switches, --run-threads on|off
+and --take-work on|off: whether the machine runs your threads, and whether
+agents on other machines may work on it. One left out stays as it is.
+Your Tailscale devices can discover a fresh service. Giving --access on a
 new machine lets them request pairing. Approve requests with lithiumd pair.
 After a reboot, you may need to sign in before connecting remotely.
 
@@ -75,21 +78,28 @@ pub fn command(args: impl Iterator<Item = OsString>) -> ExitCode {
         println!("{}", help(lithium));
         return ExitCode::SUCCESS;
     }
+    let (words, switches) = AccessAsked::switches(&words);
     let done = match words[..] {
-        ["install"] => service().and_then(|service| service.install(None)),
-        ["install", "--kind", kind] => {
-            kind.parse::<MachineKind>().map_err(str::to_owned).and_then(|kind| service()?.install(Some(kind)))
+        ["install"] if switches.is_empty() => service().and_then(|service| service.install(None)),
+        ["install", "--access", access] => {
+            AccessAsked::read(access, &switches).and_then(|asked| service()?.install(Some(asked)))
         }
-        ["install", KEEP_SETTINGS] => service().and_then(|service| service.take_over(false)),
-        ["install", KEEP_SETTINGS, KEEP_WORK] => service().and_then(|service| service.take_over(true)),
-        ["restart"] => service().and_then(|service| service.restart()),
-        ["uninstall"] => service().and_then(|service| service.uninstall()),
+        ["install", KEEP_SETTINGS] if switches.is_empty() => service().and_then(|service| service.take_over(false)),
+        ["install", KEEP_SETTINGS, KEEP_WORK] if switches.is_empty() => {
+            service().and_then(|service| service.take_over(true))
+        }
+        ["restart"] if switches.is_empty() => service().and_then(|service| service.restart()),
+        ["uninstall"] if switches.is_empty() => service().and_then(|service| service.uninstall()),
         _ => {
             let reason = match words[..] {
                 [] => "choose install, restart or uninstall",
-                ["install", "--kind"] => "--kind requires controller, worker or both",
-                ["install", ..] if ["--kind", KEEP_SETTINGS].iter().all(|option| words.contains(option)) => {
-                    "--kind does not go with --keep-settings, which leaves the machine's kind as it is"
+                ["install", "--kind", ..] => removed_word("--kind"),
+                ["install", "--access"] | ["install"] => lithium_protocol::machines::ACCESS_WORDS,
+                ["install", ..]
+                    if words.contains(&KEEP_SETTINGS) && (words.contains(&"--access") || !switches.is_empty()) =>
+                {
+                    "--access and the work switches do not go with --keep-settings, which leaves the machine's \
+                     access as it is"
                 }
                 ["install", ..] if words.contains(&KEEP_WORK) => {
                     "--keep-work goes after --keep-settings, and nothing else"
@@ -338,18 +348,18 @@ impl Service {
         matches!(self.manager, Manager::Launchd).then(|| self.manager.log_file(&self.home, &self.name))
     }
 
-    fn configure(&self, program: &Path, kind: Option<MachineKind>) -> Result<String, String> {
+    fn configure(&self, program: &Path, access: Option<AccessAsked>) -> Result<String, String> {
         // Read as the daemon reads it, so that no service is written whose daemon would refuse to start.
         crate::machines::listen_addresses()?;
         let mut settings = settings()?;
         // Set and empty, it says to listen nowhere.
         let on_tailnet = std::env::var_os("LITHIUM_LISTEN").is_none() && crate::tailscale::installed();
         if on_tailnet {
-            settings.insert(0, ("LITHIUM_LISTEN", crate::machines::AFTER_KIND.to_owned()));
+            settings.insert(0, ("LITHIUM_LISTEN", crate::machines::AFTER_ACCESS.to_owned()));
         }
         let written = self.manager.written(&self.home, &self.name, program, &settings)?;
-        if let Some(kind) = kind {
-            crate::machines::install_kind(kind)?;
+        if let Some(access) = access {
+            crate::machines::install_access(access)?;
         }
         self.save(&written)?;
         Ok(given(&settings, on_tailnet, crate::machines::stored_reachability()))
@@ -360,14 +370,14 @@ impl Service {
             .map_err(|error| format!("cannot write {}: {error}", self.file.display()))
     }
 
-    fn install(&self, kind: Option<MachineKind>) -> Result<String, String> {
+    fn install(&self, access: Option<AccessAsked>) -> Result<String, String> {
         let program = launcher()?;
-        let settings = self.configure(&program, kind)?;
+        let settings = self.configure(&program, access)?;
         self.start(&program, &settings)
     }
 
     /// Installs the service for this program with the settings its file has, and none from where this runs: the
-    /// machine's kind and how it is reached are in the home those settings name, which may not be the one named here.
+    /// machine's access and how it is reached are in the home those settings name, which may not be the one named here.
     /// Whether it starts at login is kept as well, so one turned off is neither turned on nor started. With
     /// `keep_work`, one that would be started is left wholly as it is while its daemon has work running, which
     /// starting it anew would end: whoever asked asks again later.
@@ -556,13 +566,13 @@ fn reached(named: bool, on_tailnet: bool, stored: Result<Option<Own>, String>) -
     let discovery = "Your Tailscale devices can discover this machine. Pairing is disabled.";
     let own = match stored {
         Err(why) => {
-            return format!("It cannot read this machine's kind, so it listens nowhere. {why}");
+            return format!("It cannot read this machine's access, so it listens nowhere. {why}");
         }
         Ok(None) if on_tailnet || !named => {
             let state = if on_tailnet { discovery } else { "This machine is local only." };
             return format!("{state} Choose Form or join a group to share work.");
         }
-        Ok(own) => own.unwrap_or_default(),
+        Ok(own) => own.unwrap_or(Own::FRESH),
     };
     if own.closed {
         return "Listening is disabled. Use lithium pair --reachable-by to enable it.".to_owned();

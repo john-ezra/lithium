@@ -25,7 +25,7 @@ use crate::schedules::Schedules;
 use crate::settings::adding;
 use crate::thread_list::{ListCopy, Listings, Places};
 use crate::unsent::{self, Draft, DraftOf, Edit, EditEnd, EditTakenUp, Parked, Start, StartChoice, Unsent, above};
-use lithium_protocol::machines::{MachineKind, MachinesRequest, ReachableBy};
+use lithium_protocol::machines::{MachineAccess, MachinesRequest, ReachableBy};
 use lithium_protocol::{
     Account, BranchList, Call, ClientLine, ClientMessage, CommandList, DaemonLine, Defaults, Failure, Favorites,
     GitStanding, ItemId, ModelList, Project, ProjectId, ProjectRepository, ProxyConnection, ProxyRouting,
@@ -192,12 +192,12 @@ pub enum NotChanged {
     Removal(String),
 }
 
-/// This machine's kind, how a machine pairs with it, and where its daemon listens. `by` is `None` where it was never
+/// This machine's access, how a machine pairs with it, and where its daemon listens. `by` is `None` where it was never
 /// set and the daemon was started with no place to listen.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Reachability {
-    pub needs_kind: bool,
-    pub kind: MachineKind,
+    pub needs_access: bool,
+    pub access: MachineAccess,
     pub by: Option<ReachableBy>,
     pub lan: Option<bool>,
     pub listening: Vec<SocketAddr>,
@@ -1827,7 +1827,7 @@ impl Daemons {
         self.each.get(&id.machine)?.not_changed.get(&(id.id, item))
     }
 
-    /// This machine's kind and how its daemon may be reached by the group, once it has said.
+    /// This machine's access and how its daemon may be reached by the group, once it has said.
     pub fn reachability(&self) -> Option<&Reachability> {
         self.reachability.as_ref()
     }

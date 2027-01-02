@@ -29,7 +29,7 @@ pub(crate) struct Projects {
     // Registration installs the shared settings through apply(), which takes held itself.
     registration: Mutex<()>,
     list: ListSender,
-    /// Only Both can start new conversations.
+    /// Only a machine that runs threads hosts projects and starts new conversations.
     standing: watch::Receiver<Standing>,
 }
 
@@ -138,7 +138,7 @@ impl Projects {
     }
 
     fn cannot_host(&self) -> bool {
-        !self.standing.borrow().kind.is_both()
+        !self.standing.borrow().access.runs_threads()
     }
 
     fn listed_as(&self, held: &ProjectsFile, kept: &Project) -> Project {
@@ -272,7 +272,7 @@ impl Projects {
     /// Made, with those above it, where it is not there. `~` names the home directory.
     pub(crate) async fn add(self: &Arc<Self>, folder: String) -> Result<(ProjectId, u64), String> {
         self.off("adding the project", move |projects| {
-            projects.standing.borrow().require_work()?;
+            projects.standing.borrow().require_agents()?;
             let folder = made_folder(&folder)?;
             projects.register(&folder)
         })
@@ -290,7 +290,7 @@ impl Projects {
         git: &Git,
         asked: ProjectCheckout,
     ) -> Result<(Vec<ProjectFolder>, u64), String> {
-        self.standing.borrow().require_work()?;
+        self.standing.borrow().require_agents()?;
         let Some(folder) = asked.folder else {
             let remote = given_remote(&asked.remote)?;
             let matches = self.repositories(git).await.into_iter().filter_map(|entry| {
@@ -317,13 +317,13 @@ impl Projects {
         stop: &Stopping,
         say: &(dyn Fn(String) + Sync),
     ) -> Result<Cloned, String> {
-        self.standing.borrow().require_work()?;
+        self.standing.borrow().require_agents()?;
         let remote = given_remote(remote)?;
         let top = self.off("opening the folder", move |_| made_folder(&folder)).await?;
         let new = git.checkout(&top, &remote, stop, say).await?;
         let within = within.map(str::to_owned);
         self.off("registering the checkout", move |projects| {
-            projects.standing.borrow().require_work()?;
+            projects.standing.borrow().require_agents()?;
             let folder = match within {
                 None => top.clone(),
                 Some(within) => resolve_folder(&format!("{top}/{within}"))
@@ -342,7 +342,7 @@ impl Projects {
     pub(crate) async fn edit_local(self: &Arc<Self>, id: ProjectId, change: ProjectChange) -> Result<u64, String> {
         self.off("saving the project", move |projects| {
             let _editing = projects.registration.lock().expect("project registration is consistent");
-            projects.standing.borrow().require_host()?;
+            projects.standing.borrow().require_threads()?;
             let mut held = projects.lock();
             if held.shared.contains_key(&id) {
                 return Err("The project has joined a group. Try again.".into());
@@ -408,7 +408,7 @@ impl Projects {
     /// as for [`Self::add`] but must be there: where the project is kept, and where it would be.
     pub(crate) async fn moved(self: &Arc<Self>, id: ProjectId, folder: String) -> Result<(String, String), String> {
         self.off("locating the project", move |projects| {
-            projects.standing.borrow().require_work()?;
+            projects.standing.borrow().require_agents()?;
             let kept = |held: &ProjectsFile| held.projects.iter().find(|kept| kept.id == id).cloned();
             let was = kept(&projects.lock()).ok_or_else(|| no_such_project(id))?.folder;
             if is_there(&was) {
@@ -611,7 +611,7 @@ mod tests {
         std::fs::write(&path, earlier).unwrap();
         let list = ListSender::new(4);
 
-        let standing = watch::channel(Standing::default()).1;
+        let standing = watch::channel(Standing::STANDALONE).1;
         let projects = Projects::open(path.clone(), list.clone(), standing.clone()).unwrap();
         let loaded = projects.get(ProjectId(2)).unwrap();
         projects.touch(ProjectId(2));
@@ -628,7 +628,7 @@ mod tests {
             (directory.beside("projects.json"), directory.beside("site"), directory.beside("renamed"));
         std::fs::create_dir_all(&folder).unwrap();
         let open = || {
-            let standing = watch::channel(Standing::default()).1;
+            let standing = watch::channel(Standing::STANDALONE).1;
             Arc::new(Projects::open(path.clone(), ListSender::new(4), standing).unwrap())
         };
         let projects = open();

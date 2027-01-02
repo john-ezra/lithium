@@ -8,7 +8,7 @@ pub struct Destination {
     pub machine: Option<Machine>,
     pub name: String,
     pub id: Option<MemberId>,
-    pub worker: bool,
+    pub limited: bool,
     pub switched_off: bool,
     pub availability: Result<Availability, &'static str>,
 }
@@ -25,7 +25,7 @@ impl Daemons {
             name: group.and_then(|g| g.local_name.clone()).unwrap_or_else(|| "This machine".into()),
             id: identity(None),
             switched_off: false,
-            worker: machines.is_worker(Machine::HERE),
+            limited: machines.is_limited(Machine::HERE),
             availability: Ok(Availability::Online),
         }];
         if let Some(group) = group {
@@ -34,7 +34,7 @@ impl Daemons {
                 name: member.name.clone(),
                 id: identity(Some(&member.name)),
                 switched_off: member.off,
-                worker: member.kind == crate::data::MachineKind::Worker,
+                limited: !member.access.has_full_access(),
                 availability: crate::settings::availability(member),
             }));
         }

@@ -88,9 +88,9 @@ pub fn targets<'a>(
     if !matches!(group.key, GroupKey::Repository(_)) {
         return None;
     }
-    let from = group.members().find(|(at, _)| !roster.is_worker(at.machine) && up(at.machine))?;
+    let from = group.members().find(|(at, _)| !roster.is_limited(at.machine) && up(at.machine))?;
     let has = |machine| group.members().any(|(at, _)| at.machine == machine);
-    let takes = |machine: &Machine| !roster.is_controller(*machine) && up(*machine) && !has(*machine);
+    let takes = |machine: &Machine| !roster.runs_no_work(*machine) && up(*machine) && !has(*machine);
     let machines: Vec<_> = roster.all().into_iter().filter(takes).collect();
     (!machines.is_empty()).then_some((from, machines))
 }

@@ -222,7 +222,7 @@ impl List {
             .into_iter()
             .filter_map(|group| {
                 let key = group.key;
-                // A project with only workers can still have an existing thread to resume.
+                // A project no machine starts a thread in can still have an existing thread to resume.
                 (Some(key) == current
                     || group.starts_on(self.page.machine, &avoided).is_some()
                     || !self.project_threads(key).is_empty())

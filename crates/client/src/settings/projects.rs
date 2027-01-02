@@ -38,7 +38,7 @@ impl ProjectHeld {
         self.home.as_ref().map(|(at, _)| *at).or_else(|| self.homes.first().map(|offered| offered.at))
     }
 
-    /// Even a project whose only checkout is on a worker has an environment and can be removed.
+    /// Even a project whose only checkout is on a machine that hosts no projects has an environment and can be removed.
     pub fn anchor(&self) -> Option<ProjectAt> {
         self.chosen_by().or_else(|| self.checkouts.first().map(|checkout| checkout.at))
     }
