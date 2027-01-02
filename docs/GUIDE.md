@@ -14,6 +14,8 @@ Add any folder as a project with `Leader p n`, or press `Ctrl+K`, type `Add proj
 
 Agents work inside your folder on whichever Git branch you have checked out and read the same project instructions they use outside Lithium, such as `CLAUDE.md` or `AGENTS.md`. You can add a Git worktree you made yourself, and it appears as its own project. Lithium tracks only the threads it starts. To bring in work from an outside CLI session, ask that session for a summary and paste it into a new thread in the same folder.
 
+If your folder contains several repositories, add the folder once. From one **Supervised** thread there, you can ask the agent to list or open pull requests in any of those repositories, including submodules. Their Git worktrees can live elsewhere. Lithium checks which repository owns each worktree, so moving an unrelated worktree into the folder or linking to an outside repository gives the agent no extra access. The usual approvals still apply.
+
 ### Working without a project
 
 During setup, press `Esc` in **Add project** or click **Start without a project** on desktop. After setup, press `Leader t w`. The first message creates a folder under `~/.lithium/scratch` where the agent can work.
