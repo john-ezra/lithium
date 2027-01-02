@@ -20,7 +20,9 @@ percent-encoding = "2.3.2"
 ring = "0.17.14"
 semver.workspace = true
 serde.workspace = true
-serde_json = { workspace = true, features = ["raw_value"] }
+# A run's record gives a script its numbers again after a restart, which without float_roundtrip may differ in the last
+# digit from those it had.
+serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
 sha2.workspace = true
 snow.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }

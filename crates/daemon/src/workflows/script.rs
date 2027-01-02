@@ -4,8 +4,9 @@
 //! goes on after a restart, and from where it failed. Nothing else in the daemon knows of Lua.
 
 mod branches;
+mod values;
 
-use super::record::RunEnd;
+use super::record::{RunEnd, Values};
 use super::shape::{Part, Shape};
 use crate::agent;
 use branches::{Asked, Branches, bodies};
@@ -107,6 +108,10 @@ pub(crate) struct AgentCall {
     /// before a call could name one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) machine: Option<String>,
+    /// For a workflow alone: what its function is given after the task, where the script gives any. Left out of the
+    /// digest where it does not, as in the records of runs from before it could.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) values: Option<Values>,
 }
 
 impl AgentCall {
@@ -156,7 +161,10 @@ pub(crate) enum Answer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Ending {
     /// With what the script returned, where it returned something.
-    Finished(Option<String>),
+    Finished {
+        result: Option<String>,
+        values: Option<Values>,
+    },
     Stopped(String),
     Failed {
         why: String,
@@ -208,7 +216,7 @@ pub(crate) struct Playing {
 
 impl Playing {
     /// The error is why the script cannot run.
-    pub(crate) async fn start(script: &str, task: &str) -> Result<(Self, Moved), String> {
+    pub(crate) async fn start(script: &str, task: &str, values: Option<Values>) -> Result<(Self, Moved), String> {
         let (opening, opened) = oneshot::channel();
         let (answering, answers) = std_mpsc::channel();
         let (moving, moved) = mpsc::unbounded_channel();
@@ -220,7 +228,7 @@ impl Playing {
                 Err(why) => drop(opening.send(Err(why))),
                 Ok((declaration, engine)) => {
                     let _ = opening.send(Ok(declaration.agents_at_once as usize));
-                    play(&engine, &declaration, &task, &answers, &moving);
+                    play(&engine, &declaration, (&task, values), &answers, &moving);
                 }
             }
         })?;
@@ -275,13 +283,13 @@ fn on_its_own(run: impl FnOnce() + Send + 'static) -> Result<(), String> {
 fn play(
     engine: &Engine,
     declaration: &Declaration,
-    task: &str,
+    (task, values): (&str, Option<Values>),
     answers: &std_mpsc::Receiver<(Vec<u32>, Answer)>,
     moving: &mpsc::UnboundedSender<Moved>,
 ) {
     engine.running.set(true);
     let mut branches = Branches::new(engine, declaration);
-    let mut moved = branches.begin(task);
+    let mut moved = branches.begin(task, values);
     loop {
         let ended = moved.ended.is_some();
         if moving.send(moved).is_err() || ended {
@@ -428,7 +436,7 @@ fn read_call(name: &str, first: Value, second: Value) -> Result<Asked, String> {
         Value::Table(table) => Ok(table),
         other => Err(format!("{name} takes a table, not a {}", other.type_name())),
     };
-    Ok(Asked::Call(match name {
+    let call = match name {
         "parallel" => return bodies(first).map(Asked::Parallel),
         "stop" => return text(first, "the reason").map(Asked::Stop),
         "step" => return text(first, "a step's name").map(Asked::Step),
@@ -458,13 +466,15 @@ fn read_call(name: &str, first: Value, second: Value) -> Result<Asked, String> {
             Call::Ask { title, choices }
         }
         "run_workflow" => {
-            let asked = Fields::new("run_workflow", table(first)?, &["name", "task", "title"])?;
+            let asked = Fields::new("run_workflow", table(first)?, &["name", "task", "values", "title"])?;
             let given = |key: &str| asked.text(key).map(|text| text.filter(|text| !text.trim().is_empty()));
             let name =
                 given("name")?.ok_or("run_workflow needs a name, which is that of a workflow of this project")?;
             let task = given("task")?.ok_or("run_workflow needs a task, which is what the workflow is given")?;
+            let values = values::read(asked.value("values")?).map_err(|why| format!("run_workflow: {why}"))?;
             Call::Workflow(AgentCall {
                 brief: task,
+                values,
                 agent: Some(WORKFLOW_AGENT.to_owned()),
                 model: Some(name),
                 title: given("title")?,
@@ -495,6 +505,7 @@ fn read_call(name: &str, first: Value, second: Value) -> Result<Asked, String> {
                 title: asked.text("title")?,
                 answer: asked.shape("answer")?,
                 machine,
+                values: None,
             };
             let chosen = call.agent.is_some() || call.model.is_some() || call.options.is_some() || call.title.is_some();
             if call.runs_a_workflow() {
@@ -512,7 +523,8 @@ fn read_call(name: &str, first: Value, second: Value) -> Result<Asked, String> {
             // A thread names its own machine, which the script cannot say beside it.
             Call::Agent(AgentCall { machine: call.machine.or(there.flatten()), ..call })
         }
-    }))
+    };
+    Ok(Asked::Call(Box::new(call)))
 }
 
 /// Takes nothing it would have to change or leave out, since the program would then be given something else than the

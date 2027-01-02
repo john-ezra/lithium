@@ -816,6 +816,7 @@ async fn take_message(
         attachments: kept,
         unattended: from != Sender::Person,
         scheduled_task: None,
+        values: None,
     };
     let author = match from {
         Sender::Person => crate::delegation::Author::User,

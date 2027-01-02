@@ -8,7 +8,7 @@ use crate::delegation;
 use crate::store::RecordFailure;
 use crate::subagents::Natives;
 use crate::usage::Count;
-use crate::workflows::{RecordedRun, Resumed, RunLine};
+use crate::workflows::{RecordedRun, Resumed, RunLine, Values};
 use lithium_protocol::{
     AcceptedAnswers, Action, Answer, At, Attachment, BackgroundCommand, ContextUsage, Goal, Item, ItemId, ItemKind,
     ItemState, Limits, PoolRecovery, Question, Reply, Selection, Settings, Task, ThreadEvent, ThreadId, Todo,
@@ -696,6 +696,13 @@ impl TurnRecord {
 
     pub(crate) fn take_cut_run(&self) -> Option<RecordedRun> {
         self.0.peek().turn.cut.take()
+    }
+
+    /// Until the message `waiting` is taken up.
+    pub(crate) fn given_values(&self, waiting: ItemId) -> Option<Values> {
+        let state = self.0.peek();
+        let message = state.log.thread().waiting.iter().find(|message| message.id == waiting)?.send_id?;
+        state.log.given(message)
     }
 
     pub(crate) fn record_run(&self, line: RunLine) -> Result<(), RecordFailure> {

@@ -11,7 +11,7 @@ use crate::search::{self, Message};
 use crate::store::{Activity, RecordFailure, Store, StoredThread};
 use crate::subagents::Natives;
 use crate::usage::Reporting;
-use crate::workflows::{RecordedRun, Resumed, RunEnd};
+use crate::workflows::{Given, RecordedRun, Resumed, RunEnd, RunLine, Values};
 use lithium_protocol::runs::ListedThread;
 use lithium_protocol::{
     ARCHIVING_WHILE_RUNNING, Action, Answer, At, Attachment, CommandList, ContentHash, DelegatedFrom, Head, ItemId,
@@ -264,6 +264,8 @@ pub struct SentMessage {
     pub unattended: bool,
     /// As [`WaitingMessage::scheduled_task`] says.
     pub scheduled_task: Option<String>,
+    /// What a workflow gives the workflow the message starts, beside its task.
+    pub values: Option<Values>,
 }
 
 /// What a proxy knows a thread's conversation by.
@@ -297,6 +299,7 @@ impl SentMessage {
             attachments: Vec::new(),
             unattended: false,
             scheduled_task: None,
+            values: None,
         }
     }
 }
@@ -1316,7 +1319,8 @@ impl State {
     /// As [`Thread::send`] says, but for the steering, which is the caller's once the message waits. The caller wakes
     /// the task that answers, once the lock is let go.
     fn wait(&mut self, sent: SentMessage) -> Result<Option<ItemId>, String> {
-        let SentMessage { text, send_id, agent, selection, steer: _, attachments, unattended, scheduled_task } = sent;
+        let SentMessage { text, send_id, agent, selection, steer: _, attachments, unattended, scheduled_task, values } =
+            sent;
         if self.log.thread().holds(send_id) {
             return Ok(None);
         }
@@ -1332,6 +1336,8 @@ impl State {
         let thread = self.log.thread();
         let another = agent.as_ref().is_some_and(|agent| *agent != thread.agent);
         let selection = selection.filter(|_| another || thread.selection.is_some());
+        // Ahead of the message, without which they change nothing.
+        let given = values.map(|values| RunLine::Given(Given { message: send_id, values }));
         let (item, held, send_id) = (self.log.upcoming_id(), self.turn.arrives_held(&self.log), Some(send_id));
         // A first message can select a different provider before its turn starts.
         let first = self.branch.wants_first().then(|| FirstMessage {
@@ -1350,7 +1356,8 @@ impl State {
             unattended,
             scheduled_task,
         };
-        match self.log.publish_whole(waiting) {
+        let given = given.map_or(Ok(()), |given| self.log.record_run(given));
+        match given.and_then(|()| self.log.publish_whole(waiting)) {
             Ok(()) => {}
             Err(RecordFailure::Closed) => return Ok(None),
             Err(RecordFailure::Failed(why)) => return Err(why),

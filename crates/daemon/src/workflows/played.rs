@@ -36,7 +36,7 @@ impl Played {
 
     /// Starts the script `begun` holds and gives it `answers`.
     pub(super) async fn start(&mut self, begun: &Begun, answers: Vec<Answered>) -> Result<(), Changed> {
-        match Playing::start(&begun.script, &begun.task).await {
+        match Playing::start(&begun.script, &begun.task, begun.values.clone()).await {
             Ok((playing, moved)) => {
                 self.playing = Some(playing);
                 self.hear(moved);

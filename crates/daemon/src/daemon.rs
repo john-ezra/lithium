@@ -24,7 +24,7 @@ use crate::sync::SyncQueue;
 use crate::terminal::{Histories, Terminals, ThreadTerminals};
 use crate::thread::{ForkAt, HeldSummary, ListChanges, ListSender, Seated, Seating, SentMessage, Thread};
 use crate::usage::Reporting;
-use crate::workflows::{self, Workflows};
+use crate::workflows::{self, Given, Values, Workflows};
 use crate::writer::Writers;
 use lithium_protocol::runs::ListedThread;
 use lithium_protocol::{
@@ -662,6 +662,7 @@ impl Daemon {
                 attachments: Vec::new(),
                 unattended: true,
                 scheduled_task,
+                values: None,
             };
             if let Err(why) = thread.send(sent) {
                 return Err(LaunchFailure::Unkept(thread, why));
@@ -678,9 +679,10 @@ impl Daemon {
         task: &Task,
         worktree: Option<&NewWorktree>,
         prompt: String,
+        values: Option<Values>,
     ) -> Result<Option<Arc<Thread>>, String> {
         self.agents.require(&task.agent)?;
-        self.make_child(parent, task, worktree, prompt, None).await
+        self.make_child(parent, task, worktree, prompt, values, None).await
     }
 
     pub(crate) async fn start_subagent(
@@ -690,7 +692,7 @@ impl Daemon {
         prompt: String,
         relay: Relay,
     ) -> Result<Arc<Thread>, String> {
-        let made = self.make_child(parent, task, None, prompt, Some(relay)).await?;
+        let made = self.make_child(parent, task, None, prompt, None, Some(relay)).await?;
         made.ok_or_else(|| "the task was stopped before its child thread started".to_owned())
     }
 
@@ -701,6 +703,7 @@ impl Daemon {
         task: &Task,
         worktree: Option<&NewWorktree>,
         prompt: String,
+        values: Option<Values>,
         relay: Option<Relay>,
     ) -> Result<Option<Arc<Thread>>, String> {
         self.machines.standing().require_agents()?;
@@ -735,6 +738,7 @@ impl Daemon {
             unattended: true,
             scheduled_task: None,
         };
+        let given = values.map(|values| Given { message, values });
         let native = task.is_native();
         let from = DelegatedFrom { thread: parent.id(), task: task.id, title: task.title.clone(), native };
         let store = self.store.clone();
@@ -742,7 +746,7 @@ impl Daemon {
             NewThread { agent: task.agent.clone(), folder, origin, send_id: start, selection: task.selection.clone() };
         let child = task.child;
         let created =
-            tokio::task::spawn_blocking(move || store.create_thread(new, Kin::Child(child, from, &first))).await;
+            tokio::task::spawn_blocking(move || store.create_thread(new, Kin::Child(child, from, &first, given))).await;
         let stored = match created.map_err(io::Error::other).flatten() {
             Ok(stored) => stored,
             Err(error) => {
@@ -1652,7 +1656,7 @@ mod tests {
             send_id: send_id(),
             selection: None,
         };
-        store.create_thread(new, Kin::Child(child, from, &first)).unwrap();
+        store.create_thread(new, Kin::Child(child, from, &first, None)).unwrap();
         let made = Worktree {
             path: library_worktree.clone(),
             branch: "c".to_owned(),
@@ -1716,6 +1720,7 @@ mod tests {
                 mode: None,
                 plan: None,
                 request: None,
+                values: None,
             };
             let Ok(task) = runtime.block_on(crate::delegation::delegate(&daemon, turned.id(), asked)) else {
                 panic!("the task was not delegated")

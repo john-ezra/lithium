@@ -542,6 +542,7 @@ fn give(child: &Thread, prompt: String) -> bool {
         attachments: Vec::new(),
         unattended: true,
         scheduled_task: None,
+        values: None,
     };
     if let Err(why) = child.send(sent) {
         eprintln!("lithiumd: a subagent's child thread {} was not given its message: {why}", child.id().0);

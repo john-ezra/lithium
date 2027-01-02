@@ -88,7 +88,8 @@ fn chosen(daemon: &Arc<Daemon>, turn: &Turn, task: &str) -> Result<Begun, TurnFa
         TurnFailed("This project no longer has the workflow this message was for. Choose another.".to_owned())
     })?;
     let task = with_paths(task, turn.attachments());
-    Ok(Begun { workflow: workflow.name, task, steps: workflow.steps, script: workflow.script })
+    let values = turn.given_values();
+    Ok(Begun { workflow: workflow.name, task, values, steps: workflow.steps, script: workflow.script })
 }
 
 /// Waits for ever where the daemon is stopping: what was not kept is asked for again once it is back.
@@ -126,7 +127,7 @@ async fn play(
     let mut run = Run { hands: &hands, user: User { from_user, to_asking }, played, waiting: Vec::new() };
     let ended = run.follow(&begun, answers, &stop).await;
     let state = match &ended {
-        Ok(Some(Ending::Finished(_))) => TodoState::Done,
+        Ok(Some(Ending::Finished { .. })) => TodoState::Done,
         Ok(Some(Ending::Stopped(_)) | None) => TodoState::Pending,
         Ok(Some(Ending::Failed { .. })) | Err(_) => TodoState::Failed,
     };
@@ -137,8 +138,8 @@ async fn play(
     turn.todos(steps);
     let ended = match ended? {
         None => return Ok(()),
-        Some(Ending::Finished(result)) => RunEnd { result, stopped: None },
-        Some(Ending::Stopped(reason)) => RunEnd { result: None, stopped: Some(reason) },
+        Some(Ending::Finished { result, values }) => RunEnd { result, values, stopped: None },
+        Some(Ending::Stopped(reason)) => RunEnd { stopped: Some(reason), ..RunEnd::default() },
         Some(Ending::Failed { why, .. }) => return Err(TurnFailed(why)),
     };
     on_file(turn.record_run(RunLine::Ended(ended.clone()))).await?;
@@ -660,8 +661,8 @@ impl Hands<'_> {
             };
             let task = match child {
                 None => self.delegate(call, machine, message.clone(), key).await.map(Some),
-                Some(child) if call.runs_a_workflow() => self.take_up(child, &message, &key).await,
-                Some(child) => self.send_on(machine, child, &message, &key).await,
+                Some(child) if call.runs_a_workflow() => self.take_up(call, child, &key).await,
+                Some(child) => self.send_on(call, machine, child, &message, &key).await,
             };
             let task = match task {
                 Ok(Some(task)) => task,
@@ -809,7 +810,7 @@ impl Hands<'_> {
     /// Has a workflow this run started go on in its thread: from where its run failed, and from the top where that run
     /// ended otherwise, since the call is made again for an ending of its own and not for the one before. One that runs
     /// there by now is waited for alone.
-    async fn take_up(&self, child: ThreadId, task: &str, key: &str) -> Result<Option<Task>, String> {
+    async fn take_up(&self, call: &AgentCall, child: ThreadId, key: &str) -> Result<Option<Task>, String> {
         let own = self.daemon.thread(self.turn.thread()).ok_or("The run's thread is gone.")?;
         if let Some(task) = own.tasks().asked_as(key) {
             return Ok(Some(task));
@@ -819,7 +820,7 @@ impl Hands<'_> {
             .read(|held| (held.allows(Action::ResumeRun), held.running_turn.is_some()))
             .ok_or("The workflow's thread was deleted.")?;
         if !fails && !runs || own.tasks().begun_by(None, child, send_id(own.id(), key)).is_some() {
-            return self.send_on(None, child, task, key).await;
+            return self.send_on(call, None, child, &call.brief, key).await;
         }
         if fails {
             // Boxed, as the run it takes up may take up others.
@@ -863,6 +864,7 @@ impl Hands<'_> {
             mode: None,
             plan: None,
             request: Some(request),
+            values: call.values.clone(),
         };
         match machine {
             Some(machine) => elsewhere::agent(&self.daemon, own, machine, asked).await,
@@ -874,6 +876,7 @@ impl Hands<'_> {
     /// where it names one, always has a task for it.
     async fn send_on(
         &self,
+        call: &AgentCall,
         machine: Option<&str>,
         child: ThreadId,
         brief: &str,
@@ -895,6 +898,7 @@ impl Hands<'_> {
             attachments: Vec::new(),
             unattended: true,
             scheduled_task: None,
+            values: call.values.clone(),
         };
         let task = match delegation::send(&self.daemon, &child, sent, Author::Thread(own.id()))? {
             Some(Taken { task, .. }) => Some(task.ok_or("Lithium could not keep the agent's task.")?),

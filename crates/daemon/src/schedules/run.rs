@@ -138,6 +138,7 @@ async fn dispatch(daemon: &Daemon, task: &ScheduledTask, sent: SendId) -> Result
             attachments: Vec::new(),
             unattended: true,
             scheduled_task: Some(task.title.clone()),
+            values: None,
         })?;
         return Ok(id);
     }

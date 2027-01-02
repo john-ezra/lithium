@@ -10,7 +10,7 @@ pub(crate) use journal::{Journal, RecordFailure, WholeLines};
 
 use crate::search::{self, KeptMessages};
 use crate::usage::{self, Reporting, Usage, Used};
-use crate::workflows::{HandedIn, RecordedRun, RunEnd, RunLine};
+use crate::workflows::{Given, HandedIn, RecordedRun, RunEnd, RunLine};
 use content::{Content, sync_directory};
 use journal::{OnDisk, ThreadFile};
 use lithium_protocol::runs::ListedItems;
@@ -102,6 +102,8 @@ pub(crate) struct LoadedThread {
     pub cut: Option<RecordedRun>,
     /// As [`StoredThread::stopped`] says.
     pub stopped: HashSet<ItemId>,
+    /// As [`StoredThread::given`] says.
+    pub given: Option<Given>,
     /// As [`StoredThread::ended_run`] says.
     pub ended_run: Option<(ItemId, RunEnd)>,
     /// As [`StoredThread::rested`] says.
@@ -129,6 +131,9 @@ pub(crate) struct StoredThread {
     pub cut: Option<RecordedRun>,
     /// The turns that ended only because the daemon stopped, each by the item that opened it.
     pub stopped: HashSet<ItemId>,
+    /// The values another workflow gave last with a message. The last are all it takes to keep: that workflow waits for
+    /// the run the message begins before it gives more.
+    pub given: Option<Given>,
     /// How a workflow's run last ended in the thread, and the item that opened its turn.
     pub ended_run: Option<(ItemId, RunEnd)>,
     /// Its conversation was set aside, as [`Thread::rest`] does, and [`Store::conversation`] reads it back.
@@ -173,8 +178,9 @@ pub(crate) struct NewThread {
 /// How a new thread's file begins.
 pub(crate) enum Kin<'a> {
     Alone,
-    /// The id reserved for it, the thread it was delegated from, and its first event.
-    Child(ThreadId, DelegatedFrom, &'a ThreadEvent),
+    /// The id reserved for it, the thread it was delegated from, and its first event, with the values that go with it
+    /// where a workflow gives another any.
+    Child(ThreadId, DelegatedFrom, &'a ThreadEvent, Option<Given>),
     /// The thread it was forked from, and the number of its first own item.
     Fork(ForkedFrom, u64),
 }
@@ -594,10 +600,10 @@ impl Store {
         kin: &Kin<'_>,
     ) -> io::Result<StoredThread> {
         let NewThread { agent, folder, origin, send_id, selection } = new;
-        let (delegated_from, first, forked_from, first_item) = match kin {
-            Kin::Alone => (None, None, None, None),
-            Kin::Child(_, from, first) => (Some(from.clone()), Some(*first), None, None),
-            Kin::Fork(from, first_item) => (None, None, Some(from.clone()), Some(*first_item)),
+        let (delegated_from, first, given, forked_from, first_item) = match kin {
+            Kin::Alone => (None, None, None, None, None),
+            Kin::Child(_, from, first, given) => (Some(from.clone()), Some(*first), given.clone(), None, None),
+            Kin::Fork(from, first_item) => (None, None, None, Some(from.clone()), Some(*first_item)),
         };
         let header = Header {
             format: FORMAT.to_owned(),
@@ -622,6 +628,9 @@ impl Store {
         let mut lines = encode(&header);
         for event in initial.clone() {
             lines.extend(encode(&Change::Thread(event.clone())));
+        }
+        if let Some(given) = &given {
+            lines.extend(encode(&Change::Run(RunLine::Given(given.clone()))));
         }
         // Reserve the id exclusively. Publish the header and its initial events together, since replay after
         // a crash would accept a complete header with a torn selection as a thread on Full access.
@@ -655,6 +664,7 @@ impl Store {
             usage: Usage::default(),
             cut: None,
             stopped: HashSet::new(),
+            given,
             ended_run: None,
             rested: None,
             journal: self.journal(open, file),
@@ -691,6 +701,7 @@ impl Store {
             usage,
             cut,
             stopped,
+            given,
             ended_run,
             whole,
             ..
@@ -707,6 +718,7 @@ impl Store {
             usage,
             cut,
             stopped,
+            given,
             ended_run,
             rested: None,
             file,
@@ -737,6 +749,7 @@ impl Store {
             usage,
             cut,
             stopped,
+            given,
             ended_run,
             rested,
             file,
@@ -756,6 +769,7 @@ impl Store {
             usage,
             cut,
             stopped,
+            given,
             ended_run,
             rested,
             journal,
@@ -1003,6 +1017,7 @@ struct ReplayedThread {
     /// The run of the last turn to end, where it failed.
     failed: Option<RecordedRun>,
     stopped: HashSet<ItemId>,
+    given: Option<Given>,
     ended_run: Option<(ItemId, RunEnd)>,
     whole: usize,
 }
@@ -1050,7 +1065,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
     let mut run: Option<RecordedRun> = None;
     let mut failed: Option<RecordedRun> = None;
     let mut stopped = HashSet::new();
-    let mut ended_run = None;
+    let (mut given, mut ended_run) = (None, None);
     for (number, line) in (2..).zip(lines) {
         let change: Change = decode(line).map_err(|error| format!("line {number} is {error}"))?;
         match change {
@@ -1100,6 +1115,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
             Change::HandedOver(HandedOver { message, stopped: true }) => drop(stopped.insert(message)),
             Change::Activity(held) => activity = Activity { made: activity.made, ..held },
             Change::Used(used) => usage.add(used),
+            Change::Run(RunLine::Given(last)) => given = Some(last),
             Change::Run(RunLine::Begun(begun)) => run = Some(RecordedRun::new(begun)),
             Change::Run(RunLine::Resumed(resumed)) => {
                 run.clone_from(&failed);
@@ -1138,6 +1154,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
         cut,
         failed,
         stopped,
+        given,
         ended_run,
         whole,
     })

@@ -34,7 +34,7 @@ end)
 
 ## The functions
 
-- `workflow(name, {steps = {...}}, function(task) ... end)` is called once, and everything below only inside its function. `task` is the message the user typed, or the text it was started with. What the function returns is the run's [result](#the-result). The steps are shown from the start, before any has begun. Beside `steps` may stand:
+- `workflow(name, {steps = {...}}, function(task, values) ... end)` is called once, and everything below only inside its function. `task` is the message the user typed, or the text it was started with. `values` is the table of named values that [another workflow](#running-another-workflow) gave with it, and nil where that gave none, or where a person, a schedule or an agent started the run. What the function returns is the run's [result](#the-result). The steps are shown from the start, before any has begun. Beside `steps` may stand:
   - `agents_at_once = 2`, how many agents and workflows started by a run may work at the same time, which is 4 where it is left out.
   - `max_calls = 2000`, how many calls of these functions a run may make before Lithium ends it as failed, so that a loop by mistake does not spend without limit. It is 500 where it is left out. Every call counts, `step` and `say` too.
 - `step(name)` begins one of the declared steps and marks the one before it done. A loop may begin a step again.
@@ -44,7 +44,7 @@ end)
   - `title` names it for the user.
   - `agent`, `model` and `options` (such as `{effort = "high"}`) choose what it runs on, by the ids the `orchestrator_capabilities` tool lists. Leave them out to use the project's own choice.
   - `machine = "build-box"` starts it on another machine of the group, as [below](#on-another-machine).
-- `run_workflow{name = ..., task = ...}` runs another workflow of this project and waits for it, as [below](#running-another-workflow). It returns `{result, stopped}`.
+- `run_workflow{name = ..., task = ..., values = {...}}` runs another workflow of this project and waits for it, as [below](#running-another-workflow). `values` may be left out. It returns `{result, values, stopped}`.
 - `run(command)` runs a command line in the user's shell, in the run's folder, and waits for it. It returns `{ok, code, output}`. `output` is what it printed to both outputs, its last 64 KB, without the final newline. A command that exits with another code than 0 is not an error: look at `ok`. Unless the run has full access, the user is asked before each command. `run(command, {machine = "build-box"})` runs it on another machine of the group, as [below](#on-another-machine).
 - `run{"git", "-C", folder, "status"}` is `run` with a list in place of the command line: a program and then its arguments. Each argument reaches the program exactly as it is, since no shell reads it: a space, a quote or a `$` in one means nothing, and neither does a `*` or a `|`. An item is text or a number, and a number is given as its digits, without a `.0`. An empty list, a nil between two items and any other kind of item are errors. The program is the one the user's shell would find by that name, though never an alias or a function of the shell's. One that is not found is no error: `ok` is false and `output` says so. The rest is as for a command line, and a machine goes after the list: `run({"git", "fetch"}, {machine = "build-box"})`.
 - `read(path)` returns the text of a file in the run's folder, or nil where there is no such file, and never asks the user. An empty file gives `""`, which Lua takes as true. `path` is from the run's folder, such as `"stages/01/CONTRACT.md"`, and one that leads outside it, by `..` or a link too, is an error. So is a folder, a file that is not text, and one over 256 KB: use `run` for those. `read(path, {machine = "build-box"})` reads the file on another machine of the group, as [below](#on-another-machine).
@@ -58,22 +58,45 @@ An agent or a workflow that fails, a command the user does not allow, a file tha
 
 ## The result
 
-What the function given to `workflow` returns is the run's result: text or a number, shown to the user as the run's last message. Returning anything else, such as a table, fails the run.
+What the function given to `workflow` returns is the run's result: text or a number, shown to the user as the run's last message. After it may come a table of named values for a workflow that runs this one: `return report, {merged = true}`, or `return nil, {merged = true}` where there is nothing to read. Returning a table as the result, or anything after it but a table of [what can be a value](#running-another-workflow), fails the run. Lua's `gsub` gives a count after its text, so put a call to it in parentheses to return the text alone: `return (report:gsub("\n+", "\n"))`.
 
-- A workflow that runs this one is given exactly what was returned, and nothing where nothing was. It never sees what `say` showed, so return what it needs to go on.
+- A workflow that runs this one is given exactly what was returned, and nothing where nothing was. It never sees what `say` showed. Return what its script needs to go on as values, such as whether the work succeeded, and leave the result for people to read: a script that looks for a word in it will misread it sooner or later.
+- Nobody else is given the values. They are dropped where a person, a schedule or an agent started the run, so say in the result whatever those should know.
 - An agent that runs this one is told the result too. Where nothing was returned, it is told the last thing the run said, as with any subagent.
 - The user is left reading the result. Once a run has ended, the apps fold everything before its last message into one line, what `say` showed included. So return the report the run was for, which is shown in Markdown as `say` is and can hold a Markdown table, and use `say` for progress along the way. Where nothing is returned, the last thing said is what stays in view.
 
 ## Running another workflow
 
 ```lua
-local checked = run_workflow{name = "Check", task = "Check the module billing."}
-if checked.stopped then stop("Nothing to release: " .. checked.stopped) end
-if (checked.result or "") ~= "" then error("The check found problems:\n\n" .. checked.result) end
+local landed = run_workflow{
+  name = "Land a change",
+  task = "Land pull request 1052.",
+  values = {pull = 1052, labels = {"docs", "small"}},
+}
+if landed.stopped then stop("Nothing landed: " .. landed.stopped) end
+if not landed.values.merged then error("It did not land:\n\n" .. landed.result) end
 ```
 
-- `name` is the workflow's name as the project lists it, and `task` is the text its function is given. `title` names the run for the user, who sees it as a subagent of this one.
-- `result` is what the other workflow's function returned, as text: nil where it returned nothing, and `""`, which Lua takes as true, where it returned empty text, as a command that printed nothing gives. What it said with `say` is never in it. `stopped` is the reason where the run ended itself with `stop`, and nil otherwise; `result` is then nil.
+The one it runs has those values after its task, and returns values of its own after its result:
+
+```lua
+workflow("Land a change", {steps = {"Merge"}}, function(task, values)
+  local pull = values and values.pull or task:match("%d+")
+  if not pull then stop("The task names no pull request.") end
+  step("Merge")
+  for _, label in ipairs(values and values.labels or {}) do run{"gh", "pr", "edit", pull, "--add-label", label} end
+  local merged = run{"gh", "pr", "merge", pull, "--squash"}
+  if not merged.ok then return "Pull request " .. pull .. " did not merge:\n\n" .. merged.output, {merged = false} end
+  return "Pull request " .. pull .. " is merged.", {merged = true}
+end)
+```
+
+- `name` is the workflow's name as the project lists it, and `task` is the text its function is given first, which the user reads as the run's first message. `title` names the run for the user, who sees it as a subagent of this one.
+- `values`, which may be left out, is what its function is given second. Put there what its script goes by, such as a number, a branch or a list, rather than in sentences it has to pick apart. The user is not shown values, so the task still says what the run is for. A workflow that a person can start too has to do without them, as the one above does.
+- Values go both ways by the same rules. They are a table with text for its names, holding text, numbers, `true` and `false`, and lists and tables of those, at most 16 tables deep and 256 KB in all. Anything else, such as a function or a list with a nil in it, is an error that says which value is wrong. The other script has a copy. Lithium does not check which names are there: one that was not given is nil.
+- `result` is what the other workflow's function returned, as text: nil where it returned nothing, and `""`, which Lua takes as true, where it returned empty text, as a command that printed nothing gives. What it said with `say` is never in it.
+- `values` in what comes back is the table the other function returned after its result, and nil where it returned none.
+- `stopped` is the reason where the run ended itself with `stop`, and nil otherwise; `result` and `values` are then nil.
 - A run that fails, or that the user stops, raises an error here with the reason, as an agent that fails does. So does a name the project does not have.
 - It works in the same folder and with the same permissions as this run. Ending this run ends it too.
 - A workflow cannot run itself, whether directly or through another one it runs. Use a loop.
@@ -177,7 +200,7 @@ agent{thread = builder.thread, brief = "Commit what you changed and push it, and
 - A file can be there from an earlier run. Where that matters, have `run` remove it before the agent starts.
 - Give a command its values as a list, and never join them into a command line, since a branch, a path or an agent's words may hold anything: `run{"git", "switch", branch}`. Where a command needs the shell, as for a pipe or to write a file, give it a fixed script with the values after it, which reads them as `"$1"` and on: `run{"sh", "-c", 'printf "%s\n" "$1" > "$2"', "sh", text, path}`. The text after the script only names it in errors. A program still reads its own options, so where a value could begin with `-`, put `--` before it if the program takes that.
 - The script has `string`, `table`, `math` and `utf8`, and the basics such as `pairs`, `pcall` and `tostring`. It has no `os`, `io`, `require`, `load`, `print`, `coroutine` or random numbers: whatever it needs from outside comes from `read`, `run`, `agent`, `run_workflow` or `ask`. `pairs` goes over keys in order.
-- Lithium can restart in the middle. It runs the script again from the top and gives it every answer it had, so nothing that finished is done twice. A workflow this one runs goes on in the same way, and its result is waited for. An agent or a command that was at work is given its brief or started again, except an agent whose `answer` was accepted, so write commands that can be run twice. A command or an agent on another machine goes on there meanwhile, and is not started or given its brief again.
+- Lithium can restart in the middle. It runs the script again from the top and gives it every answer it had, so nothing that finished is done twice. A workflow this one runs goes on in the same way, with the values it was given, and its result is waited for. An agent or a command that was at work is given its brief or started again, except an agent whose `answer` was accepted, so write commands that can be run twice. A command or an agent on another machine goes on there meanwhile, and is not started or given its brief again.
 - A script that works for 10 seconds without calling one of these functions, or uses more than 64 MB, is stopped.
 - In a group, the project's other machines with full access receive each workflow saved here. Do not write in a folder or program that only this machine has. Where two machines changed one while apart, both are kept, and the earlier is listed with `copyOf`. Combine the two with the user, then delete it.
 - Saving checks the script and refuses one that does not load, saying why. It runs only what stands outside the function given to `workflow`, where plain Lua such as tables and helper functions may stand.
