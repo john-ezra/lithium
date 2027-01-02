@@ -37,13 +37,13 @@ final class Showing {
     private(set) var draft: Draft?
 
     @ObservationIgnored private var conversation: Conversation?
-    /// Where each row in sight stands, by the top of what shows of the conversation.
+    /// SwiftUI can keep an offscreen row's last frame long after a scroll. Measure from the start of the conversation
+    /// so that a scroll changes only the bounds we compare those frames with.
     @ObservationIgnored private var places: [RowId: CGRect] = [:]
-    /// How high what shows of the conversation is.
-    @ObservationIgnored var height: CGFloat = 0
+    @ObservationIgnored private(set) var viewport: CGRect = .zero
+    /// The first surviving row in sight and its distance from the top of the page before the fold.
+    @ObservationIgnored private var held: (row: RowId, y: CGFloat)?
     @ObservationIgnored private var scrolling = false
-    /// Its reader scrolled away from the end, and rests there.
-    @ObservationIgnored private var left = false
     /// The run it shows could be taken up again as the app last heard, by a button where the one that stops it stands.
     @ObservationIgnored private var resumed = false
     /// The conversation changed since it was last asked for.
@@ -86,37 +86,49 @@ final class Showing {
 
     /// To the end, and following it from then on.
     func followEnd() {
+        held = nil
         follows = true
-        left = false
         position.scrollTo(edge: .bottom)
     }
 
-    /// Whether the end is in sight, as its reader scrolls or the conversation grows.
-    func reached(end: Bool) {
-        atEnd = end
-        if end { follows = true }
+    func moved(_ geometry: ScrollGeometry, settled: Bool = false) {
+        let reachedTop = viewport.minY > 0 && geometry.bounds.minY <= 0
+        viewport = geometry.bounds
+        atEnd = geometry.contentSize.height + geometry.contentInsets.bottom - geometry.visibleRect.maxY < Size.row
+        // Tapping the clock scrolls to the top without a drag. A fold can also bring the top into sight, with the
+        // whole conversation now on the page. In both cases we can tell whether to follow just as after a drag.
+        if settled || (reachedTop && !scrolling) {
+            if atEnd {
+                followEnd()
+            } else {
+                follows = false
+            }
+        }
     }
 
     /// What stands over its foot covers more of it, or less. SwiftUI can lose the end as the message box grows, where it
     /// was followed.
     func footed() {
-        if follows, !left, !scrolling { followEnd() }
+        if follows, !scrolling { followEnd() }
     }
 
-    /// The conversation scrolls, by its reader's finger or on its way to the end.
-    func scrolls() {
-        scrolling = true
-    }
-
-    /// The scrolling came to rest: at the end, which is followed from then on, or away from it, where its reader stays.
-    func rested() {
-        scrolling = false
-        left = !atEnd
-        if atEnd { followEnd() }
+    /// A fold can put the page at the end momentarily, so a change of scroll position alone need not resume following.
+    func scroll(_ phase: ScrollPhase, at geometry: ScrollGeometry) {
+        if phase == .interacting {
+            held = nil
+            scrolling = true
+        } else if phase == .idle, scrolling {
+            scrolling = false
+            moved(geometry, settled: true)
+        }
     }
 
     func stands(_ row: RowId, at place: CGRect) {
         places[row] = place
+        if let held, held.row == row {
+            self.held = nil
+            position.scrollTo(y: place.minY - held.y)
+        }
     }
 
     func gone(_ row: RowId) {
@@ -182,7 +194,7 @@ final class Showing {
         if lines.isEmpty { earlier = max(0, now.count - Self.last) }
         hold(update.toggled, from: moved, among: now)
         lines = now
-        if atEnd, !follows {
+        if update.toggled != nil, !follows {
             // What its reader shut may have left them at the end.
             Task {
                 try? await Task.sleep(for: .milliseconds(100))
@@ -194,20 +206,32 @@ final class Showing {
     /// Keeps the reader's place as rows come and go: the row they opened or shut stays under their finger, and away from
     /// the end the first row they see stays where it is, whatever changes above it. At the end, the end is followed.
     private func hold(_ toggled: RowId?, from moved: Int, among now: [Line]) {
-        let held: RowId?
         if let toggled {
-            held = toggled
-        } else if !follows, lines.prefix(moved).allSatisfy({ (places[$0.id]?.maxY ?? 0) <= 0 }) {
-            let stays = Set(now.map(\.id))
-            held =
-                places.filter { $0.value.maxY > 0 && stays.contains($0.key) }.min { $0.value.minY < $1.value.minY }?.key
-        } else {
-            held = nil
+            anchor(toggled)
+            return
         }
-        guard let held, let place = places[held], height != place.height else { return }
+        guard !follows else { return }
+        for (index, line) in now.enumerated() {
+            guard let place = places[line.id], place.maxY > viewport.minY, place.minY < viewport.maxY else { continue }
+            guard index >= moved else { return }
+            // The lazy stack can find an earlier row by its ID. The last rows are one child of that stack, so wait for
+            // the row's new frame inside it before restoring its position.
+            if index < earlier {
+                anchor(line.id)
+            } else {
+                held = (line.id, place.minY - viewport.minY)
+            }
+            return
+        }
+    }
+
+    private func anchor(_ row: RowId) {
+        held = nil
+        guard let place = places[row], viewport.height != place.height else { return }
         follows = false
         // The point of the row, and of what shows, that stand at one place where the row is now.
-        position.scrollTo(id: held, anchor: UnitPoint(x: 0, y: place.minY / (height - place.height)))
+        let y = (place.minY - viewport.minY) / (viewport.height - place.height)
+        position.scrollTo(id: row, anchor: UnitPoint(x: 0, y: y))
     }
 }
 

@@ -1,5 +1,7 @@
-use crate::client::{Client, Run, SocketPath, until};
+use crate::client::{Client, Run, SocketPath, code_from, start_daemon_listening, until};
+use crate::repository::{empty_repository, git};
 use crate::tools::{self, Bridged, HOLD};
+use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
 use lithium_protocol::{
     Item, ItemKind, ItemState, Model, ModelList, ProjectId, Selection, Setting, Settings, Thread, ThreadId, TodoState,
     WORKFLOW_AGENT, request,
@@ -453,4 +455,53 @@ fn a_run_that_could_not_go_on_after_a_restart_is_not_taken_up_by_the_next_messag
         assert_eq!(until("what it says", said).await, "next, answered");
     });
     assert!(run.stop());
+}
+
+const ELSEWHERE: &str = r#"
+workflow("Holds", {steps = {"Commands"}}, function()
+  local ran = run("echo ran >> ran; while [ ! -e go ]; do sleep 0.05; done; echo finished", {machine = "build-box"})
+  say(ran.output .. ": " .. read("ran", {machine = "build-box"}))
+end)
+"#;
+
+/// The daemon at `here` with the workflow, paired with one at `far` that it knows as build-box and that has a project of
+/// the same repository. The folders are the project's on each.
+fn with_another_machine(here: &SocketPath, far: &SocketPath, script: &str) -> (Run, PathBuf, PathBuf) {
+    let clone = |path: &SocketPath| {
+        let folder = empty_repository(path, "project");
+        git(&folder, &["remote", "add", "origin", "https://example.com/org/project.git"]);
+        folder
+    };
+    let (_, there) = (clone(here), clone(far));
+    let (run, folder) = holds(here, Agents::new, &["Commands"], script);
+    start_daemon_listening(far, Agents::new(), "127.0.0.1:0".parse().unwrap());
+    run.block_on(async {
+        let added = request::AddProject { folder: there.to_str().unwrap().to_owned() };
+        Client::join(&far.0).await.call(added).await.unwrap_or_else(|failure| panic!("{}", failure.message));
+        let (code, address) = code_from(far, "origin").await;
+        let pair =
+            MachinesRequest::Pair { access: None, name: "build-box".to_owned(), address, alternates: vec![], code };
+        assert_eq!(Client::ask_machines(&here.0, &pair).await, MachinesAnswer::Done);
+    });
+    (run, folder, there)
+}
+
+/// The run's daemon dies while the command runs on the other machine, which goes on with it.
+#[test]
+fn a_command_on_another_machine_runs_there_once_though_the_runs_daemon_restarts_meanwhile() {
+    let (here, far) = (SocketPath::new(), SocketPath::new());
+    let (run, folder, there) = with_another_machine(&here, &far, ELSEWHERE);
+    let id = run.block_on(async {
+        let id = begin(&here, &folder, "go").await;
+        until("the command there", async || there.join("ran").exists().then_some(())).await;
+        id
+    });
+    run.kill();
+    let run = Run::start(&here, Agents::new());
+    std::fs::write(there.join("go"), "").unwrap();
+    let ended = run.block_on(ended(&here, id));
+    assert!(run.stop());
+
+    assert_eq!(last_said(&ended), Some("finished: ran\n"));
+    assert!(!folder.join("ran").exists());
 }

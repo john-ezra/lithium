@@ -71,9 +71,16 @@ pub(crate) enum Call {
     Workflow(AgentCall),
     Run {
         command: String,
+        /// The machine of the group to run it on, where the script names one. Left out of the digest where it does
+        /// not, as in the records of runs from before it could.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
     },
     Read {
         path: String,
+        /// As that of [`Self::Run`].
+        #[serde(skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
     },
     Ask {
         title: String,
@@ -419,15 +426,14 @@ fn read_call(name: &str, first: Value, second: Value) -> Result<Asked, String> {
         "say" => Call::Say(text(first, "what to say")?),
         "run" => {
             let command = text(first, "a command")?;
-            if !second.is_nil() {
-                return Err("run takes a command and nothing else".to_owned());
-            }
             if command.trim().is_empty() {
                 return Err("run takes a command, and this one is empty".to_owned());
             }
-            Call::Run { command }
+            Call::Run { command, machine: machine("run", "a command", second)? }
         }
-        "read" => Call::Read { path: text(first, "a file's path")? },
+        "read" => {
+            Call::Read { path: text(first, "a file's path")?, machine: machine("read", "a file's path", second)? }
+        }
         "ask" => {
             let asked = Fields::new("ask", table(first)?, &["title", "choices"])?;
             let title = asked.text("title")?.ok_or("ask needs a title, which is the question")?;
@@ -487,6 +493,22 @@ fn read_call(name: &str, first: Value, second: Value) -> Result<Asked, String> {
             Call::Agent(call)
         }
     }))
+}
+
+/// The machine a call names after what it is given, as `{machine = "build-box"}`.
+fn machine(of: &'static str, first: &str, second: Value) -> Result<Option<String>, String> {
+    let named = match second {
+        Value::Nil => return Ok(None),
+        Value::Table(named) => Fields::new(of, named, &["machine"])?.text("machine")?,
+        other => {
+            let kind = other.type_name();
+            return Err(format!("{of} takes {first} and then only {{machine = \"...\"}}, not a {kind}"));
+        }
+    };
+    match named {
+        Some(named) if named.trim().is_empty() => Err(format!("{of}: machine is the name of a machine of the group")),
+        named => Ok(named),
+    }
 }
 
 /// A table of named fields. One it does not take is refused by name, since a misspelled one would otherwise do nothing

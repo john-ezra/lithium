@@ -9,6 +9,7 @@ use crate::projects::no_such_project;
 use crate::pull_requests;
 use crate::setup::AskedBy;
 use crate::thread::{ForkAt, SentMessage, Thread};
+use crate::workflows::Hosted;
 use lithium_protocol::request;
 use lithium_protocol::{
     At, Call, ClientMessage, Deleted, Delivered, Ended, Failure, FileMatches, Found, RESUME_LISTINGS, Replies,
@@ -20,6 +21,15 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
 impl<W> Connection<'_, W> {
+    /// Whether this machine carries out what a workflow's run on another asks of it: only for that machine's daemon,
+    /// and only where this one takes work from agents on other machines.
+    fn for_a_run_elsewhere(&self) -> Result<(), Failure> {
+        if !self.caller.is_linked() {
+            return Err(Failure::refused("Only another machine's daemon asks this, for a workflow's run there."));
+        }
+        self.daemon.machines.standing().require_agents_work().map_err(Failure::refused)
+    }
+
     fn start_thread(&self, request: RequestId, asked: request::Start, delegated: bool) -> Replying {
         let reply = asked.replier(request);
         let standing = self.daemon.machines.standing();
@@ -477,6 +487,26 @@ impl<W> Connection<'_, W> {
                     machines.refresh_repositories(Some(repositories.clone()));
                     Ok(repositories)
                 })
+            }
+            ClientMessage::RunCommand(asked) => {
+                let reply = asked.replier(request);
+                if let Err(refused) = self.for_a_run_elsewhere() {
+                    return Ok(Replying::Now(reply.reply(Err(refused))));
+                }
+                let daemon = daemon.clone();
+                Replying::read(reply, async move { Hosted::run(&daemon, asked).await.map_err(Failure::failed) })
+            }
+            ClientMessage::EndCommand(asked) => {
+                daemon.workflows().hosted().end(asked.name);
+                Replying::Now(asked.replier(request).reply(Ok(())))
+            }
+            ClientMessage::ReadWithin(asked) => {
+                let reply = asked.replier(request);
+                if let Err(refused) = self.for_a_run_elsewhere() {
+                    return Ok(Replying::Now(reply.reply(Err(refused))));
+                }
+                let daemon = daemon.clone();
+                Replying::read(reply, async move { Hosted::read(&daemon, asked).await.map_err(Failure::refused) })
             }
             ClientMessage::Models(asked) => {
                 let (reply, models) = (asked.replier(request), daemon.agents().models(asked.agent));

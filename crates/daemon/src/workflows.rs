@@ -3,6 +3,8 @@
 //! [`WORKFLOW_AGENT`](lithium_protocol::WORKFLOW_AGENT).
 
 mod answers;
+mod elsewhere;
+mod hosted;
 mod played;
 mod record;
 mod resuming;
@@ -11,6 +13,7 @@ mod script;
 mod shape;
 mod shared;
 
+pub(crate) use hosted::Hosted;
 pub(crate) use record::{HandedIn, RecordedRun, Resumed, RunEnd, RunLine};
 pub(crate) use resuming::resume;
 pub(crate) use script::Declared;
@@ -47,6 +50,7 @@ pub(crate) struct Workflows {
     /// Once the daemon serves. A run that goes on after a restart is given to its agent before that.
     daemon: watch::Sender<Option<Weak<Daemon>>>,
     awaited: Awaited,
+    hosted: Hosted,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -159,6 +163,7 @@ impl Workflows {
             list,
             daemon: watch::channel(None).0,
             awaited: Awaited::default(),
+            hosted: Hosted::default(),
         }))
     }
 
@@ -170,6 +175,16 @@ impl Workflows {
         let mut serving = self.daemon.subscribe();
         let daemon = serving.wait_for(Option::is_some).await.ok()?.clone();
         daemon.and_then(|daemon| daemon.upgrade())
+    }
+
+    /// What this machine does for runs on other machines.
+    pub(crate) fn hosted(&self) -> &Hosted {
+        &self.hosted
+    }
+
+    /// Names this machine's daemon, and no other's, for as long as it keeps its workflows.
+    fn writer(&self) -> String {
+        self.lock().writer.clone()
     }
 
     /// Gives the step that waits for `agent` its answer. The error is in words for the agent.

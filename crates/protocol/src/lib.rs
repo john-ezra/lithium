@@ -164,6 +164,10 @@ pub const PROXY_ROUTING: &str = "proxy_routing";
 /// with it. A reader that does not offer it is sent such a step as [`TodoState::Pending`].
 pub const RESUME_RUNS: &str = "resume_runs";
 
+/// Offered by a daemon that takes [`request::RunCommand`], [`request::EndCommand`] and [`request::ReadWithin`], which
+/// carry out a workflow's calls that name it from a run on another machine.
+pub const WORKFLOW_CALLS: &str = "workflow_calls";
+
 /// Reads a daemon's long lines in the parts [`Outgoing`] cuts them into, which let shorter ones go between.
 pub const PARTS: &str = "parts";
 
@@ -206,6 +210,7 @@ impl Hello {
                 WORKFLOWS.into(),
                 SCHEDULED_WORKFLOWS.into(),
                 RESUME_RUNS.into(),
+                WORKFLOW_CALLS.into(),
                 PROXIES.into(),
                 PROXY_ROUTING.into(),
                 PARTS.into(),
@@ -396,6 +401,9 @@ requests! {
         LeaveStream => (),
         StopCheckout => (),
         ProjectWorkflows => WorkflowAnswer,
+        RunCommand => CommandEnd,
+        EndCommand => (),
+        ReadWithin => Option<String>,
     }
     // Each replied to once, then the stream it opens carries the first type, and the second is what it comes to.
     streamed {
@@ -418,6 +426,18 @@ requests! {
         Group => (GroupUpdate, ()),
         Schedules => (ScheduleList, ()),
     }
+}
+
+/// How a command ended, as [`request::RunCommand`] is answered.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandEnd {
+    /// None where a signal ended it.
+    pub code: Option<i32>,
+    /// How it ended where that was not well, as the end of a sentence about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
+    /// The end of what it printed to both outputs, as its machine kept it.
+    pub printed: String,
 }
 
 /// A message new to a thread, as [`request::AgentSend`] is answered.
