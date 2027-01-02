@@ -2397,10 +2397,10 @@ fn works(access: MachineAccess) -> &'static str {
 /// A machine's access with what runs on it, and the same in fewer words where the whole does not fit.
 fn access_cell(access: MachineAccess, tone: Tone) -> Cell {
     let shorter = match access {
-        MachineAccess::Limited => None,
-        MachineAccess::Full(work) => Some(format!("Full · {}", work.said())),
+        MachineAccess::Limited => "Limited".to_owned(),
+        MachineAccess::Full(work) => format!("Full · {}", work.said()),
     };
-    Cell { text: access.described(), tone, shorter }
+    Cell { text: access.described(), tone, shorter: Some(shorter) }
 }
 
 /// A machine's access, then what runs on it.
