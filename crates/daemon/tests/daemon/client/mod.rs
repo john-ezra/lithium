@@ -1,7 +1,9 @@
 #![allow(dead_code, reason = "each test file uses its own part")]
 
 use lithium_local::{Reader, Writer, connect, split};
-use lithium_protocol::machines::{MachineKind, MachinesAnswer, MachinesHello, MachinesRequest, PairingCode};
+use lithium_protocol::machines::{
+    MachineAccess, MachinesAnswer, MachinesHello, MachinesRequest, PairingCode, WorkSwitches,
+};
 use lithium_protocol::{
     Attachment, Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, GroupUpdate, Hello, Home, Incoming,
     ItemId, ItemKind, ItemState, Project, ProjectId, Replied, RequestId, RuntimeMode, ScheduleList, ScheduledTask,
@@ -34,11 +36,11 @@ pub async fn until<T>(what: &str, mut ready: impl AsyncFnMut() -> Option<T>) -> 
 }
 
 pub async fn code_from(path: &SocketPath, name: &str) -> (PairingCode, SocketAddr) {
-    invitation(path, name, MachineKind::Both).await
+    invitation(path, name, MachineAccess::Full(WorkSwitches::BOTH)).await
 }
 
-pub async fn invitation(path: &SocketPath, name: &str, kind: MachineKind) -> (PairingCode, SocketAddr) {
-    let allow = MachinesRequest::Allow { name: name.to_owned(), kind };
+pub async fn invitation(path: &SocketPath, name: &str, access: MachineAccess) -> (PairingCode, SocketAddr) {
+    let allow = MachinesRequest::Allow { name: name.to_owned(), access };
     match Client::ask_machines(&path.0, &allow).await {
         MachinesAnswer::Code { code, listening, .. } if !listening.is_empty() => (code, listening[0]),
         other => panic!("no code from a listening daemon: {other:?}"),

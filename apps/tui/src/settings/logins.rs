@@ -51,7 +51,7 @@ pub(crate) fn hosts(app: &App, daemons: &Daemons, on: Machine) -> Vec<Host> {
                 } else {
                     one_line(app, &machines.name(machine))
                 },
-                controller: machines.is_controller(machine),
+                runs_no_work: machines.runs_no_work(machine),
                 dormant: daemons.dormant(machine),
                 up,
                 accounts: daemons.offered(machine).filter(|_| up && held).map(|offer| offer.accounts),

@@ -161,7 +161,8 @@ mod tests {
     };
     use lithium_client::link::MachinesReply;
     use lithium_protocol::machines::{
-        Channel, MachineKind, MachinesAnswer, MachinesRequest, Member, ReleaseAction, ReleaseStatus, UpdateOffer,
+        Channel, MachineAccess, MachinesAnswer, MachinesRequest, Member, ReleaseAction, ReleaseStatus, UpdateOffer,
+        WorkSwitches,
     };
     use opentui::testing::TestApp;
     use std::{cell::RefCell, rc::Rc, time::Duration};
@@ -176,7 +177,7 @@ mod tests {
         Member {
             name: "Other".into(),
             addresses: vec!["192.0.2.7:7300".parse().unwrap()],
-            kind: MachineKind::Both,
+            access: MachineAccess::Full(WorkSwitches::BOTH),
             off: false,
             connected: false,
             other_links: None,

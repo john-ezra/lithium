@@ -84,7 +84,7 @@ impl Keyed for Child {
 }
 
 impl Snapshot {
-    // A Worker can describe its folders, but cannot supply group actions or agent defaults.
+    // A machine with limited access can describe its folders, but cannot supply group actions or agent defaults.
     fn restrict_projects(&mut self, roster: &Roster, owner: PublicKey) {
         if !roster.full(owner) {
             for project in &mut self.projects {
@@ -348,7 +348,7 @@ impl Machines {
     pub(crate) fn cached_usage(&self, starts: &[u64]) -> Result<Vec<CachedUsage>, String> {
         let roster = self.roster()?;
         let Some(group) = roster.group_id() else { return Ok(Vec::new()) };
-        // A Worker is sent no other member's figures, so it names each as one it has none of.
+        // A machine with limited access is sent no other member's figures, so it names each as one it has none of.
         let full = roster.full(self.key()?.public());
         let owners = lock(&self.catalogue.owners);
         Ok(roster
@@ -514,7 +514,7 @@ impl Machines {
         let (repositories, scratch) = match folders {
             Some(folders) => folders,
             None => {
-                // Controllers need an eligible destination before the first scratch project exists.
+                // A machine that runs no threads needs an eligible destination before the first scratch project exists.
                 let scratch = daemon.scratch().folder(daemon.git()).await.ok();
                 let repositories = match observed {
                     Some(observed) if observed.iter().map(|r| r.project).eq(projects.iter().map(|p| p.id)) => observed,

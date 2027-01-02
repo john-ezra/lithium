@@ -5,7 +5,7 @@ mod served;
 use lithium_client::client::{Client, Notice, Observer, Outcome, Snapshot, StartFailed, Ticket};
 use lithium_client::connection_log::ConnectionLog;
 use lithium_client::daemons::{Page, Shown};
-use lithium_client::data::{AccountChange, MachineKind};
+use lithium_client::data::{AccountChange, MachineAccess, WorkSwitches};
 use lithium_client::link::{Link, Outage};
 use lithium_client::machine::Machine;
 use lithium_client::new_thread::NewThread;
@@ -130,9 +130,9 @@ fn a_phone_cannot_administer_the_machine_it_is_paired_with() {
     let client = &phone.client;
     let switch = AccountChange::SetProviderEnabled { provider: "test".to_owned(), enabled: false };
     let asked: [&dyn Fn() -> Ticket; 4] = [
-        &|| client.make_pairing_code("Accomplice".to_owned(), MachineKind::Both),
+        &|| client.make_pairing_code("Accomplice".to_owned(), MachineAccess::Full(WorkSwitches::BOTH)),
         &|| client.set_lan(true),
-        &|| client.set_kind(None, MachineKind::Worker),
+        &|| client.set_access(None, MachineAccess::Limited),
         &|| client.change_account(Machine::HERE, switch.clone()),
     ];
     for ask in asked {

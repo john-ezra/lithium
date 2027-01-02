@@ -18,8 +18,8 @@ fn opening_lands_in_the_project_last_used_or_else_the_most_recent_of_every_machi
         let first = usize::from(last.is_none());
         app.proxy()
             .send(GroupUpdate::Reachability {
-                needs_kind: false,
-                kind: MachineKind::Both,
+                needs_access: false,
+                access: MachineAccess::Full(WorkSwitches::BOTH),
                 by: None,
                 lan: None,
                 listening: Vec::new(),
@@ -43,8 +43,8 @@ fn opening_lands_in_the_project_last_used_or_else_the_most_recent_of_every_machi
     }
 }
 
-/// A controller needs another machine to host the thread. A worker can neither start one here nor
-/// use the last project to start one on another machine.
+/// A machine that runs no threads needs another to host the thread, whatever work it takes from agents. One with
+/// limited access can neither start one here nor use the last project to start one on another machine.
 #[test]
 fn opening_uses_a_project_only_where_this_machine_can_start_a_thread() {
     let list = |folder: &str, active| {
@@ -53,26 +53,29 @@ fn opening_uses_a_project_only_where_this_machine_can_start_a_thread() {
         WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads: Vec::new() }
     };
     let (here, there) = ("/home/someone/app", "/Users/someone/app");
-    let both = MachineKind::Both;
-    for (kind, mini_is, last_on_mini) in [
+    let both = MachineAccess::Full(WorkSwitches::BOTH);
+    let full = |run_threads, take_work| MachineAccess::Full(WorkSwitches { run_threads, take_work });
+    for (access, mini_is, last_on_mini) in [
         (both, both, false),
-        (MachineKind::Controller, both, false),
-        (MachineKind::Worker, both, false),
-        (both, MachineKind::Worker, true),
+        (full(true, false), both, false),
+        (full(false, true), both, false),
+        (full(false, false), both, false),
+        (MachineAccess::Limited, both, false),
+        (both, MachineAccess::Limited, true),
     ] {
         let last = if last_on_mini { (Some("mini"), there) } else { (None, here) };
         let mut kept = Interface::kept_nowhere();
         kept.use_project(LastProject { machine: last.0.map(str::to_owned), folder: last.1.to_owned() });
-        let linked = vec![Linked { name: "mini".to_owned(), kind: mini_is }];
+        let linked = vec![Linked { name: "mini".to_owned(), access: mini_is }];
         let group = Machines::new(linked.clone());
-        group.here_is(kind);
+        group.here_has(access);
         let avoided = group.avoided().contains(&Machine::HERE);
         let start = crate::home_page(None, &kept, avoided, || Ok(vec![project(here)])).unwrap();
         last_used(last.0, last.1);
         let (app, machines, sent) = among_linked(100, 24, start, linked, |_| Machine::HERE);
         let mini = machines.named("mini").unwrap();
         app.proxy()
-            .send(GroupUpdate::Reachability { needs_kind: false, kind, by: None, lan: None, listening: Vec::new() })
+            .send(GroupUpdate::Reachability { needs_access: false, access, by: None, lan: None, listening: Vec::new() })
             .unwrap();
         app.proxy().send(list(here, 9)).unwrap();
         app.proxy().send(FromMachine { machine: mini, said: list(there, 1) }).unwrap();
@@ -85,12 +88,12 @@ fn opening_uses_a_project_only_where_this_machine_can_start_a_thread() {
             ClientMessage::Start(request::Start { folder, .. }) => Some((*machine, folder.clone())),
             _ => None,
         });
-        let wanted = match kind {
-            MachineKind::Both => Some((Machine::HERE, here.to_owned())),
-            MachineKind::Controller => Some((mini, there.to_owned())),
-            MachineKind::Worker => None,
+        let wanted = match access {
+            MachineAccess::Full(WorkSwitches { run_threads: true, .. }) => Some((Machine::HERE, here.to_owned())),
+            MachineAccess::Full(_) => Some((mini, there.to_owned())),
+            MachineAccess::Limited => None,
         };
-        assert_eq!(started, wanted, "{kind:?}, with mini {mini_is:?}");
+        assert_eq!(started, wanted, "{access:?}, with mini {mini_is:?}");
     }
 }
 
@@ -259,7 +262,7 @@ fn the_projects_of_one_repository_on_two_machines_show_as_one_group_and_one_with
 /// before its machine was a worker must not leave the list with the project that held it.
 #[test]
 fn a_project_shows_once_by_its_home_with_a_workers_folder_as_its_checkout_and_a_new_thread_starts_on_the_home() {
-    let worker = Linked { name: "mini".to_owned(), kind: MachineKind::Worker };
+    let worker = Linked { name: "mini".to_owned(), access: MachineAccess::Limited };
     let (app, machines, sent) = among_linked(100, 30, thread_page(earlier()), vec![worker], |_| Machine::HERE);
     let mini = machines.named("mini").unwrap();
     let (home, checkout) = ("/home/someone/atlas", "/Users/someone/atlas");

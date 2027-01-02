@@ -4,7 +4,7 @@ mod peers;
 use super::*;
 use crate::store::Store;
 use crate::store::tests::TestDirectory;
-use lithium_protocol::machines::{MachineKind, Member, PairingGoal, PairingPlan};
+use lithium_protocol::machines::{MachineAccess, Member, PairingGoal, PairingPlan, WorkSwitches};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
@@ -27,7 +27,7 @@ impl Daemon {
     }
 
     pub(super) async fn demote(&self, key: PublicKey) {
-        self.machines.administer(hub::Change::Kind { key, kind: MachineKind::Worker }).await.unwrap();
+        self.machines.administer(hub::Change::Access { key, access: MachineAccess::Limited }).await.unwrap();
     }
 
     #[cfg(unix)]
@@ -67,11 +67,11 @@ impl Daemon {
     }
 
     async fn allow(&self, name: &str) -> PairingCode {
-        self.allow_as(name, MachineKind::Both).await
+        self.allow_as(name, MachineAccess::Full(WorkSwitches::BOTH)).await
     }
 
-    async fn allow_as(&self, name: &str, kind: MachineKind) -> PairingCode {
-        match self.ask(MachinesRequest::Allow { name: name.to_owned(), kind }).await {
+    async fn allow_as(&self, name: &str, access: MachineAccess) -> PairingCode {
+        match self.ask(MachinesRequest::Allow { name: name.to_owned(), access }).await {
             MachinesAnswer::Code { code, .. } => code,
             other => panic!("no code: {other:?}"),
         }
@@ -79,7 +79,7 @@ impl Daemon {
 
     async fn pair(&self, name: &str, address: SocketAddr, code: &PairingCode) -> MachinesAnswer {
         self.ask(MachinesRequest::Pair {
-            kind: None,
+            access: None,
             name: name.to_owned(),
             address,
             alternates: vec![],
@@ -103,13 +103,17 @@ impl Daemon {
         let inspect =
             MachinesRequest::InspectPairing { name: "Desktop".into(), address, alternates: vec![], code: code.clone() };
         let MachinesAnswer::Preview { preview } = self.ask(inspect).await else { panic!("no preview") };
-        let kind = if goal == PairingGoal::FormHere { MachineKind::Both } else { preview.invited_as.unwrap() };
+        let access = if goal == PairingGoal::FormHere {
+            MachineAccess::Full(WorkSwitches::BOTH)
+        } else {
+            preview.invited_as.unwrap()
+        };
         let plan = PairingPlan {
             preview: *preview,
             code: Some(code.clone()),
             goal,
-            kind,
-            invitee: MachineKind::Both,
+            access,
+            invitee: MachineAccess::Full(WorkSwitches::BOTH),
             lan: false,
         };
         MachinesRequest::ConfirmPairing { plan: Box::new(plan) }
@@ -147,7 +151,7 @@ fn member(name: &str, addresses: &[SocketAddr]) -> Member {
     Member {
         name: name.to_owned(),
         addresses,
-        kind: MachineKind::Both,
+        access: MachineAccess::Full(WorkSwitches::BOTH),
         off: false,
         connected: false,
         other_links: Some(Vec::new()),
@@ -222,7 +226,7 @@ async fn a_restarted_member_keeps_a_deleted_threads_usage_once_even_with_the_hub
     let owner =
         Arc::new(crate::daemon::Daemon::open(Store::open(&directory.0).unwrap(), agents, git, terminals).unwrap());
     let pair = MachinesRequest::Pair {
-        kind: None,
+        access: None,
         name: "Hub".into(),
         address,
         alternates: vec![],
@@ -301,7 +305,7 @@ async fn the_new_machine_can_be_hub_and_admit_a_third_machine_through_the_first(
     let mut first = Daemon::new();
     let address = first.listen().await;
     let hub = Daemon::serving();
-    let code = first.allow_as("Laptop", MachineKind::Worker).await;
+    let code = first.allow_as("Laptop", MachineAccess::Limited).await;
     let refused = hub.review(address, &code, PairingGoal::FormHere).await;
     assert!(matches!(hub.ask(refused).await, MachinesAnswer::Refused { .. }));
     assert!(hub.list().await.is_empty() && first.list().await.is_empty());
@@ -313,12 +317,12 @@ async fn the_new_machine_can_be_hub_and_admit_a_third_machine_through_the_first(
     assert_eq!(first.machines.list().unwrap().hub, "Laptop");
 
     let third = Daemon::serving();
-    let code = first.allow_as("Worker", MachineKind::Worker).await;
+    let code = first.allow_as("Worker", MachineAccess::Limited).await;
     let join = third.review(address, &code, PairingGoal::Join).await;
     let joined = third.ask(join).await;
     assert!(matches!(joined, MachinesAnswer::Paired { .. }), "{joined:?}");
     assert_eq!(third.machines.list().unwrap().hub, "Laptop");
-    assert!(hub.list().await.iter().any(|m| m.name == "Worker" && m.kind == MachineKind::Worker));
+    assert!(hub.list().await.iter().any(|m| m.name == "Worker" && m.access == MachineAccess::Limited));
 }
 
 #[tokio::test]
@@ -554,7 +558,7 @@ async fn moving_the_agent_folder_keeps_the_instruction_file_the_user_chose() {
 fn a_local_network_listener_requires_opt_in_and_never_replaces_explicit_addresses() {
     let lan = vec![ListenAddress::Lan { port: SHARED_PORT }];
     assert!(!reachable::places(&[], false).contains(&lan[0]));
-    let service = [ListenAddress::TailscaleAfterKind];
+    let service = [ListenAddress::TailscaleAfterAccess];
     assert_eq!(reachable::places(&service, false), service);
     assert_eq!(reachable::places(&service, true), lan);
     assert_eq!(reachable::places(&[], true), lan);
@@ -610,9 +614,9 @@ async fn a_demoted_machine_loses_its_existing_work_link_and_cannot_open_another(
     let mut message = [0; 9];
     remote.stream.read_exact(&mut message).await.unwrap();
     assert_eq!(&message, b"connected");
-    let change = MachinesRequest::SetKind { machine: Some("Laptop".into()), kind: MachineKind::Worker };
+    let change = MachinesRequest::SetAccess { machine: Some("Laptop".into()), access: MachineAccess::Limited };
     let answer = hub.ask(change).await;
-    assert!(matches!(answer, MachinesAnswer::Kind { kind: MachineKind::Worker, .. }), "{answer:?}");
+    assert!(matches!(answer, MachinesAnswer::Access { access: MachineAccess::Limited, .. }), "{answer:?}");
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(5), remote.stream.read_u8()).await.unwrap().unwrap_err().kind(),
         io::ErrorKind::UnexpectedEof
@@ -707,7 +711,7 @@ async fn a_worker_cannot_use_a_full_members_sync_requests_or_reclaim_its_former_
     // it a full member.
     let ask = async |request: Request| ask_direct(&peer, &hub_key, vec![address], &request).await;
     assert!(matches!(ask(Request::Roster(Box::new(earlier))).await, Ok(Answer::Roster(_))));
-    assert!(hub.machines.roster().unwrap().worker(peer.public()));
+    assert!(hub.machines.roster().unwrap().limited(peer.public()));
     for request in [
         Request::Release { action: ReleaseAction::Choose(Channel::Dev) },
         manage(Management::Release(ReleaseAction::Choose(Channel::Dev))),
@@ -720,7 +724,7 @@ async fn a_worker_cannot_use_a_full_members_sync_requests_or_reclaim_its_former_
         Request::Hub {
             operation: Box::new(hub::Operation::Change {
                 group,
-                change: hub::Change::Kind { key: peer.public(), kind: MachineKind::Both },
+                change: hub::Change::Access { key: peer.public(), access: MachineAccess::Full(WorkSwitches::BOTH) },
             }),
         },
     ] {

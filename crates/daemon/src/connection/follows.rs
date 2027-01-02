@@ -264,8 +264,8 @@ impl Source<GroupUpdate, ()> for GroupFeed {
                     Err(_) => continue,
                 },
                 Ok(false) => {
-                    let (Standing { needs_kind, kind, by, lan }, listening) = self.daemon.machines.reachability();
-                    return Streamed::Item(GroupUpdate::Reachability { needs_kind, kind, by, lan, listening });
+                    let (Standing { needs_access, access, by, lan }, listening) = self.daemon.machines.reachability();
+                    return Streamed::Item(GroupUpdate::Reachability { needs_access, access, by, lan, listening });
                 }
             }
         }

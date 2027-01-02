@@ -89,22 +89,21 @@ Every action works with the mouse, from the command palette (`Ctrl+K`), or throu
 
 ## Connect your machines
 
-Press `Leader s p` to form or join a machine group, and manage its members under **Settings > Group > Members & roles**.
+Press `Leader s p` to form or join a machine group, and manage its members under **Settings > Group > Members & access**.
 
-Each computer in a group gets one of three roles:
+Each computer in a group has limited or full access:
 
-- **Worker.** The default role. Runs delegated tasks from your other machines and doesn't control remote projects.
-- **Controller.** Drives projects and agents on your other computers without running local agent CLIs.
-- **Both.** Runs local agents and controls projects across the group.
+- **Limited access.** The default. Does the work agents on your other machines hand it and sees nothing else of the group.
+- **Full access.** Opens conversations, files, and terminals on your other computers, sends its agents' work to them, and manages the group.
 
-Machines set to **Controller** or **Both** are **full members** of the group. They can start threads and approve actions on any linked computer. Pick one always-on full member as your **hub** to manage group membership and introduce machines when they reconnect.
+A machine with full access has two **work switches**, each set on its own. **Run threads on this machine** lets it host projects and start your threads. **Take work from agents on other machines** lets their agents delegate tasks to it. With both off, a laptop drives your other computers and runs no agent itself. Pick one always-on machine with full access as your **hub** to manage group membership and introduce machines when they reconnect.
 
-Tailscale is the simplest way to connect across networks. Lithium finds devices signed in to your own Tailscale account, so you request access once and approve the device on any full member. On a local network, generate a five-minute one-time pairing link instead.
+Tailscale is the simplest way to connect across networks. Lithium finds devices signed in to your own Tailscale account, so you request access once and approve the device on any machine with full access. On a local network, generate a five-minute one-time pairing link instead.
 
 > [!WARNING]
-> Pair only your own machines. Full members can run agents under the accounts signed in on your other computers, and [Anthropic's consumer terms](https://www.anthropic.com/legal/consumer-terms) prohibit sharing your login with anyone else.
+> Pair only your own machines. A machine with full access can run agents under the accounts signed in on your other computers, and [Anthropic's consumer terms](https://www.anthropic.com/legal/consumer-terms) prohibit sharing your login with anyone else.
 
-See [Computers and iPhone](docs/MACHINES.md) for setup steps and [Machine roles](docs/MACHINES.md#machine-roles) for details on roles and hubs.
+See [Computers and iPhone](docs/MACHINES.md) for setup steps and [Access and work switches](docs/MACHINES.md#access-and-work-switches) for details on access and hubs.
 
 ## License and contributions
 

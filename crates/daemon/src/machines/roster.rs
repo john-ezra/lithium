@@ -1,11 +1,11 @@
-//! The hub publishes membership and each member's kind. Each machine reports its own addresses,
+//! The hub publishes membership and each member's access. Each machine reports its own addresses,
 //! and keeps its own names and switches when it receives the hub's list.
 
 use super::hub::Authority;
 use super::noise::PublicKey;
 use super::{Machines, lock, since_epoch};
 use lithium_protocol::activity::ThreadActivity;
-use lithium_protocol::machines::{GroupPreview, MachineKind, RECOVERED_REMOVAL, latest_group_time};
+use lithium_protocol::machines::{GroupPreview, MachineAccess, RECOVERED_REMOVAL, latest_group_time};
 use lithium_protocol::{Favorites, MemberId, Task, ThreadSummary};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -29,8 +29,8 @@ pub(super) struct Entry {
     pub found: Addresses,
     #[serde(default)]
     pub listens: Addresses,
-    #[serde(default)]
-    pub kind: Kind,
+    /// As the hub last gave it. An entry without it is not read: nothing stands in for an access that is missing.
+    pub access: MachineAccess,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     device: Option<TailnetId>,
 }
@@ -40,13 +40,6 @@ pub(super) struct Entry {
 struct TailnetId {
     stamp: u64,
     id: String,
-}
-
-/// Of stamp 0 until first written.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Kind {
-    pub is: MachineKind,
-    pub stamp: u64,
 }
 
 /// Of stamp 0 until first written.
@@ -71,7 +64,7 @@ impl Addresses {
 
 impl Entry {
     fn stamps(&mut self) -> impl Iterator<Item = &mut u64> {
-        [&mut self.joining, &mut self.found.stamp, &mut self.listens.stamp, &mut self.kind.stamp]
+        [&mut self.joining, &mut self.found.stamp, &mut self.listens.stamp]
             .into_iter()
             .chain(self.device.as_mut().map(|device| &mut device.stamp))
     }
@@ -86,13 +79,6 @@ impl Entry {
         let mut dialed = self.found.at.clone();
         dialed.extend(particular.filter(|address| !self.found.at.contains(address)));
         dialed
-    }
-
-    /// A machine of an earlier Lithium set to be reached by nobody said only that it listens nowhere, which is what
-    /// a controller was then.
-    pub fn kind(&self) -> MachineKind {
-        let listens_nowhere = self.listens.stamp > 0 && self.listens.at.is_empty();
-        if self.kind.stamp == 0 && listens_nowhere { MachineKind::Controller } else { self.kind.is }
     }
 
     /// A former member can recognize a notice it has already superseded, but cannot pass
@@ -267,6 +253,11 @@ impl Roster {
         Some(self.authority.as_ref()?.hub)
     }
 
+    /// Whether it holds no group and no entry of any machine, so that its file says nothing of anyone's access.
+    pub(super) fn names_no_machine(&self) -> bool {
+        self.authority.is_none() && self.members.is_empty()
+    }
+
     pub fn group_id(&self) -> Option<[u8; 16]> {
         Some(self.authority.as_ref()?.group)
     }
@@ -318,9 +309,10 @@ impl Roster {
         self.moving = None;
     }
 
-    /// A roster from the authenticated hub replaces membership and every kind. Names, switches and the
-    /// machine's own newer address survive. A member can only report its own details, and never its kind.
-    /// `true` where this hub learned from a full member that it holds an older group than they do.
+    /// A roster from the authenticated hub replaces membership, every member's access and its work switches. Names,
+    /// local switches and the machine's own newer address survive. A member can only report its own details, and never
+    /// its access. `true` where this hub learned from a member with full access that it holds an older group than they
+    /// do.
     pub fn receive(&mut self, mut incoming: Shared, own: PublicKey, peer: PublicKey) -> Result<bool, String> {
         if !self.enabled(peer) {
             return Ok(false);
@@ -444,12 +436,12 @@ impl Roster {
         check_stamps(self.members.iter_mut().map(|member| &mut member.entry), &self.favorites)
     }
 
-    /// What a Worker keeps of the group is what the hub would tell it.
+    /// What a machine with limited access keeps of the group is what the hub would tell it.
     pub(super) fn restrict_data(&mut self, own: PublicKey) {
-        if self.worker(own)
+        if self.limited(own)
             && let Some(authority) = &mut self.authority
         {
-            authority.for_worker(own);
+            authority.for_limited(own);
         }
     }
 
@@ -465,7 +457,7 @@ impl Roster {
             if !self.full(*key) {
                 shared.favorites = Favorites::default();
                 if let Some(authority) = &mut shared.authority {
-                    authority.for_worker(*key);
+                    authority.for_limited(*key);
                 }
             }
             if self.hub() == Some(*key) {
@@ -537,16 +529,16 @@ impl Roster {
         let at = match self.members.iter().position(|kept| kept.entry.key == key) {
             Some(at) => at,
             None => {
-                let (found, listens, kind) = (Addresses::default(), Addresses::default(), Kind::default());
+                // Until the hub says otherwise a machine has the least a member has.
                 let entry = Entry {
                     key,
                     name: String::new(),
                     joining: 0,
                     removed: false,
                     removals: BTreeSet::new(),
-                    found,
-                    listens,
-                    kind,
+                    found: Addresses::default(),
+                    listens: Addresses::default(),
+                    access: MachineAccess::Limited,
                     device: None,
                 };
                 self.members.push(StoredMember { entry, here: None });
@@ -612,11 +604,10 @@ impl Roster {
         }
     }
 
-    pub fn is_kind(&mut self, own: PublicKey, is: MachineKind) {
-        let said = |kind: &Kind| kind.stamp > 0 && kind.is == is;
-        if self.of(&own).is_some_and(|kept| !kept.entry.removed && !said(&kept.entry.kind)) {
-            let entry = self.entry_mut(own);
-            entry.kind = Kind { is, stamp: stamp(entry.kind.stamp) };
+    /// Only the hub's roster is written so, or that of a machine as it forms a group.
+    pub fn grant(&mut self, key: PublicKey, access: MachineAccess) {
+        if self.of(&key).is_some_and(|kept| !kept.entry.removed) {
+            self.entry_mut(key).access = access;
         }
     }
 
@@ -638,10 +629,10 @@ impl Roster {
 
 impl Authority {
     /// Its own projects and preferences, and the library only where it receives one.
-    fn for_worker(&mut self, worker: PublicKey) {
-        self.projects.for_worker(worker);
-        self.preferences.for_worker(worker);
-        let id = worker.member_id();
+    fn for_limited(&mut self, limited: PublicKey) {
+        self.projects.for_limited(limited);
+        self.preferences.for_limited(limited);
+        let id = limited.member_id();
         if self.distribution.enabled.contains(&id) && self.distribution.source.as_ref() != Some(&id) {
             self.distribution.enabled.retain(|key| key == &id || Some(key) == self.distribution.source.as_ref());
         } else {

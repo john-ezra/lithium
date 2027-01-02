@@ -1,7 +1,7 @@
-//! The key leaves the daemon only for Linear and full members over encrypted group connections. It never reaches a client,
-//! the log, a thread's file, or what an agent is told. Its file, `linear.json` in the state directory, is readable only
-//! by the user, and is written whole beside itself and renamed into place. Linear is reached only when a client or an
-//! agent asks something of it, never by the daemon itself.
+//! The key leaves the daemon only for Linear and members with full access over encrypted group connections. It never
+//! reaches a client, the log, a thread's file, or what an agent is told. Its file, `linear.json` in the state
+//! directory, is readable only by the user, and is written whole beside itself and renamed into place. Linear is
+//! reached only when a client or an agent asks something of it, never by the daemon itself.
 
 mod api;
 mod asked;
@@ -205,7 +205,7 @@ impl Linear {
         self.allowed
             .load(Ordering::Acquire)
             .then_some(())
-            .ok_or_else(|| "Use Linear on a full machine. The parent supplies issue context to Workers.".to_owned())
+            .ok_or_else(|| "Use Linear on a machine with full access to the group. The parent supplies issue context to a machine with limited access.".to_owned())
     }
 
     fn read(&self) -> Result<LinearFile, String> {

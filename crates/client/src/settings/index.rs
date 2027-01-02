@@ -53,7 +53,7 @@ pub(super) fn machines<A: From<Choice>>(hosts: &[Host], entries: &mut Vec<Entry<
                 words,
             });
         };
-        if !host.controller {
+        if !host.runs_no_work {
             add(Choice::Proxies(machine), "Proxies", &host.name, &["proxy", "proxy connections"]);
         }
         if here {
@@ -61,7 +61,7 @@ pub(super) fn machines<A: From<Choice>>(hosts: &[Host], entries: &mut Vec<Entry<
         }
         add(Choice::Remote(machine), &host.name, root.name(), &[]);
         for &section in
-            super::AGENTS.iter().filter(|_| !host.controller).chain([&Section::Configuration]).chain(super::SYSTEM)
+            super::AGENTS.iter().filter(|_| !host.runs_no_work).chain([&Section::Configuration]).chain(super::SYSTEM)
         {
             add(Choice::On(machine, section), section.name(), &host.name, section.words());
         }

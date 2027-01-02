@@ -44,10 +44,10 @@ pub fn retitled(before: &str, typed: &str) -> Result<Option<String>, &'static st
 }
 
 /// The machines a project can be added on, this machine first and then by name: those up that are not only
-/// controllers. `down` says which machines' links are down.
+/// machines that run no work. `down` says which machines' links are down.
 pub fn add_on(roster: &Roster, down: impl Fn(Machine) -> bool) -> Vec<Machine> {
     let mut up: Vec<Machine> =
-        roster.all().into_iter().filter(|machine| !down(*machine) && !roster.is_controller(*machine)).collect();
+        roster.all().into_iter().filter(|machine| !down(*machine) && !roster.runs_no_work(*machine)).collect();
     up.sort_by_cached_key(|machine| (*machine != Machine::HERE, roster.name(*machine).to_lowercase()));
     up
 }

@@ -3,7 +3,7 @@
 
 use super::Response;
 use lithium_protocol::machines::{
-    GroupTrust, MachineKind, MachinesAnswer, Member, PairingCode, PairingPreview, Phones, ReachableBy, TailnetDevice,
+    GroupTrust, MachineAccess, MachinesAnswer, Member, PairingCode, PairingPreview, Phones, ReachableBy, TailnetDevice,
     UnusedCode,
 };
 use std::net::SocketAddr;
@@ -56,16 +56,16 @@ pub enum MachinesResponse {
     },
     /// Of this machine. `by` is `None` where it was never set and the daemon was started with no place to listen.
     Reachability {
-        needs_kind: bool,
-        kind: MachineKind,
+        needs_access: bool,
+        access: MachineAccess,
         by: Option<ReachableBy>,
         lan: Option<bool>,
         listening: Vec<SocketAddr>,
     },
-    /// The approved role. `None` names this machine.
-    Kind {
+    /// The access the hub confirmed. `None` names this machine.
+    Access {
         machine: Option<String>,
-        kind: MachineKind,
+        access: MachineAccess,
     },
     /// The phones that work through the daemon of the machine asked, in the order they were paired, and its codes for
     /// a phone still good.
@@ -101,10 +101,10 @@ pub(crate) fn read(answer: Result<MachinesAnswer, String>) -> Response {
         }
         Ok(MachinesAnswer::Tailnet { devices }) => MachinesResponse::Tailnet(devices),
         Ok(MachinesAnswer::Paired { name, address }) => MachinesResponse::Paired { name, address },
-        Ok(MachinesAnswer::Reachability { needs_kind, kind, by, lan, listening }) => {
-            MachinesResponse::Reachability { needs_kind, kind, by, lan, listening }
+        Ok(MachinesAnswer::Reachability { needs_access, access, by, lan, listening }) => {
+            MachinesResponse::Reachability { needs_access, access, by, lan, listening }
         }
-        Ok(MachinesAnswer::Kind { machine, kind }) => MachinesResponse::Kind { machine, kind },
+        Ok(MachinesAnswer::Access { machine, access }) => MachinesResponse::Access { machine, access },
         Ok(MachinesAnswer::Phones { phones, codes }) => MachinesResponse::Phones(Phones { paired: phones, codes }),
         Ok(MachinesAnswer::Done) => MachinesResponse::Done,
         Ok(MachinesAnswer::Unreachable { reason }) | Err(reason) => MachinesResponse::Unanswered(reason),

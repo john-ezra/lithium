@@ -93,7 +93,7 @@ impl Writer {
     }
 
     pub(crate) fn for_machine(mut self, standing: crate::machines::Standing) -> Self {
-        if !standing.takes_work() {
+        if !standing.runs_agents() {
             self.write = None;
         }
         self

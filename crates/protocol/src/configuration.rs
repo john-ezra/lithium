@@ -278,7 +278,8 @@ pub struct PeerUpdates {
     pub shared_skills: Vec<String>,
     pub status: String,
     pub plan: Option<PeerPlan>,
-    pub worker: bool,
+    /// The machine has limited access to its group, so it only receives.
+    pub limited: bool,
     pub issues: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<String>,

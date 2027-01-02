@@ -52,7 +52,7 @@ impl<T: Copy + Eq> AgentSettings<T> {
                 let folder = conflict.workspace.as_ref()?;
                 let machine = self.machine();
                 if !conflict.editable || !cx.hosts_projects(machine) {
-                    self.error = Some("Ask on an editable machine set to Both.".into());
+                    self.error = Some("Ask on an editable machine that runs threads.".into());
                 } else if !cx.up(machine) {
                     self.error = Some("Reconnect to open a draft on the selected machine.".into());
                 } else if self.target.remote().is_none() && !unmoved(Path::new(folder)) {

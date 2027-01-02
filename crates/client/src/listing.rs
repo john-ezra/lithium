@@ -106,7 +106,7 @@ pub fn empty_projects(group: Option<&lithium_protocol::MachinesListed>) -> &'sta
     if group.is_some_and(|group| {
         !group.is_hub && group.members.iter().any(|member| member.name == group.hub && !member.connected)
     }) {
-        &["Waiting for the hub", "Check the hub under Settings > Group > Members & roles."]
+        &["Waiting for the hub", "Check the hub under Settings > Group > Members & access."]
     } else {
         &["No projects yet"]
     }
@@ -797,7 +797,7 @@ pub fn organized_words(change: &OrganizeAction) -> (&'static str, &'static str) 
 }
 
 /// Said where a project has no folder a new thread could start in from this machine.
-pub const NO_START_ON_MACHINE: &str = "Choose a machine set to Both to start a conversation.";
+pub const NO_START_ON_MACHINE: &str = "Choose a machine that runs threads to start a conversation.";
 
 /// A thread as the list's status line names it, its title already on one line.
 pub fn named(title: &str) -> String {

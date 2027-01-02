@@ -24,7 +24,7 @@ pub(super) fn start<A: From<Action>>(peers: &PeerUpdates) -> Line<A> {
     let detail = match &peers.plan {
         None => "Off · Review sharing",
         Some(_) if !peers.issues.is_empty() => "Check updates",
-        Some(plan) if peers.worker || plan.receive_only => "Receive only",
+        Some(plan) if peers.limited || plan.receive_only => "Receive only",
         _ => "Can edit",
     };
     row(Edit::Open, "Peer updates", detail, peers.plan.is_some())
@@ -67,7 +67,7 @@ impl<T: Copy + Eq> AgentSettings<T> {
                     SkillSelection::Selected(_) => SkillSelection::All,
                 }
             }
-            Edit::Access if !peers.worker => draft.receive_only = !draft.receive_only,
+            Edit::Access if !peers.limited => draft.receive_only = !draft.receive_only,
             Edit::Skill(index) => {
                 let name = (*names(folder, peers, draft).get(index)?).clone();
                 if let SkillSelection::Selected(selected) = &mut draft.skills
@@ -110,7 +110,7 @@ pub(super) fn lines<A: From<Action>>(
             lines.push(super::conflict::start(fit, i, name));
         }
     }
-    let editable = !peers.worker && peers.plan.as_ref().is_some_and(|p| !p.receive_only);
+    let editable = !peers.limited && peers.plan.as_ref().is_some_and(|p| !p.receive_only);
     for (i, item) in peers.items.iter().enumerate() {
         let name = fit.one_line(&item.name);
         match item.state {
@@ -156,8 +156,11 @@ pub(super) fn lines<A: From<Action>>(
                 "The group sees your choices and skill names. The hub keeps a copy of {shared}, even when it uses none of them. Updates travel through the hub over encrypted links."
             ),
         );
-        if peers.worker {
-            say(lines, "Workers receive updates through the hub and keep their own edits private.");
+        if peers.limited {
+            say(
+                lines,
+                "A machine with limited access receives updates through the hub and keeps its own edits private.",
+            );
         } else {
             lines.push(row(
                 Edit::Access,

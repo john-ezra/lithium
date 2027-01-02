@@ -59,7 +59,7 @@ fn a_remote_approval_rings_only_when_the_owner_reports_it_through_the_hub() {
     let member = |name: &str, connected, other_links| Member {
         name: name.into(),
         addresses: Vec::new(),
-        kind: Default::default(),
+        access: MachineAccess::STANDALONE,
         off: false,
         connected,
         other_links: Some(other_links),

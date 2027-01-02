@@ -4,7 +4,7 @@ use super::exchange::{Answer, Request, ask_direct};
 use super::hub::{Operation, Outcome, UNAVAILABLE};
 use super::noise::{PublicKey, random_id};
 use super::{Machines, Roster, lock, review, said, since_epoch};
-use lithium_protocol::machines::{MachineKind, MachinesAnswer, PairingRequest};
+use lithium_protocol::machines::{MachineAccess, MachinesAnswer, PairingRequest};
 use std::net::SocketAddr;
 use std::time::SystemTime;
 use tokio::sync::oneshot;
@@ -12,7 +12,8 @@ use tokio::sync::oneshot;
 #[derive(Clone, Copy)]
 pub(super) struct Invitation {
     pub group: Option<[u8; 16]>,
-    pub kind: MachineKind,
+    /// What the code grants whoever pairs with it, work switches included.
+    pub access: MachineAccess,
 }
 
 struct RemoteHub {
@@ -24,7 +25,7 @@ struct RemoteHub {
 pub(super) struct Pending {
     group: Option<[u8; 16]>,
     shown: PairingRequest,
-    decision: oneshot::Sender<MachineKind>,
+    decision: oneshot::Sender<MachineAccess>,
 }
 
 /// Withdrawing a request on drop covers losing either the caller or the forwarding member.
@@ -40,6 +41,7 @@ impl Drop for Waiting<'_> {
     }
 }
 
+pub(super) const INVITING_DENIED: &str = "Only a machine with full access to the group can invite another machine.";
 pub(super) const NO_REQUEST: &str = "No such request. Ask the other machine to try again.";
 pub(super) const EXPIRED: &str = "The pairing request expired. Start pairing again.";
 
@@ -53,22 +55,21 @@ impl Roster {
             return Err(review::CHANGED.into());
         }
         if !self.enabled(caller) || !self.full(caller) {
-            return Err(super::kind::DENIED.into());
+            return Err(super::access::DENIED.into());
         }
         Ok(())
     }
 }
 
 impl Machines {
-    pub(super) fn inviting_group(&self, kind: MachineKind) -> Result<Option<[u8; 16]>, String> {
+    pub(super) fn inviting_group(&self, access: MachineAccess) -> Result<Option<[u8; 16]>, String> {
         let roster = self.roster()?;
         let own = self.key()?.public();
-        let local = self.standing().kind;
         if !roster.can_approve(own) {
-            return Err("Only a Controller or Both can invite another machine.".into());
+            return Err(INVITING_DENIED.into());
         }
-        if local == MachineKind::Worker && kind == MachineKind::Worker {
-            return Err("A standalone Worker can only join another machine's group. Choose the full role of the machine inviting it.".into());
+        if !self.standing().access.has_full_access() && !access.has_full_access() {
+            return Err("A machine with limited access that is in no group can only join another machine's group. Grant full access to the machine that invites it.".into());
         }
         Ok(roster.group_id())
     }
@@ -99,20 +100,21 @@ impl Machines {
         Ok(Some(RemoteHub { group, key, addresses }))
     }
 
-    pub(super) async fn approve(&self, id: u32, kind: MachineKind) -> Result<MachinesAnswer, String> {
-        let group = self.inviting_group(kind)?;
+    pub(super) async fn approve(&self, id: u32, access: MachineAccess) -> Result<MachinesAnswer, String> {
+        let group = self.inviting_group(access)?;
         if let Some(RemoteHub { group, key, addresses }) = self.approval_hub(group)? {
-            let operation = Operation::ApprovePairing { group, id, kind };
+            let operation = Operation::ApprovePairing { group, id, access };
             if !matches!(self.operation(key, addresses, operation).await?, Outcome::Ready) {
                 return Err(NO_REQUEST.into());
             }
         } else {
-            self.decide(group, id, kind)?;
+            self.decide(group, id, access)?;
         }
         Ok(MachinesAnswer::Done)
     }
 
-    pub(super) fn decide(&self, group: Option<[u8; 16]>, id: u32, kind: MachineKind) -> Result<(), String> {
+    /// The approver grants what was asked for, limited or full, and may change the work switches that came with it.
+    pub(super) fn decide(&self, group: Option<[u8; 16]>, id: u32, access: MachineAccess) -> Result<(), String> {
         let mut pending = lock(&self.pending);
         let now = since_epoch(SystemTime::now());
         let index = pending
@@ -120,30 +122,30 @@ impl Machines {
             .position(|p| p.shown.id == id && p.shown.expires > now && p.group == group)
             .ok_or(NO_REQUEST)?;
         let shown = &pending[index].shown;
-        if shown.joining_as.is_some() && kind == MachineKind::Worker {
-            return Err("Joining another group requires trusting its inviting machine with full access.".into());
+        if shown.joining_as.is_some() && !access.has_full_access() {
+            return Err("Joining another group requires trusting its inviting machine with full access to it.".into());
         }
-        if shown.requested.is_some_and(|wanted| wanted != kind) {
+        if shown.requested.is_some_and(|wanted| !wanted.same_access(access)) {
             return Err(
-                "The requested role is different. Check the request or start again on the other machine.".into()
+                "The request asks for different access. Check the request or start again on the other machine.".into(),
             );
         }
-        pending.remove(index).decision.send(kind).map_err(|_| NO_REQUEST.to_owned())
+        pending.remove(index).decision.send(access).map_err(|_| NO_REQUEST.to_owned())
     }
 
     pub(super) fn validate_pairing(
         &self,
         group: Option<[u8; 16]>,
-        joining_as: Option<MachineKind>,
-        requested: Option<MachineKind>,
+        joining_as: Option<MachineAccess>,
+        requested: Option<MachineAccess>,
     ) -> Result<(), String> {
-        if self.standing().kind == MachineKind::Worker && joining_as != Some(MachineKind::Worker) {
-            return Err("A standalone Worker can only join another machine's group as a Worker.".into());
+        if !self.standing().access.has_full_access() && joining_as != Some(MachineAccess::Limited) {
+            return Err("A machine with limited access that is in no group can only join another machine's group with limited access.".into());
         }
-        if joining_as.is_some() && requested.is_none_or(|kind| kind == MachineKind::Worker) {
-            return Err("Only a Controller or Both can invite another machine.".into());
+        if joining_as.is_some() && !requested.is_some_and(MachineAccess::has_full_access) {
+            return Err(INVITING_DENIED.into());
         }
-        if self.inviting_group(requested.unwrap_or(MachineKind::Worker))? != group {
+        if self.inviting_group(requested.unwrap_or(MachineAccess::Limited))? != group {
             return Err(review::CHANGED.into());
         }
         Ok(())
@@ -152,8 +154,8 @@ impl Machines {
     pub(super) fn pairing_request(
         &self,
         name: String,
-        joining_as: Option<MachineKind>,
-        requested: Option<MachineKind>,
+        joining_as: Option<MachineAccess>,
+        requested: Option<MachineAccess>,
     ) -> Result<PairingRequest, String> {
         let id = u32::from_le_bytes(random_id().map_err(said)?[..4].try_into().unwrap());
         Ok(PairingRequest {
@@ -170,7 +172,7 @@ impl Machines {
         &self,
         group: Option<[u8; 16]>,
         request: PairingRequest,
-    ) -> Result<MachineKind, String> {
+    ) -> Result<MachineAccess, String> {
         if let Some(RemoteHub { group, key, addresses }) = self.approval_hub(group)? {
             let asked = Request::Pairing { group, request };
             return match ask_direct(&self.key()?, &key, addresses, &asked).await {
@@ -185,7 +187,7 @@ impl Machines {
         &self,
         group: Option<[u8; 16]>,
         shown: PairingRequest,
-    ) -> Result<MachineKind, String> {
+    ) -> Result<MachineAccess, String> {
         let id = shown.id;
         let (decision, decided) = oneshot::channel();
         {

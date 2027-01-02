@@ -12,7 +12,7 @@ use crate::pairing::PairingLink;
 use crate::revision::Revision;
 use crate::skills::Destination;
 use lithium_protocol::Task;
-use lithium_protocol::machines::{MachineKind, Phones, ReachableBy};
+use lithium_protocol::machines::{MachineAccess, Phones, ReachableBy};
 use std::sync::Arc;
 
 /// The commands, each as [`Daemons`]' own says.
@@ -48,12 +48,12 @@ impl Client {
         self.ask(move |daemons| daemons.confirm_pairing(plan))
     }
 
-    pub fn make_pairing_code(&self, name: String, kind: MachineKind) -> Ticket {
-        self.ask(move |daemons| daemons.make_pairing_code(name, kind))
+    pub fn make_pairing_code(&self, name: String, access: MachineAccess) -> Ticket {
+        self.ask(move |daemons| daemons.make_pairing_code(name, access))
     }
 
-    pub fn approve_pairing(&self, id: u32, kind: MachineKind) -> Ticket {
-        self.ask(move |daemons| daemons.approve_pairing(id, kind))
+    pub fn approve_pairing(&self, id: u32, access: MachineAccess) -> Ticket {
+        self.ask(move |daemons| daemons.approve_pairing(id, access))
     }
 
     pub fn revoke_pairing_code(&self, machine: Option<String>, code: u64) -> Ticket {
@@ -92,8 +92,8 @@ impl Client {
         self.ask(move |daemons| daemons.set_reachability(by))
     }
 
-    pub fn set_kind(&self, machine: Option<String>, kind: MachineKind) -> Ticket {
-        self.ask(move |daemons| daemons.set_kind(machine, kind))
+    pub fn set_access(&self, machine: Option<String>, access: MachineAccess) -> Ticket {
+        self.ask(move |daemons| daemons.set_access(machine, access))
     }
 
     pub fn startup(&self, machine: Option<String>, enabled: Option<bool>) -> Ticket {
@@ -157,7 +157,7 @@ impl Snapshot {
         self.group.listed.clone()
     }
 
-    /// This machine's kind and how its daemon may be reached by the group, once it has said.
+    /// This machine's access and how its daemon may be reached by the group, once it has said.
     pub fn reachability(&self) -> Option<Reachability> {
         self.group.reachability.clone()
     }
@@ -178,7 +178,7 @@ impl Snapshot {
         self.group.destinations.clone()
     }
 
-    /// The group's machines by name and kind, which says which machine a name or a member's id is.
+    /// The group's machines by name and access, which says which machine a name or a member's id is.
     pub fn roster(&self) -> Arc<Roster> {
         self.group.roster.clone()
     }
@@ -207,7 +207,7 @@ pub struct MachineState {
     pub machine: Machine,
     /// "this machine" for this one.
     pub name: String,
-    pub kind: MachineKind,
+    pub access: MachineAccess,
     /// Why its link is down, and `None` while it is up.
     pub down: Option<Disconnected>,
     /// Whether an update asked from here is being installed on it.
@@ -221,10 +221,10 @@ impl Read for Vec<MachineState> {
     const PART: Part = Part::Machines;
 
     fn read(daemons: &Daemons, _: &Shown, before: &Self) -> Option<Self> {
-        let state = |(machine, name, kind)| {
+        let state = |(machine, name, access)| {
             let (down, updating, dormant) =
                 (daemons.down(machine), daemons.updating(machine), daemons.dormant(machine));
-            MachineState { machine, name, kind, down, updating, dormant }
+            MachineState { machine, name, access, down, updating, dormant }
         };
         moved(daemons.machines().every().into_iter().map(state).collect(), before)
     }

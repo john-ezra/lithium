@@ -1,5 +1,5 @@
-//! The phones that work through this daemon. A phone is no member: it has no kind and no place in the roster, and the
-//! hub is not told of it. This machine alone pairs it, keeps its key and removes it.
+//! The phones that work through this daemon. A phone is no member: it has no access of a member's and no place in the
+//! roster, and the hub is not told of it. This machine alone pairs it, keeps its key and removes it.
 
 use super::link::Channel;
 use super::noise::{PublicKey, read_transport, receive, send, write_transport};
@@ -72,8 +72,8 @@ impl Kept {
 /// What `phones.json` holds. Each phone's connection watches it, and ends once the phone is not in it.
 pub(super) struct Phones(watch::Sender<Kept>);
 
-/// What is asked about a machine's phones: by an app of its own, or of it by a full member through the group, which
-/// its own app could as well have asked.
+/// What is asked about a machine's phones: by an app of its own, or of it by a member with full access through the
+/// group, which its own app could as well have asked.
 #[derive(Serialize, Deserialize)]
 pub(super) enum PhoneAction {
     /// The phones as they stand where they are not those the asker knows, and else once they change or
@@ -141,7 +141,7 @@ impl Machines {
     }
 
     /// What an app of this machine is told of its phones, again whenever [`Machines::follow`] says the group changed,
-    /// and what a full member that asks is.
+    /// and what a member with full access that asks is.
     pub(crate) fn told_phones(&self) -> Told {
         let now = SystemTime::now();
         let unused = |code: &Code| match &code.admits {

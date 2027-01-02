@@ -5,7 +5,7 @@
 //! The hub admits each member and introduces pairs for direct work on demand.
 //! Each daemon names the members itself, and every request and record on this machine names a member that way; between
 //! daemons only keys cross. Whether a member is switched off is kept by this daemon alone and copied to no other
-//! machine. The hub alone decides each member's [`MachineKind`] and tells it to every member with the group.
+//! machine. The hub alone decides each member's [`MachineAccess`] and tells it to every member with the group.
 //!
 //! A pairing code is 16 random bytes in Crockford's base32, `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, most significant bit
 //! first, five bits to a character, so its 26th character ends with two zero bits. It is read without regard to case,
@@ -18,19 +18,20 @@
 //! length, then one Noise message, of at most [`HANDSHAKE_FRAME`] bytes during the handshake. Every handshake payload
 //! is empty. A target closes having sent nothing a connection of a kind it does not know, one it refuses, and one whose
 //! handshake has not ended five seconds after it was accepted. The kinds:
-//! - [`PAIRING`]: `Noise_XXpsk0_25519_ChaChaPoly_BLAKE2s`, keyed by the code. Each single-use code authorizes
-//!   a specific role. The full member submits the admission to its hub.
+//! - [`PAIRING`]: `Noise_XXpsk0_25519_ChaChaPoly_BLAKE2s`, keyed by the code. Each single-use code grants the access
+//!   it was made for. The member that made it, which has full access, submits the admission to its hub.
 //! - [`TAILNET_PAIRING`]: `Noise_XX_25519_ChaChaPoly_BLAKE2s`, which proves nothing itself: the target goes on only
 //!   where its own Tailscale says the connection's source is a device of its own user. The caller then sends
-//!   [`JOIN_AT`] and a port, or [`JOIN`]. A full member must approve the caller and its role before admission.
+//!   [`JOIN_AT`] and a port, or [`JOIN`]. A member with full access must approve the caller and its access before
+//!   admission.
 //! - [`LINK`]: `Noise_IK_25519_ChaChaPoly_BLAKE2s`, so that the target learns which member calls before it answers.
 //!   The caller proves its introduction in the first encrypted frame. Once accepted, both ends can open
-//!   independent work streams until the link breaks, and each stream is served by the kind the hub last gave its
+//!   independent work streams until the link breaks, and each stream is served by the access the hub last gave its
 //!   opener. Empty frames keep the connection alive.
 //! - [`GROUP`]: made as a link is, then one JSON request and one JSON answer to a transport message. The target
-//!   checks the caller's kind on each request and closes on one that kind may not make, an unknown `type` from a
-//!   Worker included. A full member's request of a `type` the target does not know is answered
-//!   `{"type":"unknown"}`, so that an earlier daemon refuses a later request with nothing changed.
+//!   checks the caller's access on each request and closes on one that access may not make, an unknown `type` from
+//!   a machine with limited access included. A request of a `type` the target does not know, from a member with full
+//!   access, is answered `{"type":"unknown"}`, so that an earlier daemon refuses a later request with nothing changed.
 //! - [`PHONE_PAIRING`]: made as [`PAIRING`] is, keyed by a code made for a phone, which no other kind takes, as this
 //!   one takes no machine's code. The phone then sends its own name, as `{"name":..}`, and the target answers with
 //!   the machine's name and addresses, as `{"type":"welcome","name":..,"addresses":[..]}`, once it keeps the phone's
@@ -47,8 +48,10 @@
 //! A phone is no member of the group. It belongs to the one daemon that paired with it, and the hub is not asked about
 //! it or told of it.
 //!
-//! Every kind's first byte changed when the hub began to decide kinds, so that a daemon from before, which would
-//! serve a Worker anything, is sent nothing and takes nothing.
+//! Every first byte between daemons changes with what a member's entry in the group means, so that a daemon from
+//! before is sent nothing and takes nothing: first when the hub began to decide what each machine is, and again when
+//! [`MachineAccess`] took the place of the three kinds a machine had. A daemon from before would read an entry it
+//! cannot read as none at all, and keep acting on the group it last held.
 
 use crate::configuration::{Configuration, Configure};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -152,7 +155,7 @@ pub struct ReleaseStatus {
 }
 
 /// Raised by any change a peer of the previous version would misread.
-pub const MACHINES_VERSION: u32 = 17;
+pub const MACHINES_VERSION: u32 = 18;
 
 /// Only the update exchange and a stop keep the same meaning across incompatible versions.
 const RELEASE: &str = "release_v1";
@@ -223,9 +226,11 @@ pub enum ConnectionHello {
 /// machine.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupTrust {
-    /// Members whose daemon seems to predate the hub deciding kinds. They are sent nothing until updated.
+    /// Members whose daemon seems to be of an earlier Lithium than this one exchanges the group with. They are sent
+    /// nothing until updated.
     pub incompatible: Vec<String>,
-    /// On the hub alone: a full member held a newer group than it did, as after the hub is restored from a backup.
+    /// On the hub alone: a member with full access held a newer group than it did, as after the hub is restored from a
+    /// backup.
     pub behind: bool,
     pub replace_linear_key: bool,
 }
@@ -236,18 +241,18 @@ impl GroupTrust {
         let mut notices = Vec::new();
         if self.behind {
             notices.push(
-                "This hub held an older copy of the group than its members, as after restoring a backup. Check each machine's kind."
+                "This hub held an older copy of the group than its members, as after restoring a backup. Check each machine's access and work switches."
                     .into(),
             );
         }
         if !self.incompatible.is_empty() {
             let names = self.incompatible.join(", ");
             notices.push(format!(
-                "Lithium cannot confirm that the version on {names} enforces Worker restrictions. Update and reconnect these machines or remove them at the hub."
+                "The version of Lithium on {names} is too old to share this group, so nothing is sent there. Update and reconnect these machines or remove them at the hub."
             ));
         }
         if self.replace_linear_key {
-            notices.push("A previous member or Worker may have a copy of the Linear key. Revoke it in Linear and connect a new key in Lithium.".into());
+            notices.push("A machine that left the group or lost full access to it may have a copy of the Linear key. Revoke it in Linear and connect a new key in Lithium.".into());
         }
         notices
     }
@@ -324,12 +329,13 @@ pub enum MachinesRequest {
     /// where a member has that name.
     Allow {
         name: String,
-        kind: MachineKind,
+        access: MachineAccess,
     },
-    /// Approve one live Tailscale request from this machine or another full member.
+    /// Approve one live Tailscale request from this machine or another member with full access. `access` is what the
+    /// request asked for, limited or full, with the work switches the approver leaves it.
     Approve {
         id: u32,
-        kind: MachineKind,
+        access: MachineAccess,
     },
     /// Contact only this user's online Tailscale devices. Listing devices alone never sends a discovery request.
     Discover,
@@ -347,9 +353,9 @@ pub enum MachinesRequest {
     /// Each address is dialed in turn until one pairs.
     Pair {
         name: String,
-        /// If set, join only with this role. Never changes an existing membership.
+        /// If set, join only with this access, limited or full. Never changes an existing membership.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        kind: Option<MachineKind>,
+        access: Option<MachineAccess>,
         address: SocketAddr,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         alternates: Vec<SocketAddr>,
@@ -380,7 +386,7 @@ pub enum MachinesRequest {
         device: String,
         name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        kind: Option<MachineKind>,
+        access: Option<MachineAccess>,
         port: Option<u16>,
     },
     /// Answered with [`MachinesAnswer::Reachability`].
@@ -394,10 +400,11 @@ pub enum MachinesRequest {
     SetLan {
         enabled: bool,
     },
-    /// Ask the hub to give a member this kind, or set it here on a machine in no group. None names this machine.
-    SetKind {
+    /// Ask the hub to give a member this access and these work switches, or set them here on a machine in no group.
+    /// None names this machine. Answered with [`MachinesAnswer::Access`].
+    SetAccess {
         machine: Option<String>,
-        kind: MachineKind,
+        access: MachineAccess,
     },
     /// Here alone, and kept across restarts. Off, the machine is told to stop each task this machine delegated there,
     /// each of which ends here as cancelled, and every link to it ends. Answered with [`MachinesAnswer::Switched`]
@@ -423,11 +430,11 @@ pub enum MachinesRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
-    /// The phones of this machine, or of the member named, which only a full member may ask of another. Answered with
-    /// [`MachinesAnswer::Phones`]: at once where `known` is not what the machine holds, and else once that changes or
-    /// [`PHONES_HELD`] has passed, so that asking again with each answer follows them. `known` is compared whole as the
-    /// asker sends it back, so a field added to what is told must be one an earlier asker returns, or its ask is never
-    /// held.
+    /// The phones of this machine, or of the member named, which only a member with full access may ask of another.
+    /// Answered with [`MachinesAnswer::Phones`]: at once where `known` is not what the machine holds, and else once that
+    /// changes or [`PHONES_HELD`] has passed, so that asking again with each answer follows them. `known` is compared
+    /// whole as the asker sends it back, so a field added to what is told must be one an earlier asker returns, or its
+    /// ask is never held.
     Phones {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         machine: Option<String>,
@@ -540,9 +547,10 @@ pub enum MachinesAnswer {
     /// Of this machine. `by` is `None` where it was never set and the daemon was started with no place to listen: it
     /// then listens nowhere.
     Reachability {
+        /// Whether a service installed afresh still waits for its first choice of access before it listens.
         #[serde(default)]
-        needs_kind: bool,
-        kind: MachineKind,
+        needs_access: bool,
+        access: MachineAccess,
         by: Option<ReachableBy>,
         /// None for daemons with fixed addresses or without local network setup.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -550,9 +558,9 @@ pub enum MachinesAnswer {
         listening: Vec<SocketAddr>,
     },
     /// `None` is this machine.
-    Kind {
+    Access {
         machine: Option<String>,
-        kind: MachineKind,
+        access: MachineAccess,
     },
     /// Those paired with the machine, in the order they were, and its codes for a phone still good and unused, oldest
     /// first.
@@ -572,34 +580,208 @@ pub enum MachinesAnswer {
     },
 }
 
-/// A Worker can receive delegated work but cannot open work links to any other machine.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// What the hub grants a member of the group. It is always one of these, whole: nothing read of a machine is taken to
+/// mean full access where it does not say so, so no value stands in for one that is missing or cannot be read.
+///
+/// A thread's permissions also offer a choice named Full access, which says what an agent may do without asking. A
+/// sentence that stands alone says "full access to the group" of this one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum MachineKind {
-    /// Sends work and hosts no projects.
-    Controller,
-    /// Takes delegated work and hosts no projects.
-    Worker,
-    /// Full access, able to send and receive delegated work.
-    #[default]
-    Both,
+pub enum MachineAccess {
+    /// Does the work agents delegate to it and sees nothing else of the group. It opens no other machine's
+    /// conversations, files or terminals, and its own agents are offered no other machine.
+    Limited,
+    /// Opens the other members' conversations, files and terminals, sends its agents' work to other machines and
+    /// manages the group.
+    Full(WorkSwitches),
 }
 
-impl std::str::FromStr for MachineKind {
-    type Err = &'static str;
-    fn from_str(word: &str) -> Result<Self, Self::Err> {
-        match word {
-            "controller" => Ok(Self::Controller),
-            "worker" => Ok(Self::Worker),
-            "both" => Ok(Self::Both),
-            _ => Err("--kind takes controller, worker, or both"),
+/// What runs on a machine with full access. Each is set on its own, and the hub holds both with the machine's access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkSwitches {
+    /// Run threads on this machine: it hosts projects and starts the user's threads in its checkouts.
+    pub run_threads: bool,
+    /// Take work from agents on other machines: their agents delegate tasks to it and read its threads.
+    pub take_work: bool,
+}
+
+impl WorkSwitches {
+    /// As a machine starts, before anyone chose.
+    pub const BOTH: Self = Self { run_threads: true, take_work: true };
+    /// The machine starts no agent turn.
+    pub const NEITHER: Self = Self { run_threads: false, take_work: false };
+
+    /// Said beside a machine's access, as in "Full access · runs threads".
+    pub fn said(self) -> &'static str {
+        match (self.run_threads, self.take_work) {
+            (true, true) => "runs threads, takes work from agents",
+            (true, false) => "runs threads",
+            (false, true) => "takes work from agents",
+            (false, false) => "runs no work",
         }
     }
 }
 
-impl MachineKind {
-    pub fn is_both(&self) -> bool {
-        *self == Self::Both
+pub const RUN_THREADS: &str = "Run threads on this machine";
+pub const TAKE_WORK: &str = "Take work from agents on other machines";
+
+impl MachineAccess {
+    /// A machine in no group, as it is until its user chooses otherwise.
+    pub const STANDALONE: Self = Self::Full(WorkSwitches::BOTH);
+
+    pub fn has_full_access(self) -> bool {
+        matches!(self, Self::Full(_))
+    }
+
+    /// What runs on the machine itself. One with limited access runs no thread of the user's and always takes the
+    /// work agents delegate, so giving it full access with these changes nothing that runs there.
+    pub fn work(self) -> WorkSwitches {
+        match self {
+            Self::Limited => WorkSwitches { run_threads: false, take_work: true },
+            Self::Full(switches) => switches,
+        }
+    }
+
+    /// Whether it hosts projects and starts the user's threads.
+    pub fn runs_threads(self) -> bool {
+        self.work().run_threads
+    }
+
+    /// Whether the agents of other machines may be offered it, delegate a task to it and read its threads.
+    pub fn takes_agents_work(self) -> bool {
+        self.work().take_work
+    }
+
+    /// Whether it starts any agent turn at all.
+    pub fn runs_agents(self) -> bool {
+        self.runs_threads() || self.takes_agents_work()
+    }
+
+    /// Limited or full alone, which is what an invitation, a request and an approval have to agree on. The work
+    /// switches of a machine with full access are its own to ask for and the approver's to change.
+    pub fn same_access(self, other: Self) -> bool {
+        self.has_full_access() == other.has_full_access()
+    }
+
+    /// As every surface names it at the start of a line.
+    pub fn title(self) -> &'static str {
+        if self.has_full_access() { "Full access" } else { "Limited access" }
+    }
+
+    /// As it is named inside a sentence.
+    pub fn name(self) -> &'static str {
+        if self.has_full_access() { "full access" } else { "limited access" }
+    }
+
+    /// With the work switches of a machine with full access, as in "Full access · runs threads".
+    pub fn described(self) -> String {
+        match self {
+            Self::Limited => self.title().to_owned(),
+            Self::Full(switches) => format!("{} · {}", self.title(), switches.said()),
+        }
+    }
+}
+
+/// Whether agents on a machine with `own` access may work on one with `there`: are offered it, delegate a task to it
+/// and read a thread on it. Nothing else decides it, and nothing is set for a pair of machines.
+pub fn agents_may_work(own: MachineAccess, there: MachineAccess) -> Result<(), NoAgentWork> {
+    if !own.has_full_access() {
+        Err(NoAgentWork::FromLimited)
+    } else if !there.takes_agents_work() {
+        Err(NoAgentWork::TakesNone)
+    } else {
+        Ok(())
+    }
+}
+
+/// What stood in the way of an agent's work on another machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoAgentWork {
+    /// The agent's own machine has limited access, so it sends no work, whatever machine is named.
+    FromLimited,
+    /// The other machine takes no work from agents on other machines.
+    TakesNone,
+}
+
+/// The access a command line asks for: `limited` or `full`, then `--run-threads on|off` and `--take-work on|off` in
+/// either order, each at most once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccessAsked {
+    full: bool,
+    run_threads: Option<bool>,
+    take_work: Option<bool>,
+}
+
+pub const ACCESS_WORDS: &str = "access is limited or full, and full takes --run-threads on|off and --take-work on|off";
+
+impl AccessAsked {
+    /// Takes the work switches and what each is set to out of a command line, wherever they stand, and leaves the
+    /// rest in order. [`Self::read`] refuses what it takes where no access is named to go with it.
+    pub fn switches<'a>(args: &[&'a str]) -> (Vec<&'a str>, Vec<&'a str>) {
+        let (mut rest, mut switches) = (Vec::new(), Vec::new());
+        let mut args = args.iter().copied();
+        while let Some(arg) = args.next() {
+            if matches!(arg, "--run-threads" | "--take-work") {
+                switches.push(arg);
+                switches.extend(args.next());
+            } else {
+                rest.push(arg);
+            }
+        }
+        (rest, switches)
+    }
+
+    pub fn read(access: &str, switches: &[&str]) -> Result<Self, String> {
+        let full = match access {
+            "limited" => false,
+            "full" => true,
+            "worker" | "controller" | "both" => return Err(removed_word(access).to_owned()),
+            _ => return Err(ACCESS_WORDS.to_owned()),
+        };
+        let mut asked = Self { full, run_threads: None, take_work: None };
+        for pair in switches.chunks(2) {
+            let (switch, on) = match pair {
+                ["--run-threads", on] => (&mut asked.run_threads, on),
+                ["--take-work", on] => (&mut asked.take_work, on),
+                _ => return Err(ACCESS_WORDS.to_owned()),
+            };
+            let on = match *on {
+                "on" => true,
+                "off" => false,
+                _ => return Err(ACCESS_WORDS.to_owned()),
+            };
+            if switch.replace(on).is_some() || !full {
+                return Err(ACCESS_WORDS.to_owned());
+            }
+        }
+        Ok(asked)
+    }
+
+    /// Whether it leaves a work switch of full access for [`Self::settle`] to fill in.
+    pub fn leaves_a_switch(&self) -> bool {
+        self.full && (self.run_threads.is_none() || self.take_work.is_none())
+    }
+
+    /// With `unnamed` for each work switch the command line did not name.
+    pub fn settle(self, unnamed: WorkSwitches) -> MachineAccess {
+        match self.full {
+            false => MachineAccess::Limited,
+            true => MachineAccess::Full(WorkSwitches {
+                run_threads: self.run_threads.unwrap_or(unnamed.run_threads),
+                take_work: self.take_work.unwrap_or(unnamed.take_work),
+            }),
+        }
+    }
+}
+
+/// The one line that refuses a word from before access took the place of a machine's kind, naming what to write now.
+pub fn removed_word(word: &str) -> &'static str {
+    match word {
+        "worker" => "worker is now limited",
+        "controller" => "controller is now full --run-threads off --take-work off",
+        "both" => "both is now full",
+        _ => "--kind is now --access limited|full, with --run-threads on|off and --take-work on|off for full",
     }
 }
 
@@ -620,8 +802,7 @@ pub struct Member {
     /// Empty when no address is known.
     pub addresses: Vec<SocketAddr>,
     /// As the hub last gave it.
-    #[serde(default, skip_serializing_if = "MachineKind::is_both")]
-    pub kind: MachineKind,
+    pub access: MachineAccess,
     /// Here alone: a member still, linked to by nothing of this machine's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub off: bool,
@@ -664,8 +845,8 @@ pub struct UnusedCode {
     /// Unique among this daemon's codes while it runs.
     pub id: u64,
     pub name: String,
-    #[serde(default)]
-    pub kind: MachineKind,
+    /// What the code grants the machine that pairs with it.
+    pub access: MachineAccess,
     /// Seconds since the Unix epoch.
     pub expires: u64,
 }
@@ -694,7 +875,8 @@ pub struct PhoneCode {
     pub expires: u64,
 }
 
-/// What a machine tells an app of its own, and a full member that asks, about the phones that work through its daemon.
+/// What a machine tells an app of its own, and a member with full access that asks, about the phones that work through
+/// its daemon.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Phones {
     /// In the order they were paired.
@@ -703,26 +885,33 @@ pub struct Phones {
     pub codes: Vec<PhoneCode>,
 }
 
-/// A request from a device on this user's Tailscale account. A group shares it only with full members.
+/// A request from a device on this user's Tailscale account. A group shares it only with members that have full access.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingRequest {
     pub id: u32,
     pub name: String,
-    /// When present, the caller wants this machine to join its group in the given role.
-    pub joining_as: Option<MachineKind>,
-    /// The requested role. A direct CLI join without `--kind` leaves the choice to the approver.
-    pub requested: Option<MachineKind>,
-    pub approved: Option<MachineKind>,
+    /// When present, the caller wants this machine to join its group with this access.
+    pub joining_as: Option<MachineAccess>,
+    /// What the caller asks for, with the work switches it has. A direct CLI join without `--access` leaves the choice
+    /// to the approver.
+    pub requested: Option<MachineAccess>,
+    pub approved: Option<MachineAccess>,
     pub expires: u64,
 }
 
 impl PairingRequest {
-    /// What approving it did, where the approval named `kind` for the caller. An invitation into the caller's group
-    /// leaves that role as the caller's own, and what was accepted is the role offered here.
-    pub fn approved_as(&self, kind: MachineKind) -> String {
+    /// What approving it grants where the approver chose nothing: what it asked for, and limited access where it asked
+    /// for nothing. An invitation into the caller's group offers nothing to choose, since the caller keeps its own.
+    pub fn asked(&self) -> MachineAccess {
+        self.requested.unwrap_or(MachineAccess::Limited)
+    }
+
+    /// What approving it did, where the approval named `access` for the caller. An invitation into the caller's group
+    /// leaves the caller's access its own, and what was accepted is the access offered here.
+    pub fn approved_as(&self, access: MachineAccess) -> String {
         match self.joining_as {
-            Some(role) => format!("Approved joining as {role:?}."),
-            None => format!("Approved as {kind:?}."),
+            Some(offered) => format!("Approved joining with {}.", offered.described().to_lowercase()),
+            None => format!("Approved with {}.", access.described().to_lowercase()),
         }
     }
 }
@@ -732,9 +921,9 @@ impl PairingRequest {
 pub struct PairingPreview {
     pub peer: [u8; 32],
     pub name: String,
-    pub kind: MachineKind,
-    /// A code grants this role to the machine that redeems it.
-    pub invited_as: Option<MachineKind>,
+    pub access: MachineAccess,
+    /// A code grants this access to the machine that redeems it.
+    pub invited_as: Option<MachineAccess>,
     pub group: Option<GroupPreview>,
     pub local_group: Option<[u8; 16]>,
     pub address: SocketAddr,
@@ -764,9 +953,10 @@ pub struct PairingPlan {
     pub preview: PairingPreview,
     pub code: Option<PairingCode>,
     pub goal: PairingGoal,
-    pub kind: MachineKind,
-    /// When this machine invites the other one, this is the role it grants.
-    pub invitee: MachineKind,
+    /// This machine's own: what it asks for where it joins, and what it has where it invites.
+    pub access: MachineAccess,
+    /// When this machine invites the other one, this is the access it grants.
+    pub invitee: MachineAccess,
     /// Explicit consent to enable local network listening on this machine.
     pub lan: bool,
 }
@@ -776,13 +966,14 @@ impl PairingPlan {
         matches!(self.goal, PairingGoal::FormHere | PairingGoal::Add)
     }
 
-    pub fn peer_kind(&self) -> MachineKind {
-        if self.inviting() { self.invitee } else { self.preview.kind }
+    pub fn peer_access(&self) -> MachineAccess {
+        if self.inviting() { self.invitee } else { self.preview.access }
     }
 
-    /// Adding a member keeps this machine as it is. An outgoing controller needs no new listener unless it is the hub.
+    /// Adding a member keeps this machine as it is. A machine that runs no work needs no new listener unless it is the
+    /// hub: it opens every connection itself.
     pub fn needs_listener(&self) -> bool {
-        self.goal != PairingGoal::Add && (self.goal == PairingGoal::FormHere || self.kind != MachineKind::Controller)
+        self.goal != PairingGoal::Add && (self.goal == PairingGoal::FormHere || self.access.runs_agents())
     }
 }
 
@@ -820,13 +1011,13 @@ pub const CODE_LABEL: &str = "lithium pairing code v1";
 
 pub const PROLOGUE: &str = "lithium link";
 
-pub const PAIRING: u8 = 0x31;
+pub const PAIRING: u8 = 0x41;
 
-pub const LINK: u8 = 0x52;
+pub const LINK: u8 = 0x62;
 
-pub const TAILNET_PAIRING: u8 = 0x33;
+pub const TAILNET_PAIRING: u8 = 0x43;
 
-pub const GROUP: u8 = 0x36;
+pub const GROUP: u8 = 0x46;
 
 pub const PHONE_PAIRING: u8 = 0x17;
 
@@ -834,9 +1025,10 @@ pub const PHONE: u8 = 0x18;
 
 pub const PHONE_LEAVING: u8 = 0x19;
 
-/// What a daemon from before the hub decided kinds opens a group exchange with. It is read only far enough to name
-/// the member that needs updating.
-pub const GROUP_BEFORE_KINDS: u8 = 0x14;
+/// What a daemon of an earlier Lithium opens a group exchange with: from before the hub decided what each machine is,
+/// and from before access took the place of a machine's kind. Each is read only far enough to name the member that
+/// needs updating.
+pub const GROUP_BEFORE: [u8; 2] = [0x14, 0x36];
 
 /// Sent by a caller pairing over Tailscale that listens nowhere it could be dialed back at.
 pub const JOIN: u8 = 0;

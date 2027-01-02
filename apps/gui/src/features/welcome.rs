@@ -106,7 +106,7 @@ impl Welcome {
             covered: false,
             any_project: snapshot.any_project(),
             any_thread: snapshot.list().threads.keys().any(|at| at.machine == Machine::HERE),
-            controller: snapshot.roster().is_controller(Machine::HERE),
+            runs_no_work: snapshot.roster().runs_no_work(Machine::HERE),
             accounts: offer.as_ref().map(|offer| &offer.accounts[..]),
         };
         let begins = first.begins();

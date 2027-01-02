@@ -155,7 +155,7 @@ fn propose(caller: Caller, args: Map<String, Value>) -> CallFuture {
         let mut destination = None;
         if let Some(machine) = target {
             machines
-                .agent_work(&machine)
+                .agents_may_work(&machine)
                 .map_err(failed)?
                 .map_err(|_| failed("This machine cannot start work there.".into()))?;
             let matches = view

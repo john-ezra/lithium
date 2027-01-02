@@ -317,7 +317,7 @@ impl Thread {
 
     #[cfg(test)]
     fn seated(stored: StoredThread, store: Store, seated: Seated, seating: Seating, list: ListSender) -> Self {
-        let standing = watch::channel(Standing::default()).1;
+        let standing = watch::channel(Standing::STANDALONE).1;
         Self::start_with(stored, store, seated, seating, list, None, Natives::none(), standing, false)
     }
 
@@ -429,7 +429,7 @@ impl Thread {
     /// the user, nothing of it is in the thread. A thread deleted, or whose daemon is stopping, takes nothing and says
     /// nothing here, as its clients are told of that otherwise. Returns, of a message new to the thread, how it joined.
     pub fn send(&self, sent: SentMessage) -> Result<Option<Sent>, String> {
-        self.standing.borrow().require_work()?;
+        self.standing.borrow().require_agents()?;
         // Another agent than the thread's may run where the thread's may not.
         if sent.unattended || sent.agent.as_ref().is_none_or(|agent| *agent == self.record.peek().log.thread().agent) {
             self.attendance.lock().state.require()?;
@@ -489,7 +489,7 @@ impl Thread {
 
     /// Takes up `run`, which failed in `turn`, as `resumed` says, where nothing has run in the thread since.
     pub(crate) fn resume_run(&self, turn: ItemId, resumed: Resumed, run: RecordedRun) -> Result<At, String> {
-        self.standing.borrow().require_work()?;
+        self.standing.borrow().require_agents()?;
         self.attendance.lock().state.require()?;
         let folder = self.folder();
         if !Path::new(&folder).is_dir() {
@@ -931,8 +931,9 @@ async fn answer(
             seats.work_elsewhere();
             folder = stands;
         }
-        // Finish a running turn through a role or provider change, but keep queued messages on disk until work resumes.
-        let works = standing.borrow_and_update().takes_work();
+        // Finish a running turn through a change of work switches or provider, but keep queued messages on disk until
+        // work resumes.
+        let works = standing.borrow_and_update().runs_agents();
         let goes_on = works.then(|| record.goes_on()).flatten();
         let next = record.first_to_answer(seats.state().removed()).map(|message| (seats.wanted(&message), message));
         let ready = works && next.as_ref().is_some_and(|(wanted, _)| seats.ready(*wanted));
@@ -943,7 +944,7 @@ async fn answer(
             Ok(()) = standing.changed() => continue,
             opening = async { goes_on.expect("a turn goes on") }, if goes_on.is_some() => (seats.seated_on(), opening),
             Some(RewindRequest { rewind: asked, said }) = rewinds.recv() => {
-                if let Err(reason) = standing.borrow().require_work().and_then(|_| seats.state().require()) {
+                if let Err(reason) = standing.borrow().require_agents().and_then(|_| seats.state().require()) {
                     let _ = said.send(Err(reason));
                     continue;
                 }

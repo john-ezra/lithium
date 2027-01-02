@@ -1,11 +1,11 @@
-//! Listening and pairing are shared by all kinds. Load the kind before resuming stored threads,
+//! Listening and pairing are the same whatever a machine's access. Load its access before resuming stored threads,
 //! even when the machine has no listener.
 
 use super::files::Own;
 use super::roster::Roster;
 use super::{Bound, ListenAddress, Machines, files, lock};
 use crate::tailscale;
-use lithium_protocol::machines::{MachineKind, MachinesAnswer, PairingGoal, PairingPlan, ReachableBy, SHARED_PORT};
+use lithium_protocol::machines::{MachineAccess, MachinesAnswer, PairingGoal, PairingPlan, ReachableBy, SHARED_PORT};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,20 +21,21 @@ const ADDRESSES_CHECKED_EVERY: Duration = Duration::from_secs(60);
 
 /// What is in force of [`Own`]. `by` is `None` where it was never set and the daemon was started with no place to
 /// listen.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Standing {
-    pub needs_kind: bool,
-    pub kind: MachineKind,
+    /// A service installed afresh listens nowhere until its user first chooses its access.
+    pub needs_access: bool,
+    pub access: MachineAccess,
     pub by: Option<ReachableBy>,
     pub lan: Option<bool>,
 }
 
 enum Change {
-    Kind(MachineKind),
+    Access(MachineAccess),
     SetupPairing,
     By(ReachableBy),
     Lan(bool),
-    Pair { kind: MachineKind, serve: bool, tailnet: Option<ReachableBy>, lan: bool, ready: Reserved },
+    Pair { access: MachineAccess, serve: bool, tailnet: Option<ReachableBy>, lan: bool, ready: Reserved },
 }
 
 type ReachableRequest = (Change, oneshot::Sender<Result<(), String>>);
@@ -71,10 +72,10 @@ impl ReachableSetting {
     pub(super) fn load(directory: &std::path::Path) -> Self {
         let initial = initial(directory).unwrap_or_else(|error| {
             eprintln!("lithiumd: cannot read machine settings, leaving work and listening disabled: {error}");
-            Some(Own { kind: MachineKind::Controller, closed: true, ..Own::default() })
+            Some(Own::UNREADABLE)
         });
-        let kind = initial.unwrap_or_default().kind;
-        let standing = watch::channel(Standing { kind, ..Standing::default() }).0;
+        let access = initial.unwrap_or(Own::FRESH).access;
+        let standing = watch::channel(Standing { needs_access: false, access, by: None, lan: None }).0;
         let (asks, asked) = mpsc::unbounded_channel();
         let in_force = AtomicBool::new(false);
         Self { initial, standing, asks, asked: Mutex::new(Some(asked)), in_force, opening: Arc::default() }
@@ -90,26 +91,26 @@ struct Listeners {
 impl Listeners {
     /// Explicit addresses and services set up before the LAN option keep their default Tailscale policy.
     /// Choosing local networking alone never authorizes pairing without a code.
-    fn standing(&self, kept: Own, needs_kind: bool) -> Standing {
+    fn standing(&self, kept: Own, needs_access: bool) -> Standing {
         let lan = configurable(&self.named).then_some(kept.lan.unwrap_or(false));
         let by = kept.by.or_else(|| {
-            if kept.closed || needs_kind {
+            if kept.closed || needs_access {
                 None
             } else if lan == Some(true) {
                 Some(ReachableBy::Code)
-            } else if lan.is_none() || kept.lan.is_none() && self.named == [ListenAddress::TailscaleAfterKind] {
+            } else if lan.is_none() || kept.lan.is_none() && self.named == [ListenAddress::TailscaleAfterAccess] {
                 Some(ReachableBy::Tailscale)
             } else {
                 None
             }
         });
-        Standing { needs_kind, kind: kept.kind, by, lan }
+        Standing { needs_access, access: kept.access, by, lan }
     }
 
     fn for_pairing(
         &self,
         current: Standing,
-        kind: MachineKind,
+        access: MachineAccess,
         serve: bool,
         tailnet: Option<ReachableBy>,
         lan: bool,
@@ -117,7 +118,7 @@ impl Listeners {
         if self.kept.closed && !configurable(&self.named) {
             return Err("Incoming connections are off. Enable them in Settings > This machine > Connection & startup before hosting work or becoming the hub.".into());
         }
-        let mut kept = Own { kind, closed: false, ..self.kept };
+        let mut kept = Own { access, closed: false, ..self.kept };
         if lan {
             if tailnet.is_some() || !configurable(&self.named) {
                 return Err("Local network listening cannot be enabled for this pairing.".into());
@@ -140,9 +141,9 @@ impl Listeners {
 }
 
 impl Own {
-    // First-time group setup can turn on listening. Subsequent role changes only change work.
-    fn choosing(mut self, kind: MachineKind, setup: bool) -> Self {
-        self.kind = kind;
+    // First-time group setup can turn on listening. Later changes of access only change work.
+    fn choosing(mut self, access: MachineAccess, setup: bool) -> Self {
+        self.access = access;
         if setup {
             self.closed = false;
             if self.by.is_none() && tailscale::installed() {
@@ -153,9 +154,9 @@ impl Own {
     }
 }
 
-// The service supplies TailscaleAfterKind in the absence of an explicit LITHIUM_LISTEN.
+// The service supplies TailscaleAfterAccess in the absence of an explicit LITHIUM_LISTEN.
 fn configurable(named: &[ListenAddress]) -> bool {
-    matches!(named, [] | [ListenAddress::TailscaleAfterKind | ListenAddress::TailscalePreview])
+    matches!(named, [] | [ListenAddress::TailscaleAfterAccess | ListenAddress::TailscalePreview])
 }
 
 pub(super) fn places(named: &[ListenAddress], lan: bool) -> Vec<ListenAddress> {
@@ -169,27 +170,31 @@ pub(super) fn places(named: &[ListenAddress], lan: bool) -> Vec<ListenAddress> {
     }
 }
 
-pub(crate) fn install_kind(kind: MachineKind) -> Result<(), String> {
+/// For a service installed with the access its machine starts with. `asked` is given the work switches the machine
+/// has, for those the command line did not name.
+pub(crate) fn install_access(asked: lithium_protocol::machines::AccessAsked) -> Result<(), String> {
     let home = lithium_protocol::Home::of_this_user().map_err(|error| error.to_string())?;
     let directory = home.userdata().join("machines");
     let saved = files::read_reachable(&directory).map_err(|error| error.to_string())?;
-    let own = saved.unwrap_or_default().choosing(kind, saved.is_none_or(|own| own.closed));
+    let kept = saved.unwrap_or(Own::FRESH);
+    let own = kept.choosing(asked.settle(kept.access.work()), saved.is_none_or(|own| own.closed));
     lithium_protocol::private_folder()
         .recursive(true)
         .create(&directory)
         .and_then(|()| files::write_reachable(&directory, own))
-        .map_err(|error| format!("cannot keep this machine's kind: {error}"))
+        .map_err(|error| format!("cannot keep this machine's access: {error}"))
 }
 
 fn initial(directory: &std::path::Path) -> std::io::Result<Option<Own>> {
     if let Some(own) = files::read_reachable(directory)? {
         return Ok(Some(own));
     }
-    // Before kinds, a service could already be listening. Membership alone does not mean it was.
+    // Before a machine kept anything of itself, a service could already be listening. Membership alone does not mean
+    // it was.
     let Some(key) = files::read_key(directory)? else { return Ok(None) };
     let roster = files::read_group(directory)?;
     let listened = roster.of(&key.public()).is_some_and(|kept| !kept.entry.listens.at.is_empty());
-    Ok(listened.then(Own::default))
+    Ok(listened.then_some(Own::FRESH))
 }
 
 pub(crate) fn stored_reachability() -> Result<Option<Own>, String> {
@@ -207,14 +212,14 @@ impl Machines {
         self.work.listening(serve);
         let kept = self.reachable.initial;
         // Older services and explicit addresses already opted into listening.
-        let needs_kind = match kept {
+        let needs_access = match kept {
             Some(own) => own.closed,
             None => configurable(&named),
         };
-        let mut kept = kept.unwrap_or_default();
-        kept.kind = self.standing().kind;
+        let mut kept = kept.unwrap_or(Own::FRESH);
+        kept.access = self.standing().access;
         let mut listeners = Listeners { named, kept, running: JoinSet::new() };
-        let standing = listeners.standing(kept, needs_kind);
+        let standing = listeners.standing(kept, needs_access);
         self.reachable.standing.send_replace(standing);
         self.reachable.in_force.store(true, Ordering::Relaxed);
         let opening = self.reachable.opening.clone().try_lock_owned();
@@ -242,14 +247,15 @@ impl Machines {
         }
     }
 
-    pub(super) fn apply_kind(&self, roster: &Roster, own: super::PublicKey) {
-        if let Some(kind) = roster.kind_of(own) {
+    /// In a group, a machine is what the hub last gave it, whatever it kept of itself.
+    pub(super) fn apply_access(&self, roster: &Roster, own: super::PublicKey) {
+        if let Some(access) = roster.access_of(own) {
             self.reachable.standing.send_if_modified(|current| {
-                if current.kind == kind && !current.needs_kind {
+                if current.access == access && !current.needs_access {
                     return false;
                 }
-                current.kind = kind;
-                current.needs_kind = false;
+                current.access = access;
+                current.needs_access = false;
                 true
             });
         }
@@ -257,6 +263,12 @@ impl Machines {
 
     pub(crate) fn standing(&self) -> Standing {
         *self.reachable.standing.borrow()
+    }
+
+    /// This machine's access as its group's hub last gave it, where it is in one.
+    fn granted(&self) -> Option<MachineAccess> {
+        let own = files::read_key(&self.directory).ok()??.public();
+        self.roster().ok()?.access_of(own)
     }
 
     pub(crate) fn reachability(&self) -> (Standing, Vec<SocketAddr>) {
@@ -294,8 +306,8 @@ impl Machines {
     }
 
     pub(super) fn reachability_answer(&self) -> MachinesAnswer {
-        let (Standing { needs_kind, kind, by, lan }, listening) = self.reachability();
-        MachinesAnswer::Reachability { needs_kind, kind, by, lan, listening }
+        let (Standing { needs_access, access, by, lan }, listening) = self.reachability();
+        MachinesAnswer::Reachability { needs_access, access, by, lan, listening }
     }
 
     pub(super) async fn set_reachability(&self, by: ReachableBy) -> Result<MachinesAnswer, String> {
@@ -308,8 +320,8 @@ impl Machines {
         Ok(self.reachability_answer())
     }
 
-    pub(super) async fn set_own_kind(&self, kind: MachineKind) -> Result<(), String> {
-        self.change_own(Change::Kind(kind)).await
+    pub(super) async fn set_own_access(&self, access: MachineAccess) -> Result<(), String> {
+        self.change_own(Change::Access(access)).await
     }
 
     pub(super) async fn setup_pairing(&self) -> Result<(), String> {
@@ -333,8 +345,9 @@ impl Machines {
             if plan.lan {
                 return Err("Local network access cannot be enabled for this pairing.".into());
             }
-            // Rewriting an unchanged controller would erase a legacy opt-out that overrides configured addresses.
-            if plan.goal == PairingGoal::Add || self.standing().kind == plan.kind {
+            // Rewriting a machine whose access stays as it is would erase a legacy opt-out that overrides configured
+            // addresses.
+            if plan.goal == PairingGoal::Add || self.standing().access == plan.access {
                 return Ok(None);
             }
         }
@@ -344,7 +357,8 @@ impl Machines {
             ReachableBy::Tailscale
         });
         let (ready, reserved) = oneshot::channel();
-        let applied = self.request_change(Change::Pair { kind: plan.kind, serve, tailnet, lan: plan.lan, ready })?;
+        let pairing = Change::Pair { access: plan.access, serve, tailnet, lan: plan.lan, ready };
+        let applied = self.request_change(pairing)?;
         let Ok((listening, accept)) = reserved.await else {
             applied.await.map_err(|_| NOT_SERVING)??;
             return Err(NOT_SERVING.into());
@@ -388,10 +402,10 @@ impl Machines {
             return Ok(());
         }
         let (standing, listening) = self.reachability();
-        // A hub that has admitted nobody yet may hold no entry of its own, and nobody else can give it a kind.
+        // A hub that has admitted nobody yet may hold no entry of its own, and nobody else can give it its access.
         if roster.hub() == Some(own) && roster.of(&own).is_none() {
             roster.identify_self(own, "");
-            roster.is_kind(own, standing.kind);
+            roster.grant(own, standing.access);
         }
         roster.listens_at(own, listening);
         Ok(())
@@ -403,16 +417,16 @@ impl Machines {
     }
 
     async fn put_in_force(self: &Arc<Self>, listeners: &mut Listeners, change: Change) -> Result<(), String> {
-        listeners.kept.kind = self.standing().kind;
+        listeners.kept.access = self.standing().access;
         let requires_listener = matches!(change, Change::By(_) | Change::Pair { serve: true, .. });
         let mut reserve = None;
         let kept = match change {
-            Change::Kind(kind) => listeners.kept.choosing(kind, self.standing().needs_kind),
-            Change::SetupPairing => listeners.kept.choosing(listeners.kept.kind, true),
+            Change::Access(access) => listeners.kept.choosing(access, self.standing().needs_access),
+            Change::SetupPairing => listeners.kept.choosing(listeners.kept.access, true),
             Change::By(by) => Own { by: Some(by), closed: false, ..listeners.kept },
-            Change::Pair { kind, serve, tailnet, lan, ready } => {
+            Change::Pair { access, serve, tailnet, lan, ready } => {
                 reserve = Some(ready);
-                listeners.for_pairing(self.standing(), kind, serve, tailnet, lan)?
+                listeners.for_pairing(self.standing(), access, serve, tailnet, lan)?
             }
             Change::Lan(lan) => {
                 if !configurable(&listeners.named) {
@@ -452,9 +466,13 @@ impl Machines {
         } else {
             Ok(())
         };
+        // Whoever approved a pairing may have changed the work switches this machine asked for, and the group it has
+        // joined by now says which it has.
+        let access = self.granted().unwrap_or(kept.access);
+        let (kept, standing) = (Own { access, ..kept }, Standing { access, ..standing });
         if let Err(why) = decision.and_then(|()| {
             files::write_reachable(&self.directory, kept)
-                .map_err(|error| format!("cannot keep this machine's kind and how it can be reached: {error}"))
+                .map_err(|error| format!("cannot keep this machine's access and how it can be reached: {error}"))
         }) {
             if !reserved.is_empty() {
                 drop(reserved);

@@ -296,7 +296,7 @@ impl Daemon {
             subscriptions,
             &agents,
             list.clone(),
-            machines.standing().takes_work(),
+            machines.standing().runs_agents(),
             || {
                 let mut used: HashSet<_> = history.iter().map(|loaded| loaded.thread.agent.clone()).collect();
                 used.extend(remembered.choices().into_keys());
@@ -369,7 +369,7 @@ impl Daemon {
         }
         let loaded: Vec<Arc<Thread>> = threads.values().map(|served: &ServedThread| served.thread.clone()).collect();
         drop(threads);
-        tokio::spawn(relist_as_kind_changes(projects.clone(), machines.follow_reachability()));
+        tokio::spawn(relist_as_hosting_changes(projects.clone(), machines.follow_reachability()));
         let listing = |agent: String| -> ListFuture { Box::pin(agents.models(agent)) };
         crate::delegation::resume(&store, &machines, &loaded, &listing);
         let terminals = ThreadTerminals::new(terminals, Histories::in_userdata(&store.home().userdata()));
@@ -434,7 +434,7 @@ impl Daemon {
         let send_id = match &making {
             Start::Thread(start, _) => start.send_id,
             Start::Fork { send_id, .. } => {
-                self.machines.standing().require_host()?;
+                self.machines.standing().require_threads()?;
                 *send_id
             }
         };
@@ -487,7 +487,7 @@ impl Daemon {
         under_way: &Arc<PendingStart>,
         asked_by: AskedBy,
     ) -> Result<Arc<Thread>, String> {
-        self.machines.standing().require_work()?;
+        self.machines.standing().require_agents()?;
         let request::Start { agent, selection, folder, worktree, first, send_id } = start;
         let (agent, folder, worktree, first) = (agent.as_deref(), folder.as_str(), worktree.as_ref(), first.as_deref());
         let default = if agent.is_none() { self.agents.first().map(|agent| self.preferred_agent(agent)) } else { None };
@@ -511,7 +511,7 @@ impl Daemon {
             // A library comparison already has an isolated folder. Starting a
             // conversation there must not add a permanent project per conflict.
             false if self.machines.is_library_merge(&folder) => {
-                self.machines.standing().require_host()?;
+                self.machines.standing().require_threads()?;
                 (self.scratch.project(&self.git, &self.projects).await?.0.id, folder, None)
             }
             false => (self.project_of(folder.clone()).await?, folder, worktree),
@@ -675,7 +675,7 @@ impl Daemon {
         prompt: String,
         relay: Option<Relay>,
     ) -> Result<Option<Arc<Thread>>, String> {
-        self.machines.standing().require_work()?;
+        self.machines.standing().require_agents()?;
         // Named as the task names the message it begins with, where it names one.
         let ids = SendId::new().and_then(|start| Ok((start, task.child_message.map_or_else(SendId::new, Ok)?)));
         let (start, message) = ids.map_err(|error| format!("the daemon cannot name the child's start: {error}"))?;
@@ -810,7 +810,7 @@ impl Daemon {
     /// A thread whose project already has that folder was left partly moved by an earlier turning, which this ends.
     /// Threads moved before an error stay moved.
     pub(crate) async fn project_from_thread(&self, id: ThreadId) -> Result<At, String> {
-        self.machines.standing().require_host()?;
+        self.machines.standing().require_threads()?;
         let stands = |thread: &Thread| {
             let held = thread.hold_summary()?;
             let summary = held.summary();
@@ -1435,10 +1435,10 @@ impl Daemon {
     }
 }
 
-async fn relist_as_kind_changes(projects: Arc<Projects>, mut standing: watch::Receiver<Standing>) {
-    let mut hosts = standing.borrow_and_update().kind.is_both();
+async fn relist_as_hosting_changes(projects: Arc<Projects>, mut standing: watch::Receiver<Standing>) {
+    let mut hosts = standing.borrow_and_update().access.runs_threads();
     while standing.changed().await.is_ok() {
-        let now = standing.borrow_and_update().kind.is_both();
+        let now = standing.borrow_and_update().access.runs_threads();
         if std::mem::replace(&mut hosts, now) != now {
             projects.relist();
         }

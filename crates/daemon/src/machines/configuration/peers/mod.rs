@@ -13,7 +13,6 @@ use crate::machines::library::{INSTRUCTIONS, Offer, Packet, Partner, Profile, Pu
 use crate::machines::{files::read_key, noise};
 use crate::thread::ListChange;
 use lithium_protocol::configuration::{AgentFolder, LibraryItem, PeerPlan, PeerUpdates};
-use lithium_protocol::machines::MachineKind;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -136,7 +135,7 @@ impl Configuration {
         Some(Box::new(PeerUpdates {
             shared_skills,
             plan: settings.peers.as_ref().map(|approval| approval.plan.clone()),
-            worker: machines.standing().kind == MachineKind::Worker,
+            limited: !machines.standing().access.has_full_access(),
             status: status.to_owned(),
             issues: round.issues,
             conflicts: round.conflicts,
@@ -157,7 +156,7 @@ impl Configuration {
             return Round::default();
         };
         let mut plan = approval.plan.clone();
-        plan.receive_only |= machines.standing().kind == MachineKind::Worker;
+        plan.receive_only |= !machines.standing().access.has_full_access();
         let mut profile = Profile {
             plan,
             instructions: settings.instructions.is_some(),

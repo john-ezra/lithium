@@ -1095,7 +1095,7 @@ impl Page {
             unplaced: new.folder.is_empty(),
             awaiting: facts.awaiting_projects,
             project,
-            pairing: model.controller_setup(),
+            pairing: model.needs_peer(),
         })
     }
 
@@ -1176,7 +1176,7 @@ impl Page {
 
     fn shown_key(&mut self, app: &App, key: &KeyEvent, around: &mut Around) -> feature::Keyed {
         let cx = around.by(Part::MessageBox);
-        if key.matches("enter") && self.unplaced(cx.model().unsent()) && cx.model().controller_setup().is_some() {
+        if key.matches("enter") && self.unplaced(cx.model().unsent()) && cx.model().needs_peer().is_some() {
             cx.queue(Ask::Run(Command::Pair));
             return feature::Keyed::Took;
         }

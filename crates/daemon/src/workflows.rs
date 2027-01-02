@@ -270,7 +270,8 @@ impl Workflows {
         });
     }
 
-    /// For a machine that is a Worker now, which keeps nothing of the group's. A change only this machine has stays.
+    /// For a machine that has limited access now, which keeps nothing of the group's. A change only this machine has
+    /// stays.
     pub(crate) fn withdraw(&self) {
         self.change_or_say("the group's workflows cannot be removed", |held| {
             held.workflows.retain(|kept| kept.project.is_some() || kept.unsent);

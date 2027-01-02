@@ -165,9 +165,9 @@ impl Packet {
 }
 
 impl Roster {
-    /// A Worker takes the library only where a full member chose it as a recipient.
-    pub(super) fn receives_library(&self, worker: PublicKey) -> bool {
-        let id = worker.member_id();
+    /// A machine with limited access takes the library only where one with full access chose it as a recipient.
+    pub(super) fn receives_library(&self, member: PublicKey) -> bool {
+        let id = member.member_id();
         self.distribution().is_some_and(|plan| plan.enabled.contains(&id) && plan.source.as_ref() != Some(&id))
     }
 
@@ -286,10 +286,11 @@ impl Machines {
             return Err(io::Error::other("The shared library changed. Refresh the group and try again."));
         }
         let hub = roster.hub() != Some(peer);
-        // What a Worker sends is held to its kind here too, since it also answers the exchanges this hub starts.
-        let worker = hub && roster.worker(peer);
+        // What a machine with limited access sends is held to its access here too, since it also answers the
+        // exchanges this hub starts.
+        let limited = hub && roster.limited(peer);
         let reports = self.configuration.peer_status();
-        let withheld = if worker {
+        let withheld = if limited {
             !roster.receives_library(peer)
         } else {
             roster.distribution().is_some_and(|d| !d.enabled.contains(&peer.member_id()))
@@ -299,9 +300,9 @@ impl Machines {
             return Ok((Packet { publication: Some(publication), ..Packet::default() }, false));
         }
         let mut remote = remote;
-        if worker && let Some(report) = &mut remote {
+        if limited && let Some(report) = &mut remote {
             if !report.report_only() {
-                return Err(io::Error::other("A Worker cannot publish library changes."));
+                return Err(io::Error::other("A machine with limited access cannot publish library changes."));
             }
             // It can say what it holds of the library chosen for it. It offers and chooses nothing.
             if let Some(profile) = &mut report.profile {
@@ -346,7 +347,7 @@ impl Machines {
         if let Some(listing) = listing {
             changed |= reports.record(&roster, peer, opened, listing, initial, &mut packet);
         }
-        if worker {
+        if limited {
             // What the other members hold and choose is theirs to know.
             packet.directory = None;
         }

@@ -82,7 +82,7 @@ impl Links {
                 Member {
                     name: local.name.clone(),
                     addresses: entry.dialed_at(),
-                    kind: entry.kind(),
+                    access: entry.access,
                     off: local.off,
                     connected,
                     other_links,

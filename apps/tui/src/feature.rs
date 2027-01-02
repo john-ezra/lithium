@@ -321,8 +321,8 @@ impl<'a> Model<'a> {
     }
 
     /// A controller with no peers needs a machine before it can offer a project.
-    pub fn controller_setup(&self) -> Option<&MachinesListed> {
-        home::controller_setup(self.machines_listed(), &self.daemons.machines().read())
+    pub fn needs_peer(&self) -> Option<&MachinesListed> {
+        home::needs_peer(self.machines_listed(), &self.daemons.machines().read())
     }
 
     /// The models the agent lists on the page's machine, once it has listed them.

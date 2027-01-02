@@ -5,7 +5,7 @@
 use super::noise::{PrivateKey, hex, parse_hex};
 use super::phones::Kept;
 use super::roster::Roster;
-use lithium_protocol::machines::{MachineKind, ReachableBy};
+use lithium_protocol::machines::{MachineAccess, ReachableBy, WorkSwitches};
 use lithium_protocol::{decode, encode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -18,8 +18,11 @@ pub(super) const REACHABLE: &str = "reachable.json";
 const PHONES: &str = "phones.json";
 
 const VERSION: u32 = 1;
-// Earlier daemons cannot preserve hub membership.
-const GROUP_VERSION: u32 = 3;
+/// A daemon of a Lithium from before access reads none of these, so one put back over a group's file holds no group.
+const GROUP_VERSION: u32 = 4;
+/// A roster that names no machine, as that of a machine in no group, reads the same in every version since 2, and is
+/// written as that one so that a daemon of an earlier Lithium still reads it.
+const ALONE_VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 struct Identity {
@@ -87,9 +90,11 @@ pub(super) fn read_group(directory: &Path) -> io::Result<Roster> {
     let Some((version, text)) = read_text(directory, GROUP, "lithium-group")? else {
         return Ok(Roster::default());
     };
-    if !matches!(version, VERSION | 2 | GROUP_VERSION) {
-        return Err(unreadable(GROUP, format!("has unsupported group version {version}")));
-    }
+    let text = match version {
+        GROUP_VERSION => text,
+        VERSION..GROUP_VERSION => group_before_access(&text).map_err(|why| unreadable(GROUP, format!("is {why}")))?,
+        _ => return Err(unreadable(GROUP, format!("has unsupported group version {version}"))),
+    };
     let file = decode::<GroupFile>(&text).map_err(|error| unreadable(GROUP, format!("is {error}")))?;
     // Standalone machines also save a roster, for example when a model is starred.
     if file.roster.hub().is_none() && file.roster.members().next().is_some() {
@@ -104,7 +109,7 @@ pub(super) fn read_group(directory: &Path) -> io::Result<Roster> {
 pub(super) fn write_group(directory: &Path, roster: &Roster) -> io::Result<()> {
     let file = GroupFile {
         format: "lithium-group".to_owned(),
-        version: if roster.authority.is_some() { GROUP_VERSION } else { 2 },
+        version: if roster.names_no_machine() { ALONE_VERSION } else { GROUP_VERSION },
         roster: roster.clone(),
     };
     crate::store::replace(&directory.join(GROUP), &encode(&file))
@@ -128,11 +133,72 @@ pub(super) fn write_phones(directory: &Path, kept: &Kept) -> io::Result<()> {
     crate::store::replace(&directory.join(PHONES), &encode(&file))
 }
 
-/// What a machine keeps of itself: its kind, and how a machine proves itself when it pairs with this one, which is
+/// What a machine was before access took the place of its kind. Every file from then is read through this, so that
+/// what each kind did is said in one place.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum KindBefore {
+    Controller,
+    Worker,
+    Both,
+}
+
+impl KindBefore {
+    fn access(self) -> MachineAccess {
+        match self {
+            Self::Worker => MachineAccess::Limited,
+            Self::Controller => MachineAccess::Full(WorkSwitches::NEITHER),
+            Self::Both => MachineAccess::Full(WorkSwitches::BOTH),
+        }
+    }
+}
+
+/// A group's file of versions 1 to 3 as version 4 has it: each member's kind becomes its access. Those versions gave a
+/// member no kind until one was written, which meant a machine set to Both, or a controller where the machine had
+/// said that it listens nowhere, as one set to be reached by nobody did before kinds. Version 4 gives every member its
+/// access outright, and nothing is read of one that lacks it.
+fn group_before_access(text: &str) -> Result<String, String> {
+    #[derive(Deserialize)]
+    struct Kind {
+        #[serde(default = "both")]
+        is: KindBefore,
+        #[serde(default)]
+        stamp: u64,
+    }
+    #[derive(Deserialize)]
+    struct Listens {
+        #[serde(default)]
+        at: Vec<serde_json::Value>,
+        #[serde(default)]
+        stamp: u64,
+    }
+    fn both() -> KindBefore {
+        KindBefore::Both
+    }
+    let unreadable = |error: serde_json::Error| error.to_string();
+    let mut file: serde_json::Map<String, serde_json::Value> = serde_json::from_str(text).map_err(unreadable)?;
+    let members = file.get_mut("members").and_then(serde_json::Value::as_array_mut);
+    for member in members.into_iter().flatten().filter_map(serde_json::Value::as_object_mut) {
+        let kind = match member.remove("kind") {
+            Some(kind) => serde_json::from_value::<Kind>(kind).map_err(unreadable)?,
+            None => Kind { is: KindBefore::Both, stamp: 0 },
+        };
+        let listens = match member.get("listens") {
+            Some(listens) => serde_json::from_value::<Listens>(listens.clone()).map_err(unreadable)?,
+            None => Listens { at: Vec::new(), stamp: 0 },
+        };
+        let listens_nowhere = listens.stamp > 0 && listens.at.is_empty();
+        let kind = if kind.stamp == 0 && listens_nowhere { KindBefore::Controller } else { kind.is };
+        member.insert("access".to_owned(), serde_json::to_value(kind.access()).map_err(unreadable)?);
+    }
+    serde_json::to_string(&file).map_err(unreadable)
+}
+
+/// What a machine keeps of itself: its access, and how a machine proves itself when it pairs with this one, which is
 /// `None` until it is set.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Own {
-    pub kind: MachineKind,
+    pub access: MachineAccess,
     pub by: Option<ReachableBy>,
     // Absence preserves the Tailscale default of services configured before the LAN choice existed.
     pub lan: Option<bool>,
@@ -140,17 +206,38 @@ pub(crate) struct Own {
     pub closed: bool,
 }
 
-/// A daemon of a Lithium from before kinds reads version 1 alone, so one put back over this file listens nowhere.
-const REACHABLE_VERSION: u32 = 2;
+impl Own {
+    /// A machine that has kept nothing of itself yet: it works locally, and listens nowhere until its user says so.
+    pub(crate) const FRESH: Self = Self { access: MachineAccess::STANDALONE, by: None, lan: None, closed: false };
+
+    /// What a machine is held to where its own file cannot be read: it starts no agent turn and listens nowhere. In a
+    /// group, what the hub last gave it takes this place as soon as the group's file is read.
+    pub(super) const UNREADABLE: Self =
+        Self { access: MachineAccess::Full(WorkSwitches::NEITHER), by: None, lan: None, closed: true };
+}
+
+/// A daemon of a Lithium from before access reads version 2 alone, and one from before kinds version 1 alone, so one
+/// put back over this file starts no agent turn and listens nowhere.
+const REACHABLE_VERSION: u32 = 3;
 
 #[derive(Serialize, Deserialize)]
 struct ReachableFile {
     format: String,
     version: u32,
-    kind: MachineKind,
+    access: MachineAccess,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     by: Option<ReachableBy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    lan: Option<bool>,
+}
+
+/// As version 2 kept it, with the machine's kind.
+#[derive(Deserialize)]
+struct ReachableWithKind {
+    kind: KindBefore,
+    #[serde(default)]
+    by: Option<ReachableBy>,
+    #[serde(default)]
     lan: Option<bool>,
 }
 
@@ -174,12 +261,19 @@ pub(super) fn read_reachable(directory: &Path) -> io::Result<Option<Own>> {
     match version {
         REACHABLE_VERSION => {
             let file: ReachableFile = decode(&text).map_err(read)?;
-            Ok(Some(Own { kind: file.kind, by: file.by, lan: file.lan, closed: false }))
+            Ok(Some(Own { access: file.access, by: file.by, lan: file.lan, closed: false }))
         }
+        2 => {
+            let file: ReachableWithKind = decode(&text).map_err(read)?;
+            Ok(Some(Own { access: file.kind.access(), by: file.by, lan: file.lan, closed: false }))
+        }
+        // Before kinds every machine did what one set to Both did later, but one set to be reached by nobody.
         VERSION => Ok(Some(match decode::<ReachableBefore>(&text).map_err(read)?.by {
-            ReachedBefore::Nobody => Own { kind: MachineKind::Controller, closed: true, ..Own::default() },
-            ReachedBefore::Code => Own { by: Some(ReachableBy::Code), ..Own::default() },
-            ReachedBefore::Tailscale => Own { by: Some(ReachableBy::Tailscale), ..Own::default() },
+            ReachedBefore::Nobody => {
+                Own { closed: true, ..Own { access: KindBefore::Controller.access(), ..Own::FRESH } }
+            }
+            ReachedBefore::Code => Own { by: Some(ReachableBy::Code), ..Own::FRESH },
+            ReachedBefore::Tailscale => Own { by: Some(ReachableBy::Tailscale), ..Own::FRESH },
         })),
         _ => Err(unreadable(
             REACHABLE,
@@ -190,6 +284,6 @@ pub(super) fn read_reachable(directory: &Path) -> io::Result<Option<Own>> {
 
 pub(super) fn write_reachable(directory: &Path, own: Own) -> io::Result<()> {
     let format = "lithium-reachable".to_owned();
-    let file = ReachableFile { format, version: REACHABLE_VERSION, kind: own.kind, by: own.by, lan: own.lan };
+    let file = ReachableFile { format, version: REACHABLE_VERSION, access: own.access, by: own.by, lan: own.lan };
     crate::store::replace(&directory.join(REACHABLE), &encode(&file))
 }

@@ -3,7 +3,7 @@ use crate::testing::WholeList;
 use crate::testing::*;
 use lithium_client::machine::Linked;
 use lithium_protocol::Bytes;
-use lithium_protocol::machines::{MachineKind, Member};
+use lithium_protocol::machines::{MachineAccess, Member, WorkSwitches};
 use lithium_protocol::request;
 use lithium_protocol::{
     AcceptedAnswers, Answer, ClientMessage, Deleted, Failure, FileEntry, FileMatches, ForkedFrom, Found, GroupUpdate,

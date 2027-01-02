@@ -35,7 +35,8 @@ pub struct Start {
     pub send_id: SendId,
 }
 
-/// A linked agent may delegate work to a worker even though that machine cannot host a new user conversation.
+/// A linked agent may delegate work to a machine that takes it even though that machine runs none of the user's own
+/// threads.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct StartTask(pub Start);
@@ -594,8 +595,8 @@ pub struct ResizeTerminal {
 
 /// `~` names the home directory on the daemon's machine; any other path is absolute. A missing folder is made with its
 /// parents, and a path to anything but a folder is refused. A folder a project has already, links resolved, adds
-/// nothing. Answered with the id of the new project or the one that has the folder. A worker, which has no projects,
-/// keeps the folder as a checkout.
+/// nothing. Answered with the id of the new project or the one that has the folder. A machine that runs no threads,
+/// which has no projects, keeps the folder as a checkout.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddProject {
     pub folder: String,
@@ -616,7 +617,8 @@ pub struct ProjectCheckout {
 /// Only of a daemon that offers [`crate::ADD_CHECKOUT`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddCheckout {
-    /// When a Worker needs private files, the initiating full daemon approves the assignment after cloning.
+    /// When a machine with limited access needs private files, the initiating daemon, which has full access, approves
+    /// the assignment after cloning.
     /// Only of a daemon that offers [`crate::ASSIGN_CHECKOUT`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assign_to: Option<crate::MemberId>,

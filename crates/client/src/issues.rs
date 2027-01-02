@@ -471,7 +471,7 @@ impl<T: Copy + PartialEq> Issues<T> {
             Stage::Key if !self.can_connect() => Vec::new(),
             Stage::Key => vec![
                 Row::Plain("Personal API key".to_owned()),
-                Row::Said("Shared with full members only. Workers do not receive this key.".to_owned()),
+                Row::Said("Shared only with machines that have full access to the group. A machine with limited access does not receive this key.".to_owned()),
                 Row::Said(format!("Create one: {KEY_HELP}")),
                 Row::Blank,
                 Row::Key {

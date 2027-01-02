@@ -5,7 +5,7 @@ use super::hub::{Candidate, Change};
 use super::noise::{self, PublicKey, send};
 use super::roster::{MemberName, Roster, Shared};
 use super::{Machines, PAIRED_WITHIN, dial, named, review, said};
-use lithium_protocol::machines::{GroupPreview, MachineKind};
+use lithium_protocol::machines::{GroupPreview, MachineAccess};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -40,8 +40,10 @@ pub(super) fn no_reply(address: SocketAddr, check: &str) -> String {
 #[derive(Serialize, Deserialize)]
 struct Offer {
     group: Option<[u8; 16]>,
-    kind: Option<MachineKind>,
-    invitee: MachineKind,
+    /// What the sender asks to be in the group, or is in the one it has. `None` leaves it to whoever approves.
+    access: Option<MachineAccess>,
+    /// What the sender grants the other machine where it is the one that invites.
+    invitee: MachineAccess,
     name: String,
     address: Option<SocketAddr>,
     #[serde(default)]
@@ -50,8 +52,8 @@ struct Offer {
 
 #[derive(Serialize, Deserialize)]
 enum Decision {
-    // Keep the representation of Result for invitations and earlier daemons.
-    Ok(MachineKind),
+    // Keep the representation of Result, which an invitation's answer is sent as.
+    Ok(MachineAccess),
     Err(String),
     Pending(u32),
 }
@@ -63,16 +65,18 @@ async fn receive<T: for<'de> Deserialize<'de>>(
     tokio::time::timeout(PAIRED_WITHIN, noise::receive(stream, transport)).await?
 }
 
-async fn approved_role(
+/// What the other side approved. It is what this machine expected, limited or full, though whoever approved it may
+/// have changed the work switches that were asked for.
+async fn approved_access(
     stream: &mut TcpStream,
     transport: &mut snow::TransportState,
     progress: Option<super::PairingProgress>,
-    expected: Option<MachineKind>,
-) -> Result<MachineKind, String> {
+    expected: Option<MachineAccess>,
+) -> Result<MachineAccess, String> {
     let decision = receive::<Decision>(stream, transport).await.map_err(said)?.ok_or("Pairing interrupted.")?;
     let pending = matches!(decision, Decision::Pending(_));
-    let role = match decision {
-        Decision::Ok(role) => role,
+    let approved = match decision {
+        Decision::Ok(approved) => approved,
         Decision::Err(reason) => return Err(reason),
         Decision::Pending(id) => {
             let progress = progress.ok_or("Unexpected request for pairing approval.")?;
@@ -81,29 +85,29 @@ async fn approved_role(
             tokio::select! {
                 biased;
                 _ = cancelled => return Err("Pairing cancelled.".into()),
-                decision = noise::receive::<Result<MachineKind, String>>(stream, transport) => {
+                decision = noise::receive::<Result<MachineAccess, String>>(stream, transport) => {
                     decision.map_err(said)?.ok_or("Pairing interrupted.")??
                 }
             }
         }
     };
-    if expected.is_some_and(|kind| kind != role) {
+    if expected.is_some_and(|expected| !expected.same_access(approved)) {
         return Err(review::CHANGED.into());
     }
     if pending {
         send(stream, transport, &()).await.map_err(said)?;
     }
-    Ok(role)
+    Ok(approved)
 }
 
 pub(super) enum Consent {
-    Calling { kind: Option<MachineKind>, invitee: MachineKind, progress: Option<super::PairingProgress> },
+    Calling { access: Option<MachineAccess>, invitee: MachineAccess, progress: Option<super::PairingProgress> },
     Accepting(Option<Invitation>),
 }
 
 impl Consent {
-    pub(super) fn calling(kind: Option<MachineKind>) -> Self {
-        Self::Calling { kind, invitee: MachineKind::Worker, progress: None }
+    pub(super) fn calling(access: Option<MachineAccess>) -> Self {
+        Self::Calling { access, invitee: MachineAccess::Limited, progress: None }
     }
 }
 
@@ -136,7 +140,7 @@ impl Machines {
         &self,
         prior: &Roster,
         agreement: &Agreement,
-        kind: Option<MachineKind>,
+        access: Option<MachineAccess>,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
         let held = self.lifecycle.try_lock().map_err(|_| review::BUSY)?;
         let now = self.roster()?;
@@ -144,7 +148,7 @@ impl Machines {
             Agreement::Invite(reviewed) => now.group_preview() == *reviewed,
             _ => now.group_id() == prior.group_id(),
         };
-        if !same || !self.pairs_over_tailnet() || Some(self.standing().kind) != kind {
+        if !same || !self.pairs_over_tailnet() || Some(self.standing().access) != access {
             return Err(review::CHANGED.into());
         }
         Ok(held)
@@ -158,17 +162,17 @@ impl Machines {
         other: &Offer,
         host: bool,
         invitation: Option<Invitation>,
-    ) -> Result<MachineKind, String> {
+    ) -> Result<MachineAccess, String> {
         let joining_as = (!host).then_some(other.invitee);
-        self.validate_pairing(offer.group, joining_as, other.kind)?;
+        self.validate_pairing(offer.group, joining_as, other.access)?;
         let allowed = match invitation {
-            Some(invitation) if invitation.group == offer.group => invitation.kind,
+            Some(invitation) if invitation.group == offer.group => invitation.access,
             Some(_) => return Err(review::CHANGED.into()),
             None if !other.waits => {
                 return Err("Update lithiumd on the requesting machine to wait for approval.".into());
             }
             None => {
-                let request = self.pairing_request(offer.name.clone(), joining_as, other.kind)?;
+                let request = self.pairing_request(offer.name.clone(), joining_as, other.access)?;
                 send(stream, transport, &Decision::Pending(request.id)).await.map_err(said)?;
                 let mut byte = [0u8];
                 tokio::select! {
@@ -178,11 +182,13 @@ impl Machines {
                 }
             }
         };
-        if joining_as.is_some() && allowed == MachineKind::Worker {
-            return Err("A Worker invitation cannot make the caller a hub or join its group.".into());
+        if joining_as.is_some() && !allowed.has_full_access() {
+            return Err(
+                "An invitation that grants limited access cannot make the caller a hub or join its group.".into()
+            );
         }
-        if other.kind.is_some_and(|requested| requested != allowed) {
-            return Err("The invitation grants a different role. Check the invitation and try again.".into());
+        if other.access.is_some_and(|requested| !requested.same_access(allowed)) {
+            return Err("The invitation grants different access. Check the invitation and try again.".into());
         }
         Ok(joining_as.unwrap_or(allowed))
     }
@@ -212,18 +218,18 @@ impl Machines {
         let prior = self.roster()?;
         let name = prior.pairing_name(key, naming)?;
         let group = if replace { None } else { prior.group_id() };
-        let (kind, invitee) = match consent {
-            Consent::Calling { kind, invitee, .. } if group.is_some() => {
-                let current = prior.kind_of(own).ok_or(review::CHANGED)?;
-                if kind.is_some_and(|requested| requested != current) {
-                    return Err("Pairing cannot change this machine's current group role.".into());
+        let (access, invitee) = match consent {
+            Consent::Calling { access, invitee, .. } if group.is_some() => {
+                let current = prior.access_of(own).ok_or(review::CHANGED)?;
+                if access.is_some_and(|requested| requested != current) {
+                    return Err("Pairing cannot change the access this machine has in its group.".into());
                 }
                 (Some(current), invitee)
             }
-            Consent::Calling { kind, invitee, .. } => (kind, invitee),
-            Consent::Accepting(_) => (Some(self.standing().kind), MachineKind::Worker),
+            Consent::Calling { access, invitee, .. } => (access, invitee),
+            Consent::Accepting(_) => (Some(self.standing().access), MachineAccess::Limited),
         };
-        let offer = Offer { group, kind, invitee, name: name.clone(), address: at, waits: true };
+        let offer = Offer { group, access, invitee, name: name.clone(), address: at, waits: true };
         send(stream, transport, &offer).await.map_err(said)?;
         let other =
             receive::<Offer>(stream, transport).await.map_err(said)?.ok_or("Update Lithium on both machines.")?;
@@ -251,31 +257,36 @@ impl Machines {
             Consent::Accepting(invitation) => {
                 let mut decision = self.authorize(stream, transport, &offer, &other, host, invitation).await;
                 if invitation.is_none() && decision.is_ok() {
-                    match self.hold_approved(&prior, &agreement, kind) {
+                    match self.hold_approved(&prior, &agreement, access) {
                         Ok(held) => _changing = held,
                         Err(why) => decision = Err(why),
                     }
                 }
                 send(stream, transport, &decision).await.map_err(said)?;
-                let role = decision?;
+                let approved = decision?;
                 // A sleeping laptop may leave TCP open. Do not admit it until it has
                 // received this approval and confirmed it is still joining.
                 if invitation.is_none() {
                     receive::<()>(stream, transport).await.map_err(said)?.ok_or("Pairing interrupted.")?;
                 }
-                role
+                approved
             }
-            Consent::Calling { progress, .. } => {
-                let expected = if host { Some(invitee) } else { kind };
-                approved_role(stream, transport, progress, expected).await?
+            // The machine this one invites has nothing to change in what it is offered.
+            Consent::Calling { progress, .. } if host => {
+                let approved = approved_access(stream, transport, progress, Some(invitee)).await?;
+                if approved != invitee {
+                    return Err(review::CHANGED.into());
+                }
+                approved
             }
+            Consent::Calling { progress, .. } => approved_access(stream, transport, progress, access).await?,
         };
         if host {
-            let kind = kind.ok_or(review::CHANGED)?;
-            if !prior.can_approve(own) || kind == MachineKind::Worker {
-                return Err("Only a Controller or Both can invite another machine.".into());
+            let access = access.ok_or(review::CHANGED)?;
+            if !prior.can_approve(own) || !access.has_full_access() {
+                return Err(super::approval::INVITING_DENIED.into());
             }
-            let candidate = Candidate { key, kind: approved, name: name.clone(), address: at, device };
+            let candidate = Candidate { key, access: approved, name: name.clone(), address: at, device };
             let result = if group.is_none()
                 || (prior.hub() == Some(own) && prior.of(&own).is_none_or(|m| m.entry.name.is_empty()))
             {
@@ -289,7 +300,7 @@ impl Machines {
                     }
                     roster.identify_self(own, &other.name);
                     if group.is_none() {
-                        roster.is_kind(own, kind);
+                        roster.grant(own, access);
                     }
                     if let Some(address) = other.address {
                         roster.found_at(own, address);
@@ -334,9 +345,9 @@ impl Machines {
                     roster.receive(shared, own, key)?;
                 } else {
                     roster.install(shared, own)?;
-                    if roster.of(&own).is_none_or(|m| m.entry.kind() != approved)
+                    if roster.access_of(own) != Some(approved)
                         || !roster.full(key)
-                        || roster.of(&key).is_none_or(|m| Some(m.entry.kind()) != other.kind)
+                        || roster.access_of(key) != other.access
                     {
                         return Err(review::CHANGED.into());
                     }

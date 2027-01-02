@@ -672,7 +672,7 @@ mod tests {
         let writers = Writers {
             agents: Arc::new(crate::Agents::new().writing("codex", write)),
             remembered: Arc::new(crate::remembered::Remembered::open(&store, list)),
-            standing: tokio::sync::watch::channel(Default::default()).1,
+            standing: tokio::sync::watch::channel(crate::machines::Standing::STANDALONE).1,
         };
         let acting = ActionContext { git: git_runs, thread, heads, writers };
 

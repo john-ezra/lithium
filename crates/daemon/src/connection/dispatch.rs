@@ -22,7 +22,10 @@ use tokio::sync::{mpsc, oneshot};
 impl<W> Connection<'_, W> {
     fn start_thread(&self, request: RequestId, asked: request::Start, delegated: bool) -> Replying {
         let reply = asked.replier(request);
-        if !delegated && let Err(why) = self.daemon.machines.standing().require_host() {
+        let standing = self.daemon.machines.standing();
+        // An agent on another machine reads the first refusal, and the user the second.
+        let allowed = if delegated { standing.require_agents_work() } else { standing.require_threads() };
+        if let Err(why) = allowed {
             return Replying::Now(reply.reply(Err(Failure::refused(why))));
         }
         let streamer = asked.streamer(request);
@@ -78,9 +81,9 @@ impl<W> Connection<'_, W> {
             ClientMessage::AddCheckout(asked) => {
                 let (reply, streamer) = (asked.replier(request), asked.streamer(request));
                 if self.caller.is_linked() && asked.assign_to.is_some() {
-                    return Ok(Replying::Now(
-                        reply.reply(Err(Failure::refused("Add a Worker checkout through your local daemon."))),
-                    ));
+                    return Ok(Replying::Now(reply.reply(Err(Failure::refused(
+                        "Add a checkout on a machine with limited access through your local daemon.",
+                    )))));
                 }
                 self.open_stream(reply, streamer, Ok(crate::adding::begin(daemon, asked)))
             }
@@ -91,7 +94,7 @@ impl<W> Connection<'_, W> {
             ClientMessage::NoProject(asked) => {
                 let (reply, daemon) = (asked.replier(request), daemon.clone());
                 Replying::run(reply, async move {
-                    if let Err(why) = daemon.machines.standing().require_host() {
+                    if let Err(why) = daemon.machines.standing().require_threads() {
                         return listed(Err(why));
                     }
                     let made = daemon.scratch().project(daemon.git(), daemon.projects()).await;
@@ -178,7 +181,7 @@ impl<W> Connection<'_, W> {
                     self.leave_stream(earlier);
                 }
                 let source = self.thread(id).and_then(|thread| {
-                    daemon.machines.standing().require_work().map_err(Failure::refused)?;
+                    daemon.machines.standing().require_agents().map_err(Failure::refused)?;
                     let (viewer, feed) = thread
                         .glance(|snapshot| {
                             if snapshot.place.archived.is_some() {
@@ -203,7 +206,7 @@ impl<W> Connection<'_, W> {
             }
             ClientMessage::OpenTerminal(asked) => {
                 let request::OpenTerminal { thread: id, number, size } = asked;
-                let opened = match daemon.machines.standing().require_work() {
+                let opened = match daemon.machines.standing().require_agents() {
                     Ok(()) => daemon.thread(id).and_then(|thread| daemon.terminals().open(&thread, number, size)),
                     Err(reason) => Some(crate::terminal::TerminalOpening::Failed(reason)),
                 };
@@ -254,7 +257,7 @@ impl<W> Connection<'_, W> {
             ClientMessage::SendNow(asked) => {
                 let reply = asked.replier(request);
                 let request::SendNow { thread, item, turn } = asked;
-                let sent = daemon.machines.standing().require_work().map_err(Failure::refused).and_then(|()| {
+                let sent = daemon.machines.standing().require_agents().map_err(Failure::refused).and_then(|()| {
                     self.with_thread(thread, |thread| {
                         thread.send_now(item, turn);
                     })

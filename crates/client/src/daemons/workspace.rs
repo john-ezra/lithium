@@ -76,7 +76,7 @@ impl Daemons {
             }
             WorkspaceUpdate::LinearChanged => {
                 // A member without a listener must initiate the exchange itself.
-                if machine != Machine::HERE && !self.machines.is_worker(machine) {
+                if machine != Machine::HERE && !self.machines.is_limited(machine) {
                     let _ = self.tell(Machine::HERE, request::Linear { ask: lithium_protocol::LinearAsk::Sync });
                 }
             }
@@ -204,7 +204,7 @@ impl Daemons {
     }
 
     fn favorites(&self, machine: Machine, favorites: Favorites) {
-        if machine != Machine::HERE && self.machines.is_worker(machine) {
+        if machine != Machine::HERE && self.machines.is_limited(machine) {
             return;
         }
         // A member without a listener hears changes over the links it opened itself.
@@ -229,7 +229,7 @@ impl Daemons {
                 links_changed = self.machines_listed.as_ref().is_none_or(|last| {
                     last.members.len() != list.members.len()
                         || last.members.iter().zip(&list.members).any(|(a, b)| {
-                            a.name != b.name || a.kind != b.kind || a.off != b.off || a.addresses != b.addresses
+                            a.name != b.name || a.access != b.access || a.off != b.off || a.addresses != b.addresses
                         })
                 });
                 self.group_told.0.bump();
@@ -244,9 +244,9 @@ impl Daemons {
                 self.listings.change(changed, &gone, !*fresh);
                 *fresh = true;
             }
-            GroupUpdate::Reachability { needs_kind, kind, by, lan, listening } => {
-                self.machines.here_is(kind);
-                self.reachability = Some(Reachability { needs_kind, kind, by, lan, listening });
+            GroupUpdate::Reachability { needs_access, access, by, lan, listening } => {
+                self.machines.here_has(access);
+                self.reachability = Some(Reachability { needs_access, access, by, lan, listening });
                 self.group_told.1.bump();
             }
         }

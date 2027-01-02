@@ -3,8 +3,8 @@
 
 use crate::client::{Client, SocketPath, temp_folder};
 use lithium_protocol::machines::{
-    Availability, MachineKind, MachinesAnswer, MachinesHello, MachinesRequest, Member, PairingCode, PairingGoal,
-    PairingPlan, PairingRequest, ReachableBy,
+    Availability, MachineAccess, MachinesAnswer, MachinesHello, MachinesRequest, Member, PairingCode, PairingGoal,
+    PairingPlan, PairingRequest, ReachableBy, WorkSwitches,
 };
 use lithium_protocol::request::{EditProject, ProjectChange};
 use lithium_protocol::{Defaults, ItemKind, Project, ProjectAction, RuntimeMode, Writer, decode, encode, request};
@@ -123,25 +123,25 @@ impl Drop for Daemon<'_> {
 }
 
 fn code_for(target: &Daemon, name: &str) -> (PairingCode, SocketAddr) {
-    invite(target, name, MachineKind::Both)
+    invite(target, name, MachineAccess::Full(WorkSwitches::BOTH))
 }
 
-fn invite(target: &Daemon, name: &str, kind: MachineKind) -> (PairingCode, SocketAddr) {
-    match target.ask(&MachinesRequest::Allow { name: name.to_owned(), kind }) {
+fn invite(target: &Daemon, name: &str, access: MachineAccess) -> (PairingCode, SocketAddr) {
+    match target.ask(&MachinesRequest::Allow { name: name.to_owned(), access }) {
         MachinesAnswer::Code { code, listening, .. } if !listening.is_empty() => (code, listening[0]),
         other => panic!("no code from a listening daemon: {other:?}"),
     }
 }
 
 fn reviewed_controller(laptop: &Daemon, through: &Daemon, goal: PairingGoal) -> MachinesRequest {
-    let (code, address) = invite(through, "Laptop", MachineKind::Controller);
+    let (code, address) = invite(through, "Laptop", MachineAccess::Full(WorkSwitches::NEITHER));
     let inspect =
         MachinesRequest::InspectPairing { name: "Desk".into(), address, alternates: vec![], code: code.clone() };
     let MachinesAnswer::Preview { preview } = laptop.ask(&inspect) else { panic!("no preview") };
     let plan = PairingPlan {
         preview: *preview,
-        kind: MachineKind::Controller,
-        invitee: MachineKind::Worker,
+        access: MachineAccess::Full(WorkSwitches::NEITHER),
+        invitee: MachineAccess::Limited,
         goal,
         code: Some(code),
         lan: false,
@@ -164,7 +164,7 @@ fn neither_daemon_logs_a_code_or_a_key_as_they_pair() {
 
     let pair = |name: &str, code: &PairingCode| {
         caller.ask(&MachinesRequest::Pair {
-            kind: None,
+            access: None,
             name: name.to_owned(),
             address,
             alternates: vec![],
@@ -190,7 +190,7 @@ fn member(name: &str, addresses: &[SocketAddr]) -> Member {
     Member {
         name: name.to_owned(),
         addresses,
-        kind: MachineKind::Both,
+        access: MachineAccess::Full(WorkSwitches::BOTH),
         off: false,
         connected: false,
         other_links: Some(Vec::new()),
@@ -211,7 +211,7 @@ fn until(what: &str, holds: impl Fn() -> bool) {
 fn paired<'a>(target_path: &'a SocketPath, caller_path: &'a SocketPath) -> (Daemon<'a>, Daemon<'a>) {
     let (target, caller) = (Daemon::start(target_path, "127.0.0.1:0"), Daemon::start(caller_path, ""));
     let (code, address) = code_for(&target, "Framework");
-    let pair = MachinesRequest::Pair { kind: None, name: "Mac mini".to_owned(), address, alternates: vec![], code };
+    let pair = MachinesRequest::Pair { access: None, name: "Mac mini".to_owned(), address, alternates: vec![], code };
     assert_eq!(caller.ask(&pair), MachinesAnswer::Done);
     (target, caller)
 }
@@ -224,16 +224,16 @@ fn a_direct_join_requires_the_role_in_the_invitation_to_match_the_request() {
         let (code, address) = invite(&target, "Laptop", allowed);
         caller.ask(&MachinesRequest::Pair {
             name: "Hub".into(),
-            kind: Some(MachineKind::Worker),
+            access: Some(MachineAccess::Limited),
             address,
             alternates: vec![],
             code,
         })
     };
-    assert!(matches!(join(MachineKind::Both), MachinesAnswer::Refused { .. }));
+    assert!(matches!(join(MachineAccess::Full(WorkSwitches::BOTH)), MachinesAnswer::Refused { .. }));
     assert!(target.members().is_empty() && caller.members().is_empty());
-    assert_eq!(join(MachineKind::Worker), MachinesAnswer::Done);
-    assert_eq!(target.member("Laptop").kind, MachineKind::Worker);
+    assert_eq!(join(MachineAccess::Limited), MachinesAnswer::Done);
+    assert_eq!(target.member("Laptop").access, MachineAccess::Limited);
 }
 
 #[test]
@@ -243,7 +243,7 @@ fn a_pairing_dials_each_address_in_turn_until_one_pairs() {
     let (code, address) = code_for(&target, "Framework");
     let unheard = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let pair = MachinesRequest::Pair {
-        kind: None,
+        access: None,
         name: "Mac mini".to_owned(),
         address: unheard,
         alternates: vec![address],
@@ -275,7 +275,7 @@ fn disabling_startup_remotely_preserves_the_service_and_never_stops_work() {
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, "existing settings").unwrap();
     let (managed, managing) = paired(&target, &caller);
-    managed.ask(&MachinesRequest::SetKind { machine: None, kind: MachineKind::Controller });
+    managed.ask(&MachinesRequest::SetAccess { machine: None, access: MachineAccess::Full(WorkSwitches::NEITHER) });
     let off = MachinesRequest::Startup { machine: Some("Mac mini".into()), enabled: Some(false) };
     assert!(matches!(managing.ask(&off), MachinesAnswer::Startup { enabled: false, .. }));
     let requests = std::fs::read_to_string(target.home().join("requests")).unwrap();
@@ -331,7 +331,7 @@ async fn a_controller_is_online_through_another_member_until_its_last_link_ends(
         let (code, address) = code_for(&desk, name);
         assert_eq!(
             caller.ask(&MachinesRequest::Pair {
-                kind: None,
+                access: None,
                 name: alias.to_owned(),
                 address,
                 alternates: vec![],
@@ -344,12 +344,14 @@ async fn a_controller_is_online_through_another_member_until_its_last_link_ends(
     let observer = Client::join_on(&viewer_path.0, "Desk").await;
     pair(&laptop, "Laptop", "Server");
     until("the viewer learns of the new member", || viewer.listed().iter().any(|m| m.name == "Laptop"));
-    laptop.ask(&MachinesRequest::SetKind { machine: None, kind: MachineKind::Controller });
+    laptop.ask(&MachinesRequest::SetAccess { machine: None, access: MachineAccess::Full(WorkSwitches::NEITHER) });
     let first = Client::join_on(&laptop_path.0, "Server").await;
     let second = Client::join_on(&laptop_path.0, "Server").await;
     until("the viewer sees the new controller through the desk", || {
         viewer.listed().iter().any(|m| {
-            m.name == "Laptop" && m.kind == MachineKind::Controller && m.other_links == Some(vec!["Desk".to_owned()])
+            m.name == "Laptop"
+                && m.access == MachineAccess::Full(WorkSwitches::NEITHER)
+                && m.other_links == Some(vec!["Desk".to_owned()])
         })
     });
     drop(first);
@@ -384,7 +386,7 @@ async fn when_a_machine_last_connected_is_told_by_a_daemon_started_again_and_goe
     let caller = Daemon::start(&caller_path, "");
     until("the member learns it was removed", || caller.members().is_empty());
     let (code, address) = code_for(&target, "Framework");
-    let pair = MachinesRequest::Pair { kind: None, name: "Mac mini".to_owned(), address, alternates: vec![], code };
+    let pair = MachinesRequest::Pair { access: None, name: "Mac mini".to_owned(), address, alternates: vec![], code };
     assert_eq!(caller.ask(&pair), MachinesAnswer::Done);
     let paired_again = target.member("Framework");
 
@@ -434,15 +436,16 @@ fn a_code_revoked_pairs_no_machine_and_another_code_still_does() {
     let (target_path, caller_path) = (SocketPath::new(), SocketPath::new());
     let (target, caller) = (Daemon::start(&target_path, "127.0.0.1:0"), Daemon::start(&caller_path, ""));
     let address = listening(&target);
-    let code_for =
-        |name: &str| match target.ask(&MachinesRequest::Allow { name: name.to_owned(), kind: MachineKind::Both }) {
-            MachinesAnswer::Code { id, code, .. } => (id, code),
-            other => panic!("no code: {other:?}"),
-        };
+    let code_for = |name: &str| match target
+        .ask(&MachinesRequest::Allow { name: name.to_owned(), access: MachineAccess::Full(WorkSwitches::BOTH) })
+    {
+        MachinesAnswer::Code { id, code, .. } => (id, code),
+        other => panic!("no code: {other:?}"),
+    };
     let ((revoked, taken_back), (_, good)) = (code_for("Framework"), code_for("Elsewhere"));
     let pair = |code| {
         caller.ask(&MachinesRequest::Pair {
-            kind: None,
+            access: None,
             name: "Mac mini".to_owned(),
             address,
             alternates: vec![],
@@ -505,10 +508,10 @@ fn listening(daemon: &Daemon) -> SocketAddr {
     code_for(daemon, "nobody").1
 }
 
-fn approve(target: &Daemon, pending: MachinesAnswer, name: &str, kind: MachineKind) {
+fn approve(target: &Daemon, pending: MachinesAnswer, name: &str, access: MachineAccess) {
     let MachinesAnswer::PairingPending { id } = pending else { panic!("no request") };
     until("the matching request arrived", || target.requests().iter().any(|r| r.id == id && r.name == name));
-    assert_eq!(target.ask(&MachinesRequest::Approve { id, kind }), MachinesAnswer::Done);
+    assert_eq!(target.ask(&MachinesRequest::Approve { id, access }), MachinesAnswer::Done);
 }
 
 #[tokio::test]
@@ -521,7 +524,7 @@ async fn tailscale_requires_the_same_user_and_approval_for_the_requesting_machin
     let target_at = listening(&target);
     let caller_at = SocketAddr::from(([127, 0, 0, 1], listening(&caller).port()));
     let pair = MachinesRequest::PairTailnet {
-        kind: None,
+        access: None,
         device: "framework".to_owned(),
         name: None,
         port: Some(target_at.port()),
@@ -542,7 +545,7 @@ async fn tailscale_requires_the_same_user_and_approval_for_the_requesting_machin
     let mut join = caller.answers(&pair);
     let pending = join();
     assert!(target.members().is_empty() && caller.members().is_empty());
-    approve(&target, pending, "mac-mini", MachineKind::Both);
+    approve(&target, pending, "mac-mini", MachineAccess::Full(WorkSwitches::BOTH));
     assert_eq!(join(), MachinesAnswer::Paired { name: "framework".to_owned(), address: target_at });
 
     assert_eq!(caller.members(), [member("framework", &[target_at])]);
@@ -568,7 +571,7 @@ fn headless_approval_defaults_to_worker_and_only_the_original_caller_can_redeem_
     let caller = Daemon::start_asking(&first, "127.0.0.1:0", Some(&peers));
     let other = Daemon::start_asking(&second, "127.0.0.1:0", Some(&peers));
     let pair = MachinesRequest::PairTailnet {
-        kind: None,
+        access: None,
         device: "desk".into(),
         name: None,
         port: Some(listening(&target).port()),
@@ -590,7 +593,7 @@ fn headless_approval_defaults_to_worker_and_only_the_original_caller_can_redeem_
     assert!(approved.status.success(), "{}", String::from_utf8_lossy(&approved.stderr));
     assert!(matches!(join(), MachinesAnswer::Paired { .. }));
     assert!(other.members().is_empty());
-    assert_eq!(target.member("laptop").kind, MachineKind::Worker);
+    assert_eq!(target.member("laptop").access, MachineAccess::Limited);
 }
 
 #[test]
@@ -604,39 +607,42 @@ fn only_full_members_can_review_and_approve_a_join_through_another_member() {
     let viewer = Daemon::start(&viewer, "");
     let worker = Daemon::start(&worker, "");
     let laptop = Daemon::start_asking(&joining, "", Some(&peers));
-    let add = |machine: &Daemon, name, kind| {
-        let (code, address) = invite(&hub, name, kind);
-        let pair = MachinesRequest::Pair { kind: Some(kind), name: "hub".into(), address, alternates: vec![], code };
+    let add = |machine: &Daemon, name, access| {
+        let (code, address) = invite(&hub, name, access);
+        let pair =
+            MachinesRequest::Pair { access: Some(access), name: "hub".into(), address, alternates: vec![], code };
         assert_eq!(machine.ask(&pair), MachinesAnswer::Done);
     };
-    add(&entry, "entry", MachineKind::Both);
-    add(&viewer, "viewer", MachineKind::Controller);
-    let kind = MachineKind::Controller;
+    add(&entry, "entry", MachineAccess::Full(WorkSwitches::BOTH));
+    add(&viewer, "viewer", MachineAccess::Full(WorkSwitches::NEITHER));
+    let access = MachineAccess::Full(WorkSwitches::NEITHER);
     let mut join = laptop.answers(&MachinesRequest::PairTailnet {
-        kind: Some(kind),
+        access: Some(access),
         device: "entry".into(),
         name: None,
         port: Some(listening(&entry).port()),
     });
     let MachinesAnswer::PairingPending { id } = join() else { panic!("no request") };
     until("the controller saw the same request", || {
-        viewer.requests().iter().any(|r| r.id == id && r.name == "laptop" && r.requested == Some(kind))
+        viewer.requests().iter().any(|r| r.id == id && r.name == "laptop" && r.requested == Some(access))
     });
     // The group can gain a member while the request waits.
-    add(&worker, "worker", MachineKind::Worker);
+    add(&worker, "worker", MachineAccess::Limited);
     until("the entry learned of the worker", || entry.members().iter().any(|m| m.name == "worker"));
     assert!(worker.requests().is_empty());
-    let allow = MachinesRequest::Approve { id, kind };
+    // The approver grants the access asked for, and may change the work switches that came with it.
+    let granted = MachineAccess::Full(WorkSwitches { run_threads: true, take_work: false });
+    let allow = MachinesRequest::Approve { id, access: granted };
     assert!(matches!(worker.ask(&allow), MachinesAnswer::Refused { .. }));
     assert!(matches!(
-        viewer.ask(&MachinesRequest::Approve { id, kind: MachineKind::Both }),
+        viewer.ask(&MachinesRequest::Approve { id, access: MachineAccess::Limited }),
         MachinesAnswer::Refused { .. }
     ));
     assert!(laptop.members().is_empty());
     assert_eq!(viewer.ask(&allow), MachinesAnswer::Done);
     let joined = join();
     assert!(matches!(joined, MachinesAnswer::Paired { .. }), "{joined:?}");
-    assert_eq!(hub.member("laptop").kind, kind);
+    assert_eq!(hub.member("laptop").access, granted);
     assert!(matches!(hub.ask(&allow), MachinesAnswer::Refused { .. }));
     until("the request disappeared", || viewer.requests().is_empty());
 }
@@ -671,15 +677,15 @@ fn an_offline_controller_is_still_recognized_after_a_restart_and_tailnet_rename(
     let target = Daemon::start_asking(&desk, "127.0.0.1:0", Some(&devices));
     let caller = Daemon::start_asking(&laptop, "", Some(&peers));
     let pair = MachinesRequest::PairTailnet {
-        kind: Some(MachineKind::Controller),
+        access: Some(MachineAccess::Full(WorkSwitches::NEITHER)),
         device: "desk".to_owned(),
         name: None,
         port: Some(listening(&target).port()),
     };
     let mut join = caller.answers(&pair);
-    approve(&target, join(), "laptop", MachineKind::Controller);
+    approve(&target, join(), "laptop", MachineAccess::Full(WorkSwitches::NEITHER));
     assert!(matches!(join(), MachinesAnswer::Paired { .. }));
-    until("controller in group", || target.member("laptop").kind == MachineKind::Controller);
+    until("controller in group", || target.member("laptop").access == MachineAccess::Full(WorkSwitches::NEITHER));
     caller.stop();
     target.stop();
 
@@ -708,7 +714,7 @@ fn a_fresh_service_never_grants_tailscale_pairing_for_local_network_consent() {
         );
     };
     let fresh = daemon.ask(&MachinesRequest::Reachability);
-    assert!(matches!(fresh, MachinesAnswer::Reachability { needs_kind: true, .. }));
+    assert!(matches!(fresh, MachinesAnswer::Reachability { needs_access: true, .. }));
     local(fresh);
     let enabled = daemon.ask(&MachinesRequest::SetLan { enabled: true });
     assert!(matches!(enabled, MachinesAnswer::Reachability { by: Some(ReachableBy::Code), .. }));
@@ -727,11 +733,11 @@ async fn a_controller_keeps_its_pairing_policy_and_link_but_refuses_work_even_af
     let listen = address.to_string();
     let target = Daemon::start_asking(&target_path, &listen, Some(&target_tailscale));
     let caller = Daemon::start_asking(&caller_path, "", Some(&caller_tailscale));
-    let made = |target: &Daemon, kind| target.ask(&MachinesRequest::SetKind { machine: None, kind });
-    let (controller, both) = (MachineKind::Controller, MachineKind::Both);
-    let stands = |kind, listening| MachinesAnswer::Reachability {
-        needs_kind: false,
-        kind,
+    let made = |target: &Daemon, access| target.ask(&MachinesRequest::SetAccess { machine: None, access });
+    let (controller, both) = (MachineAccess::Full(WorkSwitches::NEITHER), MachineAccess::Full(WorkSwitches::BOTH));
+    let stands = |access, listening| MachinesAnswer::Reachability {
+        needs_access: false,
+        access,
         by: Some(ReachableBy::Code),
         lan: None,
         listening,
@@ -740,7 +746,7 @@ async fn a_controller_keeps_its_pairing_policy_and_link_but_refuses_work_even_af
     let code_only = target.ask(&MachinesRequest::SetReachability { by: ReachableBy::Code });
     assert_eq!(code_only, stands(both, vec![address]));
     let pair = MachinesRequest::PairTailnet {
-        kind: None,
+        access: None,
         device: "framework".to_owned(),
         name: None,
         port: Some(address.port()),
@@ -755,11 +761,11 @@ async fn a_controller_keeps_its_pairing_policy_and_link_but_refuses_work_even_af
     };
     assert_eq!((caller.ask(&MachinesRequest::List), target.ask(&MachinesRequest::List)), (nothing.clone(), nothing));
     let (code, _) = code_for(&target, "Framework");
-    let pair = MachinesRequest::Pair { kind: None, name: "Mac mini".to_owned(), address, alternates: vec![], code };
+    let pair = MachinesRequest::Pair { access: None, name: "Mac mini".to_owned(), address, alternates: vec![], code };
     assert_eq!(caller.ask(&pair), MachinesAnswer::Done);
     let mut linked = Client::join_on(&caller_path.0, "Mac mini").await;
 
-    assert_eq!(made(&target, controller), MachinesAnswer::Kind { machine: None, kind: controller });
+    assert_eq!(made(&target, controller), MachinesAnswer::Access { machine: None, access: controller });
     let start = || request::Start {
         agent: Some("test".into()),
         selection: None,
@@ -780,11 +786,11 @@ async fn a_controller_keeps_its_pairing_policy_and_link_but_refuses_work_even_af
     let mut linked = Client::join_on(&caller_path.0, "Mac mini").await;
     assert!(linked.opened(start()).await.is_err());
     // The hub must remain a full member until it transfers the group.
-    assert!(matches!(made(&target, MachineKind::Worker), MachinesAnswer::Refused { .. }));
+    assert!(matches!(made(&target, MachineAccess::Limited), MachinesAnswer::Refused { .. }));
     assert!(linked.opened(start()).await.is_err());
     let machine = Some("Mac mini".to_owned());
-    let made = caller.ask(&MachinesRequest::SetKind { machine: machine.clone(), kind: both });
-    assert_eq!(made, MachinesAnswer::Kind { machine, kind: both });
+    let made = caller.ask(&MachinesRequest::SetAccess { machine: machine.clone(), access: both });
+    assert_eq!(made, MachinesAnswer::Access { machine, access: both });
     assert_eq!(target.ask(&MachinesRequest::Reachability), stands(both, vec![address]));
     linked.opened(start()).await.unwrap();
 }
@@ -810,8 +816,8 @@ async fn a_controller_preserves_queued_messages_until_it_can_run_work_again() {
     client.follow_until(&mut thread, |t| t.running_turn.is_some()).await;
     client.say(thread.id, "second").await;
     client.follow_until(&mut thread, |t| !t.waiting.is_empty()).await;
-    let role = |kind| MachinesRequest::SetKind { machine: None, kind };
-    daemon.ask(&role(MachineKind::Controller));
+    let role = |access| MachinesRequest::SetAccess { machine: None, access };
+    daemon.ask(&role(MachineAccess::Full(WorkSwitches::NEITHER)));
     client.follow_until(&mut thread, |t| t.running_turn.is_none()).await;
     daemon.stop();
     let again = Daemon::start(&path, "127.0.0.1:0");
@@ -819,7 +825,7 @@ async fn a_controller_preserves_queued_messages_until_it_can_run_work_again() {
     let mut client = Client::join(&path.0).await;
     let mut resumed = client.open(thread.id).await;
     assert_eq!(resumed.waiting, thread.waiting);
-    again.ask(&role(MachineKind::Both));
+    again.ask(&role(MachineAccess::Full(WorkSwitches::BOTH)));
     client.settle(&mut resumed).await;
     assert_eq!(
         resumed.items.iter().filter(|item| item.kind == ItemKind::UserMessage && item.text == "second").count(),
@@ -834,7 +840,7 @@ async fn a_controller_preserves_queued_messages_until_it_can_run_work_again() {
 async fn a_workers_folders_are_checkouts_that_take_no_settings_and_are_projects_again_with_what_they_held() {
     let path = SocketPath::new();
     let daemon = Daemon::start(&path, "127.0.0.1:0");
-    let made = |kind| daemon.ask(&MachinesRequest::SetKind { machine: None, kind });
+    let made = |access| daemon.ask(&MachinesRequest::SetAccess { machine: None, access });
     // Answered once the daemon listens at its socket.
     daemon.ask(&MachinesRequest::Reachability);
     let mut client = Client::join(&path.0).await;
@@ -854,14 +860,17 @@ async fn a_workers_folders_are_checkouts_that_take_no_settings_and_are_projects_
     client.call(edit(ProjectChange::Actions(vec![setup.clone()]))).await.unwrap();
     let held = Client::project(&path.0, project).await;
 
-    assert_eq!(made(MachineKind::Worker), MachinesAnswer::Kind { machine: None, kind: MachineKind::Worker });
+    assert_eq!(made(MachineAccess::Limited), MachinesAnswer::Access { machine: None, access: MachineAccess::Limited });
     let as_worker = Client::project(&path.0, project).await;
     let refused = [
         client.call(edit(ProjectChange::Rename("Other".to_owned()))).await,
         client.call(edit(ProjectChange::Defaults(Defaults::default()))).await,
         client.call(edit(ProjectChange::Actions(Vec::new()))).await,
     ];
-    assert_eq!(made(MachineKind::Both), MachinesAnswer::Kind { machine: None, kind: MachineKind::Both });
+    assert_eq!(
+        made(MachineAccess::Full(WorkSwitches::BOTH)),
+        MachinesAnswer::Access { machine: None, access: MachineAccess::Full(WorkSwitches::BOTH) }
+    );
     let again = Client::project(&path.0, project).await;
 
     let name = folder.rsplit(['/', std::path::MAIN_SEPARATOR]).next().unwrap().to_owned();
@@ -904,7 +913,7 @@ async fn matching_checkouts_keep_their_paths_and_share_the_latest_settings_acros
     home.call(edit(ProjectChange::Actions(vec![setup.clone()]))).await.unwrap();
     let (code, address) = code_for(&from, "Laptop");
     assert_eq!(
-        to.ask(&MachinesRequest::Pair { kind: None, name: "Desk".to_owned(), address, alternates: vec![], code }),
+        to.ask(&MachinesRequest::Pair { access: None, name: "Desk".to_owned(), address, alternates: vec![], code }),
         MachinesAnswer::Done
     );
     tokio::time::timeout(crate::client::HUNG, async {
@@ -985,9 +994,9 @@ fn a_home_kept_as_reachable_by_nobody_stays_closed_when_pairing_as_a_controller(
     assert!(TcpStream::connect(address).is_err());
     let log = daemon.stop();
 
-    let controller = MachineKind::Controller;
+    let controller = MachineAccess::Full(WorkSwitches::NEITHER);
     assert!(
-        matches!(&stands, MachinesAnswer::Reachability { kind, listening, .. } if *kind == controller && listening.is_empty()),
+        matches!(&stands, MachinesAnswer::Reachability { access, listening, .. } if *access == controller && listening.is_empty()),
         "{stands:?}"
     );
     assert!(!log.contains("listening for other machines at"), "{log}");
@@ -1001,7 +1010,7 @@ fn a_failed_join_through_a_member_keeps_the_new_machines_previous_role_and_acces
     let member = Daemon::start(&member_path, "127.0.0.1:0");
     let laptop = Daemon::start(&laptop_path, "");
     let (code, address) = code_for(&hub, "Desk");
-    let pair = MachinesRequest::Pair { kind: None, name: "Hub".into(), address, alternates: vec![], code };
+    let pair = MachinesRequest::Pair { access: None, name: "Hub".into(), address, alternates: vec![], code };
     assert_eq!(member.ask(&pair), MachinesAnswer::Done);
 
     let before = laptop.ask(&MachinesRequest::Reachability);
@@ -1020,7 +1029,7 @@ async fn a_machine_added_on_one_member_is_listed_by_every_member_and_each_links_
     let [a, b, c] = paths.each_ref().map(|path| Daemon::start(path, "127.0.0.1:0"));
     let (code, a_at) = code_for(&a, "B");
     assert_eq!(
-        b.ask(&MachinesRequest::Pair { kind: None, name: "A".to_owned(), address: a_at, alternates: vec![], code }),
+        b.ask(&MachinesRequest::Pair { access: None, name: "A".to_owned(), address: a_at, alternates: vec![], code }),
         MachinesAnswer::Done
     );
     // A member cannot publish an invitation while cut off from the hub.
@@ -1032,7 +1041,7 @@ async fn a_machine_added_on_one_member_is_listed_by_every_member_and_each_links_
     switch(&b, "A", false);
     let (code, b_at) = code_for(&b, "C");
     let join = |code| {
-        c.ask(&MachinesRequest::Pair { kind: None, name: "B".to_owned(), address: b_at, alternates: vec![], code })
+        c.ask(&MachinesRequest::Pair { access: None, name: "B".to_owned(), address: b_at, alternates: vec![], code })
     };
     assert!(matches!(join(code), MachinesAnswer::Refused { .. }));
     assert!(c.members().is_empty());
@@ -1067,7 +1076,7 @@ async fn a_hub_outage_preserves_work_between_peers_but_a_restart_requires_a_new_
     let [hub, parent, child] = [&home, &left, &right].map(|path| Daemon::start(path, "127.0.0.1:0"));
     for (name, daemon) in [("Parent", &parent), ("Child", &child)] {
         let (code, address) = code_for(&hub, name);
-        let join = MachinesRequest::Pair { kind: None, name: "Hub".into(), address, alternates: vec![], code };
+        let join = MachinesRequest::Pair { access: None, name: "Hub".into(), address, alternates: vec![], code };
         assert_eq!(daemon.ask(&join), MachinesAnswer::Done);
     }
     until("the members know each other", || {
@@ -1105,7 +1114,7 @@ async fn sharing_a_private_file_reaches_only_selected_checkouts_and_preserves_a_
     for (name, joining) in [("Desk", &first), ("Laptop", &second)] {
         let (code, address) = code_for(&hub, name);
         assert_eq!(
-            joining.ask(&MachinesRequest::Pair { kind: None, name: "Hub".into(), address, alternates: vec![], code }),
+            joining.ask(&MachinesRequest::Pair { access: None, name: "Hub".into(), address, alternates: vec![], code }),
             MachinesAnswer::Done
         );
     }

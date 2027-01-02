@@ -2,6 +2,7 @@
 
 pub use pair_command::command as pair;
 
+mod access;
 mod approval;
 mod broker;
 mod catalogue;
@@ -11,7 +12,6 @@ mod departure;
 mod exchange;
 mod files;
 mod hub;
-mod kind;
 mod library;
 mod link;
 mod management;
@@ -36,16 +36,16 @@ mod trust;
 pub(crate) use configuration::UninstallLibrary;
 pub(crate) use departure::{Departure, Membership};
 pub(crate) use files::Own;
-pub(crate) use kind::{NoAgentWork, agent_work};
 pub(crate) use link::{Channel, NoLink, carry};
-pub(crate) use reachable::{Standing, install_kind, stored_reachability};
+pub(crate) use reachable::{Standing, install_access, stored_reachability};
 
 use crate::tailscale;
 use crate::thread::{ListChange, ListSender};
 use exchange::{Exchanges, GroupConnection};
 use lithium_protocol::machines::{
-    GROUP, GROUP_BEFORE_KINDS, HANDSHAKE_FRAME, LINK, MachineKind, MachinesAnswer, MachinesRequest, Member, PAIRING,
-    PHONE, PHONE_LEAVING, PHONE_PAIRING, PairingCode, SHARED_PORT, TAILNET_PAIRING, UnusedCode, name_fault,
+    GROUP, GROUP_BEFORE, HANDSHAKE_FRAME, LINK, MachineAccess, MachinesAnswer, MachinesRequest, Member, NoAgentWork,
+    PAIRING, PHONE, PHONE_LEAVING, PHONE_PAIRING, PairingCode, SHARED_PORT, TAILNET_PAIRING, UnusedCode, WorkSwitches,
+    agents_may_work, name_fault,
 };
 use lithium_protocol::{Favorites, MachinesListed};
 use lithium_remote::{dial, noise, streams};
@@ -141,7 +141,7 @@ struct Rewritten<T> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CodeUse {
-    Pair(Option<MachineKind>),
+    Pair(Option<MachineAccess>),
     Replace,
     Inspect,
 }
@@ -272,9 +272,9 @@ impl Machines {
         progress: Option<PairingProgress>,
         telling: impl AsyncFnOnce(&str) -> (u32, u32),
     ) -> MachinesReply {
-        // Joining installs the approved role. Only a fresh service still needs its initial listener settings.
+        // Joining installs the approved access. Only a fresh service still needs its initial listener settings.
         let setup = matches!(request, MachinesRequest::Pair { .. } | MachinesRequest::PairTailnet { .. })
-            && self.standing().needs_kind;
+            && self.standing().needs_access;
         let answer = match request {
             MachinesRequest::Environment { machine: None, project, action } => self
                 .environment(project, *action)
@@ -310,15 +310,15 @@ impl Machines {
                 self.manage_member(name, Management::Release(action)).await
             }
             MachinesRequest::Stop { offer } => self.stop(offer).await,
-            MachinesRequest::Allow { name, kind } => self.allow(name, kind).await,
-            MachinesRequest::Approve { id, kind } => self.approve(id, kind).await,
+            MachinesRequest::Allow { name, access } => self.allow(name, access).await,
+            MachinesRequest::Approve { id, access } => self.approve(id, access).await,
             MachinesRequest::Discover => self.discover().await,
             MachinesRequest::InspectPairing { name, address, alternates, code } => {
                 self.pair_code(name, address, alternates, &code, CodeUse::Inspect).await
             }
             MachinesRequest::ConfirmPairing { plan } => self.confirm_pairing(&plan, progress).await,
-            MachinesRequest::Pair { name, kind, address, alternates, code } => {
-                self.pair_code(name, address, alternates, &code, CodeUse::Pair(kind)).await
+            MachinesRequest::Pair { name, access, address, alternates, code } => {
+                self.pair_code(name, address, alternates, &code, CodeUse::Pair(access)).await
             }
             MachinesRequest::List => {
                 self.list().map(|MachinesListed { members, dialed_at, codes, pairing_requests, trust, .. }| {
@@ -338,13 +338,13 @@ impl Machines {
                 self.exchange_with_hub(true);
                 self.tailnet().await
             }
-            MachinesRequest::PairTailnet { device, name, kind, port } => {
-                self.pair_tailnet(&device, name, port.unwrap_or(SHARED_PORT), kind, progress).await
+            MachinesRequest::PairTailnet { device, name, access, port } => {
+                self.pair_tailnet(&device, name, port.unwrap_or(SHARED_PORT), access, progress).await
             }
             MachinesRequest::Reachability => Ok(self.reachability_answer()),
             MachinesRequest::SetReachability { by } => self.set_reachability(by).await,
             MachinesRequest::SetLan { enabled } => self.set_lan(enabled).await,
-            MachinesRequest::SetKind { machine, kind } => match self.set_kind(machine.as_deref(), kind).await {
+            MachinesRequest::SetAccess { machine, access } => match self.set_access(machine.as_deref(), access).await {
                 Ok(answer) => return MachinesReply::Said(answer),
                 Err(why) => Err(why),
             },
@@ -379,7 +379,7 @@ impl Machines {
         MachinesReply::Said(answer.unwrap_or_else(|reason| MachinesAnswer::Refused { reason }))
     }
 
-    /// Asked of this machine, or of the member named, which answers a full member alone.
+    /// Asked of this machine, or of the member named, which answers a member with full access alone.
     async fn phones(self: &Arc<Self>, machine: Option<String>, action: PhoneAction) -> Result<MachinesAnswer, String> {
         match machine {
             None => self.phones_asked(action).await,
@@ -395,17 +395,17 @@ impl Machines {
         Ok(Managed::Startup { enabled: result?, uses_linger: false, managed: crate::service::running_as_service() })
     }
 
-    async fn allow(&self, name: String, kind: MachineKind) -> Result<MachinesAnswer, String> {
+    async fn allow(&self, name: String, access: MachineAccess) -> Result<MachinesAnswer, String> {
         named(&name)?;
         if self.roster()?.member(&name).is_some() {
             return Err(TAKEN.to_owned());
         }
-        let invitation = approval::Invitation { group: self.inviting_group(kind)?, kind };
+        let invitation = approval::Invitation { group: self.inviting_group(access)?, access };
         self.make_code(Admits::Machine { name, invitation }).await
     }
 
     async fn make_code(&self, admits: Admits) -> Result<MachinesAnswer, String> {
-        if self.standing().needs_kind {
+        if self.standing().needs_access {
             self.setup_pairing().await?;
         }
         self.tried_to_listen().await;
@@ -425,7 +425,7 @@ impl Machines {
         let unused = |code: &Code| {
             let (name, invitation) = code.invitation().filter(|(_, invitation)| invitation.group == group)?;
             let expires = since_epoch(code.expires);
-            Some(UnusedCode { id: code.id, name: name.to_owned(), kind: invitation.kind, expires })
+            Some(UnusedCode { id: code.id, name: name.to_owned(), access: invitation.access, expires })
         };
         codes.iter().filter_map(unused).collect()
     }
@@ -458,11 +458,12 @@ impl Machines {
         Ok(())
     }
 
-    /// Whether this machine's agents may work on the machine of that name. One that is no member is taken as both, so
-    /// that it is refused here only where this machine is a worker.
-    pub(crate) fn agent_work(&self, name: &str) -> Result<Result<(), NoAgentWork>, String> {
-        let there = self.roster()?.member(name).map_or(MachineKind::Both, |(entry, _)| entry.kind());
-        Ok(agent_work(self.reachability().0.kind, there))
+    /// Whether this machine's agents may work on the machine of that name. One that is no member is passed as a
+    /// machine that takes agents' work, so that reaching it refuses it for what it is, no member, unless this machine's
+    /// own access already stands in the way.
+    pub(crate) fn agents_may_work(&self, name: &str) -> Result<Result<(), NoAgentWork>, String> {
+        let there = self.roster()?.member(name).map_or(MachineAccess::Limited, |(entry, _)| entry.access);
+        Ok(agents_may_work(self.reachability().0.access, there))
     }
 
     async fn pair_code(
@@ -500,12 +501,12 @@ impl Machines {
                     preview.local_group = self.roster()?.group_id();
                     return Ok(MachinesAnswer::Preview { preview: Box::new(preview) });
                 }
-                let kind = if let CodeUse::Pair(kind) = purpose { kind } else { None };
+                let access = if let CodeUse::Pair(access) = purpose { access } else { None };
                 self.introduce(
                     &mut contact.stream,
                     &mut contact.transport,
                     contact.peer,
-                    pairing::Consent::calling(kind),
+                    pairing::Consent::calling(access),
                     purpose == CodeUse::Replace,
                 )
                 .await?;
@@ -599,9 +600,10 @@ impl Machines {
             let value = change(&mut roster)?;
             self.say_own(&mut roster)?;
             let own = files::read_key(&self.directory).map_err(said)?.map(|key| key.public());
-            // Before the hub decided every kind, one could call itself a Worker. The machine that decides is full.
-            if let Some(own) = own.filter(|own| roster.hub() == Some(*own) && roster.worker(*own)) {
-                roster.is_kind(own, MachineKind::Both);
+            // Before the hub decided what each machine is, one could give itself what is now limited access. The
+            // machine that decides has full access.
+            if let Some(own) = own.filter(|own| roster.hub() == Some(*own) && roster.limited(*own)) {
+                roster.grant(own, MachineAccess::Full(WorkSwitches::BOTH));
             }
             let lost = |key| before.full(key) && !roster.full(key);
             // A machine that held the group's Linear key keeps its copy when it loses full access.
@@ -647,7 +649,7 @@ impl Machines {
                         self.cut_links(key);
                     }
                 }
-                self.apply_kind(&roster, own);
+                self.apply_access(&roster, own);
                 self.apply_data_permissions(&roster, own);
             }
             // This also runs at startup. A stream never reopens the roster for a thread update.
@@ -765,7 +767,7 @@ impl Machines {
             }
             LINK => self.accept_work(stream).await?,
             GROUP => return Ok(self.grouped(stream).await?.map(Incoming::Group)),
-            GROUP_BEFORE_KINDS => self.hear_outdated(stream).await?,
+            earlier if GROUP_BEFORE.contains(&earlier) => self.hear_outdated(earlier, stream).await?,
             PHONE_PAIRING => self.pair_phone(stream).await?,
             PHONE => self.accept_phone(stream).await?,
             PHONE_LEAVING => self.leave_phone(stream).await?,
@@ -915,7 +917,8 @@ pub enum ListenAddress {
     Tailscale {
         port: u16,
     },
-    TailscaleAfterKind,
+    /// Once the machine's access is first chosen, which is what a service installed afresh waits for.
+    TailscaleAfterAccess,
     /// When no listening addresses were specified, offer a preview on Tailscale without enabling pairing.
     TailscalePreview,
     /// Every address of this machine, answering only nearby machines.
@@ -924,7 +927,8 @@ pub enum ListenAddress {
     },
 }
 
-pub(crate) const AFTER_KIND: &str = "tailscale-after-kind";
+/// The word installed services hold, from when a machine's access was its kind.
+pub(crate) const AFTER_ACCESS: &str = "tailscale-after-kind";
 pub(crate) const TAILSCALE: &str = "tailscale";
 const LAN: &str = "lan";
 
@@ -942,7 +946,7 @@ impl ListenAddress {
             Self::At(address) => {
                 format!("cannot listen for other machines at {address} yet, and will try again: {why}")
             }
-            Self::Tailscale { .. } | Self::TailscaleAfterKind | Self::TailscalePreview => format!(
+            Self::Tailscale { .. } | Self::TailscaleAfterAccess | Self::TailscalePreview => format!(
                 "cannot listen for other machines at this machine's Tailscale address yet, and will try again: {why}"
             ),
             Self::Lan { port } => {
@@ -954,7 +958,7 @@ impl ListenAddress {
         let address = match self {
             Self::At(address) => address,
             Self::Lan { port } => SocketAddr::from(([0, 0, 0, 0], port)),
-            Self::Tailscale { .. } | Self::TailscaleAfterKind | Self::TailscalePreview => {
+            Self::Tailscale { .. } | Self::TailscaleAfterAccess | Self::TailscalePreview => {
                 let port = match self {
                     Self::Tailscale { port } => port,
                     _ => SHARED_PORT,
@@ -974,8 +978,8 @@ pub fn listen_addresses() -> Result<Vec<ListenAddress>, String> {
     let Some(listen) = std::env::var_os("LITHIUM_LISTEN") else {
         return Ok(vec![ListenAddress::TailscalePreview]);
     };
-    if listen == AFTER_KIND {
-        return Ok(vec![ListenAddress::TailscaleAfterKind]);
+    if listen == AFTER_ACCESS {
+        return Ok(vec![ListenAddress::TailscaleAfterAccess]);
     }
     let listen = listen.into_string().map_err(|_| "LITHIUM_LISTEN is not UTF-8")?;
     listen.split([' ', ',']).filter(|place| !place.is_empty()).map(listen_place).collect()
