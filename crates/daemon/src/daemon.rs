@@ -529,13 +529,28 @@ impl Daemon {
             false => (self.project_of(folder.clone()).await?, folder, worktree),
         };
         let own = alone.then(|| folder.clone());
-        let (path, mut origin, made) = self.place(folder, worktree, project, asked_by).await?;
+        let copy = if let Some(choice) = worktree.filter(|choice| choice.current) {
+            if choice.branch.is_some() || choice.base.is_some() {
+                return Err("Only a new Git worktree takes a branch or base.".into());
+            }
+            Some(crate::copies::local(self, project, Path::new(&folder), send_id, asked_by).await?)
+        } else {
+            None
+        };
+        let (path, mut origin, made) = match &copy {
+            Some(copy) => self.place(copy.path.clone(), None, project, asked_by).await?,
+            None => self.place(folder, worktree, project, asked_by).await?,
+        };
+        let unplaced = async |made, why| match &copy {
+            Some(copy) => copy.undo(self, why).await,
+            None => self.unplaced(made, why).await,
+        };
         (origin.project, origin.for_workflow) = (Some(project), for_workflow);
         let store = self.store.clone();
         // Made before the thread's file is, so that a making that fails in the agent's own code leaves no thread.
         let seating = seating(&self.agents, &self.accounts);
         let Some(seated) = seating(agent, Conversation::New, Path::new(&path)) else {
-            return Err(self.unplaced(made, self.agents.none_named(agent)).await);
+            return Err(unplaced(made, self.agents.none_named(agent)).await);
         };
         let new = NewThread { agent: agent.to_owned(), folder: path, origin, send_id, selection };
         let created = tokio::task::spawn_blocking(move || store.create_thread(new, Kin::Alone)).await;
@@ -544,11 +559,11 @@ impl Daemon {
             Err(error) => {
                 // Only an empty folder goes, which is the one just made.
                 let _ = own.map(std::fs::remove_dir);
-                return Err(self.unplaced(made, format!("the daemon cannot keep a new thread: {error}")).await);
+                return Err(unplaced(made, format!("the daemon cannot keep a new thread: {error}")).await);
             }
         };
         let id = stored.thread.id;
-        let setup = self.setup_of(project, made.is_some(), asked_by);
+        let setup = self.setup_of(project, copy.is_some() || made.is_some(), asked_by);
         let renaming = match (&made, worktree) {
             (Some(made), Some(NewWorktree { branch: None, .. })) => self
                 .projects
@@ -753,7 +768,7 @@ impl Daemon {
         project: ProjectId,
         asked_by: AskedBy,
     ) -> Result<(String, Origin, Option<CreatedWorktree>), String> {
-        let Some(NewWorktree { branch, base }) = worktree else {
+        let Some(NewWorktree { branch, base, .. }) = worktree else {
             let started_at = self.git.commit(Path::new(&folder)).await;
             return Ok((folder, Origin { started_at, ..Origin::default() }, None));
         };

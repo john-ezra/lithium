@@ -15,6 +15,7 @@ use crate::keys::{Command, Hint, entry_of};
 use crate::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
 use crate::models::Catalog;
 use crate::new_thread::NewThread;
+pub use crate::new_thread::Placement;
 use crate::revision::Revision;
 use lithium_protocol::{
     Account, Action, BranchList, DefaultModel, Defaults, GitStanding, Head, Model, ModelList, ModelOption, OptionValue,
@@ -46,8 +47,15 @@ const PLAN_DESCRIPTION: &str = "Propose a plan before changing anything.";
 
 const UNSET: &str = "Not set";
 
-pub const CURRENT_CHECKOUT: &str = "Current checkout";
-pub const NEW_WORKTREE: &str = "New worktree";
+impl Placement {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Folder => "Current folder",
+            Self::Isolated => "Isolated copy",
+            Self::Worktree => "New worktree",
+        }
+    }
+}
 
 pub const ASKS: &str = "Search models...";
 const NONE_FOUND: &str = "No matching models.";
@@ -128,6 +136,7 @@ pub trait Facts {
     fn addable(&self) -> Option<ProjectAt>;
     /// Whether the page shows a new thread that can start in a new worktree.
     fn offers_worktree(&self) -> bool;
+    fn offers_copy(&self) -> bool;
     /// The machines no new thread starts on unless the user picks them.
     fn avoided(&self) -> Vec<Machine>;
     fn head(&self, at: &FolderAt) -> Option<GitStanding>;
@@ -181,7 +190,7 @@ pub fn available(facts: &impl Facts, command: Command) -> bool {
     match command {
         Command::Model | Command::Effort | Command::Mode | Command::Workflow => can_choose(facts, command),
         Command::Worktree => !facts.starting() && facts.offers_worktree(),
-        Command::Host => !facts.starting() && can_choose_host(facts),
+        Command::Host => !facts.starting() && (can_choose_host(facts) || facts.reachable() && facts.offers_copy()),
         _ => false,
     }
 }
@@ -190,6 +199,7 @@ pub fn available(facts: &impl Facts, command: Command) -> bool {
 pub fn title(facts: &impl Facts, command: Command) -> &'static str {
     match command {
         Command::Model if needs_provider(facts) => "Choose an agent",
+        Command::Host if facts.offers_copy() && !can_choose_host(facts) => "Choose workspace",
         Command::Worktree if wants_worktree(facts) => "Start without a worktree",
         command => entry_of(command).title,
     }
@@ -213,6 +223,28 @@ pub(crate) fn can_choose_host(facts: &impl Facts) -> bool {
 /// Whether the new thread the page shows is to start in a new worktree.
 pub fn wants_worktree(facts: &impl Facts) -> bool {
     facts.shown().is_none() && facts.new_thread().worktree
+}
+
+pub fn toggle_worktree(facts: &impl Facts) -> Placement {
+    if wants_worktree(facts) { Placement::Folder } else { Placement::Worktree }
+}
+
+fn placements(facts: &impl Facts) -> Vec<Placement> {
+    let mut choices = Vec::new();
+    if facts.reachable() && (facts.offers_copy() || facts.offers_worktree()) {
+        choices.push(Placement::Folder);
+        if facts.offers_copy() {
+            choices.push(Placement::Isolated);
+        }
+        if facts.offers_worktree() {
+            choices.push(Placement::Worktree);
+        }
+    }
+    choices
+}
+
+pub fn can_place(facts: &impl Facts, placement: Placement) -> bool {
+    !facts.starting() && facts.new_thread().placement() != placement && placements(facts).contains(&placement)
 }
 
 /// Whether a workflow can answer the next message: a new thread's, or that of a thread which already runs them. An
@@ -265,6 +297,10 @@ pub fn checkouts(facts: &impl Facts) -> Vec<(Machine, String)> {
     facts.run_on().into_iter().map(checkout).collect()
 }
 
+fn only_workspace(machines: &[(Machine, String)], on: Machine, addable: Option<ProjectAt>) -> bool {
+    addable.is_none() && matches!(machines, [(machine, _)] if *machine == on)
+}
+
 /// What the chooser is opened to choose.
 pub enum Subject {
     /// On one agent, or, for a thread that has not started, on any of `agents`.
@@ -291,11 +327,12 @@ pub enum Subject {
         defaults: Defaults,
         mode: RuntimeMode,
     },
-    /// `worktree` is `None` where the folder offers no workspace, and `addable` is as [`Facts::addable`] says.
+    /// `placements` is empty where no workspace can be chosen.
     RunOn {
         machines: Vec<(Machine, String)>,
         on: Machine,
-        worktree: Option<bool>,
+        placements: Vec<Placement>,
+        selected: Placement,
         addable: Option<ProjectAt>,
     },
 }
@@ -319,8 +356,7 @@ pub enum Taken {
     Machine(Machine),
     /// Another machine is to be given the project, on the page Settings has for it.
     Add(ProjectAt),
-    /// `true` for a new worktree, `false` for the folder's own checkout.
-    Worktree(bool),
+    Worktree(Placement),
 }
 
 /// The part of what a thread runs on that a choice changed.
@@ -347,7 +383,8 @@ enum Shows {
     RunOn {
         machines: Vec<(Machine, String)>,
         on: Machine,
-        worktree: Option<bool>,
+        placements: Vec<Placement>,
+        selected: Placement,
         addable: Option<ProjectAt>,
     },
 }
@@ -365,8 +402,7 @@ pub enum Choice {
     Machine(Machine),
     /// Another machine for the project, by its checkout here.
     Add(ProjectAt),
-    /// `true` for a new worktree, `false` for the folder's own checkout.
-    Worktree(bool),
+    Worktree(Placement),
 }
 
 /// A row of the chooser, top down, as every app shows it.
@@ -450,8 +486,13 @@ impl Chooser {
         let subject = match (command, choosing(facts, command)) {
             (Command::Host, _) => {
                 let machines = checkouts(facts);
-                let worktree = (facts.reachable() && facts.offers_worktree()).then(|| wants_worktree(facts));
-                Subject::RunOn { machines, on, worktree, addable: facts.addable() }
+                Subject::RunOn {
+                    machines,
+                    on,
+                    placements: placements(facts),
+                    selected: facts.new_thread().placement(),
+                    addable: facts.addable(),
+                }
             }
             (_, None) => return false,
             (Command::Mode, Some((selection, agent))) => Subject::Mode { agent, selection },
@@ -522,12 +563,17 @@ impl Chooser {
                 (self.agents, self.agent, self.selection, self.reported) = (agents, agent, selection, None);
                 self.shows = Shows::Defaults { title, own: defaults.mode, all: mode };
             }
-            Subject::RunOn { machines, on, worktree, addable } => {
+            Subject::RunOn { machines, on, placements, selected, addable } => {
                 let current = machines.iter().find(|(machine, _)| *machine == on).or_else(|| machines.first());
-                (self.cursor, self.placed) = (current.map(|(machine, _)| Choice::Machine(*machine)), true);
+                self.cursor = if only_workspace(&machines, on, addable) {
+                    Some(Choice::Worktree(selected))
+                } else {
+                    current.map(|(machine, _)| Choice::Machine(*machine))
+                };
+                self.placed = true;
                 (self.agents, self.agent, self.selection, self.reported) =
                     (Vec::new(), None, Selection::default(), None);
-                self.shows = Shows::RunOn { machines, on, worktree, addable };
+                self.shows = Shows::RunOn { machines, on, placements, selected, addable };
             }
         }
     }
@@ -816,13 +862,15 @@ impl Chooser {
                 rows.extend([heading(), Row::Choice(Choice::NoMode)]);
                 rows.extend(modes(Choice::Mode));
             }
-            Shows::RunOn { machines, worktree, addable, .. } => {
-                rows.push(Row::Heading("Run on".to_owned()));
-                rows.extend(machines.iter().map(|(machine, _)| Row::Choice(Choice::Machine(*machine))));
-                rows.extend(addable.map(|project| Row::Choice(Choice::Add(project))));
-                if worktree.is_some() {
+            Shows::RunOn { machines, placements, addable, on, .. } => {
+                if !only_workspace(machines, *on, *addable) {
+                    rows.push(Row::Heading("Run on".to_owned()));
+                    rows.extend(machines.iter().map(|(machine, _)| Row::Choice(Choice::Machine(*machine))));
+                    rows.extend(addable.map(|project| Row::Choice(Choice::Add(project))));
+                }
+                if !placements.is_empty() {
                     rows.push(Row::Heading("Workspace".to_owned()));
-                    rows.extend([false, true].map(|worktree| Row::Choice(Choice::Worktree(worktree))));
+                    rows.extend(placements.iter().map(|choice| Row::Choice(Choice::Worktree(*choice))));
                 }
             }
         }
@@ -943,7 +991,7 @@ impl Chooser {
             Choice::Add(_) => false,
             Choice::Machine(machine) => matches!(self.shows, Shows::RunOn { on, .. } if on == *machine),
             Choice::Worktree(chosen) => {
-                matches!(self.shows, Shows::RunOn { worktree: Some(worktree), .. } if worktree == *chosen)
+                matches!(self.shows, Shows::RunOn { selected, .. } if selected == *chosen)
             }
         }
     }
@@ -980,9 +1028,13 @@ impl Chooser {
             Choice::Add(_) => {
                 ("Add to another machine".to_owned(), "Clone the project there and set it up.".to_owned())
             }
-            Choice::Worktree(false) => (CURRENT_CHECKOUT.to_owned(), "Work in the folder as it is.".to_owned()),
-            Choice::Worktree(true) => {
-                (NEW_WORKTREE.to_owned(), "Start on a new branch, in a worktree of its own.".to_owned())
+            Choice::Worktree(placement) => {
+                let what = match placement {
+                    Placement::Folder => "Work in the folder as it is.",
+                    Placement::Isolated => "Start from a copy that includes your local edits.",
+                    Placement::Worktree => "Start on a new branch, in a worktree of its own.",
+                };
+                (placement.label().to_owned(), what.to_owned())
             }
         }
     }

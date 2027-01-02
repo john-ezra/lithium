@@ -3,7 +3,7 @@
 //! permission mode. A click on a part opens the chooser of what it says. Also the folder whose Git standing the row
 //! needs, which an app asks the new thread's daemon for while the page shows it.
 
-use crate::chooser::{self, CURRENT_CHECKOUT, Facts, NEW_WORKTREE};
+use crate::chooser::{self, Facts};
 use crate::keys::Command;
 use crate::machine::{FolderAt, Machine};
 use crate::thread_list::branch_named;
@@ -43,14 +43,11 @@ pub fn row(facts: &impl Facts, mode: Option<&str>) -> Option<Row> {
         row.left.extend(part(facts.machine_name(on), Command::Host, 0));
     }
     let offers_worktree = facts.offers_worktree();
-    if offers_worktree {
-        let workspace = if new.worktree { NEW_WORKTREE } else { CURRENT_CHECKOUT };
-        // The machine chooser chooses the workspace with the machine; with none to choose it cannot open, and the
-        // click turns the worktree on or off.
-        let opens = if hosts { Command::Host } else { Command::Worktree };
-        row.left.extend(part(workspace.to_owned(), opens, 2));
+    if offers_worktree || facts.offers_copy() {
+        let opens = if hosts || facts.offers_copy() { Command::Host } else { Command::Worktree };
+        row.left.extend(part(new.placement().label().to_owned(), opens, 2));
     }
-    if offers_worktree || new.handoff.is_some() {
+    if !new.isolated && (offers_worktree || new.handoff.is_some()) {
         row.right.extend(branch(facts).and_then(|branch| part(branch, Command::Branch, 3)));
     }
     row.right.extend(mode.and_then(|mode| part(mode.to_owned(), Command::Mode, 1)));

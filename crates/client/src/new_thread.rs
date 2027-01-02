@@ -29,6 +29,8 @@ pub struct NewThread {
     /// The branch a new worktree starts from, where the user chose one.
     pub base: Option<String>,
     pub worktree: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub isolated: bool,
     /// The new worktree's branch as typed, which the daemon names where it is empty.
     pub branch: String,
 }
@@ -46,7 +48,24 @@ pub struct Handoff {
     pub folder: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    Folder,
+    Isolated,
+    Worktree,
+}
+
 impl NewThread {
+    pub fn placement(&self) -> Placement {
+        if self.isolated {
+            Placement::Isolated
+        } else if self.worktree {
+            Placement::Worktree
+        } else {
+            Placement::Folder
+        }
+    }
+
     pub fn working_folder(&self) -> &str {
         self.handoff.as_ref().map_or(&self.folder, |from| &from.folder)
     }
@@ -131,8 +150,11 @@ impl NewThread {
 
     /// The worktree it would be made in, where it wants one, started from `base`, as [`Self::base`] says.
     pub fn worktree(&self, base: Option<String>) -> Option<NewWorktree> {
+        if self.isolated {
+            return Some(NewWorktree { current: true, ..NewWorktree::default() });
+        }
         let branch = Some(self.branch.trim().to_owned()).filter(|branch| !branch.is_empty());
-        self.worktree.then_some(NewWorktree { branch, base })
+        self.worktree.then_some(NewWorktree { current: false, branch, base })
     }
 
     /// To `folder` on a machine whose daemon `runs` some agents, keeping what was chosen of those, but for a workflow,

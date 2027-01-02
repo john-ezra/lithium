@@ -365,7 +365,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             agent: None,
             selection: None,
             folder: folder.clone(),
-            worktree: Some(NewWorktree { branch, base: None }),
+            worktree: Some(NewWorktree { current: false, branch, base: None }),
             first: None,
             send_id,
         }));

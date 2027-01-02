@@ -92,3 +92,15 @@ fn a_new_threads_draft_stays_in_its_project_while_a_new_thread_elsewhere_shows_a
     assert_eq!(client.daemons.unsent().draft(DraftOf::New).text, "for the project");
     assert_eq!(client.daemons.unsent().new_thread().folder, PROJECT);
 }
+
+#[test]
+fn an_older_daemon_cannot_start_a_copy_from_a_commit_and_lose_uncommitted_work() {
+    let mut client = Client::new();
+    client.daemons.open_new_thread(NewThread::named(Some("test".to_owned()), PROJECT.to_owned()));
+    client.daemons.choose_placement(chooser::Placement::Isolated);
+    client.daemons.type_into(DraftOf::New, "Review my edits".into());
+    client.daemons.start(Machine::HERE, false).unwrap();
+
+    assert!(!client.sent.borrow().iter().any(|line| matches!(line.message, ClientMessage::Start(_))));
+    assert_eq!(client.daemons.unsent().draft(DraftOf::New).text, "Review my edits");
+}

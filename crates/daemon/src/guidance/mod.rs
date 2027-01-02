@@ -100,9 +100,9 @@ const ORCHESTRATION: [&str; 2] = [
      - As a subagent or child, do the work yourself. Start no subagents unless your task says to. A question you \
      ask goes to the agent that delegated to you: ask only when you cannot go on without the answer.",
     "- `thread_launch` makes new top-level threads, only when the user asks for a new thread. \"Subagent\", \
-     \"delegate\", and \"parallel\" never mean one. Worktree thread: set `workspaceStrategy`; it starts from the \
-     commit the project's folder is at. Shell worktrees don't bind it, and no checkout setup in its prompt. No \
-     `workspaceStrategy`: project root, not your worktree.\n\
+     \"delegate\", and \"parallel\" never mean one. Set `workspaceStrategy.type` to `copy` to isolate the \
+     project's current files or `worktree` for a Git branch from its current commit. Omit it to use the project \
+     root. Shell worktrees don't bind a thread. Leave checkout setup out of its prompt.\n\
      - Given a thread id, `thread_read` it before you answer about it.\n\
      - Another machine: `environment_links` lists linked ones. Pass its `environmentId` to \
      `orchestrator_capabilities`, to `delegate_task` as `target.environmentId`, to `thread_list`, and with that \

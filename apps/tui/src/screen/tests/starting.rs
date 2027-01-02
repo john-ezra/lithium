@@ -51,7 +51,8 @@ fn in_repository(app: &TestApp) {
 }
 
 fn start_in_worktree(branch: Option<&str>, base: Option<&str>) -> ClientMessage {
-    let worktree = Some(NewWorktree { branch: branch.map(str::to_owned), base: base.map(str::to_owned) });
+    let worktree =
+        Some(NewWorktree { current: false, branch: branch.map(str::to_owned), base: base.map(str::to_owned) });
     ClientMessage::Start(request::Start {
         agent: Some("test".to_owned()),
         selection: None,

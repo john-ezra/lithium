@@ -1305,6 +1305,16 @@ impl Daemons {
     /// it once.
     fn ask_start(&mut self, machine: Machine) {
         let Some(start) = self.unsent.starting.as_ref().filter(|start| start.machine == machine) else { return };
+        // An older daemon ignores an unknown field and would start at a commit without the user's edits.
+        // Check every connection, including one that came back while the start was pending.
+        if start.choice.worktree.as_ref().is_some_and(|worktree| worktree.current)
+            && !self.transport.borrow().offers(machine, lithium_protocol::CURRENT_COPY)
+        {
+            self.give_start_back();
+            self.start_refused = Some("Reconnect or update Lithium on that machine to start an isolated copy.".into());
+            self.told.push_back(Notice::NotStarted);
+            return;
+        }
         match start.choice.handoff {
             Some(thread) => {
                 let (send_id, agent) = (start.send_id, start.choice.agent.clone());
@@ -1615,6 +1625,16 @@ impl Daemons {
             selection.or_else(|| thread.selection.clone())
         };
         NextMessage { agent: Some(agent), selection, changes_settings }
+    }
+
+    /// A previously chosen copy remains visible after moving to an older machine, so the
+    /// user can switch back to the project folder.
+    pub fn offers_copy(&self, machine: Machine) -> bool {
+        let new = self.unsent.new_thread();
+        new.handoff.is_none()
+            && !new.folder.is_empty()
+            && !self.offers.scratch_is(machine, &new.folder)
+            && (new.isolated || self.transport.borrow().offers(machine, lithium_protocol::CURRENT_COPY))
     }
 
     /// Whether the new thread on `machine` can start in a new worktree: it has a folder, in a project, which the daemon
@@ -2010,8 +2030,8 @@ impl Daemons {
         self.unsent.choose_base(branch);
     }
 
-    pub fn want_new_worktree(&mut self, worktree: bool) {
-        self.unsent.want_worktree(worktree);
+    pub fn choose_placement(&mut self, placement: new_thread::Placement) {
+        self.unsent.choose_placement(placement);
     }
 
     /// Of each change to the new worktree's branch as typed.

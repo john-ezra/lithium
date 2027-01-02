@@ -72,7 +72,7 @@ pub fn available(facts: &impl Facts) -> bool {
     let Some(folder) = folder(facts).filter(|_| facts.reachable() && !facts.starting()) else { return false };
     let at = crate::machine::FolderAt { machine: facts.on(), folder: folder.clone() };
     let in_repository = matches!(facts.head(&at), Some(GitStanding::At(_) | GitStanding::Unsaid));
-    facts.offers_worktree() && in_repository && facts.switching(&folder).is_none()
+    !facts.new_thread().isolated && facts.offers_worktree() && in_repository && facts.switching(&folder).is_none()
 }
 
 /// The branches of the folder, once its daemon has listed them.
