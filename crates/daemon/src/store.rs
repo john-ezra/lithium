@@ -157,6 +157,9 @@ pub(crate) struct Origin {
     pub started_at: Option<String>,
     /// None in a thread kept before projects existed.
     pub project: Option<ProjectId>,
+    /// A workflow that runs on another machine started it, as its agent. One that a workflow here started is known
+    /// by the thread it was delegated from.
+    pub for_workflow: bool,
 }
 
 pub(crate) struct NewThread {
@@ -262,6 +265,8 @@ struct Header {
     first_item: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    for_workflow: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     made: Option<u64>,
 }
@@ -608,6 +613,7 @@ impl Store {
             forked_from: forked_from.clone(),
             first_item,
             project: origin.project,
+            for_workflow: origin.for_workflow,
             made: Some(crate::projects::now()),
         };
         let activity = Activity { made: header.made, ..Activity::default() };
@@ -1019,7 +1025,12 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
         return Err(format!("its header names thread {}", header.id.0).into());
     }
 
-    let origin = Origin { worktree: header.worktree, started_at: header.started_at, project: header.project };
+    let origin = Origin {
+        worktree: header.worktree,
+        started_at: header.started_at,
+        project: header.project,
+        for_workflow: header.for_workflow,
+    };
     let worktree = origin.worktree.is_some();
     let (started_by, delegated_from, forked_from) = (header.send_id, header.delegated_from, header.forked_from);
     let project = origin.project.unwrap_or_default();

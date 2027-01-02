@@ -162,7 +162,10 @@ where
     };
     writer.send(&ToolsAnswer::current(true)).await?;
     let caller = Caller { daemon: daemon.clone(), thread };
-    let started = match daemon.thread(thread).and_then(|thread| thread.delegated_from()) {
+    let served = daemon.served(thread);
+    let started = match served.as_ref().and_then(|served| served.thread.delegated_from()) {
+        // No thread here started the agent of a workflow that runs on another machine.
+        None if served.is_some_and(|served| served.origin.for_workflow) => StartedBy::Workflow,
         None => StartedBy::User,
         Some(from) => match daemon.thread(from.thread) {
             Some(parent) if parent.runs_on().0 == WORKFLOW_AGENT => StartedBy::Workflow,

@@ -580,9 +580,6 @@ impl Hands<'_> {
 
     async fn agent(&self, call: &AgentCall, at: &[u32]) -> Result<Answer, Stopped> {
         let machine = self.elsewhere(call.machine.as_deref());
-        if let (Some(machine), Some(_)) = (&machine, &call.answer) {
-            return Ok(Answer::Refused(no_answer_from(machine)));
-        }
         let named = match self.named(call) {
             Ok(named) => named,
             Err(why) => return Ok(Answer::Refused(why)),
@@ -654,10 +651,13 @@ impl Hands<'_> {
             self.begins()?;
             let key = self.key(at, attempt);
             // From before the agent has the message, which it may be quick to answer.
-            let awaiting = call.answer.as_ref().map(|shape| {
-                let agent = child.map_or_else(|| answers::Agent::Starting(key.clone()), answers::Agent::Started);
-                (shape, self.daemon.workflows().awaited.wait_for(own, agent))
-            });
+            let awaiting = match &call.answer {
+                Some(shape) => match self.awaiting(machine, child, &key).await {
+                    Ok(awaiting) => Some((shape, awaiting)),
+                    Err(why) => return Ok(Err(why)),
+                },
+                None => None,
+            };
             let task = match child {
                 None => self.delegate(call, machine, message.clone(), key).await.map(Some),
                 Some(child) if call.runs_a_workflow() => self.take_up(child, &message, &key).await,
@@ -731,6 +731,20 @@ impl Hands<'_> {
         self.handed_in.lock().expect("an answer is only ever added")
     }
 
+    /// What the agent hands in to the message the attempt named `key` sends it. One on `machine` hands in there, and
+    /// that machine is asked for it. The error is why it carries no answer, in words for the script.
+    async fn awaiting(&self, machine: Option<&str>, child: Option<ThreadId>, key: &str) -> Result<Awaiting, String> {
+        let own = self.turn.thread();
+        let Some(machine) = machine else {
+            let agent = child.map_or_else(|| answers::Agent::Starting(key.to_owned()), answers::Agent::Started);
+            return Ok(self.daemon.workflows().awaited.wait_for(own, agent));
+        };
+        let run = self.daemon.thread(own).ok_or("The run's thread is gone.")?;
+        let message =
+            remote::message_of(&run, key).map_err(|why| format!("Lithium could not name the brief: {why}"))?;
+        Ok(Awaiting::Elsewhere(Box::new(elsewhere::Answers::to(&self.daemon, machine, message).await?)))
+    }
+
     /// As `ended`, taking what the agent hands in until then. An agent hears that its answer was taken only once the
     /// record has it, so a restart never loses one.
     async fn taking<T>(
@@ -744,7 +758,7 @@ impl Hands<'_> {
         loop {
             let handed = tokio::select! {
                 biased;
-                Some(handed) = awaiting.answers.recv() => handed,
+                Some(handed) = awaiting.next() => handed,
                 ended = &mut ended => return ended,
             };
             let taken = shape.check(&handed.answer).and_then(|()| {
@@ -901,14 +915,6 @@ impl Hands<'_> {
 }
 
 const NOT_STARTED: &str = "That thread is not one this workflow started.";
-
-/// An agent hands its answer in to the daemon of its own machine, which knows of no run on another.
-fn no_answer_from(machine: &str) -> String {
-    format!(
-        "agent does not take answer for an agent on another machine yet, and this one is on {machine}. Leave answer \
-         out and go by reply, or start the agent on this machine."
-    )
-}
 
 /// How a command ended, on whichever machine it ran, with the end of what it printed.
 struct Ran {

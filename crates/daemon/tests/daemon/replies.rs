@@ -110,10 +110,11 @@ fn kind(asked: &ClientMessage) -> usize {
         M::RunCommand(_) => 91,
         M::EndCommand(_) => 92,
         M::ReadWithin(_) => 93,
+        M::AwaitAnswer(_) => 94,
     }
 }
 
-const KINDS: usize = 94;
+const KINDS: usize = 95;
 
 /// Each asks of a thread, a project, or a task the daemon does not have, or of what is harmless to ask here, so that
 /// none reaches beyond the test's folder.
@@ -133,14 +134,17 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
             send_id: send_id(),
         }
         .into(),
-        request::StartTask(request::Start {
-            agent: Some("test".to_owned()),
-            selection: None,
-            folder: folder(),
-            worktree: None,
-            first: None,
-            send_id: send_id(),
-        })
+        request::StartTask {
+            start: request::Start {
+                agent: Some("test".to_owned()),
+                selection: None,
+                folder: folder(),
+                worktree: None,
+                first: None,
+                send_id: send_id(),
+            },
+            for_workflow: false,
+        }
         .into(),
         request::Open { thread, held: None }.into(),
         request::Outline { thread }.into(),
@@ -286,6 +290,7 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::RunCommand { name: send_id(), folder: folder(), command: "true".to_owned() }.into(),
         request::EndCommand { name: send_id() }.into(),
         request::ReadWithin { folder: folder(), path: "README.md".to_owned() }.into(),
+        request::AwaitAnswer { message: send_id(), last: None }.into(),
         request::Workspace::default().into(),
         request::Group::default().into(),
     ]
