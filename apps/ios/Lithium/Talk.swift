@@ -90,6 +90,7 @@ struct Talk: View {
                 .scrollTargetLayout()
                 if #unavailable(iOS 27) { last }
             }
+            .coordinateSpace(.named("rows"))
         }
         .defaultScrollAnchor(.bottom, for: .initialOffset)
         .defaultScrollAnchor(.top, for: .alignment)
@@ -97,22 +98,17 @@ struct Talk: View {
         .scrollPosition($showing.position)
         .contentMargins(.bottom, covered, for: .scrollIndicators)
         .onChange(of: covered) { showing.footed() }
-        .onScrollGeometryChange(for: Bool.self) {
-            $0.contentSize.height + $0.contentInsets.bottom - $0.visibleRect.maxY < Size.row
-        } action: { _, end in
-            showing.reached(end: end)
+        .onScrollGeometryChange(for: ScrollGeometry.self) {
+            $0
+        } action: { _, geometry in
+            showing.moved(geometry)
         }
-        .onScrollPhaseChange { _, now in
-            if now == .idle { showing.rested() } else { showing.scrolls() }
-        }
-        .onGeometryChange(for: CGFloat.self) {
-            $0.size.height
-        } action: {
-            showing.height = $0
+        .onScrollPhaseChange { _, phase, context in
+            showing.scroll(phase, at: context.geometry)
         }
         .overlay(alignment: .bottomTrailing) {
             // At the largest text sizes the foot can leave the conversation no room, and the button none.
-            if !showing.atEnd, showing.height - covered > Size.row * 2 {
+            if !showing.atEnd, showing.viewport.height - covered > Size.row * 2 {
                 Button {
                     // At once: on the way through thousands of rows, SwiftUI can measure them without end.
                     showing.followEnd()
@@ -145,7 +141,7 @@ struct Talk: View {
             Drawn(row: line.row, first: line.id == showing.lines.first?.id, showing: showing)
                 .padding(.horizontal, Size.reading)
                 .onGeometryChange(for: CGRect.self) {
-                    $0.frame(in: .scrollView)
+                    $0.frame(in: .named("rows"))
                 } action: {
                     showing.stands(line.id, at: $0)
                 }
