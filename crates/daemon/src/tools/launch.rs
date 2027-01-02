@@ -51,12 +51,13 @@ fn input() -> Value {
             "workspaceStrategy": {
                 "type": "object",
                 "properties": {
-                    "type": {"type": "string", "enum": ["root", "worktree"]},
+                    "type": {"type": "string", "enum": ["root", "copy", "worktree"]},
                     "branch": {"type": "string", "minLength": 1},
                 },
                 "required": ["type"],
                 "additionalProperties": false,
-                "description": "'root', the default: the project's folder. 'worktree': a new checkout, on `branch` or \
+                "description": "'root' uses the project's folder by default. 'copy' isolates that folder's current files, \
+                    including uncommitted edits and nested repositories. 'worktree' starts a new checkout on `branch` or \
                     one of the daemon's naming, made from the commit the project's folder is at. Uncommitted edits \
                     are not copied.",
             },
@@ -94,8 +95,14 @@ fn launch(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
                 folder.ok_or_else(|| invalid(format!("Project {} was not found.", project.0)))?
             }
         };
-        let worktree = match one_of(&strategy, "type", &["root", "worktree"])? {
-            Some("worktree") => Some(NewWorktree { branch: text(&strategy, "branch", usize::MAX)?, base: None }),
+        let worktree = match one_of(&strategy, "type", &["root", "copy", "worktree"])? {
+            Some("copy") if strategy.contains_key("branch") => {
+                return Err(invalid("Only a new Git worktree takes a branch.".to_owned()));
+            }
+            Some("copy") => Some(NewWorktree { current: true, ..NewWorktree::default() }),
+            Some("worktree") => {
+                Some(NewWorktree { current: false, branch: text(&strategy, "branch", usize::MAX)?, base: None })
+            }
             _ => None,
         };
         let (caller_agent, _) = parent.runs_on();

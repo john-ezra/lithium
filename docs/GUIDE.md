@@ -358,14 +358,21 @@ Lithium snapshots the workspace before and after each turn as lightweight checkp
 
 ## Worktrees
 
-Two threads in the same folder can overwrite each other's edits. Give each one a Git worktree to let them work independently.
+Two threads in the same folder can overwrite each other's edits. Before the first message, press `Leader p m` or click **Current folder** to choose where a thread works. **Isolated copy** includes your current files and works even in a project without Git.
 
 ### Branches vs. worktrees
 
 | Before your first message | Where the thread runs | When to use it |
 | --- | --- | --- |
 | **Same folder (branch)** (`Leader g b`) | Checks out the branch in your project folder for every thread using that folder. | Quick tasks or one active edit at a time. |
+| **Isolated copy** (`Leader p m`) | Copies the project files already on the chosen machine, including local edits, into a separate folder there. | Working independently on local edits or across several repositories. |
 | **New worktree** (`Leader g w`) | Creates a separate checkout on a new branch from your chosen base branch, without uncommitted local edits. | Running two or more coding tasks in the same repo at once. |
+
+### Start a thread in an isolated copy
+
+On Linux and macOS, choose **Isolated copy** before sending your first message. Lithium copies the current project files into a new folder under `~/.lithium/worktrees/`. In a workspace with several Git repositories, each repository with a commit gets its own detached worktree. Your original branches and files stay where they are.
+
+Lithium skips Git-ignored files, common private files such as `.env`, and generated folders such as `node_modules`. Choose the private files the copy needs and a command to install dependencies in [Project setup](#project-setup). Edits stay in the copy, even after archiving or deleting the thread.
 
 ### Start a thread in a worktree
 
@@ -384,15 +391,15 @@ Archiving keeps the worktree by default. To reclaim disk space automatically whe
 
 ## Project setup
 
-Fresh worktrees and newly cloned checkouts often need dependencies installed and local config files in place before an agent can run tests. Configure both per project under **Settings > Projects**, or press `Leader p s`.
+Isolated copies, fresh worktrees and newly cloned checkouts often need dependencies installed and local config files in place before an agent can run tests. Configure both per project under **Settings > Projects**, or press `Leader p s`.
 
 ### Share private files
 
-**Private files** include `.env` files and local configuration. In a Git repository each file must be untracked and ignored. In a plain folder, Lithium suggests common environment files and you can name other files yourself. Select a project under **Settings > Projects**, then open **Environment** to pick which private files to share. Lithium syncs chosen files up to 1 MiB between opted-in checkouts and copies them into every new worktree before your setup command runs.
+**Private files** include `.env` files and local configuration. In a Git repository each file must be untracked and ignored. In a plain folder, Lithium suggests common environment files and you can name other files yourself. Select a project under **Settings > Projects**, then open **Environment** to pick which private files to share. Lithium syncs chosen files up to 1 MiB between opted-in checkouts and copies them into new worktrees and isolated copies before your setup command runs.
 
 ### Run a setup command
 
-Your **setup command** runs in your login shell inside each new worktree and newly added checkout. For the environment variables Lithium passes to setup commands and file size limits, see [Project setup and environment](TECHNICAL.md#project-setup-and-environment).
+Your **setup command** runs in your login shell inside each isolated copy, new worktree and newly added checkout. For the environment variables Lithium passes to setup commands and file size limits, see [Project setup and environment](TECHNICAL.md#project-setup-and-environment).
 
 ### Save a secret
 

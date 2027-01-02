@@ -171,6 +171,10 @@ impl Facts for PageFacts<'_> {
         if self.shown().is_some() || !self.prepares { None } else { self.snapshot.new_thread().addable }
     }
 
+    fn offers_copy(&self) -> bool {
+        self.shown().is_none() && self.prepares && self.snapshot.new_thread().offers_copy
+    }
+
     fn offers_worktree(&self) -> bool {
         self.shown().is_none() && self.prepares && self.snapshot.new_thread().offers_worktree
     }

@@ -312,7 +312,7 @@ Only one daemon can own a home directory, `~/.lithium` by default:
 | `~/.lithium/userdata/keybindings.json` | Custom keyboard shortcuts |
 | `~/.lithium/userdata/left-<pid>.json` | Draft handoff file saved across an interface update |
 | `~/.lithium/userdata/secrets/` | User-readable proxy management keys |
-| `~/.lithium/worktrees/` | Git worktrees created by the daemon |
+| `~/.lithium/worktrees/` | Git worktrees and isolated copies created by the daemon |
 | `~/.lithium/versions/` | Packages installed by `install.sh` |
 | `~/.lithium/replaced/` | Previous macOS `Lithium.app` copies kept until idle after an update |
 | `~/.lithium/scratch/` | Scratch folders for threads created without a project |
@@ -396,6 +396,14 @@ From a new thread's machine picker or **Settings > Projects**, choose another ma
 
 When a project's folder is renamed or moved outside Lithium, it shows `folder not found` and stops accepting messages until you run **Locate project folder** (`Leader p l`). Relocation stops any background commands left running by an agent, refuses while a thread in that project is running, and rejects selecting an ancestor directory that contained the old folder. See [Moving or renaming a project folder](GUIDE.md#moving-or-renaming-a-project-folder).
 
+### Isolated copies
+
+Choose **Isolated copy** from the new thread’s workspace picker (`Leader p m`) on a Linux or macOS daemon. An agent launching a top-level thread can use `workspaceStrategy.type` set to `copy`. The source is the registered project folder on the machine running the new thread. Starting a thread there does not transfer edits from another machine.
+
+Each copy holds up to 100,000 files and 512 MiB. It includes ordinary files, executable permissions and relative links to regular files in the copy. Lithium skips Git metadata, other working folders under `.worktrees`, common private file names, untracked build output and files ignored by Git. An independent Git repository directly inside a workspace can have its own ignore rules even if the workspace ignores that repository. Each included repository with a commit gets a detached worktree at its own current commit. Uncommitted changes appear as working files, with no staging information. Projects without Git use ordinary folders.
+
+Before a user’s thread starts, Lithium prepares the selected private files. Project setup runs with the same rules as for a new worktree. An agent launching a thread can trigger private file preparation and setup only from Full Access outside Plan mode. Archiving or deleting the thread keeps its isolated copy.
+
 ### Removing clean worktrees on archive
 
 Off by default under **Thread defaults** on each machine (**Remove clean worktrees on archive**). Applies to both **Archive thread** and **Archive settled threads**:
@@ -406,18 +414,18 @@ Off by default under **Thread defaults** on each machine (**Remove clean worktre
 
 ### Worktree setup command
 
-Configure a setup command under **Settings > Projects**. The daemon runs it in your login shell with stdin closed whenever it creates a new worktree or clones a checkout on another machine.
+Configure a setup command under **Settings > Projects**. The daemon runs it in your login shell with stdin closed when you start an isolated copy, create a new worktree or clone a checkout on another machine.
 
 | Environment variable | Value |
 | --- | --- |
 | `LITHIUM_PROJECT_ROOT` | Path to the main project checkout |
-| `LITHIUM_WORKTREE_PATH` | Path to the new worktree or newly cloned checkout |
+| `LITHIUM_WORKTREE_PATH` | Path to the isolated copy, new worktree or newly cloned checkout |
 | `NO_COLOR` | `1` |
 | `FORCE_COLOR` | `0` |
 
 ### Private files and project secrets
 
-- **Private file sharing.** Under **Settings > Projects > Environment**, Lithium syncs selected regular files up to 1 MiB directly between opted-in folders and copies them into new worktrees before the setup command runs. In a Git repository, each file must be untracked and ignored.
+- **Private file sharing.** Under **Settings > Projects > Environment**, Lithium syncs selected regular files up to 1 MiB directly between opted-in folders and copies them into new worktrees and isolated copies before the setup command runs. In a Git repository, each file must be untracked and ignored.
 - **Project secrets.** The masked secrets dialog writes values to a private `.env`, `.env.*`, or `.dev.vars` file without recording them in chat history or logs. Commands and agents with file access can still read that file.
 
 ### Workflows
@@ -594,7 +602,7 @@ In the message box, press `Enter` to send, and `Shift+Enter` on desktop or `Ctrl
 | Remove project | `Leader p d` | Active or highlighted project in TUI | `project.remove` |
 | Locate project folder | `Leader p l` | Active or highlighted project whose folder is not found | `project.locate` |
 | Project settings | `Leader p s` | Active or highlighted project | `project.settings` |
-| Choose machine | `Leader p m` | New thread | `composer.host` |
+| Choose machine and workspace | `Leader p m` | New thread | `composer.host` |
 | Add project to another machine | `Leader p a` | Active or highlighted project | `project.addToMachine` |
 | Open issues | `Leader p i` | Page, side chat, list | `issues.open` |
 | Turn into project | `Leader p t` | Scratch thread | `thread.turnIntoProject` |

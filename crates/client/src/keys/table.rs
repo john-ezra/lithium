@@ -373,7 +373,7 @@ pub const COMMANDS: &[CommandEntry] = &[
     reaching(Reach::SIDE_CHAT, first(entry(Command::Mode, Owner::Dialog(DialogKind::Chooser), "composer.mode", CommandPlace::PageOrList, "permissions", "Choose permissions", &["permissions", "mode", "access", "approval", "plan"]))),
     first(entry(Command::Workflow, Owner::Dialog(DialogKind::Chooser), "composer.workflow", CommandPlace::PageOrList, "workflow", "Start a workflow", &["workflow", "run", "script", "steps", "choose"])),
     first(entry(Command::Project, Owner::Dialog(DialogKind::Projects), "composer.project", CommandPlace::PageOrList, "project", "Choose project", &["project", "folder", "repository", "move", "switch"])),
-    first(entry(Command::Host, Owner::Dialog(DialogKind::Chooser), "composer.host", CommandPlace::PageOrList, "machine", "Choose machine", &["machine", "host", "run on", "environment", "workspace"])),
+    first(entry(Command::Host, Owner::Dialog(DialogKind::Chooser), "composer.host", CommandPlace::PageOrList, "machine", "Choose machine and workspace", &["machine", "host", "run on", "environment", "workspace", "isolated copy"])),
     first(entry(Command::Branch, Owner::Dialog(DialogKind::Branches), "composer.branch", CommandPlace::PageOrList, "branch", "Choose branch", &["branch", "checkout", "switch", "base", "ref"])),
     first(entry(Command::Worktree, Owner::Dialog(DialogKind::Chooser), "composer.workspace", CommandPlace::PageOrList, "worktree", "Start in a new worktree", &["worktree", "branch", "workspace"])),
     reaching(Reach::PANES, first(entry(Command::Terminal, Owner::Shell, "terminal.toggle", CommandPlace::PageOrList, "terminal", "Toggle terminal", &["terminal", "shell"]))),

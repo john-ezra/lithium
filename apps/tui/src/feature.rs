@@ -352,6 +352,10 @@ impl<'a> Model<'a> {
         self.shown.is_none() && self.daemons.offers_worktree(self.on)
     }
 
+    pub fn offers_copy(&self) -> bool {
+        self.shown.is_none() && self.daemons.offers_copy(self.on)
+    }
+
     pub fn checkout_head(&self, at: &FolderAt) -> Option<GitStanding> {
         self.daemons.head(at.machine, &at.folder)
     }

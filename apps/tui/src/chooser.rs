@@ -231,6 +231,10 @@ impl Facts for feature::Model<'_> {
         feature::Model::addable(self)
     }
 
+    fn offers_copy(&self) -> bool {
+        feature::Model::offers_copy(self)
+    }
+
     fn offers_worktree(&self) -> bool {
         feature::Model::offers_worktree(self)
     }
@@ -374,11 +378,11 @@ impl Dialog for Chooser {
             Some(Taken::Add(project)) => {
                 around.queue(Ask::OpenDialog(DialogOpen::AddProject(project)));
             }
-            Some(Taken::Worktree(worktree)) => {
+            Some(Taken::Worktree(placement)) => {
                 around.close();
                 let model = around.model();
-                if chooser::wants_worktree(&model) != worktree && chooser::available(&model, Command::Worktree) {
-                    want_worktree(around, worktree);
+                if chooser::can_place(&model, placement) {
+                    place(around, placement);
                 }
             }
             Some(Taken::Defaults(project, defaults)) => {
@@ -419,7 +423,7 @@ impl Feature for Chooser {
     fn run(&mut self, _: &App, command: Command, cx: &mut dyn Context) {
         match command {
             Command::Model if cx.model().needs_provider() => cx.queue(Ask::Providers(cx.model().on())),
-            Command::Worktree => want_worktree(cx, !chooser::wants_worktree(&cx.model())),
+            Command::Worktree => place(cx, chooser::toggle_worktree(&cx.model())),
             Command::Host | Command::Model | Command::Effort | Command::Mode | Command::Workflow => {
                 cx.queue(Ask::OpenDialog(DialogOpen::Chooser(command, cx.model().shown())));
             }
@@ -478,9 +482,9 @@ impl Feature for Chooser {
     }
 }
 
-fn want_worktree(cx: &mut (impl Context + ?Sized), wants: bool) {
-    cx.daemons().want_new_worktree(wants);
-    cx.queue(Ask::ShowWorktree(wants));
+fn place(cx: &mut (impl Context + ?Sized), placement: chooser::Placement) {
+    cx.daemons().choose_placement(placement);
+    cx.queue(Ask::ShowWorktree(placement == chooser::Placement::Worktree));
 }
 
 #[derive(Clone)]

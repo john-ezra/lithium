@@ -6,6 +6,7 @@ pub(crate) mod actions;
 mod branches;
 pub(crate) mod checkout;
 mod checkpoint;
+mod copies;
 pub(crate) mod diff;
 mod placeholder;
 pub(crate) mod private_files;
@@ -330,6 +331,62 @@ impl Git {
             }
             Err(_) => WorkTree::Unsaid,
         }
+    }
+
+    /// Reject nested worktrees of unrelated repositories outside the project.
+    pub(crate) fn source_checkout(&self, root: &Path, folder: &Path) -> bool {
+        let marker = folder.join(".git");
+        let Ok(meta) = marker.symlink_metadata() else { return false };
+        if meta.is_dir() {
+            return self.recorded_top(folder).as_deref() == Some(folder);
+        }
+        if !meta.is_file() || self.only_placeholder(root, Purpose::Read).is_some() {
+            return false;
+        }
+        let resolve = |path: &Path| {
+            let args = [OsStr::new("rev-parse"), OsStr::new("--resolve-git-dir"), path.as_os_str()];
+            let output = self.command(root, Purpose::Read, args).as_std_mut().output().ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let path = String::from_utf8(output.stdout).ok()?;
+            lithium_protocol::canonical(path.strip_suffix('\n')?).ok()
+        };
+        let Some(directory) = resolve(&marker) else { return false };
+        if folder != root
+            && !directory.starts_with(root)
+            && !resolve(&root.join(".git")).is_some_and(|metadata| directory.starts_with(metadata.join("modules")))
+        {
+            return false;
+        }
+        // A submodule records core.worktree. A linked worktree records the path to its own
+        // .git file. A copied pointer must not grant access to either checkout.
+        self.recorded_top(&directory).as_deref() == Some(folder)
+            || std::fs::read_to_string(directory.join("gitdir"))
+                .and_then(|back| lithium_protocol::canonical(directory.join(back.trim_end_matches('\n'))))
+                .is_ok_and(|back| back == marker)
+    }
+
+    /// A snapshot cannot treat a failed or truncated listing as permission to send ignored files.
+    /// Called on a blocking thread while walking the directory.
+    pub(crate) fn source_files(&self, folder: &Path) -> Result<Option<Vec<(String, bool)>>, String> {
+        if !in_repository(folder) {
+            return Ok(None);
+        }
+        if let Some(reason) = self.only_placeholder(folder, Purpose::Read) {
+            return Err(reason.to_owned());
+        }
+        let args = ["ls-files", "-t", "-z", "--cached", "--others", "--exclude-standard"];
+        let listing = self.command(folder, Purpose::Read, args).as_std_mut().output().map_err(|e| e.to_string())?;
+        if !listing.status.success() {
+            return Err(format!("Git could not check ignored files in {}.", folder.display()));
+        }
+        let names = String::from_utf8(listing.stdout).map_err(|_| "A file name is not valid UTF-8.")?;
+        let paths = names.split_terminator('\0').map(|record| {
+            let (tag, path) = record.split_once(' ').ok_or("Git returned an incomplete file listing.")?;
+            Ok::<_, String>((path.to_owned(), tag != "?"))
+        });
+        Ok(Some(paths.collect::<Result<_, _>>()?))
     }
 
     pub(crate) async fn unignored(&self, folder: &Path, most: usize) -> Option<Vec<String>> {

@@ -49,12 +49,12 @@ async fn start(client: &mut Client, folder: &Path, worktree: Option<NewWorktree>
 }
 
 async fn start_in_worktree(client: &mut Client, folder: &Path, branch: Option<&str>) -> Thread {
-    let worktree = NewWorktree { branch: branch.map(str::to_owned), base: None };
+    let worktree = NewWorktree { current: false, branch: branch.map(str::to_owned), base: None };
     start(client, folder, Some(worktree)).await.expect("the daemon did not start the thread")
 }
 
 async fn refused(client: &mut Client, folder: &Path, branch: Option<&str>) -> String {
-    let worktree = NewWorktree { branch: branch.map(str::to_owned), base: None };
+    let worktree = NewWorktree { current: false, branch: branch.map(str::to_owned), base: None };
     start(client, folder, Some(worktree)).await.expect_err("the daemon started the thread")
 }
 
@@ -94,6 +94,47 @@ fn kept(path: &SocketPath) -> (Vec<String>, Vec<String>) {
         names(worktrees.join(&repository)).into_iter().map(move |name| format!("{repository}/{name}"))
     });
     (names(path.state().join("threads")), made.collect())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn isolated_threads_take_the_current_files_of_a_folder_and_its_independent_repositories() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = folder_beside(&path, "project");
+    let mut client = Client::join(&path.0).await;
+    let copy = || Some(NewWorktree { current: true, ..NewWorktree::default() });
+    std::fs::write(project.join("notes"), "original").unwrap();
+    let mut first = start(&mut client, &project, copy()).await.unwrap();
+    client.exchange(&mut first, "Hi").await;
+    let plain = Path::new(&first.folder);
+    assert_eq!(first.items.last().unwrap().text, format!("Working in {}", first.folder));
+    assert_ne!(plain, project);
+    assert_eq!(std::fs::read_to_string(plain.join("notes")).unwrap(), "original");
+    std::fs::write(plain.join("notes"), "first").unwrap();
+
+    let core = repository(&path, "project/core");
+    let ios = repository(&path, "project/ios");
+    std::fs::write(core.join("README.md"), "modified").unwrap();
+    std::fs::write(ios.join("new"), "untracked").unwrap();
+    std::fs::remove_file(ios.join("README.md")).unwrap();
+    let second = start(&mut client, &project, copy()).await.unwrap();
+    let workspace = Path::new(&second.folder);
+    assert_eq!(first.project, second.project);
+    assert_ne!(workspace, plain);
+    assert_eq!(std::fs::read_to_string(workspace.join("notes")).unwrap(), "original");
+    for source in [core, ios] {
+        let child = workspace.join(source.file_name().unwrap());
+        assert_eq!(git(&child, &["rev-parse", "HEAD"]), git(&source, &["rev-parse", "HEAD"]));
+        assert_eq!(git(&child, &["branch", "--show-current"]), "");
+        assert_eq!(git(&source, &["branch", "--show-current"]), "main");
+        let status = ["status", "--porcelain", "--untracked-files=all"];
+        assert_eq!(git(&child, &status), git(&source, &status));
+    }
+    assert_eq!(std::fs::read_to_string(workspace.join("core/README.md")).unwrap(), "modified");
+    assert_eq!(std::fs::read_to_string(workspace.join("ios/new")).unwrap(), "untracked");
+    std::fs::write(workspace.join("ios/new"), "second").unwrap();
+    assert_eq!(std::fs::read_to_string(project.join("ios/new")).unwrap(), "untracked");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -433,7 +474,8 @@ async fn a_worktree_starts_from_the_branch_chosen_for_it() {
     git(&project, &["switch", "--quiet", "main"]);
     let mut client = Client::join(&path.0).await;
 
-    let worktree = NewWorktree { branch: Some("feat/login".to_owned()), base: Some("feature".to_owned()) };
+    let worktree =
+        NewWorktree { current: false, branch: Some("feat/login".to_owned()), base: Some("feature".to_owned()) };
     let thread = start(&mut client, &project, Some(worktree)).await.expect("the daemon did not start the thread");
 
     assert_eq!(git(Path::new(&thread.folder), &["rev-parse", "HEAD"]), feature);
@@ -759,7 +801,7 @@ async fn a_daemon_whose_environment_names_another_repository_still_makes_the_wor
     let _daemon = Daemon::start(&path, &[("GIT_DIR", &other.join(".git"))]);
     let mut client = Client::join(&path.0).await;
 
-    let worktree = Some(NewWorktree { branch: Some("feat/here".to_owned()), base: None });
+    let worktree = Some(NewWorktree { current: false, branch: Some("feat/here".to_owned()), base: None });
     let folder = text(&project).to_owned();
     let started = client
         .send(request::Start {

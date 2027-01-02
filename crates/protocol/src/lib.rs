@@ -150,6 +150,8 @@ pub const ASSIGN_CHECKOUT: &str = "assign_checkout";
 
 pub const ARCHIVE_SUBAGENTS: &str = "archive_subagents";
 pub const ARCHIVE_WORKTREE: &str = "archive_worktree";
+/// Accepts an isolated copy of the current files, including uncommitted changes.
+pub const CURRENT_COPY: &str = "current_copy";
 pub const PULL_REQUEST_IMAGES: &str = "pull_request_images";
 pub const KEEP_AWAKE: &str = "keep_awake";
 pub const WORKFLOWS: &str = "workflows";
@@ -208,6 +210,8 @@ impl Hello {
                 ASSIGN_CHECKOUT.into(),
                 ARCHIVE_SUBAGENTS.into(),
                 ARCHIVE_WORKTREE.into(),
+                #[cfg(unix)]
+                CURRENT_COPY.into(),
                 PULL_REQUEST_IMAGES.into(),
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 KEEP_AWAKE.into(),
@@ -536,6 +540,9 @@ pub enum OrganizeAction {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewWorktree {
+    /// Isolate the current files, including uncommitted edits and nested repositories.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub current: bool,
     /// `None` for a name the daemon picks that no branch of the repository has.
     pub branch: Option<String>,
     /// A remote branch such as `origin/main` is tracked by the new branch. `None` for the commit the folder is at.

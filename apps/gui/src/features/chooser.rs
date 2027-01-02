@@ -67,10 +67,9 @@ impl Chooser {
         Daemons::global(cx).snapshot()
     }
 
-    /// The new thread starts in a new worktree, or in its folder's own checkout.
-    fn want_worktree(wants: bool, cx: &App) {
+    fn place(placement: chooser::Placement, cx: &App) {
         if let Some(client) = Daemons::global(cx).client() {
-            client.want_new_worktree(wants);
+            client.choose_placement(placement);
         }
     }
 
@@ -112,11 +111,11 @@ impl Chooser {
                 }
             }
             Taken::Add(project) => cx.emit(Ask::PutUp(Opening::AddProject(project))),
-            Taken::Worktree(worktree) => {
+            Taken::Worktree(placement) => {
                 cx.emit(Ask::Close);
                 let page = page(None, cx);
-                if chooser::wants_worktree(&page) != worktree && chooser::available(&page, Command::Worktree) {
-                    Self::want_worktree(worktree, cx);
+                if chooser::can_place(&page, placement) {
+                    Self::place(placement, cx);
                 }
             }
             Taken::Defaults(project, defaults) => {
@@ -183,7 +182,7 @@ impl View for Chooser {
             Command::Model if chooser::needs_provider(&page) => {
                 cx.emit(Ask::PutUp(Opening::Welcome { on: page.on(), first: false }));
             }
-            Command::Worktree => Self::want_worktree(!chooser::wants_worktree(&page), cx),
+            Command::Worktree => Self::place(chooser::toggle_worktree(&page), cx),
             Command::Host | Command::Model | Command::Effort | Command::Mode | Command::Workflow => {
                 cx.emit(Ask::PutUp(Opening::Chooser(command, page.shown())));
             }

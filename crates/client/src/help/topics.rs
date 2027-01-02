@@ -215,6 +215,11 @@ pub(super) const TOPICS: &[Page] = &[
                 Some(Command::Branch),
             ),
             Row::new(
+                "Start in an isolated copy",
+                "Before the first message, choose Isolated copy to include your local edits in a separate folder. This also works outside a Git repository.",
+                Some(Command::Host),
+            ),
+            Row::new(
                 "Start in a worktree",
                 "Start a new thread in its own Git worktree to keep its edits separate. Choose the branch to start from before sending your first message.",
                 Some(Command::Worktree),

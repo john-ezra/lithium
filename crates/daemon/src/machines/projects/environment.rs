@@ -380,6 +380,16 @@ impl Machines {
         Ok(())
     }
 
+    /// Even paths selected only for another checkout must stay out of ordinary project transfers.
+    pub(crate) fn private_paths(&self, project: ProjectId) -> Result<Vec<String>, String> {
+        let roster = self.roster()?;
+        let mut paths = Local::read(&self.directory, project)?.paths;
+        if roster.authority.is_some() {
+            paths.extend(self.environment_view(project, &roster)?.sharing.plan.files);
+        }
+        Ok(paths.into_iter().collect())
+    }
+
     pub(crate) async fn prepare_worktree(&self, project: ProjectId, target: &Path) -> Result<(), String> {
         let _guard = self.environments.editing(project).await;
         let roster = self.roster()?;

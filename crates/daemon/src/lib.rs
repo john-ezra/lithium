@@ -17,6 +17,7 @@ mod child;
 mod claude;
 mod codex;
 mod connection;
+mod copies;
 mod daemon;
 mod delegation;
 mod doctor;

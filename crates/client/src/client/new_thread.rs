@@ -6,7 +6,7 @@ use super::{Client, Part, Snapshot, Ticket};
 use crate::daemons::{Daemons, Page, Shown};
 use crate::listing::DraftId;
 use crate::machine::{FolderAt, Machine, ProjectAt};
-use crate::new_thread::NewThread;
+use crate::new_thread::{NewThread, Placement};
 use crate::unsent::{Aside, Draft};
 use lithium_protocol::{RuntimeMode, Selection};
 use std::sync::Arc;
@@ -42,8 +42,8 @@ impl Client {
         self.change(move |daemons| daemons.choose_new_base(branch));
     }
 
-    pub fn want_new_worktree(&self, worktree: bool) {
-        self.change(move |daemons| daemons.want_new_worktree(worktree));
+    pub fn choose_placement(&self, placement: Placement) {
+        self.change(move |daemons| daemons.choose_placement(placement));
     }
 
     /// Answered [`super::Outcome::Draft`] with what the new thread's box held, which `draft` replaces.
@@ -96,6 +96,7 @@ pub struct NewThreadState {
     pub starts_alone: Option<Machine>,
     /// Whether it can start in a new worktree.
     pub offers_worktree: bool,
+    pub offers_copy: bool,
     /// The branch its worktree would start from.
     pub base: Option<String>,
     /// The new threads put aside, on every machine, and the row of this one.
@@ -122,6 +123,7 @@ impl Read for NewThreadState {
             addable: daemons.new_addable(machine),
             starts_alone: daemons.starts_alone(machine),
             offers_worktree: daemons.offers_worktree(machine),
+            offers_copy: daemons.offers_copy(machine),
             base: daemons.new_base(machine),
             aside: unsent.aside(),
         };

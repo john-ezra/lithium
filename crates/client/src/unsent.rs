@@ -5,7 +5,7 @@ use crate::data::Thread;
 use crate::listing::DraftId;
 use crate::machine::{Machine, ThreadAt};
 use crate::message_box::placing;
-use crate::new_thread::NewThread;
+use crate::new_thread::{NewThread, Placement};
 use lithium_protocol::request;
 use lithium_protocol::{Defaults, ItemId, NewWorktree, RuntimeMode, Selection, SendId, ThreadId, Upload};
 use serde::{Deserialize, Serialize};
@@ -396,8 +396,11 @@ impl Unsent {
         self.change_new(|new| new.base = Some(branch));
     }
 
-    pub(crate) fn want_worktree(&mut self, worktree: bool) {
-        self.change_new(|new| new.worktree = worktree);
+    pub(crate) fn choose_placement(&mut self, placement: Placement) {
+        self.change_new(|new| {
+            new.worktree = placement == Placement::Worktree;
+            new.isolated = placement == Placement::Isolated;
+        });
     }
 
     /// Of each change to the new worktree's branch as typed.
