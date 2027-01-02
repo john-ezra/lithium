@@ -621,8 +621,8 @@ async fn a_demoted_machine_loses_its_existing_work_link_and_cannot_open_another(
         tokio::time::timeout(Duration::from_secs(5), remote.stream.read_u8()).await.unwrap().unwrap_err().kind(),
         io::ErrorKind::UnexpectedEof
     );
-    // A Worker keeps a connection to the hub, to take work on. Open a stream on one by hand, so that nothing asks
-    // the caller to enforce its new role.
+    // A machine with limited access keeps a connection to the hub, to take work on. Open a stream on one by hand, so
+    // that nothing asks the caller to enforce its new access.
     let socket = TcpStream::connect(address).await.unwrap();
     let (mut socket, mut transport) = dial::handshake(LINK, socket, &caller.machines.key().unwrap(), &hub_key)
         .await
@@ -677,7 +677,7 @@ async fn a_worker_cannot_use_a_full_members_sync_requests_or_reclaim_its_former_
     let route: Route = serde_json::from_value(route).unwrap();
     let manage = |action| Request::Manage { route, action };
     // Chosen to receive the shared library, it may say what it holds. It still has nothing to publish to the group.
-    // Only a native library can be shared, so elsewhere it asks as a Worker nobody chose.
+    // Only a native library can be shared, so elsewhere it asks with the limited access nobody chose.
     #[cfg(not(unix))]
     let publishing = library::Packet::default();
     #[cfg(unix)]
@@ -707,8 +707,8 @@ async fn a_worker_cannot_use_a_full_members_sync_requests_or_reclaim_its_former_
         serde_json::from_value(packet).unwrap()
     };
 
-    // Send the old full member's requests directly over its authenticated connection. Its own report still calls
-    // it a full member.
+    // Send the requests of the member that had full access directly over its authenticated connection. Its own
+    // report still says it has full access.
     let ask = async |request: Request| ask_direct(&peer, &hub_key, vec![address], &request).await;
     assert!(matches!(ask(Request::Roster(Box::new(earlier))).await, Ok(Answer::Roster(_))));
     assert!(hub.machines.roster().unwrap().limited(peer.public()));
@@ -730,7 +730,8 @@ async fn a_worker_cannot_use_a_full_members_sync_requests_or_reclaim_its_former_
     ] {
         assert!(ask(request).await.is_err());
     }
-    // A project's requests travel on a work stream, which a Worker may open. Each answers to its caller's role too.
+    // A project's requests travel on a work stream, which limited access may open. Each answers to its caller's access
+    // too.
     let inspect = lithium_protocol::environment::EnvironmentAction::Inspect;
     for request in [
         serde_json::json!({ "Environment": { "project": 1, "action": inspect } }),

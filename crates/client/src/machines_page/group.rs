@@ -316,7 +316,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                     }
                     self.choose_access(plan);
                 } else if plan.code.is_some() {
-                    self.review_roles(plan);
+                    self.review_access(plan);
                 } else {
                     plan.access = MachineAccess::Limited;
                     self.choose_access(plan);
@@ -334,7 +334,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 } else {
                     plan.access = access;
                 }
-                self.review_roles(plan);
+                self.review_access(plan);
             }
             Row::Review => self.confirm(Prompt::Review),
             Row::PeerName => self.asking = Some((Prompt::PeerName, String::new())),
@@ -342,7 +342,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         }
     }
 
-    fn review_roles(&mut self, mut plan: Box<PairingPlan>) {
+    fn review_access(&mut self, mut plan: Box<PairingPlan>) {
         plan.lan = plan.needs_listener()
             && !plan.preview.over_tailscale
             && self.reachable.as_ref().is_some_and(|here| here.lan == Some(false));
@@ -399,7 +399,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 self.show(Stage::Hub(plan))
             }
             PairingGoal::Add => self.choose_access(plan),
-            _ if plan.code.is_some() => self.review_roles(plan),
+            _ if plan.code.is_some() => self.review_access(plan),
             _ => self.choose_access(plan),
         }
     }

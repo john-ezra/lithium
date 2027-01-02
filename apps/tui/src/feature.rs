@@ -320,7 +320,7 @@ impl<'a> Model<'a> {
         self.daemons.machines_listed()
     }
 
-    /// A controller with no peers needs a machine before it can offer a project.
+    /// A machine that runs no threads, with no peers, needs a machine before it can offer a project.
     pub fn needs_peer(&self) -> Option<&MachinesListed> {
         home::needs_peer(self.machines_listed(), &self.daemons.machines().read())
     }

@@ -216,7 +216,7 @@ impl Threads {
                     .into_iter()
                     .filter_map(|row| {
                         let listing::Row::Project(group) = row else { return None };
-                        // A project with only workers can still have an existing thread to resume.
+                        // A project no machine starts a thread in can still have an existing thread to resume.
                         let goes = Some(group.key) == current
                             || group.starts_on(machine, &avoided).is_some()
                             || !listing::project_threads(read.list(), read.family(), &group).is_empty();

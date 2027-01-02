@@ -1,6 +1,6 @@
-//! Group membership, pairing and the connection settings of one machine: the group's
-//! members, this machine's kind and how it can be reached, a member's connections and switches, and adding a machine by
-//! a Tailscale device or a code. What it shows, what its keys do, what it asks and the words of each are the client
+//! Group membership, pairing and the connection settings of one machine: the group's members, this machine's access
+//! and how it can be reached, a member's connections and switches, and adding a machine by a Tailscale device or a
+//! code. What it shows, what its keys do, what it asks and the words of each are the client
 //! library's ([`lithium_client::machines_page`]); this draws its lines, hands it the keys, and asks the shell to
 //! confirm what cannot be taken back.
 //!

@@ -2684,7 +2684,7 @@ async fn a_demoted_member_stops_using_its_copy_of_the_linear_key() {
     let join = MachinesRequest::Pair { access: None, name: "home".to_owned(), address, alternates: vec![], code };
     assert_eq!(Client::ask_machines(&desk.0, &join).await, MachinesAnswer::Done);
     let mut controller = Client::join(&desk.0).await;
-    until("the full member received the shared key", async || {
+    until("the member with full access received the shared key", async || {
         let (answer, _) = linear_ask(&mut controller, LinearAsk::Status).await;
         matches!(answer, LinearAnswer::Status { status } if status.connected).then_some(())
     })

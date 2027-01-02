@@ -785,7 +785,7 @@ async fn a_controller_keeps_its_pairing_policy_and_link_but_refuses_work_even_af
     });
     let mut linked = Client::join_on(&caller_path.0, "Mac mini").await;
     assert!(linked.opened(start()).await.is_err());
-    // The hub must remain a full member until it transfers the group.
+    // The hub must keep full access until it transfers the group.
     assert!(matches!(made(&target, MachineAccess::Limited), MachinesAnswer::Refused { .. }));
     assert!(linked.opened(start()).await.is_err());
     let machine = Some("Mac mini".to_owned());
@@ -833,9 +833,9 @@ async fn a_controller_preserves_queued_messages_until_it_can_run_work_again() {
     );
 }
 
-/// A worker that still listed a folder as a project would show its copy of the name and settings beside the project's
-/// own, and take changes that nothing shows. What the folder held must be there when the machine is no longer a worker,
-/// since the user typed it and nothing else keeps it.
+/// A machine with limited access that still listed a folder as a project would show its copy of the name and settings
+/// beside the project's own, and take changes that nothing shows. What the folder held must be there when the machine
+/// has full access again, since the user typed it and nothing else keeps it.
 #[tokio::test]
 async fn a_workers_folders_are_checkouts_that_take_no_settings_and_are_projects_again_with_what_they_held() {
     let path = SocketPath::new();
