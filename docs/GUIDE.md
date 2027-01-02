@@ -529,7 +529,7 @@ You can follow a script without knowing Lua. Look for these words:
 | `read("report.md")` | Lithium reads that file. |
 | `{machine = "build-box"}` after a command or a file | It is run, or read, on that machine of your [group](MACHINES.md). |
 | `machine = "build-box"` in an `agent{...}` | The agent works on that machine. |
-| `ask{...}` | The run waits for your answer. |
+| `ask{...}` | The run waits for your answer. Typing `no` or `No.` is the same as picking **No**. Anything else you type reaches the script as you wrote it. |
 | `for _ = 1, 3 do` | What follows repeats, at most three times. |
 | `error(...)` | The run ends as failed. |
 | `stop(...)` | The run ends early, and not as a failure. |
