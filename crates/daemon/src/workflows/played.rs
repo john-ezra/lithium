@@ -12,8 +12,9 @@ pub(super) struct Played {
     playing: Option<Playing>,
     pub(super) steps: Vec<Todo>,
     pub(super) open: Vec<Open>,
-    /// The commands the user allowed for the rest of the run, by the answers on record.
-    pub(super) allowed: HashSet<String>,
+    /// The commands the user allowed for the rest of the run, by the answers on record, each with the machine its call
+    /// names.
+    pub(super) allowed: HashSet<(Option<String>, String)>,
     pub(super) ended: Option<Ending>,
 }
 
@@ -45,8 +46,8 @@ impl Played {
         for Answered { at, asked, answer } in answers {
             let same = |open: &&Open| open.called.at == at && digest(&open.called.call) == asked;
             let Some(open) = self.open.iter().find(same).filter(|_| self.ended.is_none()) else { return Err(Changed) };
-            if let (Call::Run { command }, Answer::Ran { allowed: true, .. }) = (&open.called.call, &answer) {
-                self.allowed.insert(command.clone());
+            if let (Call::Run { command, machine }, Answer::Ran { allowed: true, .. }) = (&open.called.call, &answer) {
+                self.allowed.insert((machine.clone(), command.clone()));
             }
             self.answer(at, answer).await;
         }

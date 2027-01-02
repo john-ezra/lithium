@@ -835,3 +835,34 @@ pub struct Repositories {}
 pub struct ListThreads {
     pub project: Option<ProjectId>,
 }
+
+/// From another machine's daemon, for a workflow's run there that names this machine: runs `command` in the user's
+/// login shell in `folder`, which is a project's here, and is answered once it has ended. The command is known by
+/// `name`, which its run makes for the one call: asked again with it, as after the link dropped or the run's daemon
+/// restarted, this waits for the same command and starts no second, and is told how that one ended where it has. It
+/// runs on if the connection drops. Unanswered where this daemon's stopping cut the command off, which is then
+/// unknown once the daemon is back, so that the run starts it again. Only of a daemon that offers
+/// [`crate::WORKFLOW_CALLS`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunCommand {
+    pub name: SendId,
+    pub folder: String,
+    pub command: String,
+}
+
+/// Ends the command [`RunCommand`] named so where it still runs, and forgets how it ended, which its run asks once it
+/// has that on record or has been stopped. Does nothing where no such command is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndCommand {
+    pub name: SendId,
+}
+
+/// From another machine's daemon, for a workflow's run there that names this machine: the text of the file at `path`
+/// within `folder`, which is a project's here, or none where there is no such file. Refused as a workflow's `read` on
+/// its own machine is: a path that leads outside the folder, a folder, and a file that is not text or is too large.
+/// Only of a daemon that offers [`crate::WORKFLOW_CALLS`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadWithin {
+    pub folder: String,
+    pub path: String,
+}

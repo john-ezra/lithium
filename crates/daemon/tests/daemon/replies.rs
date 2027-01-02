@@ -107,10 +107,13 @@ fn kind(asked: &ClientMessage) -> usize {
         M::ResumeRun(_) => 88,
         M::OpenBrowser(_) => 89,
         M::BrowserInput(_) => 90,
+        M::RunCommand(_) => 91,
+        M::EndCommand(_) => 92,
+        M::ReadWithin(_) => 93,
     }
 }
 
-const KINDS: usize = 91;
+const KINDS: usize = 94;
 
 /// Each asks of a thread, a project, or a task the daemon does not have, or of what is harmless to ask here, so that
 /// none reaches beyond the test's folder.
@@ -280,6 +283,9 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::BrowserInput { thread, session: 1, action: BrowserAction::Ack }.into(),
         request::OpenTerminal { thread, number, size }.into(),
         request::FollowTerminal { thread, number, terminal: TerminalId(4242), size }.into(),
+        request::RunCommand { name: send_id(), folder: folder(), command: "true".to_owned() }.into(),
+        request::EndCommand { name: send_id() }.into(),
+        request::ReadWithin { folder: folder(), path: "README.md".to_owned() }.into(),
         request::Workspace::default().into(),
         request::Group::default().into(),
     ]

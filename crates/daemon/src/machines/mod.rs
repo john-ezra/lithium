@@ -458,6 +458,13 @@ impl Machines {
         Ok(())
     }
 
+    /// The name the group knows this machine by. None where it is in no group, which makes it no identity to find out.
+    pub(crate) fn own_name(&self) -> Option<String> {
+        let own = files::read_key(&self.directory).ok()??.public();
+        let roster = self.roster().ok()?;
+        roster.of(&own).filter(|m| !m.entry.removed && !m.entry.name.is_empty()).map(|m| m.entry.name.clone())
+    }
+
     /// Whether this machine's agents may work on the machine of that name. One that is no member is taken as both, so
     /// that it is refused here only where this machine is a worker.
     pub(crate) fn agent_work(&self, name: &str) -> Result<Result<(), NoAgentWork>, String> {

@@ -3,6 +3,7 @@
 
 use super::Workflows;
 use super::answers::{self, Awaiting};
+use super::elsewhere;
 use super::played::Played;
 use super::record::{Answered, Begun, Earlier, HandedIn, RecordedRun, RunEnd, RunLine, digest};
 use super::script::{AgentCall, Answer, Call, Called, Ending};
@@ -19,8 +20,8 @@ use crate::store::RecordFailure;
 use crate::thread::{SentMessage, Thread};
 use crate::viewer;
 use lithium_protocol::{
-    AcceptedAnswers, Action, Answer as Allowed, Choice, ItemId, ItemKind, Question, Reply, RuntimeMode, SendId, Task,
-    TaskEnd, TaskStatus, ThreadEvent, ThreadId, Todo, TodoState,
+    AcceptedAnswers, Action, Answer as Allowed, Choice, CommandEnd, ItemId, ItemKind, Question, Reply, RuntimeMode,
+    SendId, Task, TaskEnd, TaskStatus, ThreadEvent, ThreadId, Todo, TodoState,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -214,7 +215,9 @@ impl<'a> Run<'a> {
         if started.is_err() {
             return Ok(Some(Ending::failed(CHANGED.to_owned())));
         }
-        self.hands.allowed().extend(std::mem::take(&mut self.played.allowed));
+        let allowed = std::mem::take(&mut self.played.allowed).into_iter();
+        let allowed = allowed.map(|(machine, command)| (self.hands.elsewhere(machine.as_deref()), command));
+        self.hands.allowed().extend(allowed);
         loop {
             if let Some(ending) = self.played.ended.take() {
                 return Ok(Some(ending));
@@ -228,6 +231,7 @@ impl<'a> Run<'a> {
             let Ok(answer) = came else { return Ok(None) };
             let line = Answered { at: at.clone(), asked: digest(&call), answer: answer.clone() };
             on_file(self.hands.turn.record_run(RunLine::Answered(line))).await?;
+            self.hands.on_record(&at, &call, &answer);
             tokio::select! {
                 () = self.played.answer(at, answer) => {}
                 () = self.user.interrupts() => return Ok(None),
@@ -319,8 +323,8 @@ struct Hands<'a> {
     daemon: Arc<Daemon>,
     turn: &'a Turn,
     workflow: String,
-    /// The commands the user allowed for the rest of the run.
-    allowed: Mutex<HashSet<String>>,
+    /// The commands the user allowed for the rest of the run, each with the other machine it was allowed on.
+    allowed: Mutex<HashSet<(Option<String>, String)>>,
     /// On record, by the call and the attempt.
     handed_in: Mutex<HashMap<(Vec<u32>, u32), Value>>,
     /// As [`RecordedRun::earlier`] says.
@@ -342,8 +346,8 @@ impl Hands<'_> {
             Call::Ask { title, choices } => {
                 self.unless_stopped(self.ask(step.as_ref().unwrap_or(&self.workflow), title, choices)).await
             }
-            Call::Run { command } => self.run(command).await,
-            Call::Read { path } => Ok(self.read(path).await),
+            Call::Run { command, machine } => self.run(command, self.elsewhere(machine.as_deref()), at).await,
+            Call::Read { path, machine } => Ok(self.read(path, self.elsewhere(machine.as_deref())).await),
             Call::Agent(call) => self.agent(call, at).await,
             Call::Workflow(call) => self.agent(call, at).await.map(|answer| self.of_a_workflow(answer)),
         }
@@ -362,8 +366,15 @@ impl Hands<'_> {
         }
     }
 
-    fn allowed(&self) -> MutexGuard<'_, HashSet<String>> {
+    fn allowed(&self) -> MutexGuard<'_, HashSet<(Option<String>, String)>> {
         self.allowed.lock().expect("a command is only ever added")
+    }
+
+    /// The machine a call names, where it is another than this one. A workflow that names this machine runs on it as
+    /// one that names none does, so that a script the group shares runs wherever it is started.
+    fn elsewhere(&self, machine: Option<&str>) -> Option<String> {
+        let machine = machine?;
+        (self.daemon.machines.own_name().as_deref() != Some(machine)).then(|| machine.to_owned())
     }
 
     async fn ask(&self, header: &str, title: &str, choices: &[String]) -> Answer {
@@ -394,15 +405,15 @@ impl Hands<'_> {
         }
     }
 
-    async fn run(&self, command: &str) -> Result<Answer, Stopped> {
+    async fn run(&self, command: &str, machine: Option<String>, at: &[u32]) -> Result<Answer, Stopped> {
         let folder = match self.folder() {
             Ok(folder) => folder,
             Err(why) => return Ok(Answer::Refused(why)),
         };
-        let item =
-            self.turn.start_item(ItemKind::ToolCall, &format!("Run {}", first_line(command).unwrap_or_default()));
+        let item = self.turn.start_item(ItemKind::ToolCall, &on(command_line(command), machine.as_deref()));
         self.turn.give_input(&item, ItemInput::Command(command.to_owned())).await;
-        match self.unless_stopped(self.may_run(command, &item)).await {
+        let allowed = (machine, command.to_owned());
+        match self.unless_stopped(self.may_run(&allowed, &item)).await {
             Ok(true) => {}
             Ok(false) => {
                 self.turn.fail(item);
@@ -413,22 +424,21 @@ impl Hands<'_> {
                 return Err(Stopped);
             }
         }
-        let shell = shell_command(self.daemon.git(), command, &folder);
-        let (git, own) = (self.daemon.git().clone(), self.turn.thread());
-        let start = |command: &mut tokio::process::Command| git.start_own(Some(own), NAMED, command);
-        let ran = watched(shell, start, self.stopping.asked(), |_| {}).await;
-        if self.stopping.is_asked() {
-            self.turn.fail(item);
-            return Err(Stopped);
-        }
-        let (status, printed) = match ran {
-            Ok(ran) => ran,
-            Err(error) => {
+        let ran = match &allowed.0 {
+            None => Ok(self.run_here(command, &folder).await),
+            Some(machine) => self.run_there(command, &folder, machine, at).await,
+        };
+        let Ran { code, failed, printed } = match ran {
+            Ok(Ok(ran)) if !self.stopping.is_asked() => ran,
+            Ok(Err(why)) if !self.stopping.is_asked() => {
                 self.turn.fail(item);
-                return Ok(Answer::Refused(format!("The command could not be started: {error}")));
+                return Ok(Answer::Refused(why));
+            }
+            _ => {
+                self.turn.fail(item);
+                return Err(Stopped);
             }
         };
-        let (printed, failed) = (printed.whole(), failure(status));
         let output = tail(&printed);
         let mut shown = printed;
         if let Some(why) = &failed {
@@ -443,7 +453,50 @@ impl Hands<'_> {
             None => self.turn.complete(item),
             Some(_) => self.turn.fail(item),
         }
-        Ok(Answer::Ran { code: status.code(), output, allowed: self.allowed().contains(command) })
+        Ok(Answer::Ran { code, output, allowed: self.allowed().contains(&allowed) })
+    }
+
+    /// Ended as the run stops.
+    async fn run_here(&self, command: &str, folder: &str) -> Result<Ran, String> {
+        let shell = shell_command(self.daemon.git(), command, folder);
+        let (git, own) = (self.daemon.git().clone(), self.turn.thread());
+        let start = |command: &mut tokio::process::Command| git.start_own(Some(own), NAMED, command);
+        let (status, printed) = watched(shell, start, self.stopping.asked(), |_| {})
+            .await
+            .map_err(|error| format!("The command could not be started: {error}"))?;
+        Ok(Ran { code: status.code(), failed: failure(status), printed: printed.whole() })
+    }
+
+    /// Ended there as the run stops, where the machine can be told.
+    async fn run_there(
+        &self,
+        command: &str,
+        folder: &str,
+        machine: &str,
+        at: &[u32],
+    ) -> Result<Result<Ran, String>, Stopped> {
+        let name = self.command_name(at);
+        let ran = self.unless_stopped(elsewhere::run(&self.daemon, folder, machine, name, command)).await;
+        if ran.is_err() {
+            elsewhere::end(&self.daemon, machine.to_owned(), name);
+        }
+        let ended = |CommandEnd { code, failed, printed }| Ran { code, failed, printed: printed.into_bytes() };
+        Ok(ran?.map(ended))
+    }
+
+    /// What another machine knows the command of the call at `at` by: the same after a restart, and no other run's,
+    /// whichever machine that run is on.
+    fn command_name(&self, at: &[u32]) -> SendId {
+        send_id(self.turn.thread(), &format!("{}:{}", self.daemon.workflows().writer(), self.key(at, 0)))
+    }
+
+    /// Once the record holds what came of a command on another machine, that machine need keep it no longer.
+    fn on_record(&self, at: &[u32], call: &Call, answer: &Answer) {
+        if let (Call::Run { machine, .. }, Answer::Ran { .. }) = (call, answer)
+            && let Some(machine) = self.elsewhere(machine.as_deref())
+        {
+            elsewhere::end(&self.daemon, machine, self.command_name(at));
+        }
     }
 
     /// Where the run's commands and agents work too.
@@ -452,11 +505,15 @@ impl Hands<'_> {
     }
 
     /// Unasked in every mode, as an agent reads the files of its folder.
-    async fn read(&self, path: &str) -> Answer {
-        let item = self.turn.start_item(ItemKind::ToolCall, &format!("Read {}", first_line(path).unwrap_or_default()));
-        let read = match self.folder() {
-            Ok(folder) => viewer::read_within(folder, path.to_owned(), self.daemon.store().home().userdata()).await,
-            Err(why) => Err(why),
+    async fn read(&self, path: &str, machine: Option<String>) -> Answer {
+        let line = on(format!("Read {}", first_line(path).unwrap_or_default()), machine.as_deref());
+        let item = self.turn.start_item(ItemKind::ToolCall, &line);
+        let read = match (self.folder(), &machine) {
+            (Ok(folder), None) => {
+                viewer::read_within(folder, path.to_owned(), self.daemon.store().home().userdata()).await
+            }
+            (Ok(folder), Some(machine)) => elsewhere::read(&self.daemon, &folder, machine, path).await,
+            (Err(why), _) => Err(why),
         };
         let said = match &read {
             Ok(text) => text.as_deref().unwrap_or("There is no such file."),
@@ -479,23 +536,24 @@ impl Hands<'_> {
 
     /// The daemon runs a command as the user, with none of the limits a provider puts on its agent's. So only a run in
     /// full access runs one unasked, which is where an agent would too, and in every other mode the user is asked.
-    async fn may_run(&self, command: &str, item: &OpenItem) -> bool {
+    async fn may_run(&self, asked: &(Option<String>, String), item: &OpenItem) -> bool {
         let selection = self.turn.selection();
         if selection.mode == RuntimeMode::FullAccess && !selection.plan {
             return true;
         }
         let mut user = self.user.lock().await;
-        if self.allowed().contains(command) {
+        if self.allowed().contains(asked) {
             return true;
         }
-        let line = format!("Run {}", first_line(command).unwrap_or_default());
+        let (machine, command) = asked;
+        let line = on(command_line(command), machine.as_deref());
         let takes = AcceptedAnswers { session: true, words: false };
         let request = self.turn.ask(&line, Some(item), Some(command), takes).await;
         loop {
             match heard(&mut user).await {
                 FromUser::Answer { request: answered, answer } if answered == request.id() => {
                     if answer == Allowed::AllowForSession {
-                        self.allowed().insert(command.to_owned());
+                        self.allowed().insert(asked.clone());
                     }
                     return matches!(answer, Allowed::Allow | Allowed::AllowForSession);
                 }
@@ -809,6 +867,26 @@ impl Hands<'_> {
         let child = self.daemon.thread(id).ok_or("The agent's thread was deleted.")?;
         let ours = child.delegated_from().is_some_and(|from| from.thread == self.turn.thread());
         ours.then_some(child).ok_or_else(|| "That thread is not one this workflow started.".to_owned())
+    }
+}
+
+/// How a command ended, on whichever machine it ran, with the end of what it printed.
+struct Ran {
+    /// None where a signal ended it.
+    code: Option<i32>,
+    failed: Option<String>,
+    printed: Vec<u8>,
+}
+
+fn command_line(command: &str) -> String {
+    format!("Run {}", first_line(command).unwrap_or_default())
+}
+
+/// What a call does, with the other machine it does it on.
+fn on(line: String, machine: Option<&str>) -> String {
+    match machine {
+        Some(machine) => format!("{line} on {machine}"),
+        None => line,
     }
 }
 
