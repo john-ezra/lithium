@@ -22,6 +22,7 @@ fn here<R>(model: &Model, with: impl FnOnce(&Here) -> R) -> R {
         needs_provider: model.needs_provider(),
         rewinding: shown.is_some_and(|id| model.rewinding(id)),
         resumes: model.resumes_runs(),
+        lacks_workflows: model.offered(model.on()).is_some_and(|offer| offer.lacks_workflows()),
         unsettled: shown.is_some_and(|id| model.unsettled(id)),
         agent: agent.as_deref(),
         listed,

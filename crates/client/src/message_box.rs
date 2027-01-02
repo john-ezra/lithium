@@ -28,6 +28,7 @@ pub(crate) const NO_THREAD: &str = "Open a thread first";
 pub(crate) const RECONNECT: &str = "Reconnect to the machine";
 pub(crate) const STARTING: &str = "Wait for the thread to start";
 pub(crate) const UNPLACED: &str = "Choose a project first";
+pub(crate) const NO_WORKFLOW: &str = "No workflow can run here";
 const TAKES_NONE: &str = "This thread cannot take messages";
 const EDITING: &str = "Finish editing the waiting message first";
 

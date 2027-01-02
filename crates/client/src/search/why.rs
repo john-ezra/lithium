@@ -2,7 +2,7 @@
 
 use super::keys::capitalized;
 use crate::keys::{Command, CommandPlace, Owner, entry_of};
-use crate::message_box::{NO_THREAD, RECONNECT, STARTING, UNPLACED};
+use crate::message_box::{NO_THREAD, NO_WORKFLOW, RECONNECT, STARTING, UNPLACED};
 
 /// What is true, where search was asked for, of one command it lists.
 #[derive(Clone, Copy, Debug)]
@@ -113,7 +113,7 @@ fn lacks(command: Command, standing: &Standing) -> &'static str {
         | Command::Handoff
         | Command::SideChat => "Focus the message box",
 
-        Command::Workflow => on_new_thread("No workflow can run here"),
+        Command::Workflow => on_new_thread(NO_WORKFLOW),
         Command::Model | Command::Effort | Command::Mode => on_new_thread("No provider choices here"),
         Command::SignIn if standing.reachable => "This agent has no account to sign in to",
         Command::SignIn => RECONNECT,

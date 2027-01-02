@@ -634,6 +634,11 @@ impl DaemonOffer {
         self.choosing.iter().any(|agent| agent == WORKFLOW_AGENT)
     }
 
+    /// Whether its daemon is from before workflows. One yet to list what it offers names no agents either.
+    pub fn lacks_workflows(&self) -> bool {
+        !self.choosing.is_empty() && !self.runs_workflows()
+    }
+
     pub fn names(&self) -> BTreeMap<String, String> {
         let accounts = self.accounts.iter().map(|account| (account.id.clone(), self.account_name(account)));
         accounts.chain([(WORKFLOW_AGENT.to_owned(), WORKFLOW.to_owned())]).collect()

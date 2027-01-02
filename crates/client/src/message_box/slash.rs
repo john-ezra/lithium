@@ -44,6 +44,8 @@ pub struct Here<'a> {
     pub rewinding: bool,
     /// Whether the thread's daemon takes up a failed run again.
     pub resumes: bool,
+    /// Whether the page's daemon is from before workflows.
+    pub lacks_workflows: bool,
     /// Whether something sent to the thread has yet to show the daemon took it.
     pub unsettled: bool,
     /// The agent the next message would run on.
@@ -72,7 +74,10 @@ pub fn unavailable(command: Command, here: &Here) -> Option<&'static str> {
         _ if here.starting => super::STARTING,
         Command::Goal | Command::Workflow if here.needs_provider => "Choose an agent first",
         Command::Goal if !here.shown => return (!here.placed).then_some(super::UNPLACED),
-        Command::Workflow if !here.shown => "Update Lithium on that machine to run workflows there",
+        Command::Workflow if !here.shown && here.lacks_workflows => {
+            "Update Lithium on that machine to run workflows there"
+        }
+        Command::Workflow if !here.shown => super::NO_WORKFLOW,
         Command::Workflow if here.agent != Some(WORKFLOW_AGENT) => "Start a new thread to run a workflow",
         Command::Workflow => super::TAKES_NONE,
         _ if !here.shown => super::NO_THREAD,
