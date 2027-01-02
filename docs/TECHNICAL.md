@@ -895,10 +895,10 @@ agent{thread = builder.thread, brief = "Commit what you changed and push it, and
 - Unless the run has full access, the user is asked before each command, and allowing one for the session allows it on that machine alone. `read` never asks.
 - An agent there has the run's permission mode and takes one of its `agents_at_once` places, as any agent of the run does. `agent`, `model` and `options` are that machine's, by the ids `orchestrator_capabilities` lists for it. Left out, the agent runs on that machine's own choice for the project.
 - A later brief goes to it with `thread` alone, as to any agent: `thread` says which machine the agent is on, and `machine` beside it is an error.
-- `answer` is not taken yet for an agent on another machine, and the call raises an error that says so. Go by its `reply`, and check its work with `run` or `read` on that machine.
+- `answer` asks an agent there for an answer in a shape, as it asks one here. The agent hands it in on its own machine and Lithium brings it to the run. A machine whose Lithium is too old to do that raises an error that says so.
 - A machine that is not in the group, cannot be reached, takes no work, or has no project of the repository, or more than one, raises an error that says which, and `pcall` can catch it.
 - A command goes on if the link to its machine drops, and the run waits for the link and then has what came of it. Stopping the run ends the command there. If the other machine's Lithium restarts, the command was cut off with it and starts again.
-- An agent goes on too if the link drops, and stopping the run stops it there. If the other machine's Lithium restarts, the agent was cut off with it and its call fails, as for any agent that fails. Once the user resumes the run, the agent has its brief again in the same thread.
+- An agent goes on too if the link drops, and stopping the run stops it there. One that hands in its answer while the link is down may be told that nothing waits for it, and is then asked for the answer again once the link is back. If the other machine's Lithium restarts, the agent was cut off with it and its call fails, as for any agent that fails. Once the user resumes the run, the agent has its brief again in the same thread.
 - `run_workflow` takes no machine. The workflow it runs works on this run's machine, and names machines itself.
 
 ### What to know

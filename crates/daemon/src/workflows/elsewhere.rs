@@ -1,14 +1,18 @@
-//! What a run has another machine of its group do: run a command, read a file, and start an agent. All work in that
-//! machine's project of the repository the run's own folder has, in the project's folder as it stands. Lithium carries
-//! what is asked and what comes of it over its link, and moves no file of the project.
+//! What a run has another machine of its group do: run a command, read a file, and start an agent, whose answer in a
+//! shape it takes. All work in that machine's project of the repository the run's own folder has, in the project's
+//! folder as it stands. Lithium carries what is asked and what comes of it over its link, and moves no file of the
+//! project.
 
+use super::answers::HandedIn;
 use crate::daemon::Daemon;
 use crate::delegation::DelegationRequest;
-use crate::delegation::remote::{self, Counterpart, FIRST_RETRY, LONGEST_RETRY, ReachFailure, RemoteDaemon};
+use crate::delegation::remote::{self, Counterpart, FIRST_RETRY, ReachFailure, RemoteDaemon};
 use crate::thread::Thread;
-use lithium_protocol::{CommandEnd, Project, SendId, Task, WORKFLOW_CALLS, request};
+use lithium_protocol::{CommandEnd, Project, RequestId, SendId, Task, WORKFLOW_ANSWERS, WORKFLOW_CALLS, request};
+use serde_json::{Map, Value};
 use std::io;
 use std::sync::Arc;
+use tokio::sync::oneshot;
 
 /// Why nothing came of what was asked: the link dropped, which trying again may mend, or the words to tell the script.
 enum Failed {
@@ -64,11 +68,7 @@ pub(super) async fn run(
             Err(ReachFailure { reason, lasting }) if lasting || !asked => return Err(reason),
             Err(_) => {}
         }
-        if tokio::time::timeout(wait, daemon.machines.reconnected(machine)).await.is_ok() {
-            wait = FIRST_RETRY;
-        } else {
-            wait = (wait * 2).min(LONGEST_RETRY);
-        }
+        remote::before_retry(&daemon.machines, machine, &mut wait).await;
     }
 }
 
@@ -108,6 +108,97 @@ pub(super) async fn agent(
     drop(far);
     let begun = remote::delegate(daemon, parent, machine.to_owned(), Some(project), asked).await;
     begun.map_err(|refusal| refusal.message)
+}
+
+/// What an agent on another machine hands in to one message of a run's. It hands in to its own machine's daemon, which
+/// is asked for each answer and told how it fared: only the run has the shape to check it against, and the record to
+/// keep it in.
+pub(super) struct Answers {
+    daemon: Arc<Daemon>,
+    machine: String,
+    message: SendId,
+    link: Option<RemoteDaemon>,
+    /// The request that waits on the link for the next answer.
+    asked: Option<RequestId>,
+    /// From the step, how the answer given last fared.
+    heard: Option<oneshot::Receiver<Result<(), String>>>,
+}
+
+impl Answers {
+    /// Those to the message named `message`. `machine` is asked at once where it can be reached, so that it waits from
+    /// before the agent has the message, which it may be quick to answer. The error is why that machine carries no
+    /// answer, in words for the script.
+    pub(super) async fn to(daemon: &Arc<Daemon>, machine: &str, message: SendId) -> Result<Self, String> {
+        let (daemon, machine) = (daemon.clone(), machine.to_owned());
+        let mut answers = Self { daemon, machine, message, link: None, asked: None, heard: None };
+        match answers.ask(None).await {
+            Ok(()) | Err(Failed::Dropped) => Ok(answers),
+            Err(Failed::Refused(why)) => Err(why),
+        }
+    }
+
+    /// The next answer the agent hands in, however often the link drops meanwhile. The step says how it fared through
+    /// the answer's `told`, and the agent hears as the one after is asked for.
+    pub(super) async fn next(&mut self) -> HandedIn {
+        // Said once, over the link the answer came by. Where that link has dropped, the machine gives the answer again
+        // and the step says the same of it, so that no word on one answer is ever taken for a word on another.
+        let mut last = match self.heard.take() {
+            Some(heard) => heard.await.ok(),
+            None => None,
+        };
+        let mut wait = FIRST_RETRY;
+        loop {
+            match self.answered(last.take()).await {
+                Ok(answer) => {
+                    let (told, heard) = oneshot::channel();
+                    self.heard = Some(heard);
+                    return HandedIn { answer, told };
+                }
+                // Nothing more comes from a machine that refuses, and asking it again would only be refused again. The
+                // agent's task ends the call.
+                Err(Failed::Refused(_)) => return std::future::pending().await,
+                Err(Failed::Dropped) => {}
+            }
+            (self.link, self.asked) = (None, None);
+            remote::before_retry(&self.daemon.machines, &self.machine, &mut wait).await;
+        }
+    }
+
+    /// What the machine answers, asked first where nothing waits there.
+    async fn answered(&mut self, last: Option<Result<(), String>>) -> Result<Map<String, Value>, Failed> {
+        if self.asked.is_none() {
+            self.ask(last).await?;
+        }
+        let (Some(far), Some(asked)) = (self.link.as_mut(), self.asked) else { return Err(Failed::Dropped) };
+        let answer = far.reply(asked).await?.map_err(|refused| Failed::Refused(refused.message))?;
+        self.asked = None;
+        Ok(answer)
+    }
+
+    /// Asks the machine for the next answer, over the link there is or a new one.
+    async fn ask(&mut self, last: Option<Result<(), String>>) -> Result<(), Failed> {
+        let machine = &self.machine;
+        let mut far = match self.link.take() {
+            Some(far) => far,
+            None => {
+                let reached = remote::reach(&self.daemon.machines, machine).await;
+                let far = reached.map_err(|unreached| match unreached.lasting {
+                    true => Failed::Refused(unreached.reason),
+                    false => Failed::Dropped,
+                })?;
+                if !far.offers(WORKFLOW_ANSWERS) {
+                    return Err(Failed::Refused(format!(
+                        "The Lithium on {machine} is older than this one, and carries no answer in a shape from an \
+                         agent there. Update it, or go by the agent's reply."
+                    )));
+                }
+                far
+            }
+        };
+        self.asked = Some(far.send(request::AwaitAnswer { message: self.message, last }).await?);
+        self.link = Some(far);
+        Ok(())
+    }
 }
 
 /// Where on `machine` a command or a file read of a run in `folder` works.
