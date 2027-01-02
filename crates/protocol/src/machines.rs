@@ -615,9 +615,9 @@ impl WorkSwitches {
     /// Said beside a machine's access, as in "Full access · runs threads".
     pub fn said(self) -> &'static str {
         match (self.run_threads, self.take_work) {
-            (true, true) => "runs threads, takes work from agents",
+            (true, true) => "runs threads, takes agents' work",
             (true, false) => "runs threads",
-            (false, true) => "takes work from agents",
+            (false, true) => "takes agents' work",
             (false, false) => "runs no work",
         }
     }
