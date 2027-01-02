@@ -634,6 +634,7 @@ impl Chooser {
             }
         }
         if let Some((agent, model)) = self.current(models)
+            && self.agents.contains(&agent)
             && let Some(listed) = self.listed_models(models, &agent).into_iter().find(|listed| listed.id == model)
         {
             self.cursor = Some(Choice::Model(agent, listed));
