@@ -108,7 +108,8 @@ const ORCHESTRATION: [&str; 2] = [
      `orchestrator_capabilities`, to `delegate_task` as `target.environmentId`, to `thread_list`, and with that \
      machine's `threadId` to `thread_read`, `thread_send`, `thread_wait`, `thread_interrupt`, `queue` and \
      `pending_request`. For setup, use `project_checkout` with that `environmentId` to find this project there. Add \
-     a `folder` to clone or register it. Pass the returned `projectId` as `target.projectId` to `delegate_task`.\n\
+     a `folder` to clone. With the folder, set `copy: true` to send current project files or `register: true` \
+     to link an existing folder. Pass the returned `projectId` as `target.projectId` to `delegate_task`.\n\
      - Unlinked (\"delegate this to my vps\"): say the user pairs it with `lithium pair`, never ask for a pairing \
      code in chat.\n\
      - For project setup, inspect project_environment for ignored file names and shared choices. Propose the \

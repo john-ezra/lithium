@@ -1,5 +1,5 @@
-//! Adding a project to another machine, as every app shows it: which machine, the folder there, and what comes with the
-//! repository, then how it goes and what came of it. The daemons carry on when the page closes. An app sends what
+//! Adding a project to another machine, as every app shows it: which machine, the folder there and how it gets the
+//! files, then how it goes and what came of it. The daemons carry on when the page closes. An app sends what
 //! [`Adding::step`] asks, draws the rows, and takes the keys.
 //!
 //! `T` is the app's ticket, under which a daemon's answer comes back.
@@ -14,7 +14,8 @@ use crate::machine::{FolderAt, Machine, ProjectAt, Roster};
 use crate::response::Response;
 use crate::response::machines::MachinesResponse;
 use crate::response::project::ProjectResponse;
-use lithium_protocol::request::AddCheckout;
+use lithium_protocol::MemberId;
+use lithium_protocol::request::{AddCheckout, StopCheckout};
 use std::collections::BTreeSet;
 
 /// What choosing a row of the page, or a key on it, does.
@@ -24,7 +25,7 @@ pub enum Add {
     Open(ProjectAt),
     To(Machine),
     Folder,
-    Register,
+    How(Method),
     Setup,
     /// The files the project shares already, all of them or none.
     Shared,
@@ -37,6 +38,23 @@ pub enum Add {
     Back,
 }
 
+/// Where the other machine gets its files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    Clone,
+    Copy,
+    Existing,
+}
+
+impl Method {
+    fn suggested_folder(self, source: &ProjectSource) -> String {
+        match (&source.within, self) {
+            (Some(path), Self::Copy | Self::Existing) => format!("{}/{path}", source.folder),
+            _ => source.folder.clone(),
+        }
+    }
+}
+
 /// What came of it.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Step {
@@ -47,7 +65,7 @@ pub enum Step {
     /// [`Adding::sent`].
     Send(Machine, Box<AddCheckout>),
     /// Ask the machine to stop adding to that folder, as [`crate::client::Client::stop_checkout`] does.
-    Stop(Machine, String),
+    Stop(Machine, StopCheckout),
     /// A new thread there: where the page's own can move there, it does, with what is typed for it.
     Start(FolderAt),
     /// What shows changed whole, so the rows show from their first.
@@ -63,6 +81,7 @@ pub enum Step {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     pub machine: Machine,
+    member: Option<MemberId>,
     /// As a sentence has it.
     pub name: String,
     /// Whether the user can start threads there.
@@ -74,6 +93,7 @@ pub struct Target {
 pub struct Offer {
     /// The checkout that is asked what another machine needs, whose private files come with the project.
     pub from: ProjectAt,
+    source_name: String,
     pub targets: Vec<Target>,
     pub setup: Option<String>,
 }
@@ -98,10 +118,15 @@ pub fn targets<'a>(
 /// As [`targets`] has them, named for the page.
 pub fn offer(group: &Group, roster: &Roster, up: &dyn Fn(Machine) -> bool, fit: &dyn Fit) -> Option<Offer> {
     let ((from, project), machines) = targets(group, roster, up)?;
-    let named =
-        |machine| Target { machine, name: fit.one_line(&roster.name(machine)), hosts: roster.hosts_projects(machine) };
+    let named = |machine| Target {
+        machine,
+        member: roster.member_id(machine).cloned(),
+        name: fit.one_line(&roster.name(machine)),
+        hosts: roster.hosts_projects(machine),
+    };
     let targets = machines.into_iter().map(named).collect();
-    Some(Offer { from, targets, setup: project.setup().map(|setup| setup.command.clone()) })
+    let source_name = fit.one_line(&roster.name(from.machine));
+    Some(Offer { from, source_name, targets, setup: project.setup().map(|setup| setup.command.clone()) })
 }
 
 pub struct Adding<T> {
@@ -112,7 +137,7 @@ pub struct Adding<T> {
     /// What the checkout it is added from says of itself.
     source: Option<(CheckoutId, ProjectSource)>,
     folder: String,
-    register: bool,
+    method: Method,
     /// The folder, while it is typed.
     input: Option<Input>,
     sets_up: bool,
@@ -144,7 +169,7 @@ impl<T: Copy + Eq> Adding<T> {
             to: 0,
             source: None,
             folder: String::new(),
-            register: false,
+            method: Method::Clone,
             input: None,
             sets_up: offer.setup.is_some(),
             shared: Vec::new(),
@@ -209,13 +234,12 @@ impl<T: Copy + Eq> Adding<T> {
                     .map(|path| (path.clone(), suggested_file(path)))
                     .collect();
                 self.source = status.source.clone().map(|source| (status.here.clone(), source));
-                self.folder = self.source.as_ref().map(|(_, source)| source.folder.clone()).unwrap_or_default();
-                self.register = self.source.as_ref().is_some_and(|(_, source)| source.remote.is_empty());
-                if self.register {
-                    self.sets_up = false;
+                if let Some((_, source)) = &self.source {
+                    self.method = if source.remote.is_empty() { Method::Copy } else { Method::Clone };
+                    self.folder = self.method.suggested_folder(source);
                 }
                 Stage::Choosing(self.source.is_none().then(|| {
-                    "Update Lithium on the machine that has the project to link an existing folder.".to_owned()
+                    "Update Lithium on the machine that has the project to copy its files or link a folder.".to_owned()
                 }))
             }
             (_, Some(Response::Refused(why) | Response::Machines(MachinesResponse::Unanswered(why)))) => failed(why),
@@ -286,7 +310,9 @@ impl<T: Copy + Eq> Adding<T> {
             (Add::Open(_), Stage::Asking(None)) => return Step::Inspect(self.offer.from),
             (Add::Stop, Stage::Working { stopping, .. }) => {
                 *stopping = true;
-                return Step::Stop(self.target().machine, self.folder.clone());
+                let copy_to = self.copy_to();
+                let machine = if copy_to.is_some() { self.offer.from.machine } else { self.target().machine };
+                return Step::Stop(machine, StopCheckout { folder: self.folder.clone(), copy_to });
             }
             (Add::Start, Stage::Added(added)) => {
                 let folder = added.folder.clone();
@@ -313,15 +339,15 @@ impl<T: Copy + Eq> Adding<T> {
                 *cursor = Some(Add::Folder);
                 return Step::Anew;
             }
-            Add::Register => {
-                if self
-                    .source
-                    .as_ref()
-                    .is_some_and(|(_, source)| source.identity.is_some() && !source.remote.is_empty())
-                {
-                    self.register = !self.register;
-                    self.sets_up = !self.register && self.offer.setup.is_some();
+            Add::How(method) => {
+                let (_, source) = self.source.as_ref().unwrap();
+                if self.folder == self.method.suggested_folder(source) {
+                    self.folder = method.suggested_folder(source);
                 }
+                if (self.method == Method::Existing) != (method == Method::Existing) {
+                    self.sets_up = method != Method::Existing && self.offer.setup.is_some();
+                }
+                self.method = method;
             }
             Add::Setup => self.sets_up = !self.sets_up,
             Add::Shared => {
@@ -337,6 +363,9 @@ impl<T: Copy + Eq> Adding<T> {
                 }
             }
             Add::Go => {
+                if self.method == Method::Copy && self.copy_to().is_none() {
+                    return Step::Said("This machine is no longer available. Reopen the project and choose a machine.");
+                }
                 *cursor = Some(Add::Stop);
                 return Step::Send(self.target().machine, Box::new(self.asked()));
             }
@@ -345,15 +374,20 @@ impl<T: Copy + Eq> Adding<T> {
         Step::Done
     }
 
+    fn copy_to(&self) -> Option<MemberId> {
+        self.target().member.clone().filter(|_| self.method == Method::Copy)
+    }
+
     fn asked(&self) -> AddCheckout {
         let (from, source) = self.source.clone().expect("only a project with a source is added");
         let files: BTreeSet<_> = self.files.iter().filter(|(_, comes)| *comes).map(|(path, _)| path.clone()).collect();
         AddCheckout {
             assign_to: None,
             identity: source.identity,
-            register: self.register,
-            remote: source.remote,
-            within: source.within,
+            register: self.method == Method::Existing,
+            copy_to: self.copy_to(),
+            remote: if self.method == Method::Clone { source.remote } else { String::new() },
+            within: source.within.filter(|_| self.method == Method::Clone),
             folder: self.folder.clone(),
             from,
             files: (self.takes_part || !files.is_empty()).then_some(files),
@@ -378,9 +412,9 @@ impl<T: Copy + Eq> Adding<T> {
         }
         let enter = cursor.and_then(|add| match add {
             Add::Go => Some("add"),
-            Add::To(_) => Some("choose"),
+            Add::To(_) | Add::How(_) => Some("choose"),
             Add::Folder => Some("change"),
-            Add::Register | Add::Setup | Add::Shared | Add::File(_) => Some("toggle"),
+            Add::Setup | Add::Shared | Add::File(_) => Some("toggle"),
             Add::Stop => Some("stop"),
             Add::Start => Some("start"),
             Add::Open(_) | Add::Submit | Add::Back => None,
@@ -397,10 +431,12 @@ impl<T: Copy + Eq> Adding<T> {
         Some(vec![
             InputRow::Heading(format!("Folder on {}", self.target().name)),
             InputRow::Field { typed, placeholder: None },
-            InputRow::Help(if self.register {
-                "Choose an existing folder that holds this project. ~ is the home folder.".into()
-            } else {
-                "The repository goes in this folder itself, which is made if needed. ~ is the home folder.".into()
+            InputRow::Help(match self.method {
+                Method::Existing => "Choose an existing folder that holds this project. ~ is the home folder.".into(),
+                Method::Copy => "Choose an empty folder or a new one. ~ is the home folder.".into(),
+                Method::Clone => {
+                    "The repository goes in this folder itself, which is made if needed. ~ is the home folder.".into()
+                }
             }),
         ])
     }
@@ -454,23 +490,32 @@ impl<T: Copy + Eq> Adding<T> {
         said: &dyn Fn(&str) -> Vec<Line<A>>,
     ) {
         let machine = &self.target().name;
-        let how =
-            if self.register { "Link the existing project folder" } else { "Clone the repository there and set it up" };
+        let how = match self.method {
+            Method::Clone => "Clone the repository",
+            Method::Copy => "Copy current files",
+            Method::Existing => "Link the existing project folder",
+        };
         lines.push(choice(Add::Go, &format!("Add to {machine}"), how, false));
         lines.push(Line::Heading("Machine".into()));
         for (at, target) in self.offer.targets.iter().enumerate() {
             lines.push(choice(Add::To(target.machine), &beginning(&target.name), "", at == self.to));
         }
+        if let Some((_, source)) = &self.source
+            && source.identity.is_some()
+        {
+            lines.push(Line::Heading("Project files".into()));
+            let method = |how, title: &str, detail: &str| choice(Add::How(how), title, detail, self.method == how);
+            if !source.remote.is_empty() {
+                lines.push(method(Method::Clone, "Clone the repository", &source.remote));
+            }
+            lines.push(method(Method::Copy, "Copy current files", &format!("From {}", self.offer.source_name)));
+            lines.push(method(Method::Existing, "Use existing folder", "Keep the files already there"));
+            if self.method == Method::Copy {
+                lines.extend(said("Includes uncommitted changes and Git history. Dependencies, build caches, ignored files and private files stay behind. Choose private files separately."));
+            }
+        }
         lines.push(Line::Heading("Folder".into()));
         lines.push(choice(Add::Folder, &self.folder, "", false));
-        if self.source.as_ref().is_some_and(|(_, source)| source.identity.is_some() && !source.remote.is_empty()) {
-            lines.push(choice(
-                Add::Register,
-                "Use existing folder",
-                "Link it without cloning or checking Git",
-                self.register,
-            ));
-        }
         if let Some(setup) = &self.offer.setup {
             lines.push(Line::Heading("Setup command".into()));
             lines.push(choice(Add::Setup, "Run it there", setup, self.sets_up));

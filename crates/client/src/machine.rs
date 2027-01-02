@@ -367,6 +367,12 @@ impl Roster {
         (machine != Machine::HERE).then(|| self.name(machine))
     }
 
+    /// The member this machine names now, for requests that must never follow a reused name.
+    pub(crate) fn member_id(&self, machine: Machine) -> Option<&MemberId> {
+        let name = self.paired_name(machine);
+        self.member_names.iter().find(|(_, alias)| **alias == name).map(|(member, _)| member)
+    }
+
     /// The machine [`Roster::paired_name`] names so.
     pub fn of_paired(&self, name: Option<&str>) -> Option<Machine> {
         name.map_or(Some(Machine::HERE), |name| self.named(name))

@@ -152,6 +152,8 @@ pub const ARCHIVE_SUBAGENTS: &str = "archive_subagents";
 pub const ARCHIVE_WORKTREE: &str = "archive_worktree";
 /// Accepts an isolated copy of the current files, including uncommitted changes.
 pub const CURRENT_COPY: &str = "current_copy";
+/// Can send or receive project files directly between linked machines.
+pub const DIRECT_COPY: &str = "direct_copy";
 pub const PULL_REQUEST_IMAGES: &str = "pull_request_images";
 pub const KEEP_AWAKE: &str = "keep_awake";
 pub const WORKFLOWS: &str = "workflows";
@@ -215,6 +217,8 @@ impl Hello {
                 ARCHIVE_WORKTREE.into(),
                 #[cfg(unix)]
                 CURRENT_COPY.into(),
+                #[cfg(unix)]
+                DIRECT_COPY.into(),
                 PULL_REQUEST_IMAGES.into(),
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 KEEP_AWAKE.into(),
@@ -416,6 +420,7 @@ requests! {
         LeaveStream => (),
         StopCheckout => (),
         ProjectWorkflows => WorkflowAnswer,
+        WorkingCopy => request::CopyReply,
         RunCommand => CommandEnd,
         EndCommand => (),
         ReadWithin => Option<String>,

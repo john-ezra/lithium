@@ -93,6 +93,9 @@ impl<W> Connection<'_, W> {
             }
             ClientMessage::AddCheckout(asked) => {
                 let (reply, streamer) = (asked.replier(request), asked.streamer(request));
+                if asked.copy_to.is_some() && (asked.assign_to.is_some() || asked.register) {
+                    return Ok(Replying::Now(reply.reply(Err(Failure::refused("Choose one way to add the project.")))));
+                }
                 if self.caller.is_linked() && asked.assign_to.is_some() {
                     return Ok(Replying::Now(reply.reply(Err(Failure::refused(
                         "Add a checkout on a machine with limited access through your local daemon.",
@@ -101,8 +104,9 @@ impl<W> Connection<'_, W> {
                 self.open_stream(reply, streamer, Ok(crate::adding::begin(daemon, asked)))
             }
             ClientMessage::StopCheckout(asked) => {
-                daemon.adding.stop(&asked.folder);
-                Replying::Now(asked.replier(request).reply(Ok(())))
+                let reply = asked.replier(request);
+                daemon.adding.stop(asked);
+                Replying::Now(reply.reply(Ok(())))
             }
             ClientMessage::NoProject(asked) => {
                 let (reply, daemon) = (asked.replier(request), daemon.clone());
@@ -490,6 +494,16 @@ impl<W> Connection<'_, W> {
                     machines.refresh_repositories(Some(repositories.clone()));
                     Ok(repositories)
                 })
+            }
+            ClientMessage::WorkingCopy(asked) => {
+                let reply = asked.replier(request);
+                if !self.caller.is_linked() {
+                    return Ok(Replying::Now(
+                        reply.reply(Err(Failure::refused("Only a linked machine can transfer a working copy."))),
+                    ));
+                }
+                let (daemon, copying) = (daemon.clone(), self.copying.clone());
+                Replying::read(reply, async move { copying.receive(&daemon, asked).await.map_err(Failure::refused) })
             }
             ClientMessage::RunCommand(asked) => {
                 let reply = asked.replier(request);

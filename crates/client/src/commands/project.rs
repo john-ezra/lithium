@@ -51,12 +51,15 @@ impl Daemons {
     /// Adds a project of another machine's to `machine`. Answered with where that stands each time it moves, and then
     /// with how it ended. It runs on if the link drops, and asked again with the same folder, it is followed again.
     pub fn add_checkout(&self, machine: Machine, mut asked: request::AddCheckout) -> Result<Ticket, NotSent> {
-        let route = if self.machines().is_limited(machine) && asked.files.is_some() {
-            let name = self.machines().paired_name(machine).ok_or(NotSent::Down)?;
-            let group = self.machines_listed().ok_or(NotSent::Down)?;
-            let (destination, _) =
-                group.member_names.iter().find(|(_, alias)| alias.as_ref() == Some(&name)).ok_or(NotSent::Down)?;
-            asked.assign_to = Some(destination.clone());
+        let route = if let Some(destination) = &asked.copy_to {
+            let machines = self.machines();
+            let roster = machines.read();
+            if roster.member_id(machine) != Some(destination) || destination == &asked.from.member {
+                return Err(NotSent::Down);
+            }
+            roster.child_owner("", Some(&asked.from.member)).ok_or(NotSent::Down)?
+        } else if self.machines().is_limited(machine) && asked.files.is_some() {
+            asked.assign_to = Some(self.machines().read().member_id(machine).cloned().ok_or(NotSent::Down)?);
             Machine::HERE
         } else {
             machine
@@ -73,8 +76,8 @@ impl Daemons {
     }
 
     /// Ends the adding under way on `machine` for that folder, which [`Self::add_checkout`]'s ticket then hears.
-    pub fn stop_checkout(&self, machine: Machine, folder: String) -> bool {
-        self.send(machine, request::StopCheckout { folder })
+    pub fn stop_checkout(&self, machine: Machine, asked: request::StopCheckout) -> bool {
+        self.send(machine, asked)
     }
 
     /// The workflows the machine keeps of the project, and what is done with them.

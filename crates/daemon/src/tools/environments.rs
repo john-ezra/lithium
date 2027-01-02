@@ -1,7 +1,7 @@
 use super::Caller;
 use super::arguments::{flag, invalid, text};
 use super::mcp::{Access, CallFuture, Failure, Tool};
-use crate::delegation::remote;
+use crate::delegation::remote::{self, Checkout};
 use crate::setup::AskedBy;
 use lithium_protocol::machines::agents_may_work;
 use serde_json::{Map, Value, json};
@@ -22,16 +22,17 @@ pub(super) const TOOL: Tool = Tool {
 pub(super) const CHECKOUT: Tool = Tool {
     name: "project_checkout",
     title: "Find or add a checkout on another machine",
-    description: "Lists this project's checkouts on a linked machine. Give a folder to register a matching checkout \
-                  there or clone this project's Git remote. Use `register: true` to link an existing folder without Git. \
-                  Requires full access outside \
-                  plan mode. Pass a returned projectId to delegate_task as target.projectId on that machine.",
+    description: "Lists this project's checkouts on a linked machine. With a folder, clones its Git remote or uses \
+                  a matching checkout. Choose copy to send current files or register to link an existing folder. \
+                  Requires full access outside plan mode. Use project_environment separately for private files. \
+                  Pass a returned projectId to delegate_task as target.projectId on that machine.",
     input: || {
         json!({
             "type": "object",
             "properties": {
                 "environmentId": {"type": "string", "description": "A machine environment_links lists."},
                 "folder": {"type": "string", "description": "An absolute path or ~/path on that machine. Omit to list."},
+                "copy": {"type":"boolean", "description":"Send the registered project folder's current files and local edits to a new or empty folder. Includes history of checked-out commits where Git is available, except for shallow clones. Skips selected private files and setup. Cannot combine with register."},
                 "register": {"type":"boolean", "description":"Link an existing copy of this project without a Git remote check or clone."},
             },
             "required": ["environmentId"],
@@ -55,8 +56,15 @@ fn checkout(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
             .ok_or_else(|| invalid("Choose an environmentId from environment_links.".into()))?;
         let folder = text(&arguments, "folder", usize::MAX)?;
         let parent = caller.thread(caller.thread)?;
-        let register = flag(&arguments, "register")?;
-        let found = remote::project_checkout(&caller.daemon, &parent, &machine, folder, register).await?;
+        let checkout = match (folder, flag(&arguments, "register")?, flag(&arguments, "copy")?) {
+            (_, true, true) => return Err(invalid("Choose either register or copy.".into())),
+            (None, false, false) => Checkout::List,
+            (None, ..) => return Err(invalid("Choose a folder to register or copy the project.".into())),
+            (Some(folder), false, false) => Checkout::Clone(folder),
+            (Some(folder), true, false) => Checkout::Register(folder),
+            (Some(folder), false, true) => Checkout::Copy(folder),
+        };
+        let found = remote::project_checkout(&caller.daemon, &parent, &machine, checkout).await?;
         let checkouts: Vec<_> =
             found.into_iter().map(|entry| json!({"projectId": entry.project.0, "folder": entry.folder})).collect();
         Ok(json!({"environmentId": machine, "checkouts": checkouts}))

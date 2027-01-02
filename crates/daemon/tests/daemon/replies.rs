@@ -111,10 +111,11 @@ fn kind(asked: &ClientMessage) -> usize {
         M::EndCommand(_) => 92,
         M::ReadWithin(_) => 93,
         M::AwaitAnswer(_) => 94,
+        M::WorkingCopy(_) => 95,
     }
 }
 
-const KINDS: usize = 95;
+const KINDS: usize = 96;
 
 /// Each asks of a thread, a project, or a task the daemon does not have, or of what is harmless to ask here, so that
 /// none reaches beyond the test's folder.
@@ -250,6 +251,7 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         .into(),
         // Refused by its address before the folder is looked at.
         request::AddCheckout {
+            copy_to: None,
             identity: None,
             register: false,
             assign_to: None,
@@ -261,7 +263,7 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
             setup: None,
         }
         .into(),
-        request::StopCheckout { folder: folder() }.into(),
+        request::StopCheckout { folder: folder(), copy_to: None }.into(),
         request::ProjectWorkflows { project, ask: WorkflowAsk::List }.into(),
         request::ResumeRun { thread }.into(),
         request::Browse { path: folder(), from: None }.into(),
@@ -300,6 +302,7 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::EndCommand { name: send_id() }.into(),
         request::ReadWithin { folder: folder(), path: "README.md".to_owned() }.into(),
         request::AwaitAnswer { message: send_id(), last: None }.into(),
+        request::WorkingCopy { name: send_id(), action: request::CopyAction::Prepare }.into(),
         request::Workspace::default().into(),
         request::Group::default().into(),
     ]

@@ -622,8 +622,8 @@ pub struct ProjectCheckout {
     pub folder: Option<String>,
 }
 
-/// Adds a project of another machine's to this one: clones it into `folder`, as for [`AddProject`], unless that is a
-/// checkout of it already, keeps it as a project, brings its private files and runs its setup command. Opens a stream
+/// Adds a project to another machine by cloning its remote, copying its current files over the link or using an
+/// existing folder. Brings selected private files and runs the chosen setup command. Opens a stream
 /// of where that stands, which completes once there is nothing left to do, or fails where there is no checkout. Runs on
 /// if the connection drops or leaves the stream, and asked again with the same folder, it follows what is under way.
 /// Only of a daemon that offers [`crate::ADD_CHECKOUT`].
@@ -635,6 +635,9 @@ pub struct AddCheckout {
     /// Link this existing folder as it stands, even for projects without a repository.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub register: bool,
+    /// Ask the source daemon to send its current files to this member over the link. Requires [`crate::DIRECT_COPY`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_to: Option<crate::MemberId>,
     /// When a machine with limited access needs private files, the initiating daemon, which has full access, approves
     /// the assignment after cloning.
     /// Only of a daemon that offers [`crate::ASSIGN_CHECKOUT`].
@@ -656,6 +659,9 @@ pub struct AddCheckout {
 /// a checkout already made stays. Does nothing where none is under way.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StopCheckout {
+    /// For a direct copy, stop on the source machine and identify the destination as when it began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_to: Option<crate::MemberId>,
     pub folder: String,
 }
 
@@ -898,4 +904,33 @@ pub struct AwaitAnswer {
     pub message: SendId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<Result<(), String>>,
+}
+
+/// One transfer on a dedicated link between daemons that offer [`crate::DIRECT_COPY`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkingCopy {
+    pub name: SendId,
+    pub action: CopyAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CopyAction {
+    Offer { manifest: serde_json::Value, install: String },
+    Upload(Vec<CopyPiece>),
+    Prepare,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyPiece {
+    pub hash: String,
+    pub offset: u64,
+    pub bytes: Bytes,
+    pub end: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CopyReply {
+    Need { files: BTreeSet<String>, repositories: BTreeMap<String, Option<String>> },
+    Received,
+    Ready(String),
 }

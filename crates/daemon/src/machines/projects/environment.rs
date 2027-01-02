@@ -195,12 +195,27 @@ impl View {
 }
 
 impl Machines {
+    fn current_environment(&self, project: ProjectId) -> Result<(View, Roster), String> {
+        let here = Checkout { owner: self.key()?.public(), project };
+        // Registration writes the roster and then adopts the group's project identity.
+        // Read both on the same side of that change and release the lock before syncing.
+        let _writing = lock(&self.writing);
+        let roster = self.roster()?;
+        let view = self.environment_at(here, &roster)?;
+        view.verify(self)?;
+        Ok((view, roster))
+    }
+
     fn environment_view(&self, project: ProjectId, roster: &Roster) -> Result<View, String> {
+        self.environment_at(Checkout { owner: self.key()?.public(), project }, roster)
+    }
+
+    fn environment_at(&self, here: Checkout, roster: &Roster) -> Result<View, String> {
+        let project = here.project;
         let projects = self.project_view.get().and_then(std::sync::Weak::upgrade).ok_or("Projects unavailable.")?;
         let project_here = projects.get(project).ok_or_else(|| no_such_project(project))?;
         let identity = project_here.identity;
         let folder = project_here.folder;
-        let here = Checkout { owner: self.key()?.public(), project };
         let definition = roster
             .authority
             .as_ref()
@@ -291,9 +306,8 @@ impl Machines {
         action: EnvironmentAction,
     ) -> Result<ProjectEnvironment, String> {
         let _guard = self.environments.editing(project).await;
-        let mut view = self.environment_view(project, &self.roster()?)?;
+        let (mut view, _) = self.current_environment(project)?;
         let git = &self.environments.git;
-        view.verify(self)?;
         match action {
             EnvironmentAction::Inspect => {}
             EnvironmentAction::Save { expected, choices } => self.select_files(&mut view, expected, choices).await?,
@@ -306,8 +320,7 @@ impl Machines {
         }
         let paths = view.choices().files(&view.here.id());
         let status = self.reconcile(&mut view, paths).await;
-        let roster = self.roster()?;
-        let fresh = self.environment_view(project, &roster)?;
+        let (fresh, roster) = self.current_environment(project)?;
         let candidates = private_files::candidates(git, Path::new(&fresh.folder)).await?;
         let mut source = git.source(Path::new(&fresh.folder)).await.unwrap_or_else(|| ProjectSource {
             identity: None,

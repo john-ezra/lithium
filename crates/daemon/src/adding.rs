@@ -1,5 +1,5 @@
-//! Adds a project of another machine's to this one: its repository cloned, its private files brought and its setup
-//! command run. A machine with limited access waits for the initiating daemon to approve private files at the hub.
+//! Adds a project to another machine by copying its current files, cloning it or linking an existing folder, then
+//! brings the private files and runs setup. A machine with limited access waits for the initiating daemon to approve private files at the hub.
 //! Both daemons keep going if the app closes.
 
 use crate::child::watched::{Stopping, failure, watched};
@@ -9,16 +9,18 @@ use crate::git::checkout::STOPPED;
 use crate::projects::Cloned;
 use crate::setup;
 use lithium_protocol::environment::{CheckoutAdded, CheckoutId, CheckoutStep};
-use lithium_protocol::request::AddCheckout;
-use lithium_protocol::{Ended, Failure, Streamed};
-use std::collections::{BTreeSet, HashMap};
+use lithium_protocol::request::{AddCheckout, StopCheckout};
+use lithium_protocol::{Ended, Failure, MemberId, Streamed};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::watch;
 
-/// Each checkout being added, by the folder as it was typed.
+/// Each checkout being added, by the destination and the folder as it was typed.
+type Jobs = BTreeMap<(Option<MemberId>, String), UnderWay>;
+
 #[derive(Default)]
-pub(crate) struct Adding(Mutex<HashMap<String, UnderWay>>);
+pub(crate) struct Adding(Mutex<Jobs>);
 
 struct UnderWay {
     told: watch::Receiver<Told>,
@@ -28,31 +30,21 @@ struct UnderWay {
 pub(crate) type Told = Streamed<CheckoutStep, CheckoutAdded>;
 
 impl Adding {
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, UnderWay>> {
+    fn lock(&self) -> MutexGuard<'_, Jobs> {
         self.0.lock().expect("what is being added is only looked up")
     }
 
-    pub(crate) fn stop(&self, folder: &str) {
-        if let Some(under_way) = self.lock().get(folder) {
+    pub(crate) fn stop(&self, asked: StopCheckout) {
+        if let Some(under_way) = self.lock().get(&(asked.copy_to, asked.folder)) {
             under_way.stop.send_replace(true);
         }
     }
 }
 
 /// Where it stands, from now to its end. Follows what is already under way for the folder.
-pub(crate) fn begin(daemon: &Arc<Daemon>, mut asked: AddCheckout) -> watch::Receiver<Told> {
-    if let Some(limited) = asked.assign_to.take() {
-        let (tell, told) = watch::channel(Told::Item(CheckoutStep::default()));
-        let machines = daemon.machines.clone();
-        tokio::spawn(async move {
-            let added = remote::assign_checkout(&machines, limited, asked, &tell).await;
-            let ended = added.map_or_else(|why| Ended::Failed(Failure::failed(why)), Ended::Completed);
-            tell.send_replace(Streamed::End(ended));
-        });
-        return told;
-    }
+pub(crate) fn begin(daemon: &Arc<Daemon>, asked: AddCheckout) -> watch::Receiver<Told> {
     let mut adding = daemon.adding.lock();
-    let folder = asked.folder.clone();
+    let folder = (asked.copy_to.clone().or_else(|| asked.assign_to.clone()), asked.folder.clone());
     let told = adding.entry(folder.clone()).or_insert_with(|| {
         let (tell, told) = watch::channel(Told::Item(CheckoutStep::default()));
         let (stop, stopping) = Stopping::new();
@@ -83,6 +75,9 @@ impl Steps<'_> {
 
     /// Fails only while the machine does not have the project: from then on, what does not come about is said beside it.
     async fn add(&self, asked: AddCheckout) -> Result<CheckoutAdded, String> {
+        if asked.copy_to.is_some() || asked.assign_to.is_some() {
+            return remote::assign_checkout(self.daemon, asked, self.stop, self.tell).await;
+        }
         let AddCheckout { identity, register, remote, within, folder, from, files, setup, .. } = asked;
         let (git, projects) = (self.daemon.git(), self.daemon.projects());
         let cloned = if register {
