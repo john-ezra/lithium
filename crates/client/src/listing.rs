@@ -87,7 +87,9 @@ impl Shelves {
 /// Beside a new thread not yet started.
 pub const DRAFT: &str = "draft";
 
-/// The list's heading.
+pub const SIDEBAR_HEADING: &str = "Threads";
+
+/// The phone lists projects on a page of their own.
 pub const PROJECTS: &str = "Projects";
 
 /// How many threads ask besides the one on the page, where any do.

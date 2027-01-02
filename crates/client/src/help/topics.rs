@@ -51,7 +51,7 @@ pub(super) const TOPICS: &[Page] = &[
             ),
             Row::new(
                 "Open Help",
-                "Choose Help at the foot of Projects or find it in the command palette. Type a word or shortcut to search all the topics.",
+                "Choose Help at the bottom of the Threads sidebar or find it in the command palette. Type a word or shortcut to search all the topics.",
                 Some(Command::Help),
             ),
             Row::new(

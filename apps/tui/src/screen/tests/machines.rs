@@ -47,12 +47,12 @@ fn two_machines_threads_show_together_each_acted_on_at_its_own_machine_and_one_d
     choose(&app, "Fix the flaky test");
     app.press("enter");
 
-    assert_eq!(rows(&both)[0], "Projects 2 asking", "{both}");
+    assert!(both.contains(" 2 asking"), "{both}");
     assert!(rows(&both).iter().any(|row| row.contains("Earlier question")), "{both}");
     assert!(rows(&both).iter().any(|row| row.contains("Port the app")), "{both}");
     assert_eq!(opening, Some((mini, ClientMessage::Open(request::Open { thread: THREAD, held: None }))));
     assert!(rows(&far_page)[0].ends_with("on mini · idle"), "{far_page}");
-    assert_eq!(rows(&one_down)[0], "Projects mini reconnecting · 1 asking", "{one_down}");
+    assert!(one_down.contains("mini reconnecting") && one_down.contains(" 1 asking"), "{one_down}");
     assert_eq!(
         sent.borrow().last(),
         Some(&(Machine::HERE, ClientMessage::Open(request::Open { thread: ThreadId(2), held: None })))

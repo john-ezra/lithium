@@ -563,12 +563,12 @@ struct Screen {
 
 fn column_said(column: Column, shows: bool) -> String {
     let name = match column {
-        Column::Threads => "projects",
-        Column::Details => "details",
+        Column::Threads => "thread list",
+        Column::Details => "details column",
     };
     match shows {
-        true => format!("The {name} column is shown, where it has room."),
-        false => format!("The {name} column is hidden."),
+        true => format!("The {name} is shown, where it has room."),
+        false => format!("The {name} is hidden."),
     }
 }
 

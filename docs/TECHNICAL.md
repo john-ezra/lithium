@@ -662,8 +662,8 @@ In the message box, press `Enter` to send, and `Shift+Enter` on desktop or `Ctrl
 
 | Command | Default key | Scope | Action ID |
 | --- | --- | --- | --- |
-| Focus projects column | `Leader v l` | Outside terminal | `sidebar.toggle` |
-| Hide or show projects column | `Leader v h` | Outside terminal | `sidebar.collapse` |
+| Focus or leave the thread list | `Leader v l` | Outside terminal | `sidebar.toggle` |
+| Hide or show the thread list | `Leader v h` | Outside terminal | `sidebar.collapse` |
 | Hide or show details column | `Leader v d` | Outside terminal | `threadPanel.toggle` |
 | Group threads by status or by project | `Leader v g` | Outside terminal | `sidebar.groupByStatus` |
 | Toggle terminal | `Leader v t` | Page, panes, list | `terminal.toggle` |

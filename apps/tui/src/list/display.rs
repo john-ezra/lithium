@@ -100,7 +100,7 @@ impl List {
             }
             status.push(said);
         }
-        let title = cut_end(app, "Projects", inside);
+        let title = cut_end(app, listing::SIDEBAR_HEADING, inside);
         let wide = span_columns(app, &status);
         if columns(app, &title) + 1 + wide > inside {
             status.clear();

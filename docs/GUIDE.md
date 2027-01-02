@@ -52,7 +52,7 @@ A thread holds one conversation with an agent. Start a new one for an unrelated 
 
 Press `Leader t n` to start a thread in the current project. If two threads will edit the same files, give each a [worktree](#worktrees) before sending the first message.
 
-Click a thread in **Projects** or press `Ctrl+P` and type part of its title to return to it. To ask a question while the agent works, open a [side chat](#side-chats).
+To resume a conversation, select it under **Threads** or press `Ctrl+P` and type part of its title. To ask a question while the agent works, open a [side chat](#side-chats).
 
 ### Organizing threads
 
@@ -70,7 +70,7 @@ Press `Leader t` to open the thread menu.
 
 - **Pin (`Leader t p`).** Keeps an active thread at the top of the list.
 - **Settle (`Leader t s`).** Moves finished work to the **Settled** shelf at the bottom. Sending a new message brings the thread back up.
-- **Archive (`Leader t a` / `Leader t e`).** Hides a thread from Projects and search and ends its terminals and browser session. `Leader t e` archives every settled thread at once. Restore archived threads under **Settings > Archive**.
+- **Archive (`Leader t a` / `Leader t e`).** Hides a thread from the sidebar and search and ends its terminals and browser session. `Leader t e` archives every settled thread at once. Restore archived threads under **Settings > Archive**.
 - **Delete (`Leader t d`).** Permanently deletes the thread, its side chats, and its local subagent threads. Any transcript stored separately by the provider stays where the provider keeps it.
 
 ### Continue a long conversation
@@ -289,7 +289,7 @@ Before changing any files or links, Lithium previews what will change and moves 
 
 ## Usage and limits
 
-Check **Details** for the current thread's account or proxy pool. Type `/usage`, press `Leader a u`, or click **Usage** at the bottom of **Projects** to see limits for every provider on the machine.
+Check **Details** for the current thread's account or proxy pool. Type `/usage`, press `Leader a u`, or click **Usage** at the bottom of the **Threads** sidebar to see limits for every provider on the machine.
 
 ### Read the totals
 
@@ -868,7 +868,7 @@ end)
 
 ## Settings
 
-Press `Leader s s` or click **Settings** at the bottom of **Projects**. Start typing on the first page to search for a setting.
+Press `Leader s s` or click **Settings** at the bottom of the **Threads** sidebar. Start typing on the first page to search for a setting.
 
 ![Lithium Settings showing machine and group sections](SETTINGS.png)
 
