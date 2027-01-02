@@ -261,8 +261,7 @@ fn the_projects_of_one_repository_on_two_machines_show_as_one_group_and_one_with
 /// thread started in one would run on a machine the user set to take delegated work only. A thread started in it
 /// before its machine stopped running threads must not leave the list with the project that held it.
 #[test]
-fn a_project_shows_once_by_its_home_with_a_limited_machines_folder_as_its_checkout_and_a_new_thread_starts_on_the_home()
-{
+fn a_project_shows_once_by_its_home_with_a_limited_folder_as_its_checkout_and_a_new_thread_starts_on_the_home() {
     let worker = Linked { name: "mini".to_owned(), access: MachineAccess::Limited };
     let (app, machines, sent) = among_linked(100, 30, thread_page(earlier()), vec![worker], |_| Machine::HERE);
     let mini = machines.named("mini").unwrap();
