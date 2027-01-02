@@ -15,7 +15,7 @@ mod shape;
 mod shared;
 
 pub(crate) use hosted::Hosted;
-pub(crate) use record::{HandedIn, RecordedRun, Resumed, RunEnd, RunLine};
+pub(crate) use record::{Given, HandedIn, RecordedRun, Resumed, RunEnd, RunLine, Values};
 pub(crate) use resuming::resume;
 pub(crate) use script::Declared;
 pub(crate) use shared::Packet;

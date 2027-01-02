@@ -4,7 +4,7 @@ use crate::store::{RecordFailure, Store};
 use crate::subagents::Subagents;
 use crate::thread::TurnRecord;
 use crate::usage::Count;
-use crate::workflows::{RecordedRun, RunLine};
+use crate::workflows::{RecordedRun, RunLine, Values};
 use lithium_protocol::{
     AcceptedAnswers, Answer, Attachment, BackgroundCommand, Command, CommandList, ContextUsage, Goal, Input, ItemId,
     ItemKind, Limit, ModelList, Question, Reply, Selection, Settings, ThreadEvent, ThreadId, Todo, WaitingMessage,
@@ -551,6 +551,11 @@ impl Turn {
     /// What a workflow's run has on record, for a turn the daemon stopped in the middle of.
     pub(crate) fn take_cut_run(&mut self) -> Option<RecordedRun> {
         self.record.take_cut_run()
+    }
+
+    /// What another workflow gave with the message that opens the turn.
+    pub(crate) fn given_values(&self) -> Option<Values> {
+        self.record.given_values(self.opening)
     }
 
     /// Whole in the thread's file once this returns, or not at all.

@@ -145,6 +145,7 @@ fn delegate(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
             mode: runtime_mode(&arguments)?,
             plan: interaction_mode(&arguments)?,
             request: text(&arguments, "clientRequestId", REQUEST_LIMIT)?,
+            values: None,
         };
         let machine = text(&target, "environmentId", usize::MAX)?;
         let project = number(&target, "projectId", 0)?.map(|project| ProjectId(project as u64));

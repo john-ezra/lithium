@@ -49,6 +49,8 @@ pub(crate) struct DelegationRequest {
     pub plan: Option<bool>,
     /// So that the call made again is answered with the task it started.
     pub request: Option<String>,
+    /// What a workflow gives the workflow the task runs, beside that task.
+    pub values: Option<workflows::Values>,
 }
 
 /// The agent a task is to run on.
@@ -150,7 +152,7 @@ pub(crate) async fn delegate(
     };
     let worktree = asked.worktree.then(NewWorktree::default);
     // The daemon's, so that the child starts, or its task ends, whether or not the call is still waiting for it.
-    let launching = tokio::spawn(launch(daemon.clone(), parent.clone(), task.clone(), worktree, prompt));
+    let launching = tokio::spawn(launch(daemon.clone(), parent.clone(), task.clone(), worktree, prompt, asked.values));
     let _ = launching.await;
     Ok(parent.tasks().get(task.id).unwrap_or(task))
 }
@@ -187,8 +189,15 @@ fn workflow(daemon: &Daemon, parent: &Arc<Thread>, model: Option<&str>) -> Resul
     Ok(workflow)
 }
 
-async fn launch(daemon: Arc<Daemon>, parent: Arc<Thread>, task: Task, worktree: Option<NewWorktree>, prompt: String) {
-    match daemon.start_child(&parent, &task, worktree.as_ref(), prompt).await {
+async fn launch(
+    daemon: Arc<Daemon>,
+    parent: Arc<Thread>,
+    task: Task,
+    worktree: Option<NewWorktree>,
+    prompt: String,
+    values: Option<workflows::Values>,
+) {
+    match daemon.start_child(&parent, &task, worktree.as_ref(), prompt, values).await {
         Ok(Some(child)) => {
             let models = Box::pin(daemon.agents().models(task.agent.clone()));
             tokio::spawn(follow(daemon.store().clone(), parent, child, task.id, models));

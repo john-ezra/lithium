@@ -19,8 +19,8 @@ pub(crate) async fn resume(daemon: &Daemon, thread: &Thread) -> Result<At, Strin
     let (turn, failed) = thread.failed_run().await?;
     let chosen = thread.selection().and_then(|held| held.model);
     let workflow = daemon.workflows().chosen(thread.project(), chosen.as_deref()).ok_or(GONE)?;
-    let task = failed.begun.task.clone();
-    let begun = Begun { workflow: workflow.name, task, steps: workflow.steps, script: workflow.script };
+    let (task, values) = (failed.begun.task.clone(), failed.begun.values.clone());
+    let begun = Begun { workflow: workflow.name, task, values, steps: workflow.steps, script: workflow.script };
     let (resumed, run) = taken_up(&failed, &begun, turn).await?;
     thread.resume_run(turn, resumed, run)
 }

@@ -3,15 +3,20 @@
 //! the answers on record, and asks for what it had not been answered. Only the daemon reads these lines.
 
 use super::script::{Answer, Call};
-use lithium_protocol::ItemId;
+use lithium_protocol::{ItemId, SendId};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+
+/// What one workflow hands another beside the text: plain data by name, for the scripts alone.
+pub(crate) type Values = Map<String, Value>;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub(crate) enum RunLine {
+    #[serde(rename = "workflow_given")]
+    Given(Given),
     #[serde(rename = "workflow_begun")]
     Begun(Begun),
     #[serde(rename = "workflow_answered")]
@@ -24,11 +29,22 @@ pub(crate) enum RunLine {
     Resumed(Resumed),
 }
 
+/// The values another workflow gives the run that `message` is to begin, in the file no later than the message is, which
+/// holds its task. The run has them in its [`Begun`] from there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Given {
+    pub(crate) message: SendId,
+    pub(crate) values: Values,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Begun {
     pub(crate) workflow: String,
     /// The message that began the run, with where each file attached to it is kept.
     pub(crate) task: String,
+    /// None where no workflow started the run, or one that gave it none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) values: Option<Values>,
     pub(crate) steps: Vec<String>,
     /// As the workflow was when the run began, whatever becomes of it since.
     pub(crate) script: String,
@@ -62,6 +78,9 @@ pub(crate) struct RunEnd {
     /// What the script's function returned, as it returned it. None where it returned nothing, or stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) result: Option<String>,
+    /// What it returned after that, which only a workflow that started the run is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) values: Option<Values>,
     /// The reason the script gave for stopping.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) stopped: Option<String>,

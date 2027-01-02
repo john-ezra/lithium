@@ -256,6 +256,7 @@ mod tests {
             mode: None,
             plan: None,
             request: None,
+            values: None,
         };
         let Ok(task) = runtime.block_on(delegation::delegate(&daemon, parent.id(), asked)) else {
             panic!("the task was not delegated")

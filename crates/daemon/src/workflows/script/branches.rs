@@ -3,7 +3,8 @@
 //! second branch of its third call is at `[3, 2]`, so a call's place, and with it its answer on record, never depends
 //! on which branch got there first.
 
-use super::super::record::RunEnd;
+use super::super::record::{RunEnd, Values};
+use super::values::{self, plain};
 use super::{Answer, Called, Declaration, Ending, Engine, Moved, Said, handle, read_call, said};
 use mlua::thread::ThreadStatus;
 use mlua::{Function, IntoLuaMulti, Lua, MultiValue, Table, Thread, Value};
@@ -46,7 +47,7 @@ struct Gathering {
 /// What a script asks for.
 pub(super) enum Asked {
     Step(String),
-    Call(super::Call),
+    Call(Box<super::Call>),
     Parallel(Vec<Function>),
     Stop(String),
 }
@@ -56,10 +57,12 @@ impl<'a> Branches<'a> {
         Self { engine, declaration, open: BTreeMap::new(), made: 0, within: Vec::new() }
     }
 
-    pub(super) fn begin(&mut self, task: &str) -> Moved {
+    pub(super) fn begin(&mut self, task: &str, values: Option<Values>) -> Moved {
         self.moved(|branches| {
             branches.branch(Place::new(), &branches.declaration.body)?;
-            Ok((Place::new(), task.into_lua_multi(&branches.engine.lua)?))
+            let lua = &branches.engine.lua;
+            let values = values.map(|values| plain(lua, values.into())).transpose()?;
+            Ok((Place::new(), (task, values).into_lua_multi(lua)?))
         })
     }
 
@@ -95,12 +98,12 @@ impl<'a> Branches<'a> {
                 return resumed.map(|_| None);
             }
             if thread.status() != ThreadStatus::Resumable {
-                let ended = resumed.map(|returned| returned.into_iter().next().unwrap_or(Value::Nil));
-                let ended = ended.map_err(|error| super::said(&error));
+                let ended = resumed.map_err(|error| super::said(&error));
                 if at.is_empty() {
                     let failed = |why| Ending::Failed { why, at: last };
-                    return Ok(Some(ended.and_then(result).map_or_else(failed, Ending::Finished)));
+                    return Ok(Some(ended.and_then(finished).unwrap_or_else(failed)));
                 }
+                let ended = ended.map(|returned| returned.into_iter().next().unwrap_or(Value::Nil));
                 ready.extend(self.end(&at, ended)?);
                 self.tell_steps(said);
                 continue;
@@ -127,10 +130,10 @@ impl<'a> Branches<'a> {
                     ready.push_front((at, true.into_lua_multi(lua)?));
                 }
                 Asked::Call(call) => {
-                    if !matches!(call, super::Call::Say(_)) {
+                    if !matches!(*call, super::Call::Say(_)) {
                         branch.last = vec![place.clone()];
                     }
-                    said.push(Said::Called(Box::new(Called { at: place, call, step: self.step(&at) })))
+                    said.push(Said::Called(Box::new(Called { at: place, call: *call, step: self.step(&at) })))
                 }
                 Asked::Parallel(bodies) if bodies.is_empty() => {
                     ready.push_front((at, (true, lua.create_table()?).into_lua_multi(lua)?));
@@ -219,14 +222,27 @@ impl<'a> Branches<'a> {
     }
 }
 
-/// What the script's function returned, as the result of its run.
+/// By what the script's function returned.
+fn finished(mut returned: MultiValue) -> Result<Ending, String> {
+    let result = result(returned.pop_front().unwrap_or(Value::Nil))?;
+    let values = match returned.pop_front().unwrap_or(Value::Nil) {
+        // `string.gsub` gives a count after its text, which a script that returns what it gives never meant.
+        Value::Integer(_) => None,
+        given => values::read(given).map_err(|why| {
+            format!("The workflow returned something after its result that no other workflow can be given: {why}.")
+        })?,
+    };
+    Ok(Ending::Finished { result, values })
+}
+
 fn result(returned: Value) -> Result<Option<String>, String> {
     match returned {
         Value::Nil => Ok(None),
         Value::String(text) => Ok(Some(text.to_string_lossy())),
         Value::Integer(_) | Value::Number(_) => returned.to_string().map(Some).map_err(|error| said(&error)),
         other => Err(format!(
-            "The workflow returned a {}. What a workflow returns is its result, which is text.",
+            "The workflow returned a {}. What a workflow returns first is its result, which is text. A table of values \
+             for the workflow that runs it goes after that, as return report, {{merged = true}}.",
             other.type_name()
         )),
     }
@@ -258,33 +274,6 @@ pub(super) fn bodies(given: Value) -> Result<Vec<Function>, String> {
     bodies.into_iter().map(body).collect()
 }
 
-fn plain(lua: &Lua, value: serde_json::Value) -> mlua::Result<Value> {
-    use serde_json::Value as Json;
-    Ok(match value {
-        Json::Null => Value::Nil,
-        Json::Bool(value) => Value::Boolean(value),
-        Json::Number(number) => match number.as_i64() {
-            Some(whole) => Value::Integer(whole),
-            None => Value::Number(number.as_f64().unwrap_or(f64::NAN)),
-        },
-        Json::String(text) => Value::String(lua.create_string(text)?),
-        Json::Array(values) => {
-            let list = lua.create_table()?;
-            for value in values {
-                list.raw_push(plain(lua, value)?)?;
-            }
-            Value::Table(list)
-        }
-        Json::Object(fields) => {
-            let table = lua.create_table()?;
-            for (name, value) in fields {
-                table.raw_set(name, plain(lua, value)?)?;
-            }
-            Value::Table(table)
-        }
-    })
-}
-
 fn answered(lua: &Lua, answer: Answer) -> mlua::Result<MultiValue> {
     let told = lua.create_table()?;
     match answer {
@@ -296,8 +285,9 @@ fn answered(lua: &Lua, answer: Answer) -> mlua::Result<MultiValue> {
             told.set("thread", handle(thread, machine.as_deref()))?;
             told.set("answer", answer.map(|answer| plain(lua, answer)).transpose()?)?;
         }
-        Answer::Workflow(RunEnd { result, stopped }) => {
+        Answer::Workflow(RunEnd { result, values, stopped }) => {
             told.set("result", result)?;
+            told.set("values", values.map(|values| plain(lua, values.into())).transpose()?)?;
             told.set("stopped", stopped)?;
         }
         Answer::Ran { code, output, .. } => {

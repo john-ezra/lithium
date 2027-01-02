@@ -149,6 +149,14 @@ fn holds(path: &SocketPath, agents: impl Fn() -> Agents, steps: &[&str], script:
     (Run::start(path, agents()), folder)
 }
 
+/// Changes the script of the project's workflow `at`, while no daemon runs.
+fn keep(path: &SocketPath, at: usize, script: &str) {
+    let kept = path.state().join("workflows.json");
+    let mut held: serde_json::Value = serde_json::from_slice(&std::fs::read(&kept).unwrap()).unwrap();
+    held["workflows"][at]["script"] = script.into();
+    std::fs::write(kept, held.to_string()).unwrap();
+}
+
 async fn begin(path: &SocketPath, folder: &Path, task: &str) -> ThreadId {
     let mut client = Client::join(&path.0).await;
     let id = client.start(WORKFLOW_AGENT, folder.to_str().unwrap()).await.id;
@@ -318,6 +326,53 @@ fn a_workflow_another_started_goes_on_after_a_restart_and_gives_its_result_to_th
     assert_eq!(ended.tasks.len(), 1);
 }
 
+/// The daemon dies as the one that was given them is at work, whose run then fails and is resumed.
+#[test]
+fn the_values_two_workflows_hand_each_other_are_the_same_after_a_restart_and_once_a_failed_run_is_resumed() {
+    let (path, briefs) = (SocketPath::new(), Briefs::default());
+    let script = r#"
+      local function shown(value)
+        if type(value) ~= "table" then return math.type(value) == "float" and ("%.17g"):format(value) or tostring(value) end
+        local each = {}
+        for name, held in pairs(value) do each[#each + 1] = name .. "=" .. shown(held) end
+        return "{" .. table.concat(each, " ") .. "}"
+      end
+      workflow("Holds", {steps = {"Agents"}}, function(task, values)
+        if values then
+          agent{agent = "holding", brief = "hold " .. shown(values)}
+          agent{agent = "holding", brief = "fail " .. shown(values)}
+          return "Landed", {merged = true, given = values}
+        end
+        local landed = run_workflow{name = "Other", task = "Land it", values = {
+          pull = 1052, share = 1 / 11, left = {}, branch = {name = "docs/x", checks = {"build", {ok = false}}},
+        }}
+        return landed.result .. " " .. shown(landed.values) .. " " .. tostring(values)
+      end)"#;
+    let (run, folder) = holds(&path, || agents(&briefs), &["Agents"], script);
+    assert!(run.stop());
+    keep(&path, 1, script);
+    let run = Run::start(&path, agents(&briefs));
+    let id = run.block_on(async {
+        let id = begin(&path, &folder, "go").await;
+        until("the brief the other holds", async || (briefs.lock().unwrap().len() == 1).then_some(())).await;
+        id
+    });
+    run.kill();
+    let run = Run::start(&path, agents(&briefs));
+    let ended = run.block_on(async {
+        assert_eq!(ended(&path, id).await.items.last().unwrap().kind, ItemKind::Failure);
+        resume(&path, id).await.unwrap();
+        ended(&path, id).await
+    });
+    assert!(run.stop());
+
+    let values = "{branch={checks={1=build 2={ok=false}} name=docs/x} left={} pull=1052 share=0.090909090909090912}";
+    assert_eq!(last_said(&ended), Some(&*format!("Landed {{given={values} merged=true}} nil")));
+    let (held, failed) = (format!("hold {values}"), format!("fail {values}"));
+    assert_eq!(*briefs.lock().unwrap(), [held.clone(), held, failed.clone(), failed]);
+    assert_eq!(ended.tasks.len(), 2);
+}
+
 #[test]
 fn what_a_workflow_said_is_never_taken_for_its_result_by_the_one_that_started_it() {
     let (path, briefs) = (SocketPath::new(), Briefs::default());
@@ -418,19 +473,13 @@ fn a_run_that_failed_on_its_script_goes_on_with_the_script_mended_and_not_with_o
         id
     });
     assert!(run.stop());
-    let keep = |script: &str| {
-        let kept = path.state().join("workflows.json");
-        let mut held: serde_json::Value = serde_json::from_slice(&std::fs::read(&kept).unwrap()).unwrap();
-        held["workflows"][0]["script"] = script.into();
-        std::fs::write(kept, held.to_string()).unwrap();
-    };
 
-    keep(&script("another", "say(last.reply)"));
+    keep(&path, 0, &script("another", "say(last.reply)"));
     let run = Run::start(&path, agents(&briefs));
     run.block_on(resume(&path, id)).unwrap_err();
     assert!(run.stop());
 
-    keep(&script("first", "say(last.reply)"));
+    keep(&path, 0, &script("first", "say(last.reply)"));
     let run = Run::start(&path, agents(&briefs));
     let ended = run.block_on(async {
         resume(&path, id).await.unwrap();

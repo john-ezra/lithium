@@ -2,7 +2,7 @@ use super::*;
 
 async fn said_by(body: &str) -> Vec<String> {
     let script = format!("workflow('w', {{steps = {{'a'}}}}, function()\n{body}\nend)");
-    let (mut playing, mut moved) = Playing::start(&script, "").await.unwrap_or_else(|why| panic!("{why}"));
+    let (mut playing, mut moved) = Playing::start(&script, "", None).await.unwrap_or_else(|why| panic!("{why}"));
     let mut said = Vec::new();
     while moved.ended.is_none() {
         let Some(Said::Called(called)) = moved.said.pop() else { panic!("it asked for nothing") };
@@ -10,7 +10,7 @@ async fn said_by(body: &str) -> Vec<String> {
         said.push(text);
         moved = playing.answer(at, Answer::Done).await;
     }
-    assert_eq!(moved.ended, Some(Ending::Finished(None)));
+    assert_eq!(moved.ended, Some(Ending::Finished { result: None, values: None }));
     said
 }
 
