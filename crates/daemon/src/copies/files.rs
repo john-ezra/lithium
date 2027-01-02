@@ -9,6 +9,7 @@ mod windows;
 
 use crate::{Git, private_files};
 use lithium_protocol::{ContentHash, environment::suggested_file};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -18,21 +19,21 @@ use unix::Root;
 #[cfg(windows)]
 use windows::Root;
 
-const LIMIT: usize = 512 * 1024 * 1024;
+pub(super) const LIMIT: usize = 512 * 1024 * 1024;
 const COUNT: usize = 100_000;
 const TOO_LARGE: &str = "A working copy can carry at most 512 MiB and 100,000 files.";
 
 pub(super) type Manifest = BTreeMap<String, Entry>;
 pub(super) type Blobs = BTreeMap<String, Vec<u8>>;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct Entry {
     pub hash: String,
     pub executable: bool,
     pub link: bool,
 }
 
-fn digest(bytes: &[u8]) -> String {
+pub(super) fn digest(bytes: &[u8]) -> String {
     ContentHash(Sha256::digest(bytes).into()).to_string()
 }
 
@@ -52,7 +53,7 @@ impl Entry {
             .get(&self.hash)
             .filter(|bytes| digest(bytes) == self.hash)
             .map(Vec::as_slice)
-            .ok_or_else(|| "File contents are missing or damaged. Try starting the thread again.".to_owned())
+            .ok_or_else(|| "File contents are missing or damaged. Try making the copy again.".to_owned())
     }
 }
 
@@ -87,6 +88,7 @@ fn reserved(name: &str) -> bool {
             | "secrets.yaml"
             | "secrets.yml"
     ) || name.starts_with(".lithium-private-")
+        || name.starts_with(".lithium-copy-")
         || suggested_file(name)
         || [".p12", ".pfx", ".key", ".pem", ".keystore"].iter().any(|suffix| name.ends_with(suffix))
 }
@@ -112,7 +114,7 @@ fn output(name: &str) -> bool {
     )
 }
 
-fn validate_paths(manifest: &Manifest, private: &[String]) -> Result<(), String> {
+pub(super) fn validate_paths(manifest: &Manifest, private: &[String]) -> Result<(), String> {
     if manifest.len() > COUNT {
         return Err(TOO_LARGE.into());
     }

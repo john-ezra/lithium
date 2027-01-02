@@ -1050,6 +1050,13 @@ fn unsupported(hello: &Hello, line: &ClientLine) -> Option<Replied> {
             let reason = Failure::refused("Update this machine's daemon to check accounts.");
             Some(ask.replier(line.id).reply(Err(reason)))
         }
+        ClientMessage::StopCheckout(ask) if ask.copy_to.is_some() && !hello.offers(lithium_protocol::DIRECT_COPY) => {
+            Some(ask.replier(line.id).reply(Err(Failure::refused("This machine cannot copy current files."))))
+        }
+        ClientMessage::AddCheckout(ask) if ask.copy_to.is_some() && !hello.offers(lithium_protocol::DIRECT_COPY) => {
+            let reason = Failure::refused("Update Lithium on the source machine to copy current files.");
+            Some(ask.replier(line.id).reply(Err(reason)))
+        }
         ClientMessage::AddCheckout(ask)
             if ask.register && !hello.capabilities.iter().any(|name| name == lithium_protocol::PROJECT_IDENTITY) =>
         {

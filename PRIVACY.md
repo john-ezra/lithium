@@ -118,6 +118,8 @@ The hub keeps a copy of every skill, instruction file and supporting document yo
 
 Stopping group sharing leaves existing files and links in place. If you start sharing again, only the files from the folder you approve enter the new shared library. The hub records a new publication number so machines that were offline can recognize the change. If you delete a shared skill, each machine that had it keeps a recovery copy for 30 days.
 
+When you choose **Copy current files**, the source machine sends project files and uncommitted changes directly to the machine you select over their encrypted link. With Git available on the receiving machine, the copy also includes the history reachable from each repository's current commit, except for shallow clones. That history can contain files you later deleted or marked private. Review what you have committed before sending a copy. The receiving machine uses temporary storage while it prepares the project.
+
 You choose which checkouts receive private project files. They exchange those files directly.
 
 The masked secret field saves the value in a private file and keeps it out of chat. In a repository Git must ignore the file. Agents and commands with file access can read it. Selected files also go to new worktrees.

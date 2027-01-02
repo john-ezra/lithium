@@ -136,27 +136,57 @@ async fn connect(machines: &Arc<Machines>, machine: &str) -> Result<RemoteDaemon
     })
 }
 
-/// A machine with limited access identifies its new checkout, but only the initiating daemon knows which project and
-/// files were selected.
+/// A direct copy starts on the machine holding the files. A machine with limited access also needs a full member
+/// to approve any private files it is to receive, even where it clones the project itself.
 pub(crate) async fn assign_checkout(
-    machines: &Arc<Machines>,
-    limited: MemberId,
-    asked: request::AddCheckout,
+    daemon: &Arc<Daemon>,
+    mut asked: request::AddCheckout,
+    stop: &crate::child::watched::Stopping,
     tell: &tokio::sync::watch::Sender<crate::adding::Told>,
 ) -> Result<lithium_protocol::environment::CheckoutAdded, String> {
-    let name = machines.limited_name(&limited)?;
-    let mut far = reach(machines, &name).await.map_err(|error| error.reason)?;
-    far.check_owner(Some(&limited)).map_err(|error| error.reason)?;
-    if asked.register && !far.offers(lithium_protocol::PROJECT_IDENTITY) {
-        return Err(format!("Update Lithium on {name} before linking an existing folder."));
-    }
-    let mut files = asked.files.clone();
+    let machines = &daemon.machines;
+    let (destination, name, limited, mut far) = if let Some(target) = asked.copy_to.take() {
+        let (name, limited) = machines.copy_destination(&asked.from.member, &target)?;
+        let identity = asked.identity.ok_or("Update Lithium on the source machine before copying the project.")?;
+        if daemon.project(asked.from.project).and_then(|project| project.identity) != Some(identity) {
+            return Err("The source project changed. Choose it again before copying.".into());
+        }
+        let mut far = connect(machines, &name).await.map_err(|error| error.reason)?;
+        far.check_owner(Some(&target)).map_err(|error| error.reason)?;
+        tell.send_replace(Streamed::Item(lithium_protocol::environment::CheckoutStep {
+            doing: "Copying current files".into(),
+            ..Default::default()
+        }));
+        asked.folder = tokio::select! {
+            copied = crate::copies::add(daemon, &mut far, asked.from.project, &asked.folder, identity) => copied?,
+            () = stop.asked() => return Err(crate::git::checkout::STOPPED.to_owned()),
+        };
+        asked.register = true;
+        (target, name, limited, far)
+    } else {
+        let target = asked.assign_to.take().expect("an assignment names a destination");
+        let name = machines.limited_name(&target)?;
+        let far = reach(machines, &name).await.map_err(|error| error.reason)?;
+        far.check_owner(Some(&target)).map_err(|error| error.reason)?;
+        if asked.register && !far.offers(lithium_protocol::PROJECT_IDENTITY) {
+            return Err(format!("Update Lithium on {name} before linking an existing folder."));
+        }
+        (target, name, true, far)
+    };
+    let mut stopping = Some(request::StopCheckout { folder: asked.folder.clone(), copy_to: None });
+    let mut files = asked.files.clone().filter(|_| limited);
     let from = asked.from.clone();
     let lost = || format!("The link to {name} dropped. Check the project's environment before running setup.");
     let stream = far.send(asked).await.map_err(|_| lost())?;
     far.reply::<()>(stream).await.map_err(|_| lost())?.map_err(|failure| failure.message)?;
     loop {
-        let Some(line) = far.next().await.map_err(|_| lost())? else { return Err(lost()) };
+        let line = tokio::select! {
+            line = far.next() => line.map_err(|_| lost())?.ok_or_else(lost)?,
+            () = stop.asked(), if stopping.is_some() => {
+                far.send(stopping.take().unwrap()).await.map_err(|_| lost())?;
+                continue;
+            }
+        };
         let DaemonLine::Stream { stream: of, line } = line else { continue };
         if of != stream {
             continue;
@@ -168,7 +198,7 @@ pub(crate) async fn assign_checkout(
                 if let Some(project) = project
                     && let Some(files) = files.take()
                 {
-                    let to = lithium_protocol::environment::CheckoutId { member: limited.clone(), project };
+                    let to = lithium_protocol::environment::CheckoutId { member: destination.clone(), project };
                     machines.assign_files(&from, &to, files).await?;
                 }
             }
@@ -634,26 +664,52 @@ pub(crate) async fn listed(
     }
 }
 
+pub(crate) enum Checkout {
+    List,
+    Clone(String),
+    Register(String),
+    Copy(String),
+}
+
 pub(crate) async fn project_checkout(
     daemon: &Daemon,
     parent: &Thread,
     machine: &str,
-    folder: Option<String>,
-    register: bool,
+    checkout: Checkout,
 ) -> Result<Vec<ProjectFolder>, Refusal> {
     let mut far = reach(&daemon.machines, machine).await.map_err(ReachFailure::refusal)?;
     let project =
         daemon.project(parent.project()).ok_or_else(|| Refusal::new("target_required", "Choose a project."))?;
-    if register && (folder.is_none() || !far.offers(lithium_protocol::PROJECT_IDENTITY)) {
-        return Err(Refusal::new("target_required", "Linking requires an existing folder and an updated destination."));
-    }
+    let (folder, register) = match checkout {
+        Checkout::List => (None, false),
+        Checkout::Clone(folder) => (Some(folder), false),
+        Checkout::Register(folder) => {
+            if !far.offers(lithium_protocol::PROJECT_IDENTITY) {
+                return Err(Refusal::new(
+                    "target_required",
+                    "Update Lithium on the destination before linking a folder.",
+                ));
+            }
+            (Some(folder), true)
+        }
+        Checkout::Copy(folder) => {
+            let identity = project
+                .identity
+                .ok_or_else(|| Refusal::new("target_required", "Reopen this project before copying it."))?;
+            let copied = crate::copies::add(daemon, &mut far, project.id, &folder, identity)
+                .await
+                .map_err(|why| Refusal::new("invalid_request", why))?;
+            (Some(copied), true)
+        }
+    };
     let remote = if register || (folder.is_none() && far.offers(lithium_protocol::PROJECT_IDENTITY)) {
         String::new()
     } else {
         let Some(remote) = daemon.git().checkout_remote(std::path::Path::new(&project.folder)).await else {
             return Err(Refusal::new(
                 "target_required",
-                "To link an existing project folder, pass register: true. Cloning requires a Git remote.",
+                "Cloning requires a Git remote. Use copy: true to send current files or register: true to link \
+                 an existing folder.",
             ));
         };
         remote.url
@@ -857,7 +913,7 @@ async fn matching(
         Counterpart::None => {
             let message = format!(
                 "This project has no folder on {machine}. Use project_checkout with environmentId and folder to \
-                 clone or register it, or pass target.projectId for another project. Its projects: {}.",
+                 copy, clone or register it, or pass target.projectId for another project. Its projects: {}.",
                 named(projects)
             );
             Err(Refusal::new("invalid_request", message))

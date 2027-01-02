@@ -126,8 +126,9 @@ Before sending the first message in a new thread, press `Leader p m` or open the
 
 Select the project and press `Leader p a`, or open **Settings > Projects** and choose **Add to another machine**. Choose the machine and folder.
 
-- **Link an existing folder.** Choose the folder that holds this project on the other machine. If the project has a Git remote, turn on **Use existing folder** to skip cloning and checking the remote. Lithium leaves that folder’s source files in place. A folder already registered to another project stays separate.
-- **Clone a repository.** With a supported Git remote, Lithium can clone the repository and its submodules into an empty folder or use an existing matching checkout. If SSH fails, it tries HTTPS. On GitHub it also tries SSH when HTTPS fails.
+- **Copy current files.** On Linux and macOS, choose a new or empty folder. Lithium sends the project straight from the machine shown, including local edits and new files. You can do this without a repository or remote. When Git is available on both machines, each repository brings the history of its current commit. Shallow clones send only their current files. The copy skips common dependency folders and build caches, files ignored by Git, and private files. Choose private files separately and use the setup command to install dependencies on the other machine. [See what travels with a copy](TECHNICAL.md#adding-a-project-to-another-machine).
+- **Use existing folder.** Choose the folder that holds this project on the other machine. Lithium leaves that folder’s source files in place. A folder already registered to another project stays separate.
+- **Clone the repository.** With a supported Git remote, Lithium can clone the repository and its submodules into an empty folder or use an existing matching checkout. If SSH fails, it tries HTTPS. On GitHub it also tries SSH when HTTPS fails.
 
 Review which private files to share and whether to run the setup command. Linked folders share project settings, workflows and Linear team choices, even without Git. When independently added Git checkouts first join the group, Lithium can recognize them by a unique matching remote. Changing a remote later leaves the project association intact.
 

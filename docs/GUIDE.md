@@ -24,7 +24,7 @@ Press `Leader p t` to turn that folder into a project. Lithium uses the thread's
 
 ### Working without Git
 
-A project doesn't have to be a Git repository. Conversations, embedded terminals, the file viewer, subagent delegation, Linear issues, scheduled tasks and workflows all work in any folder. You can [link an existing folder on another machine](MACHINES.md#adding-a-project-to-another-machine) to share the project’s settings, workflows, Linear teams and selected private files.
+A project doesn't have to be a Git repository. Conversations, embedded terminals, the file viewer, subagent delegation, Linear issues, scheduled tasks and workflows all work in any folder. You can [copy current files to another machine or link an existing folder](MACHINES.md#adding-a-project-to-another-machine) to share the project’s settings, workflows, Linear teams and selected private files.
 
 These features need a Git repository. Lithium dims them or explains why they can't run.
 

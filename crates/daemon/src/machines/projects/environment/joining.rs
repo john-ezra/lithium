@@ -21,6 +21,20 @@ const LOOKED_AGAIN: Duration = Duration::from_millis(500);
 const TRIES: usize = 5;
 
 impl Machines {
+    /// A user can copy a project to any machine that takes work. Only a full member can send the project.
+    pub(crate) fn copy_destination(&self, source: &MemberId, target: &MemberId) -> Result<(String, bool), String> {
+        let own = self.key()?.public();
+        let roster = self.roster()?;
+        if !roster.full(own) || own.member_id() != *source || source == target {
+            return Err(CHANGED.into());
+        }
+        roster
+            .members()
+            .find(|(entry, local)| !local.off && entry.key.member_id() == *target && entry.access.runs_agents())
+            .map(|(entry, local)| (local.name.clone(), roster.limited(entry.key)))
+            .ok_or(CHANGED.into())
+    }
+
     pub(crate) fn limited_name(&self, member: &MemberId) -> Result<String, String> {
         let roster = self.roster()?;
         roster

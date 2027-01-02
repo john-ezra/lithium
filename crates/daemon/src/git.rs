@@ -7,6 +7,7 @@ mod branches;
 pub(crate) mod checkout;
 mod checkpoint;
 mod copies;
+pub(crate) use copies::PACK_LIMIT;
 pub(crate) mod diff;
 mod placeholder;
 pub(crate) mod private_files;

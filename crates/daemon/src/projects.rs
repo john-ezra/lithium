@@ -614,7 +614,7 @@ fn made_folder(typed: &str) -> Result<String, String> {
 }
 
 /// The absolute path a client named. `~` names the home directory.
-fn typed_folder(typed: &str) -> Result<String, String> {
+pub(crate) fn typed_folder(typed: &str) -> Result<String, String> {
     let typed = typed.trim();
     let home = || lithium_protocol::home()?.into_os_string().into_string().ok();
     let path = match typed.strip_prefix('~') {

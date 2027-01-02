@@ -388,9 +388,15 @@ In an existing group, `show` reads the local copy. You can also use `override` a
 
 Open **Settings > Projects** and choose your project. These settings apply to its checkouts and worktrees.
 
-### Cloning a project onto another machine
+### Adding a project to another machine
 
-From a new thread's machine picker or **Settings > Projects**, choose another machine. Link an existing folder or clone the project’s Git remote with submodules, choose private files to sync and decide whether to run setup. If an SSH remote fails, Lithium retries over HTTPS; for GitHub remotes, it also falls back from HTTPS to SSH. Existing checkouts and differing local files stay untouched.
+From a new thread's machine picker or **Settings > Projects**, choose another machine. [Add the project](MACHINES.md#adding-a-project-to-another-machine) by copying current files over the link, using an existing folder or cloning the project’s Git remote with submodules. For a clone, Lithium retries failed SSH connections over HTTPS. On GitHub it also tries SSH when HTTPS fails.
+
+**Copy current files** takes a one-time copy of the project folder on the source machine. The file selection and limits match [isolated copies](#isolated-copies). With Git on the destination, each complete repository gets a detached checkout of its current commit and the history reachable from it. Each repository's Git objects can take up to 256 MiB. Branch names, remote addresses and Git settings stay on the source machine. Shallow clones travel as ordinary files so the source can stay offline. A destination without Git receives ordinary files for every repository.
+
+Lithium prepares the copy beside the chosen folder, then moves it into place only if the destination is new or empty and unregistered. You can choose private files to sync and run the setup command after the copy arrives. Further source edits stay on the machine where you make them.
+
+An agent with Full Access outside Plan mode can use `project_checkout` with `environmentId`, `folder` and `copy: true` to send the registered project folder to a machine that accepts agent work. A separate thread worktree stays local. The tool leaves setup and private file sharing to separate steps. Use `register: true` instead to link an existing folder. With just a folder and machine, the tool uses the Git remote.
 
 ### Relocating a moved project folder
 

@@ -61,8 +61,8 @@ impl Settings {
                 }
                 Err(_) => self.tell("Cannot reach this machine."),
             },
-            Step::Stop(machine, folder) => {
-                if !cx.daemons().stop_checkout(machine, folder) {
+            Step::Stop(machine, asked) => {
+                if !cx.daemons().stop_checkout(machine, asked) {
                     self.tell("Cannot reach this machine.");
                 }
             }

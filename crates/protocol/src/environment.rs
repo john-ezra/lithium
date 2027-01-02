@@ -69,7 +69,7 @@ pub fn is_dotenv(path: &str) -> bool {
     matches!(file, ".env" | ".dev.vars") || file.strip_prefix(".env.").is_some_and(|suffix| !suffix.is_empty())
 }
 
-/// What another machine clones to have the project.
+/// Where to put a copy of this project and which repository, if any, can be cloned.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectSource {
     /// Absent on older daemons.

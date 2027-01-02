@@ -113,8 +113,8 @@ impl Page {
                 page.sent(client.add_checkout(machine, *asked));
                 None
             }
-            (Step::Stop(machine, folder), Some(client)) => {
-                client.stop_checkout(machine, folder);
+            (Step::Stop(machine, asked), Some(client)) => {
+                client.stop_checkout(machine, asked);
                 None
             }
             (Step::Inspect(_) | Step::Send(..) | Step::Stop(..), None) => Some(UNREACHED.to_owned()),

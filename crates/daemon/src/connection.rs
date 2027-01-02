@@ -106,6 +106,8 @@ struct Connection<'d, W> {
     hello: Hello,
     turns: Turns<W>,
     arriving: arriving::Arriving,
+    /// Dropping the link discards an unfinished transfer.
+    copying: Arc<crate::copies::Receiving>,
     /// Each start carried out on its own comes back here to open its thread's stream.
     starts: mpsc::UnboundedSender<Started>,
     started: mpsc::UnboundedReceiver<Started>,
@@ -170,6 +172,7 @@ impl<'d, W> Connection<'d, W> {
             hello,
             turns,
             arriving: arriving::Arriving::default(),
+            copying: Arc::default(),
             starts,
             started,
             streams: HashMap::new(),
