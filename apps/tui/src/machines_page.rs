@@ -251,6 +251,11 @@ struct Lines<'a> {
 
 type Part = (String, Option<Color>);
 
+/// What a cell beside a machine's name says, in its shorter words where the whole would cut the names.
+fn beside_said(beside: &Cell, brief: bool) -> &str {
+    beside.shorter.as_deref().filter(|_| brief).unwrap_or(&beside.text)
+}
+
 impl Lines<'_> {
     fn part(&self, cell: &Cell) -> Part {
         (cell.text.clone(), self.color(cell.tone))
@@ -279,16 +284,22 @@ impl Lines<'_> {
             Line::Machine { right, .. } => right.as_ref(),
             _ => None,
         });
-        let besides = widest(|line| match line {
-            Line::Machine { beside, .. } => beside.as_ref(),
-            _ => None,
-        });
+        let besides = |brief: bool| {
+            let said = lines.iter().filter_map(|line| match line {
+                Line::Machine { beside, .. } => beside.as_ref(),
+                _ => None,
+            });
+            said.map(|beside| columns(app, beside_said(beside, brief))).max().unwrap_or(0)
+        };
         let mut room = self.inside.saturating_sub(4);
         let minimum = names.min(lithium_client::pairing::THIS_MACHINE.len());
         let show_right = rights > 0 && room >= minimum + 3 + rights;
         if show_right {
             room -= 3 + rights;
         }
+        // What is said beside a name gives way before the name does.
+        let brief = room < names + 3 + besides(false);
+        let besides = besides(brief);
         let show_beside = besides > 0 && room >= minimum + 3 + besides;
         if show_beside {
             room -= 3 + besides;
@@ -298,7 +309,8 @@ impl Lines<'_> {
             match line {
                 Line::Machine { mark, chosen, name, beside, right } => {
                     let mut parts = vec![(pad(app, &cut_end(app, name, width), width), None)];
-                    parts.extend(beside.as_ref().filter(|_| show_beside).map(|beside| self.part(beside)));
+                    let beside = beside.as_ref().filter(|_| show_beside);
+                    parts.extend(beside.map(|beside| (beside_said(beside, brief).to_owned(), self.color(beside.tone))));
                     let right = right.as_ref().filter(|_| show_right).map(|right| self.part(right));
                     self.add(mark.as_ref().map(|_| *chosen), &parts, right);
                     if let Some(mark) = mark {
