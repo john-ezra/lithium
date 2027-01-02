@@ -3,12 +3,7 @@ import SwiftUI
 /// A thread's conversation: who and where it is at its head, what has been said, which follows the thread live, and at
 /// its foot what the agent is doing, what it asks where it asks something, and the message box.
 ///
-/// Every row is there from the start, and only those in sight are laid out, and the last ones, all together. So nothing
-/// is ever added above what its reader sees as they scroll up, which SwiftUI would move them for.
-///
-/// The foot, and the keyboard that lifts it, stand over the conversation, which goes on under them and leaves them room
-/// under its last row. Were its room to shrink instead, iOS 26 would work out anew how high the rows out of sight are,
-/// and move its reader by as much.
+/// Every row is there from the start, so scrolling back never inserts rows above what the reader sees.
 struct Talk: View {
     @Environment(\.look) private var look
     @Bindable var showing: Showing
@@ -22,6 +17,10 @@ struct Talk: View {
     @State private var listed = false
     /// How much of the conversation's room its foot covers, and the keyboard with it.
     private var covered: CGFloat { max(0, ends - footed) }
+    /// On iOS 26 the list can animate scrolling to a taller last row, but clamps its offset as soon as that row
+    /// shrinks. Give new cover to the row first, then move that space outside the list so it can grow back smoothly.
+    @State private var reserved: CGFloat = 0
+    private var below: CGFloat { min(reserved, covered) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -75,20 +74,46 @@ struct Talk: View {
         }
     }
 
-    private var conversation: some View {
+    @ViewBuilder private var conversation: some View {
+        if #available(iOS 27, *) {
+            stack.overlay(alignment: .bottomTrailing) { toEnd(covered: covered) }
+        } else {
+            GeometryReader { room in
+                list
+                    .overlay(alignment: .bottomTrailing) { toEnd(covered: covered - below) }
+                    .contentMargins(.bottom, covered - below, for: .scrollIndicators)
+                    .frame(height: max(0, room.size.height - below))
+            }
+        }
+    }
+
+    @ViewBuilder private func toEnd(covered: CGFloat) -> some View {
+        // At the largest text sizes the foot can leave the conversation no room, and the button none.
+        if !showing.atEnd, showing.viewport.height - covered > Size.row * 2 {
+            Button {
+                // At once: on the way through thousands of rows, SwiftUI can measure them without end.
+                showing.followEnd()
+            } label: {
+                Icon(name: "ToEnd", color: Color(look.palette.foreground))
+                    .frame(width: Size.row, height: Size.row)
+                    .background(Color(look.tones.float), in: .circle)
+                    .overlay { Circle().strokeBorder(Color(look.tones.line), lineWidth: Size.hairline) }
+            }
+            .accessibilityLabel(said.toEnd)
+            .padding(Size.unit * 3)
+            .padding(.bottom, covered)
+        }
+    }
+
+    private var stack: some View {
         ScrollView {
             VStack(spacing: 0) {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    // The room over the first row and under the last stands among the rows. As padding about them, iOS 26
-                    // scrolls past it in a conversation shorter than the page.
                     Color.clear.frame(height: Size.unit * 4)
                     rows(showing.lines[..<showing.earlier])
-                    // iOS 27 guesses anew even with none of these in sight, which would move what stands under them. iOS 26
-                    // does not, and loses its place where so high a row is among them.
-                    if #available(iOS 27, *) { last }
+                    last
                 }
                 .scrollTargetLayout()
-                if #unavailable(iOS 27) { last }
             }
             .coordinateSpace(.named("rows"))
         }
@@ -97,7 +122,7 @@ struct Talk: View {
         .defaultScrollAnchor(showing.follows ? .bottom : .top, for: .sizeChanges)
         .scrollPosition($showing.position)
         .contentMargins(.bottom, covered, for: .scrollIndicators)
-        .onChange(of: covered) { showing.footed() }
+        .onChange(of: covered) { if showing.followsAtRest { showing.followEnd() } }
         .onScrollGeometryChange(for: ScrollGeometry.self) {
             $0
         } action: { _, geometry in
@@ -106,21 +131,68 @@ struct Talk: View {
         .onScrollPhaseChange { _, phase, context in
             showing.scroll(phase, at: context.geometry)
         }
-        .overlay(alignment: .bottomTrailing) {
-            // At the largest text sizes the foot can leave the conversation no room, and the button none.
-            if !showing.atEnd, showing.viewport.height - covered > Size.row * 2 {
-                Button {
-                    // At once: on the way through thousands of rows, SwiftUI can measure them without end.
-                    showing.followEnd()
-                } label: {
-                    Icon(name: "ToEnd", color: Color(look.palette.foreground))
-                        .frame(width: Size.row, height: Size.row)
-                        .background(Color(look.tones.float), in: .circle)
-                        .overlay { Circle().strokeBorder(Color(look.tones.line), lineWidth: Size.hairline) }
+    }
+
+    /// On iOS 26, a lazy stack revises its estimate of the older rows' height as the reader scrolls, which can move
+    /// the page against their finger. A list keeps the visible rows in place as it measures the others.
+    private var list: some View {
+        ScrollViewReader { proxy in
+            List {
+                Group {
+                    Section {
+                        Color.clear.frame(height: Size.unit * 4)
+                        ForEach(showing.lines) { line in row(line) }
+                    }
+                    // A scroll requested before a fold can run after it. Keep the target at the same index path
+                    // or UIKit can try to scroll to a row that no longer exists.
+                    Section {
+                        Color.clear.frame(height: Size.unit * 4 + covered - below).id(Edge.bottom)
+                    }
                 }
-                .accessibilityLabel(said.toEnd)
-                .padding(Size.unit * 3)
-                .padding(.bottom, covered)
+                .listSectionSeparator(.hidden)
+                .listRowInsets(EdgeInsets())
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
+            }
+            .listStyle(.plain)
+            .listSectionSpacing(0)
+            .listRowSpacing(0)
+            .scrollContentBackground(.hidden)
+            .environment(\.defaultMinListRowHeight, 0)
+            .onChange(of: covered) {
+                if showing.followsAtRest { proxy.scrollTo(Edge.bottom, anchor: .bottom) }
+                reserved = covered
+            }
+            .onChange(of: showing.follows ? showing.lines.last?.row : nil, initial: true) { _, last in
+                if last != nil { proxy.scrollTo(Edge.bottom, anchor: .bottom) }
+            }
+            .onGeometryChange(for: CGFloat.self) {
+                $0.size.height
+            } action: { before, now in
+                // During opening the list briefly has no height. A pending scroll from that layout can undo
+                // the first tap on the status bar.
+                guard now > 0, now < before else { return }
+                // The list still scrolls in its old bounds until the new height has been laid out.
+                Task { @MainActor in
+                    if showing.followsAtRest { proxy.scrollTo(Edge.bottom, anchor: .bottom) }
+                }
+            }
+            .onScrollGeometryChange(for: ScrollGeometry.self) {
+                $0
+            } action: { before, now in
+                let gap = now.contentSize.height + now.contentInsets.bottom - now.visibleRect.maxY
+                // While measuring a tall last row, the list can move toward the end and still fall short.
+                // Scrolling toward the top can also change the estimate. Leave that scroll alone.
+                let taller = now.contentSize.height > before.contentSize.height
+                let smaller = now.containerSize.height < before.containerSize.height
+                if showing.followsAtRest, gap > 0, now.contentOffset.y >= before.contentOffset.y, taller || smaller {
+                    proxy.scrollTo(Edge.bottom, anchor: .bottom)
+                } else {
+                    showing.moved(now)
+                }
+            }
+            .onScrollPhaseChange { _, phase, context in
+                showing.scroll(phase, at: context.geometry)
             }
         }
     }
@@ -136,10 +208,14 @@ struct Talk: View {
         .scrollTargetLayout()
     }
 
+    private func row(_ line: Showing.Line) -> some View {
+        Drawn(row: line.row, first: line.id == showing.lines.first?.id, showing: showing)
+            .padding(.horizontal, Size.reading)
+    }
+
     private func rows(_ lines: ArraySlice<Showing.Line>) -> some View {
         ForEach(lines) { line in
-            Drawn(row: line.row, first: line.id == showing.lines.first?.id, showing: showing)
-                .padding(.horizontal, Size.reading)
+            row(line)
                 .onGeometryChange(for: CGRect.self) {
                     $0.frame(in: .named("rows"))
                 } action: {

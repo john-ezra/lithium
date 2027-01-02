@@ -94,7 +94,12 @@ final class Showing {
     func moved(_ geometry: ScrollGeometry, settled: Bool = false) {
         let reachedTop = viewport.minY > 0 && geometry.bounds.minY <= 0
         viewport = geometry.bounds
+        let wasAtEnd = atEnd
         atEnd = geometry.contentSize.height + geometry.contentInsets.bottom - geometry.visibleRect.maxY < Size.row
+        if #unavailable(iOS 27) {
+            if settled || atEnd != wasAtEnd { follows = atEnd && !scrolling }
+            return
+        }
         // Tapping the clock scrolls to the top without a drag. A fold can also bring the top into sight, with the
         // whole conversation now on the page. In both cases we can tell whether to follow just as after a drag.
         if settled || (reachedTop && !scrolling) {
@@ -106,17 +111,15 @@ final class Showing {
         }
     }
 
-    /// What stands over its foot covers more of it, or less. SwiftUI can lose the end as the message box grows, where it
-    /// was followed.
-    func footed() {
-        if follows, !scrolling { followEnd() }
-    }
+    /// The end can move with the reply or the keyboard, but never against the reader's finger.
+    var followsAtRest: Bool { follows && !scrolling }
 
     /// A fold can put the page at the end momentarily, so a change of scroll position alone need not resume following.
     func scroll(_ phase: ScrollPhase, at geometry: ScrollGeometry) {
         if phase == .interacting {
             held = nil
             scrolling = true
+            if #unavailable(iOS 27) { follows = false }
         } else if phase == .idle, scrolling {
             scrolling = false
             moved(geometry, settled: true)
@@ -176,9 +179,11 @@ final class Showing {
         var now = lines
         // The first row that comes or goes, before which nothing moves.
         var moved: Int?
+        var shrinksRange = false
         for edit in update.edits {
             switch edit {
             case .replace(let at, let gone, let rows):
+                if Int(gone) > rows.count { shrinksRange = true }
                 now.replaceSubrange(Int(at)..<Int(at + gone), with: rows.map(Line.init))
                 if at + gone <= earlier {
                     earlier += rows.count - Int(gone)
@@ -192,8 +197,18 @@ final class Showing {
         }
         guard let moved else { return }
         if lines.isEmpty { earlier = max(0, now.count - Self.last) }
-        hold(update.toggled, from: moved, among: now)
-        lines = now
+        if #available(iOS 27, *) {
+            hold(update.toggled, from: moved, among: now)
+        } else if update.toggled != nil {
+            // A list keeps the tapped row under the finger itself, as long as we let go of the end.
+            follows = false
+        }
+        if #unavailable(iOS 27), update.toggled == nil, !follows, shrinksRange {
+            // Apply the deletion by row identity. Reloading the list leaves a different row at the old index.
+            withAnimation(.linear(duration: 0)) { lines = now }
+        } else {
+            lines = now
+        }
         if update.toggled != nil, !follows {
             // What its reader shut may have left them at the end.
             Task {
