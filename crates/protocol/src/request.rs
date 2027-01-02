@@ -7,7 +7,7 @@ use crate::environment::CheckoutId;
 use crate::{
     AccountChange, BrowserAction, BrowserSize, Bytes, ContentHash, Defaults, Held, HeldListing, ItemId, LinearAsk,
     NewWorktree, OrganizeAction, ProjectAction, ProjectId, RequestId, RuntimeMode, ScheduleAct, Selection, SendId,
-    SentFile, TerminalId, TerminalNumber, TerminalSize, ThreadId, Writer,
+    SentFile, TerminalId, TerminalNumber, TerminalSize, ThreadId, WorkflowCommand, Writer,
 };
 #[cfg(doc)]
 use crate::{ClientMessage, ItemKind, Retitled, Thread, ThreadEvent, ThreadNotLoaded, ThreadUpdate, WorkspaceUpdate};
@@ -850,12 +850,12 @@ pub struct ListThreads {
 /// restarted, this waits for the same command and starts no second, and is told how that one ended where it has. It
 /// runs on if the connection drops. Unanswered where this daemon's stopping cut the command off, which is then
 /// unknown once the daemon is back, so that the run starts it again. Only of a daemon that offers
-/// [`crate::WORKFLOW_CALLS`].
+/// [`crate::WORKFLOW_CALLS`], and [`crate::WORKFLOW_PROGRAMS`] where `command` is a list.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunCommand {
     pub name: SendId,
     pub folder: String,
-    pub command: String,
+    pub command: WorkflowCommand,
 }
 
 /// Ends the command [`RunCommand`] named so where it still runs, and forgets how it ended, which its run asks once it

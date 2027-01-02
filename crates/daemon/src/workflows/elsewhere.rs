@@ -8,7 +8,10 @@ use crate::daemon::Daemon;
 use crate::delegation::DelegationRequest;
 use crate::delegation::remote::{self, Counterpart, FIRST_RETRY, ReachFailure, RemoteDaemon};
 use crate::thread::Thread;
-use lithium_protocol::{CommandEnd, Project, RequestId, SendId, Task, WORKFLOW_ANSWERS, WORKFLOW_CALLS, request};
+use lithium_protocol::{
+    CommandEnd, Project, RequestId, SendId, Task, WORKFLOW_ANSWERS, WORKFLOW_CALLS, WORKFLOW_PROGRAMS, WorkflowCommand,
+    request,
+};
 use serde_json::{Map, Value};
 use std::io;
 use std::sync::Arc;
@@ -45,7 +48,7 @@ pub(super) async fn run(
     folder: &str,
     machine: &str,
     name: SendId,
-    command: &str,
+    command: &WorkflowCommand,
 ) -> Result<CommandEnd, String> {
     let (mut wait, mut asked) = (FIRST_RETRY, false);
     loop {
@@ -54,8 +57,14 @@ pub(super) async fn run(
                 wait = FIRST_RETRY;
                 let ran = async {
                     let folder = project_folder(daemon, folder, machine, &mut far).await?;
+                    if matches!(command, WorkflowCommand::Program(_)) && !far.offers(WORKFLOW_PROGRAMS) {
+                        return Err(Failed::Refused(format!(
+                            "The Lithium on {machine} is older than this one, and runs a command given as text but not \
+                             one given as a list. Update it."
+                        )));
+                    }
                     asked = true;
-                    let asking = request::RunCommand { name, folder, command: command.to_owned() };
+                    let asking = request::RunCommand { name, folder, command: command.clone() };
                     far.ask(asking).await?.map_err(|failure| Failed::Refused(failure.message))
                 };
                 let ran = ran.await;

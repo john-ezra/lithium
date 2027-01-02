@@ -3,6 +3,7 @@
 //! [`WORKFLOW_AGENT`](lithium_protocol::WORKFLOW_AGENT).
 
 mod answers;
+mod command;
 mod elsewhere;
 mod hosted;
 mod played;

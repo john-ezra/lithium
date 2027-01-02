@@ -16,6 +16,8 @@ mod threads;
 
 pub(crate) use kept::{Histories, HistoryFile};
 pub(crate) use private::{PrivateInput, PrivateTerminal};
+#[cfg(unix)]
+pub(crate) use shell::runs_program;
 pub(crate) use shell::{Shell, environment, login_shell, runs};
 pub(crate) use threads::{TerminalOpening, ThreadTerminals};
 

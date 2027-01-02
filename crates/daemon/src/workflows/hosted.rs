@@ -3,9 +3,9 @@
 //! starts no second. None is kept on disk: a command this daemon's stopping cut off is unknown once the daemon is back,
 //! and its run then starts it again, as it does one cut off on its own machine.
 
+use super::command;
 use crate::child::watched::{Stopping, failure, watched};
 use crate::daemon::Daemon;
-use crate::setup::shell_command;
 use lithium_protocol::{CommandEnd, SendId, request};
 use std::collections::HashMap;
 use std::path::Path;
@@ -87,8 +87,8 @@ impl Hosted {
 /// Says nothing of a command this daemon's stopping ended, so that whoever waits for it is left waiting.
 async fn running(daemon: Arc<Daemon>, asked: request::RunCommand, stopping: Stopping, tell: watch::Sender<Ended>) {
     let git = daemon.git();
-    let shell = shell_command(git, &asked.command, &asked.folder);
-    let ran = watched(shell, |command| git.start_own(None, NAMED, command), stopping.asked(), |_| {}).await;
+    let starting = command::starting(git, &asked.command, &asked.folder);
+    let ran = watched(starting, |command| git.start_own(None, NAMED, command), stopping.asked(), |_| {}).await;
     if git.stopping() {
         return;
     }

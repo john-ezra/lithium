@@ -3,6 +3,8 @@
 mod platform;
 
 pub(crate) use platform::runs;
+#[cfg(unix)]
+pub(crate) use platform::runs_program;
 
 use platform::{LAST_RESORT, account_shell, login};
 use std::ffi::{OsStr, OsString};

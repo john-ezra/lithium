@@ -547,6 +547,28 @@ fn a_command_on_another_machine_runs_there_once_though_the_runs_daemon_restarts_
     assert!(!folder.join("ran").exists());
 }
 
+const GIVEN_ONE_BY_ONE: &str = r#"
+workflow("Holds", {steps = {"Commands"}}, function()
+  local value = "two  spaces, 'single', \"double\", $HOME `id` $(id) ; \\n *\nnext line"
+  for _, where in ipairs{{}, {machine = "build-box"}} do
+    say(tostring(run({"printf", "%s\n", value, "", 4}, where).output == value .. "\n\n4"))
+  end
+end)
+"#;
+
+/// A value that a shell read would run something nobody wrote, or reach the program as another one.
+#[test]
+fn a_program_is_given_each_argument_as_the_script_wrote_it_here_and_on_another_machine() {
+    let (here, far) = (SocketPath::new(), SocketPath::new());
+    let (run, folder, _) =
+        with_another_machine((&here, Agents::new), (&far, Agents::new()), &["Commands"], GIVEN_ONE_BY_ONE);
+    let ended = run.block_on(async { ended(&here, begin(&here, &folder, "go").await).await });
+    assert!(run.stop());
+
+    let said = ended.items.iter().filter(|item| item.kind == ItemKind::AssistantText).map(|item| &*item.text);
+    assert_eq!(said.collect::<Vec<_>>(), ["true", "true"]);
+}
+
 const AGENTS_ELSEWHERE: &str = r#"
 workflow("Holds", {steps = {"Agents"}}, function()
   local here = agent{agent = "holding", brief = "here"}

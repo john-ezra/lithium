@@ -4,7 +4,7 @@ use lithium_protocol::{
     AccountChange, Answer, BrowserAction, BrowserSize, Bytes, ClientMessage, ContentHash, DaemonLine, GitAct, Incoming,
     ItemId, LinearAsk, MemberId, MergeMethod, OrganizeAction, ProjectId, ProxyChange, PullRequestAct, Reply, RequestId,
     RuntimeMode, ScheduleAct, ScheduleId, SendId, TerminalId, TerminalNumber, TerminalSize, ThreadId, WorkflowAsk,
-    decode, request,
+    WorkflowCommand, decode, request,
 };
 use lithium_testing::TestFolder;
 use lithiumd::{Agents, TestAgent};
@@ -287,7 +287,8 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::BrowserInput { thread, session: 1, action: BrowserAction::Ack }.into(),
         request::OpenTerminal { thread, number, size }.into(),
         request::FollowTerminal { thread, number, terminal: TerminalId(4242), size }.into(),
-        request::RunCommand { name: send_id(), folder: folder(), command: "true".to_owned() }.into(),
+        request::RunCommand { name: send_id(), folder: folder(), command: WorkflowCommand::Line("true".to_owned()) }
+            .into(),
         request::EndCommand { name: send_id() }.into(),
         request::ReadWithin { folder: folder(), path: "README.md".to_owned() }.into(),
         request::AwaitAnswer { message: send_id(), last: None }.into(),

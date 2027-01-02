@@ -172,6 +172,9 @@ pub const WORKFLOW_CALLS: &str = "workflow_calls";
 /// run on another machine.
 pub const WORKFLOW_ANSWERS: &str = "workflow_answers";
 
+/// Offered by a daemon whose [`request::RunCommand`] takes a [`WorkflowCommand::Program`] too, and not only a line.
+pub const WORKFLOW_PROGRAMS: &str = "workflow_programs";
+
 /// Reads a daemon's long lines in the parts [`Outgoing`] cuts them into, which let shorter ones go between.
 pub const PARTS: &str = "parts";
 
@@ -216,6 +219,7 @@ impl Hello {
                 RESUME_RUNS.into(),
                 WORKFLOW_CALLS.into(),
                 WORKFLOW_ANSWERS.into(),
+                WORKFLOW_PROGRAMS.into(),
                 PROXIES.into(),
                 PROXY_ROUTING.into(),
                 PARTS.into(),
@@ -432,6 +436,17 @@ requests! {
         Group => (GroupUpdate, ()),
         Schedules => (ScheduleList, ()),
     }
+}
+
+/// What a workflow has run. Text and a list of texts are told apart as they are written, so that a line is written as
+/// it was before there were lists.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum WorkflowCommand {
+    /// For the user's shell to read.
+    Line(String),
+    /// A program and then its arguments, which no shell reads.
+    Program(Vec<String>),
 }
 
 /// How a command ended, as [`request::RunCommand`] is answered.
