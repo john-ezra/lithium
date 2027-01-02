@@ -543,7 +543,7 @@ The [script reference](TECHNICAL.md#workflow-scripts) explains every call.
 2. Type the task and send it. The script gets your message as its task.
 3. Follow it like any other thread. **Details** shows its steps under **Tasks**, and each agent it started under **Agents**. On an iPhone, the line above the message box says which step the run is on, and tapping it lists them all. Open an agent's line in the conversation to see its reply, and its verdict if the script asked for one.
 
-When the run asks you something, press `Tab` to answer. You can pick a choice or type your own answer. What a typed answer does is up to the script.
+When the run asks you something, press `Tab` to answer. You can pick a choice or type your own answer. Typing a choice, such as `no` for **No**, is the same as picking it. What anything else you type does is up to the script.
 
 `Leader t x` stops the run and every agent it has working. Files they already changed stay changed.
 
