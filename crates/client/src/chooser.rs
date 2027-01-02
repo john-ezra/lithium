@@ -1,9 +1,10 @@
 //! The chooser: one dialog shown as several kinds, each choosing what a thread runs on. It chooses the model of the
 //! thread the page shows or of its new thread, and with it the provider, as every agent's models are listed together;
 //! how hard that model reasons; the permission mode and plan; the machine and workspace a new thread starts in; and a
-//! project's defaults for its new threads. What it lists, in what order, what it marks as chosen or starred, where its
-//! cursor starts, what a choice takes, and when it can be opened at all are written here once, and every app draws it.
-//! Where it chooses the model alone, what is typed filters the models, and the app holds that in a field of its own.
+//! project's defaults for its new threads. It also lists the project's workflows alone, which answer a thread in an
+//! agent's place. What it lists, in what order, what it marks as chosen or starred, where its cursor starts, what a
+//! choice takes, and when it can be opened at all are written here once, and every app draws it. Where it chooses the
+//! model or the workflow alone, what is typed filters them, and the app holds that in a field of its own.
 //!
 //! An app reads what it needs of the page through [`Facts`], and the models the agents list through [`Models`], each
 //! implemented over whatever the app reads from.
@@ -50,6 +51,11 @@ pub const NEW_WORKTREE: &str = "New worktree";
 
 pub const ASKS: &str = "Search models...";
 const NONE_FOUND: &str = "No matching models.";
+
+const ASKS_WORKFLOWS: &str = "Search workflows...";
+const NO_WORKFLOWS_FOUND: &str = "No matching workflows.";
+const NO_WORKFLOWS: &str = "This project has no workflows.";
+const MAKE_A_WORKFLOW: &str = "To get one, ask an agent in a project thread to make it.";
 
 const KEYS: &[Hint] = &[Hint::own("enter", "choose"), Hint::own("esc", "back"), Hint::own("↑↓", "move")];
 
@@ -173,7 +179,7 @@ pub fn refuses_agent(facts: &impl Facts) -> bool {
 /// Whether the command, one of those the chooser owns, can run now.
 pub fn available(facts: &impl Facts, command: Command) -> bool {
     match command {
-        Command::Model | Command::Effort | Command::Mode => can_choose(facts, command),
+        Command::Model | Command::Effort | Command::Mode | Command::Workflow => can_choose(facts, command),
         Command::Worktree => !facts.starting() && facts.offers_worktree(),
         Command::Host => !facts.starting() && can_choose_host(facts),
         _ => false,
@@ -209,18 +215,29 @@ pub fn wants_worktree(facts: &impl Facts) -> bool {
     facts.shown().is_none() && facts.new_thread().worktree
 }
 
+/// Whether a workflow can answer the next message: a new thread's, or that of a thread which already runs them. An
+/// agent's thread goes on with an agent.
+fn takes_workflow(facts: &impl Facts, agent: &str) -> bool {
+    (facts.shown().is_none() || agent == WORKFLOW_AGENT)
+        && !needs_provider(facts)
+        && facts.offered(facts.on()).is_some_and(|offered| offered.runs_workflows())
+}
+
 /// What the page's thread, or its new thread, runs on, and its agent, while it can be chosen.
 fn choosing(facts: &impl Facts, command: Command) -> Option<(Selection, String)> {
     if !facts.reachable() || facts.starting() {
         return None;
     }
     let agent = facts.agent()?;
+    if command == Command::Workflow && !takes_workflow(facts, &agent) {
+        return None;
+    }
     if let Some(offered) = facts.offered(facts.on())
         && (offered.removed(&agent).is_some()
             || offered.accounts.iter().any(|account| account.id == agent && !account.active()))
     {
         // Let the user redirect an unsent draft or a thread explicitly, without silently switching where it goes.
-        if command != Command::Model || !offered.accounts.iter().any(Account::active) {
+        if !matches!(command, Command::Model | Command::Workflow) || !offered.accounts.iter().any(Account::active) {
             return None;
         }
         let new = facts.new_thread();
@@ -259,6 +276,11 @@ pub enum Subject {
         effort: bool,
     },
     Mode {
+        agent: String,
+        selection: Selection,
+    },
+    /// In place of `agent`, or of the workflow chosen before where that is what it names.
+    Workflow {
         agent: String,
         selection: Selection,
     },
@@ -313,6 +335,7 @@ enum Shows {
     Model,
     Effort,
     Mode,
+    Workflow,
     FirstPermissions(String),
     /// `own` is the project's mode, if it names one; `all` is the mode for every project, which they start in where it
     /// names none.
@@ -432,6 +455,7 @@ impl Chooser {
             }
             (_, None) => return false,
             (Command::Mode, Some((selection, agent))) => Subject::Mode { agent, selection },
+            (Command::Workflow, Some((selection, agent))) => Subject::Workflow { agent, selection },
             (_, Some((selection, agent))) => {
                 let effort = command == Command::Effort;
                 let agents = match &offered {
@@ -480,6 +504,12 @@ impl Chooser {
                 (self.cursor, self.placed) = (Some(Choice::Mode(selection.mode)), true);
                 (self.agents, self.agent, self.selection, self.reported) = (Vec::new(), Some(agent), selection, None);
                 self.shows = Shows::Mode;
+            }
+            Subject::Workflow { agent, selection } => {
+                (self.cursor, self.placed) = (None, false);
+                (self.agents, self.agent, self.selection, self.reported) =
+                    (vec![WORKFLOW_AGENT.to_owned()], Some(agent), selection, None);
+                self.shows = Shows::Workflow;
             }
             Subject::Defaults { title, agents, defaults, mode } => {
                 (self.cursor, self.placed) = (Some(Choice::NoModel), true);
@@ -538,6 +568,7 @@ impl Chooser {
         match self.shows {
             Shows::Effort => Command::Effort,
             Shows::Mode | Shows::FirstPermissions(_) => Command::Mode,
+            Shows::Workflow => Command::Workflow,
             Shows::RunOn { .. } => Command::Host,
             Shows::Model | Shows::Defaults { .. } => Command::Model,
         }
@@ -558,10 +589,15 @@ impl Chooser {
         true
     }
 
-    /// Whether what is typed filters what it lists, which the app then takes in a field: while it chooses the model
-    /// alone.
+    /// Whether what is typed filters what it lists, which the app then takes in a field: while it chooses the model or
+    /// the workflow alone.
     pub fn searches(&self) -> bool {
-        matches!(self.shows, Shows::Model)
+        matches!(self.shows, Shows::Model | Shows::Workflow)
+    }
+
+    /// What that field says while it is empty.
+    pub fn asks(&self) -> &'static str {
+        if matches!(self.shows, Shows::Workflow) { ASKS_WORKFLOWS } else { ASKS }
     }
 
     /// What is typed changed: the cursor goes to the first model found, and back to where it opened once nothing is
@@ -598,10 +634,11 @@ impl Chooser {
             }
         }
         if let Some((agent, model)) = self.current(models)
+            && self.agents.contains(&agent)
             && let Some(listed) = self.listed_models(models, &agent).into_iter().find(|listed| listed.id == model)
         {
             self.cursor = Some(Choice::Model(agent, listed));
-        } else if self.replacing_agent() {
+        } else if self.replacing_agent() || matches!(self.shows, Shows::Workflow) {
             self.cursor = self.choices(models).into_iter().next();
         }
     }
@@ -763,6 +800,7 @@ impl Chooser {
                     rows.push(Row::Said(message));
                 }
             }
+            Shows::Workflow => self.workflow_rows(models, &mut rows),
             Shows::FirstPermissions(_) => {
                 rows.push(Row::Said("Your choice also sets the default for new conversations.".into()));
                 rows.extend(modes(Choice::Mode));
@@ -804,7 +842,29 @@ impl Chooser {
 
     /// Even a single replacement needs a name when choosing it will switch accounts.
     fn show_agent(&self) -> bool {
-        self.agents.len() > 1 || self.replacing_agent()
+        self.agents.len() > 1 || (self.replacing_agent() && !matches!(self.shows, Shows::Workflow))
+    }
+
+    /// The project's workflows, those starred first, or why there are none.
+    fn workflow_rows(&self, models: &impl Models, rows: &mut Vec<Row>) {
+        let workflows = match self.list(models, WORKFLOW_AGENT) {
+            None => return rows.push(Row::Said("Asking for the project's workflows.".to_owned())),
+            Some(ModelList::Unavailable { reason }) => return rows.push(Row::Said(reason)),
+            Some(ModelList::Listed { models, .. }) => models,
+        };
+        if workflows.is_empty() {
+            return rows.extend([NO_WORKFLOWS, MAKE_A_WORKFLOW].map(|said| Row::Said(said.to_owned())));
+        }
+        let query = fold_search_query(&self.typed);
+        let (starred, others): (Vec<_>, Vec<_>) = workflows
+            .into_iter()
+            .filter(|workflow| found(&query, "", workflow))
+            .partition(|workflow| self.favorite(models, WORKFLOW_AGENT, workflow));
+        let choice = |workflow| Row::Choice(Choice::Model(WORKFLOW_AGENT.to_owned(), workflow));
+        rows.extend(starred.into_iter().chain(others).map(choice));
+        if rows.is_empty() {
+            rows.push(Row::Said(NO_WORKFLOWS_FOUND.to_owned()));
+        }
     }
 
     /// While something is typed, the models it finds, and of an agent with none to find only that it is still asked.
@@ -939,6 +999,7 @@ impl Chooser {
                 None => "Effort".to_owned(),
             },
             Shows::Mode => "Permissions".to_owned(),
+            Shows::Workflow => "Workflow".to_owned(),
             Shows::FirstPermissions(name) => format!("Permissions · {name}"),
             Shows::Defaults { title, .. } => format!("New threads in {title}"),
             Shows::RunOn { machines, on, .. } if !machines.iter().any(|(machine, _)| machine == on) => {
@@ -950,7 +1011,7 @@ impl Chooser {
 
     /// The keys it takes.
     pub fn hints(&self, models: &impl Models) -> Vec<Hint> {
-        let mut keys = if matches!(self.shows, Shows::Effort) && self.cursor.is_none() {
+        let mut keys = if matches!(self.shows, Shows::Effort | Shows::Workflow) && self.cursor.is_none() {
             vec![Hint::own("esc", "back")]
         } else {
             KEYS.to_vec()

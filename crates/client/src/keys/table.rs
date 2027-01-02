@@ -78,6 +78,8 @@ pub enum Command {
     Model,
     Effort,
     Mode,
+    /// Chooses the workflow that answers the thread.
+    Workflow,
     Project,
     Host,
     Branch,
@@ -369,6 +371,7 @@ pub const COMMANDS: &[CommandEntry] = &[
     reaching(Reach::SIDE_CHAT, first(entry(Command::Model, Owner::Dialog(DialogKind::Chooser), "modelPicker.toggle", CommandPlace::PageOrList, "model", "Choose model", &["model", "provider", "options", "fast"]))),
     reaching(Reach::SIDE_CHAT, first(entry(Command::Effort, Owner::Dialog(DialogKind::Chooser), "composer.effort", CommandPlace::PageOrList, "effort", "Choose reasoning effort", &["effort", "reasoning", "thinking", "model"]))),
     reaching(Reach::SIDE_CHAT, first(entry(Command::Mode, Owner::Dialog(DialogKind::Chooser), "composer.mode", CommandPlace::PageOrList, "permissions", "Choose permissions", &["permissions", "mode", "access", "approval", "plan"]))),
+    first(entry(Command::Workflow, Owner::Dialog(DialogKind::Chooser), "composer.workflow", CommandPlace::PageOrList, "workflow", "Start a workflow", &["workflow", "run", "script", "steps", "choose"])),
     first(entry(Command::Project, Owner::Dialog(DialogKind::Projects), "composer.project", CommandPlace::PageOrList, "project", "Choose project", &["project", "folder", "repository", "move", "switch"])),
     first(entry(Command::Host, Owner::Dialog(DialogKind::Chooser), "composer.host", CommandPlace::PageOrList, "machine", "Choose machine", &["machine", "host", "run on", "environment", "workspace"])),
     first(entry(Command::Branch, Owner::Dialog(DialogKind::Branches), "composer.branch", CommandPlace::PageOrList, "branch", "Choose branch", &["branch", "checkout", "switch", "base", "ref"])),

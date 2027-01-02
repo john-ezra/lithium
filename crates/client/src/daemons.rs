@@ -624,11 +624,19 @@ impl DaemonOffer {
     /// As [`Self::offered_to_choose`], for a thread yet to start, which may run a workflow instead of an agent.
     pub fn offered_to_start(&self, own: Option<&str>) -> Vec<String> {
         let mut offered = self.offered_to_choose(own);
-        let runs_workflows = self.choosing.iter().any(|agent| agent == WORKFLOW_AGENT);
-        if runs_workflows && !offered.iter().any(|agent| agent == WORKFLOW_AGENT) {
+        if self.runs_workflows() && !offered.iter().any(|agent| agent == WORKFLOW_AGENT) {
             offered.push(WORKFLOW_AGENT.to_owned());
         }
         offered
+    }
+
+    pub fn runs_workflows(&self) -> bool {
+        self.choosing.iter().any(|agent| agent == WORKFLOW_AGENT)
+    }
+
+    /// Whether its daemon is from before workflows. One yet to list what it offers names no agents either.
+    pub fn lacks_workflows(&self) -> bool {
+        !self.choosing.is_empty() && !self.runs_workflows()
     }
 
     pub fn names(&self) -> BTreeMap<String, String> {

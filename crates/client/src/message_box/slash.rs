@@ -44,13 +44,15 @@ pub struct Here<'a> {
     pub rewinding: bool,
     /// Whether the thread's daemon takes up a failed run again.
     pub resumes: bool,
+    /// Whether the page's daemon is from before workflows.
+    pub lacks_workflows: bool,
     /// Whether something sent to the thread has yet to show the daemon took it.
     pub unsettled: bool,
     /// The agent the next message would run on.
     pub agent: Option<&'a str>,
     /// What that agent offers where the next message would run, once told.
     pub listed: Option<&'a CommandList>,
-    /// Whether the model, effort or permissions can be chosen here, as the chooser says.
+    /// Whether the model, effort, permissions or a workflow can be chosen here, as the chooser says.
     pub chooses: &'a dyn Fn(Command) -> bool,
 }
 
@@ -67,10 +69,17 @@ pub fn unavailable(command: Command, here: &Here) -> Option<&'static str> {
         Command::Model | Command::Effort | Command::Mode => {
             return (!(here.chooses)(command)).then_some("No provider choices here");
         }
+        Command::Workflow if (here.chooses)(command) => return None,
         _ if !here.reachable => super::RECONNECT,
         _ if here.starting => super::STARTING,
-        Command::Goal if here.needs_provider => "Choose an agent first",
+        Command::Goal | Command::Workflow if here.needs_provider => "Choose an agent first",
         Command::Goal if !here.shown => return (!here.placed).then_some(super::UNPLACED),
+        Command::Workflow if !here.shown && here.lacks_workflows => {
+            "Update Lithium on that machine to run workflows there"
+        }
+        Command::Workflow if !here.shown => super::NO_WORKFLOW,
+        Command::Workflow if here.agent != Some(WORKFLOW_AGENT) => "Start a new thread to run a workflow",
+        Command::Workflow => super::TAKES_NONE,
         _ if !here.shown => super::NO_THREAD,
         Command::Rename => return None,
         Command::SideChat => {

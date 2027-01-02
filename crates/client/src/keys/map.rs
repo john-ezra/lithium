@@ -131,6 +131,7 @@ pub static THINGS: &[List] = &[
             Does("g", Goal),
             Does("c", Compact),
             Does("h", Handoff),
+            Does("f", Workflow),
             Does("w", ResumeRun),
         ],
     },
