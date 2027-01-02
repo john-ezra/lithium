@@ -57,7 +57,11 @@ impl Entry {
 }
 
 fn key(path: &str) -> String {
-    path.to_lowercase().nfd().collect()
+    // Lowercasing alone misses names such as σ and ς that APFS treats as the same.
+    if path.is_ascii() {
+        return path.to_ascii_lowercase();
+    }
+    unicase::UniCase::new(path.nfd().collect::<String>()).to_folded_case().nfd().collect()
 }
 
 // Selected private inputs are prepared separately before the project setup command runs.
@@ -192,7 +196,7 @@ impl Snapshot<'_> {
             Err(e) => return Err(e.to_string()),
         };
         if repository {
-            if !self.git.source_checkout(self.root, folder) {
+            if !self.git.source_checkout(self.root, folder)? {
                 if prefix.is_empty() {
                     return Err(format!("Cannot verify the checkout in {}.", folder.display()));
                 }
@@ -294,20 +298,17 @@ fn check_contents(manifest: &Manifest, blobs: &Blobs) -> Result<(), String> {
 }
 
 // Check directory components too, before writing any files in the destination.
-fn check_names<'a>(directory: &Root, paths: impl Iterator<Item = &'a String>) -> Result<bool, String> {
+fn check_names<'a>(directory: &Root, paths: impl Iterator<Item = &'a String>) -> Result<(), String> {
     let mut seen = BTreeMap::new();
-    let mut similar = false;
     for path in paths.flat_map(|path| ancestors(path).chain([path.as_str()])) {
         if let Some(other) = seen.insert(key(path), path)
             && other != path
+            && directory.aliases(other, path).map_err(|e| e.to_string())?
         {
-            similar = true;
-            if directory.aliases(other, path).map_err(|e| e.to_string())? {
-                return Err(format!("This folder cannot distinguish {other} from {path}. Choose distinct names."));
-            }
+            return Err(format!("This folder cannot distinguish {other} from {path}. Choose distinct names."));
         }
     }
-    Ok(similar)
+    Ok(())
 }
 
 /// The destination is new, possibly with Git metadata prepared by the caller. Never overlay
@@ -316,13 +317,24 @@ pub(super) fn materialize(root: &Path, manifest: &Manifest, blobs: &Blobs) -> Re
     validate_paths(manifest, &[])?;
     check_contents(manifest, blobs)?;
     let folder = Root::open(root, true)?;
-    let similar = check_names(&folder, manifest.keys())?;
+    check_names(&folder, manifest.keys())?;
     for (path, entry) in manifest {
         folder.create(path, &blobs[&entry.hash], entry).map_err(|e| format!("Cannot prepare {path}. {e}"))?;
     }
-    // On some volumes we can only tell whether new names alias once they exist.
-    if similar {
-        check_names(&folder, manifest.keys())?;
+    // Filesystems can fold names differently from Unicode. Check the actual entries
+    // before handing off the copy, including each distinct parent directory.
+    #[cfg(unix)]
+    {
+        let mut seen = BTreeMap::new();
+        let mut parents = BTreeSet::new();
+        for path in manifest.keys() {
+            for name in ancestors(path).filter(|part| parents.insert(*part)).chain([path.as_str()]) {
+                let id = folder.identity(name).map_err(|e| format!("Cannot verify {name}. {e}"))?;
+                if let Some(other) = seen.insert(id, name) {
+                    return Err(format!("This folder cannot distinguish {other} from {name}. Choose distinct names."));
+                }
+            }
+        }
     }
     Ok(())
 }

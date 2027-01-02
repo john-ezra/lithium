@@ -50,6 +50,11 @@ impl Root {
         Ok(statat(&folder, name, AtFlags::SYMLINK_NOFOLLOW)?)
     }
 
+    pub(super) fn identity(&self, path: &str) -> io::Result<(libc::dev_t, libc::ino_t)> {
+        let info = self.stat(path)?;
+        Ok((info.st_dev, info.st_ino))
+    }
+
     pub(super) fn aliases(&self, first: &str, second: &str) -> io::Result<bool> {
         #[cfg(target_os = "macos")]
         {
@@ -62,8 +67,8 @@ impl Root {
             }
         }
         // Case folding can also be enabled for individual directories on Linux.
-        match (self.stat(first), self.stat(second)) {
-            (Ok(a), Ok(b)) => Ok((a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)),
+        match (self.identity(first), self.identity(second)) {
+            (Ok(a), Ok(b)) => Ok(a == b),
             (Err(e), _) | (_, Err(e)) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             (Err(e), _) | (_, Err(e)) => Err(e),
         }

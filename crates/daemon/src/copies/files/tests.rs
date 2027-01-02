@@ -37,3 +37,37 @@ fn a_copy_omits_an_unrelated_repositorys_files_and_history() {
     let (files, bytes, repositories) = capture(&Git::with_settings("/dev/null"), source.path(), &[]).unwrap();
     assert!(files.is_empty() && bytes.is_empty() && repositories.is_empty());
 }
+
+#[test]
+fn a_copy_never_combines_distinct_directories_on_a_case_folding_volume() {
+    let target = TestFolder::new("copy", 0);
+    fs::create_dir(target.path().join("σ")).unwrap();
+    let aliases = target.path().join("ς").exists();
+    fs::remove_dir(target.path().join("σ")).unwrap();
+    let mut blobs = Blobs::new();
+    let file = Entry::keep(b"data".to_vec(), false, false, &mut blobs);
+    let manifest = Manifest::from([("σ/one".into(), file.clone()), ("ς/two".into(), file)]);
+    let result = materialize(target.path(), &manifest, &blobs);
+    if aliases {
+        assert!(result.is_err());
+        assert!(!target.path().join("σ/one").exists());
+    } else {
+        result.unwrap();
+        assert!(target.path().join("σ/one").is_file());
+        assert!(target.path().join("ς/two").is_file());
+        assert!(!target.path().join("σ/two").exists());
+    }
+}
+
+#[test]
+fn missing_git_cannot_silently_drop_a_nested_repository() {
+    let source = TestFolder::new("workspace", 0);
+    let offline = Git::with_settings("/dev/null").with_variables(&[("PATH", source.path().as_os_str())]);
+    fs::write(source.path().join("note"), "plain").unwrap();
+    let nested = source.path().join("app");
+    fs::create_dir(&nested).unwrap();
+    fs::write(nested.join("code"), "changes").unwrap();
+    assert!(capture(&offline, source.path(), &[]).unwrap().0.contains_key("app/code"));
+    git(&nested, &["init", "-q"]);
+    assert!(capture(&offline, source.path(), &[]).is_err());
+}

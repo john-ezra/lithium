@@ -334,37 +334,41 @@ impl Git {
     }
 
     /// Reject nested worktrees of unrelated repositories outside the project.
-    pub(crate) fn source_checkout(&self, root: &Path, folder: &Path) -> bool {
+    pub(crate) fn source_checkout(&self, root: &Path, folder: &Path) -> Result<bool, String> {
         let marker = folder.join(".git");
-        let Ok(meta) = marker.symlink_metadata() else { return false };
+        let meta = marker.symlink_metadata().map_err(|e| e.to_string())?;
+        let unavailable = || format!("Git could not verify the checkout in {}.", folder.display());
         if meta.is_dir() {
-            return self.recorded_top(folder).as_deref() == Some(folder);
+            return Ok(self.recorded_top(folder).ok_or_else(unavailable)? == folder);
         }
-        if !meta.is_file() || self.only_placeholder(root, Purpose::Read).is_some() {
-            return false;
+        if !meta.is_file() {
+            return Ok(false);
         }
-        let resolve = |path: &Path| {
+        if let Some(reason) = self.only_placeholder(root, Purpose::Read) {
+            return Err(reason.to_owned());
+        }
+        let resolve = |path: &Path| -> Result<Option<PathBuf>, String> {
             let args = [OsStr::new("rev-parse"), OsStr::new("--resolve-git-dir"), path.as_os_str()];
-            let output = self.command(root, Purpose::Read, args).as_std_mut().output().ok()?;
+            let output = self.command(root, Purpose::Read, args).as_std_mut().output().map_err(|_| unavailable())?;
             if !output.status.success() {
-                return None;
+                return Ok(None);
             }
-            let path = String::from_utf8(output.stdout).ok()?;
-            lithium_protocol::canonical(path.strip_suffix('\n')?).ok()
+            let path = String::from_utf8(output.stdout).map_err(|_| unavailable())?;
+            Ok(lithium_protocol::canonical(path.strip_suffix('\n').ok_or_else(unavailable)?).ok())
         };
-        let Some(directory) = resolve(&marker) else { return false };
+        let Some(directory) = resolve(&marker)? else { return Ok(false) };
         if folder != root
             && !directory.starts_with(root)
-            && !resolve(&root.join(".git")).is_some_and(|metadata| directory.starts_with(metadata.join("modules")))
+            && !resolve(&root.join(".git"))?.is_some_and(|metadata| directory.starts_with(metadata.join("modules")))
         {
-            return false;
+            return Ok(false);
         }
         // A submodule records core.worktree. A linked worktree records the path to its own
         // .git file. A copied pointer must not grant access to either checkout.
-        self.recorded_top(&directory).as_deref() == Some(folder)
+        Ok(self.recorded_top(&directory).as_deref() == Some(folder)
             || std::fs::read_to_string(directory.join("gitdir"))
                 .and_then(|back| lithium_protocol::canonical(directory.join(back.trim_end_matches('\n'))))
-                .is_ok_and(|back| back == marker)
+                .is_ok_and(|back| back == marker))
     }
 
     /// A snapshot cannot treat a failed or truncated listing as permission to send ignored files.
