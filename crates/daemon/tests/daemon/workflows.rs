@@ -574,8 +574,7 @@ fn an_agent_on_another_machine_is_not_given_a_brief_again_when_the_daemon_of_its
         let (briefs, let_go) = (briefs.clone(), let_go.clone());
         Agents::new().register("gated", move |_, _| Box::new(Gated(briefs.clone(), let_go.clone())))
     };
-    let (mut run, folder, _) =
-        with_another_machine((&path, Agents::new), (&far, gated), &["Agents"], GATED_ELSEWHERE);
+    let (mut run, folder, _) = with_another_machine((&path, Agents::new), (&far, gated), &["Agents"], GATED_ELSEWHERE);
     let id = run.block_on(begin(&path, &folder, "go"));
     for held in 1..=2 {
         run.block_on(until("the brief it holds there, as a task of the run", async || {

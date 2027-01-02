@@ -3,9 +3,7 @@ use super::arguments::{
     interaction_mode, invalid, number, object, one_of, options, options_input, runtime_mode, text, timeout,
 };
 use super::mcp::{Access, CallFuture, Failure, Tool};
-use crate::delegation::{
-    self, DelegationRequest, ModelRequest, TaskAgent, mode_name, option_ids, remote, status_name,
-};
+use crate::delegation::{self, DelegationRequest, ModelRequest, TaskAgent, mode_name, option_ids, remote, status_name};
 use lithium_protocol::{ItemKind, ItemState, ProjectId, RuntimeMode, Task, ThreadState};
 use serde_json::{Map, Value, json};
 use std::time::Duration;
