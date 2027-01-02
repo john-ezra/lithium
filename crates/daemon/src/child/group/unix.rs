@@ -1,7 +1,7 @@
 //! A group is a process group, whose id is its leader's, and is asked to end and killed by signals. A terminal's session
 //! is signalled group by group, as the scan of its processes finds them.
 
-use super::{CHUNK, Ends, Entry, Groups, RunningGroup, Stream};
+use super::{CHUNK, Ends, Entry, Groups, RunningGroup};
 use lithium_protocol::ThreadId;
 use std::io;
 use std::os::fd::OwnedFd;
@@ -12,7 +12,7 @@ use tokio::net::unix::pipe;
 use tokio::process::Command;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
-pub(super) use std::os::fd::AsRawFd as Pipe;
+pub(crate) use std::os::fd::AsRawFd as Pipe;
 pub(super) use tokio::process::Child;
 
 pub(crate) type RawPid = libc::pid_t;
@@ -147,11 +147,16 @@ pub(crate) fn ending_signal(status: ExitStatus) -> Option<i32> {
     status.signal()
 }
 
-/// Without waiting for more: the runtime's own reading may not yet have heard that the pipe holds more.
-pub(super) async fn take_waiting(pipe: &mut (impl AsyncRead + Pipe + Unpin), into: &mut Stream) -> io::Result<()> {
+/// Gives `take` what the pipe holds, until it says to read no further, without waiting for more. Read from the pipe
+/// itself: the runtime's own reading may not yet have heard that the pipe holds more, as where a program prints and
+/// exits at once.
+pub(crate) async fn take_waiting(
+    pipe: &mut (impl AsyncRead + Pipe + Unpin),
+    mut take: impl FnMut(&[u8]) -> bool,
+) -> io::Result<()> {
     let mut chunk = vec![0_u8; CHUNK];
     let mut taken = 0;
-    while taken < PIPE_HOLDS && !into.cut {
+    while taken < PIPE_HOLDS {
         // SAFETY: the chunk is writable for its whole length, and read writes no more than that. The pipe is one the
         // runtime set to give what it holds without waiting.
         let read = unsafe { libc::read(pipe.as_raw_fd(), chunk.as_mut_ptr().cast(), chunk.len()) };
@@ -159,7 +164,7 @@ pub(super) async fn take_waiting(pipe: &mut (impl AsyncRead + Pipe + Unpin), int
             Ok(0) => break,
             Ok(read) => {
                 taken += read;
-                if !into.take(&chunk[..read]) {
+                if !take(&chunk[..read]) {
                     break;
                 }
             }

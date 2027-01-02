@@ -39,10 +39,11 @@ end)
   - `max_calls = 2000`, how many calls of these functions a run may make before Lithium ends it as failed, so that a loop by mistake does not spend without limit. It is 500 where it is left out. Every call counts, `step` and `say` too.
 - `step(name)` begins one of the declared steps and marks the one before it done. A loop may begin a step again.
 - `agent{brief = ...}` gives an agent a brief and waits for its reply. It returns `{reply, thread}`, and `answer` too where you ask for one. The agent works in the run's folder, which is the project's own or the worktree the user chose, and knows nothing of the workflow or of other agents. It has the permission mode the user chose for the run. Also:
-  - `thread = earlier.thread` sends the brief to an agent this workflow started before, which remembers the conversation. Give only `brief` and `answer` with it.
+  - `thread = earlier.thread` sends the brief to an agent this workflow started before, which remembers the conversation. Give only `brief` and `answer` with it. What `thread` holds is text to hand back as it came.
   - `answer = {verdict = {"ship", "revise"}, findings = {"string"}}` has the agent answer in that shape, so that the script can branch on it, as [below](#an-answer-in-a-shape).
   - `title` names it for the user.
   - `agent`, `model` and `options` (such as `{effort = "high"}`) choose what it runs on, by the ids the `orchestrator_capabilities` tool lists. Leave them out to use the project's own choice.
+  - `machine = "build-box"` starts it on another machine of the group, as [below](#on-another-machine).
 - `run_workflow{name = ..., task = ...}` runs another workflow of this project and waits for it, as [below](#running-another-workflow). It returns `{result, stopped}`.
 - `run(command)` runs a command line in the user's shell, in the run's folder, and waits for it. It returns `{ok, code, output}`. `output` is what it printed to both outputs, its last 64 KB, without the final newline. A command that exits with another code than 0 is not an error: look at `ok`. Unless the run has full access, the user is asked before each command. `run(command, {machine = "build-box"})` runs it on another machine of the group, as [below](#on-another-machine).
 - `read(path)` returns the text of a file in the run's folder, or nil where there is no such file, and never asks the user. An empty file gives `""`, which Lua takes as true. `path` is from the run's folder, such as `"stages/01/CONTRACT.md"`, and one that leads outside it, by `..` or a link too, is an error. So is a folder, a file that is not text, and one over 256 KB: use `run` for those. `read(path, {machine = "build-box"})` reads the file on another machine of the group, as [below](#on-another-machine).
@@ -134,7 +135,7 @@ end)
 - Give `parallel` functions, not calls: `parallel{function() return agent{brief = "..."} end}`. `parallel{agent{brief = "..."}}` would run the agent first, and is an error.
 - Start as many branches as there is work. Only `agents_at_once` agents and workflows work at a time, and the next one asked for begins when one of them ends. The user sees which wait. An agent that waits for the user to allow something keeps its place. Commands do not count toward it.
 - One agent does one thing at a time. If two branches send to the same one, the second brief waits for the reply to the first.
-- All agents work in the same folder, so give each files of its own.
+- All agents on one machine work in the same folder, so give each files of its own.
 - If a branch fails, the others still run to their end, and then `parallel` raises an error that says which failed and why, which fails the run. To keep what the others returned, catch the failure inside the branch: `function() local ok, result = pcall(agent, {brief = "..."}) return ok and result.reply or "Failed: " .. result end`.
 - A branch that returns nothing has `false` in the list.
 - `step` in a branch says where that branch is, so several steps can be under way at once, and a step is done when no branch is in it. Where the branches do the same kind of work, call `step` once before `parallel`.
@@ -142,7 +143,7 @@ end)
 
 ## On another machine
 
-In a group, `run` and `read` take the name of a machine to work on, so that a run started on one machine can build or test on another:
+In a group, `agent`, `run` and `read` take the name of a machine to work on, so that a run started on one machine can build or test on another, or have an agent work there:
 
 ```lua
 local commit = run("git rev-parse HEAD").output
@@ -151,12 +152,22 @@ local tests = run("git fetch origin && git checkout --detach " .. commit .. " &&
 if not tests.ok then error("The tests fail on build-box:\n\n" .. tests.output) end
 ```
 
+```lua
+local builder = agent{machine = "build-box", title = "Build", brief = "Build the app as the README says, and fix what stops the build. Say what you changed."}
+agent{thread = builder.thread, brief = "Commit what you changed and push it, and say to which branch."}
+```
+
 - The name is the one this machine's group has for the other machine, which the `environment_links` tool lists. This machine's own name means here, so a workflow the group shares works from whichever machine starts it.
-- The command runs, and the file is read, in that machine's project of the same repository: in the project's own folder as it stands there, never in a worktree, whatever folder the run has here.
+- The command runs, the file is read, and the agent works, in that machine's project of the same repository: in the project's own folder as it stands there, never in a worktree, whatever folder the run has here.
 - Lithium moves no file between the machines. What this run changed is on the other machine only once the script has put it there, as the example does with Git: committed and pushed here, fetched and checked out there. Files Git ignores, such as installed packages, are each machine's own.
 - Unless the run has full access, the user is asked before each command, and allowing one for the session allows it on that machine alone. `read` never asks.
+- An agent there has the run's permission mode and takes one of its `agents_at_once` places, as any agent of the run does. `agent`, `model` and `options` are that machine's, by the ids `orchestrator_capabilities` lists for it. Left out, the agent runs on that machine's own choice for the project.
+- A later brief goes to it with `thread` alone, as to any agent: `thread` says which machine the agent is on, and `machine` beside it is an error.
+- `answer` is not taken yet for an agent on another machine, and the call raises an error that says so. Go by its `reply`, and check its work with `run` or `read` on that machine.
 - A machine that is not in the group, cannot be reached, takes no work, or has no project of the repository, or more than one, raises an error that says which, and `pcall` can catch it.
 - A command goes on if the link to its machine drops, and the run waits for the link and then has what came of it. Stopping the run ends the command there. If the other machine's Lithium restarts, the command was cut off with it and starts again.
+- An agent goes on too if the link drops, and stopping the run stops it there. If the other machine's Lithium restarts, the agent was cut off with it and its call fails, as for any agent that fails. Once the user resumes the run, the agent has its brief again in the same thread.
+- `run_workflow` takes no machine. The workflow it runs works on this run's machine, and names machines itself.
 
 ## What to know
 
@@ -164,7 +175,7 @@ if not tests.ok then error("The tests fail on build-box:\n\n" .. tests.output) e
 - A file can be there from an earlier run. Where that matters, have `run` remove it before the agent starts.
 - Put text into a command only through a quoting function, since a brief or a file name may hold anything: `local function quoted(text) return "'" .. text:gsub("'", "'\\''") .. "'" end`.
 - The script has `string`, `table`, `math` and `utf8`, and the basics such as `pairs`, `pcall` and `tostring`. It has no `os`, `io`, `require`, `load`, `print`, `coroutine` or random numbers: whatever it needs from outside comes from `read`, `run`, `agent`, `run_workflow` or `ask`. `pairs` goes over keys in order.
-- Lithium can restart in the middle. It runs the script again from the top and gives it every answer it had, so nothing that finished is done twice. A workflow this one runs goes on in the same way, and its result is waited for. An agent or a command that was at work is given its brief or started again, except an agent whose `answer` was accepted, so write commands that can be run twice. A command on another machine goes on there meanwhile and is not started again.
+- Lithium can restart in the middle. It runs the script again from the top and gives it every answer it had, so nothing that finished is done twice. A workflow this one runs goes on in the same way, and its result is waited for. An agent or a command that was at work is given its brief or started again, except an agent whose `answer` was accepted, so write commands that can be run twice. A command or an agent on another machine goes on there meanwhile, and is not started or given its brief again.
 - A script that works for 10 seconds without calling one of these functions, or uses more than 64 MB, is stopped.
 - In a group, the project's other machines with full access receive each workflow saved here. Do not write in a folder or program that only this machine has. Where two machines changed one while apart, both are kept, and the earlier is listed with `copyOf`. Combine the two with the user, then delete it.
 - Saving checks the script and refuses one that does not load, saying why. It runs only what stands outside the function given to `workflow`, where plain Lua such as tables and helper functions may stand.

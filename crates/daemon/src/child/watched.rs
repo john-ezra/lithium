@@ -1,7 +1,7 @@
 //! A program the user watches while it runs: the last lines it printed, told as it prints them, and an end to it when
 //! they ask.
 
-use super::group::{RunningGroup, ending_signal, output_pipe};
+use super::group::{RunningGroup, ending_signal, output_pipe, take_waiting};
 use std::io;
 use std::pin::pin;
 use std::process::{ExitStatus, Stdio};
@@ -80,12 +80,11 @@ pub(crate) async fn watched(
         }
     };
     // What it wrote before exiting, without waiting for a process it left behind to close the pipe.
-    while let Ok(read) = reader.try_read(&mut chunk) {
-        if read == 0 {
-            break;
-        }
-        printed.take(&chunk[..read]);
-    }
+    let _ = take_waiting(&mut reader, |read| {
+        printed.take(read);
+        true
+    })
+    .await;
     Ok((status, printed))
 }
 
@@ -181,5 +180,34 @@ fn cut(line: &str, most: usize) -> String {
     match line.char_indices().nth(most) {
         Some((at, _)) => line[..at].to_owned(),
         None => line.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::child::group::Groups;
+
+    /// A program that prints and exits at once is the common one, as `git rev-parse HEAD` is. Its exit is often heard
+    /// before the runtime has heard that its pipe holds what it printed, so several are run: one alone would mostly
+    /// pass with the output lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_a_program_prints_just_before_it_exits_is_kept() {
+        let groups = Groups::default();
+        let runs = (0..40).map(|_| {
+            let groups = groups.clone();
+            tokio::spawn(async move {
+                let mut command = Command::new(lithium_testing::sh());
+                command.arg("-c").arg("sleep 0.05; echo finished");
+                let start = |command: &mut Command| groups.start_session_of(None, "a test's command", command);
+                let (_, printed) = watched(command, start, std::future::pending::<()>(), |_| {}).await.unwrap();
+                printed.whole()
+            })
+        });
+        let mut lost = 0;
+        for run in runs.collect::<Vec<_>>() {
+            lost += usize::from(run.await.unwrap() != b"finished\n");
+        }
+        assert_eq!(lost, 0, "of 40 programs, so many had printed nothing by what was kept");
     }
 }

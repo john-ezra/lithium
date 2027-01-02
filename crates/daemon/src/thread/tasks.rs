@@ -63,10 +63,12 @@ impl Tasks<'_> {
         state.log.thread().tasks.iter().find(open).map(|task| task.id)
     }
 
-    /// The task that began with that message to a thread of this machine.
-    pub(crate) fn begun_by(&self, child: ThreadId, message: SendId) -> Option<u32> {
+    /// The task that began with that message to that thread of `machine`, or of this machine where it names none.
+    pub(crate) fn begun_by(&self, machine: Option<&str>, child: ThreadId, message: SendId) -> Option<u32> {
         let state = self.0.record.peek();
-        let begun = |task: &&Task| task.child == child && task.child_message == Some(message);
+        let begun = |task: &&Task| {
+            task.machine.as_deref() == machine && task.child == child && task.child_message == Some(message)
+        };
         state.log.thread().tasks.iter().find(begun).map(|task| task.id)
     }
 

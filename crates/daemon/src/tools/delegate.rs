@@ -3,7 +3,7 @@ use super::arguments::{
     interaction_mode, invalid, number, object, one_of, options, options_input, runtime_mode, text, timeout,
 };
 use super::mcp::{Access, CallFuture, Failure, Tool};
-use crate::delegation::{self, DelegationRequest, ModelRequest, mode_name, option_ids, remote, status_name};
+use crate::delegation::{self, DelegationRequest, ModelRequest, TaskAgent, mode_name, option_ids, remote, status_name};
 use lithium_protocol::{ItemKind, ItemState, ProjectId, RuntimeMode, Task, ThreadState};
 use serde_json::{Map, Value, json};
 use std::time::Duration;
@@ -141,7 +141,7 @@ fn delegate(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
             worktree,
             title: text(&arguments, "title", TITLE_LIMIT)?,
             role: one_of(&arguments, "role", &ROLES)?.map(str::to_owned),
-            agent: text(&target, "agent", usize::MAX)?,
+            agent: text(&target, "agent", usize::MAX)?.map_or(TaskAgent::Parents, TaskAgent::Named),
             model: ModelRequest { model: text(&target, "model", usize::MAX)?, options: options(&target)? },
             mode: runtime_mode(&arguments)?,
             plan: interaction_mode(&arguments)?,

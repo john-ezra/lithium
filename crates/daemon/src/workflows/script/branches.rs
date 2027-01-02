@@ -4,7 +4,7 @@
 //! on which branch got there first.
 
 use super::super::record::RunEnd;
-use super::{Answer, Called, Declaration, Ending, Engine, Moved, Said, read_call, said};
+use super::{Answer, Called, Declaration, Ending, Engine, Moved, Said, handle, read_call, said};
 use mlua::thread::ThreadStatus;
 use mlua::{Function, IntoLuaMulti, Lua, MultiValue, Table, Thread, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -291,9 +291,9 @@ fn answered(lua: &Lua, answer: Answer) -> mlua::Result<MultiValue> {
         Answer::Done => return true.into_lua_multi(lua),
         Answer::Refused(why) => return (false, why).into_lua_multi(lua),
         Answer::Read { text } => return (true, text).into_lua_multi(lua),
-        Answer::Agent { reply, thread, answer } => {
+        Answer::Agent { reply, thread, machine, answer } => {
             told.set("reply", reply)?;
-            told.set("thread", thread.0.to_string())?;
+            told.set("thread", handle(thread, machine.as_deref()))?;
             told.set("answer", answer.map(|answer| plain(lua, answer)).transpose()?)?;
         }
         Answer::Workflow(RunEnd { result, stopped }) => {

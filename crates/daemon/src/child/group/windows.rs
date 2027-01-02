@@ -2,7 +2,7 @@
 //! group is killed at once. The job is held with the group's program and closed with it, which ends whatever is still
 //! in it.
 
-use super::{Ends, Entry, Group, Groups, RunningGroup, Stage, Stream, read_into};
+use super::{Ends, Entry, Group, Groups, RunningGroup, Stage, read_into};
 use lithium_protocol::ThreadId;
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
@@ -26,7 +26,7 @@ use windows_sys::Win32::System::Threading::{
 pub(crate) type RawPid = u32;
 
 /// Its pipes are read by the runtime, which leaves none of what is waiting to be taken without it.
-pub(super) trait Pipe {}
+pub(crate) trait Pipe {}
 impl<T> Pipe for T {}
 
 /// With the group killed, its pipes close, unless something outlived it, so they are read for no longer than this.
@@ -217,8 +217,12 @@ pub(crate) fn ending_signal(_: ExitStatus) -> Option<i32> {
     None
 }
 
-pub(super) async fn take_waiting(pipe: &mut (impl AsyncRead + Pipe + Unpin), into: &mut Stream) -> io::Result<()> {
-    tokio::time::timeout(DRAINED_WITHIN, read_into(pipe, into)).await.unwrap_or(Ok(()))
+/// Gives `take` what the pipe holds, until it says to read no further.
+pub(crate) async fn take_waiting(
+    pipe: &mut (impl AsyncRead + Pipe + Unpin),
+    take: impl FnMut(&[u8]) -> bool,
+) -> io::Result<()> {
+    tokio::time::timeout(DRAINED_WITHIN, read_into(pipe, take)).await.unwrap_or(Ok(()))
 }
 
 /// `pid` must be the daemon's child. Leaves it to be reaped.

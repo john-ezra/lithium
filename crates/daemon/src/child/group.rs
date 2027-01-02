@@ -7,10 +7,10 @@
 #[cfg_attr(windows, path = "group/windows.rs")]
 mod platform;
 
-pub(crate) use platform::{Exits, RawPid, ending_signal, exited, output_pipe};
+pub(crate) use platform::{Exits, RawPid, ending_signal, exited, output_pipe, take_waiting};
 
 use lithium_protocol::ThreadId;
-use platform::{Child, Handle, Pipe, adopted, grouped, in_session, take_waiting};
+use platform::{Child, Handle, Pipe, adopted, grouped, in_session};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::pin::pin;
@@ -550,13 +550,13 @@ async fn written_until<T>(
     let mut read = Ok(());
     let ended = {
         let printed = async {
-            read_into(stdout, out).await?;
+            read_into(stdout, |read| out.take(read)).await?;
             if out.cut {
                 full.notify_one();
             }
             Ok(())
         };
-        let reading = async { tokio::try_join!(printed, read_into(stderr, err)) };
+        let reading = async { tokio::try_join!(printed, read_into(stderr, |read| err.take(read))) };
         tokio::select! {
             ended = &mut ending => Some(ended),
             all = reading => {
@@ -571,20 +571,20 @@ async fn written_until<T>(
     };
     let read = async {
         read?;
-        take_waiting(stdout, out).await?;
-        take_waiting(stderr, err).await
+        take_waiting(stdout, |read| out.take(read)).await?;
+        take_waiting(stderr, |read| err.take(read)).await
     };
     (ended, read.await)
 }
 
 const CHUNK: usize = 64 * 1024;
 
-/// Dropped before it returns, it has lost nothing it read.
-async fn read_into(pipe: &mut (impl AsyncRead + Unpin), into: &mut Stream) -> io::Result<()> {
+/// Gives `take` what is read until it says to read no further. Dropped before it returns, it has lost nothing it read.
+async fn read_into(pipe: &mut (impl AsyncRead + Unpin), mut take: impl FnMut(&[u8]) -> bool) -> io::Result<()> {
     let mut chunk = vec![0_u8; CHUNK];
     loop {
         let read = pipe.read(&mut chunk).await?;
-        if read == 0 || !into.take(&chunk[..read]) {
+        if read == 0 || !take(&chunk[..read]) {
             return Ok(());
         }
     }

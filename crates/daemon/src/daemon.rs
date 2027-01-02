@@ -1683,7 +1683,7 @@ mod tests {
                 title: None,
                 worktree: false,
                 role: None,
-                agent: None,
+                agent: crate::delegation::TaskAgent::Parents,
                 model: Default::default(),
                 mode: None,
                 plan: None,
