@@ -241,9 +241,17 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::TerminalInput { thread, number, bytes: Bytes(b"x".to_vec()), reply: false }.into(),
         request::ResizeTerminal { thread, number, size }.into(),
         request::AddProject { folder: folder() }.into(),
-        request::ProjectCheckout { remote: "https://example.org/team/project.git".into(), folder: None }.into(),
+        request::ProjectCheckout {
+            identity: None,
+            register: false,
+            remote: "https://example.org/team/project.git".into(),
+            folder: None,
+        }
+        .into(),
         // Refused by its address before the folder is looked at.
         request::AddCheckout {
+            identity: None,
+            register: false,
             assign_to: None,
             remote: "elsewhere".to_owned(),
             within: None,

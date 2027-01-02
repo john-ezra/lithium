@@ -1506,8 +1506,7 @@ impl Daemons {
     /// Include alternate checkouts even if the preferred machine is no longer in view.
     pub fn any_project(&self) -> bool {
         self.list.read().projects.iter().any(|(at, project)| {
-            self.machines.hosts_projects(at.machine)
-                && self.grouping.key_of(*at, &project.folder) != GroupKey::NoProject
+            self.machines.hosts_projects(at.machine) && self.grouping.project_key(*at, project) != GroupKey::NoProject
         })
     }
 
@@ -1553,7 +1552,7 @@ impl Daemons {
     /// Whether another machine could be given the project, as [`adding::targets`] has it.
     pub fn can_add(&self, at: ProjectAt) -> bool {
         let list = self.list.read();
-        let key_of = |at, project: &Project| self.grouping.key_of(at, &project.folder);
+        let key_of = |at, project: &Project| self.grouping.project_key(at, project);
         let Some(project) = list.projects.get(&at) else { return false };
         let group = group::group(&list.projects, key_of, key_of(at, project));
         group.is_some_and(|group| adding::targets(&group, &self.machines.read(), &|on| self.up(on)).is_some())
@@ -1563,10 +1562,10 @@ impl Daemons {
     fn group_folders(&self, machine: Machine, folder: &str) -> Vec<FolderAt> {
         let list = self.list.read();
         let found = list.projects.iter().find(|(at, project)| at.machine == machine && project.folder == folder);
-        let Some((&at, _)) = found else { return Vec::new() };
-        let key = self.grouping.key_of(at, folder);
+        let Some((&at, project)) = found else { return Vec::new() };
+        let key = self.grouping.project_key(at, project);
         let mut members: Vec<(ProjectAt, &Project)> = (list.projects.iter())
-            .filter(|(at, project)| self.grouping.key_of(**at, &project.folder) == key)
+            .filter(|(at, project)| self.grouping.project_key(**at, project) == key)
             .map(|(at, project)| (*at, &**project))
             .collect();
         members.sort_unstable_by_key(|(at, project)| (project.checkout, *at));

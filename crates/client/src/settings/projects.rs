@@ -60,7 +60,7 @@ impl ProjectHeld {
 pub enum Sharing {
     /// There is no other machine.
     Alone,
-    /// The machine named, as the group knows a project by its repository and this one has none.
+    /// The machine named, where an older daemon has not reported a shared identity.
     Only(String),
     Group,
 }
@@ -132,7 +132,7 @@ impl ProjectRow {
     }
 }
 
-/// Every project of the group, from its `groups` as the list orders them: a repository can briefly have two preferred
+/// Every project of the group, from its `groups` as the list orders them: a project can briefly have two preferred
 /// folders before registration settles, and they keep their settings together throughout. `home` is the user's home
 /// folder, from which folders are named, and `up` says which machines are reachable.
 pub fn held(
@@ -177,7 +177,7 @@ pub fn held(
 fn sharing(group: &Group, at: ProjectAt, roster: &Roster, fit: &dyn Fit) -> Sharing {
     match group.key {
         _ if roster.all().len() < 2 => Sharing::Alone,
-        GroupKey::Repository(_) => Sharing::Group,
+        GroupKey::Repository(_) | GroupKey::Project(_) => Sharing::Group,
         GroupKey::Own(_) | GroupKey::NoProject => Sharing::Only(fit.one_line(&roster.name(at.machine))),
     }
 }

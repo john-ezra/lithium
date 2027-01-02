@@ -58,7 +58,7 @@ struct WorkflowsFile {
     version: u32,
     /// Names this machine in the version of a workflow it changes.
     writer: String,
-    /// The repository the group last knew each of this machine's projects by. Kept after the group is left, so that
+    /// Each project’s group identity, formerly its Git remote. Kept after the group is left, so that
     /// the projects keep their workflows.
     projects: BTreeMap<ProjectId, String>,
     workflows: Vec<Kept>,
@@ -299,7 +299,7 @@ impl Workflows {
     }
 
     /// Takes what the group knows each of this machine's projects by. The workflows of one it did not know are shared
-    /// from then on, and a project whose repository changed keeps those it had. Whether any is to be sent.
+    /// from then on, and an upgraded project keeps those it had. Whether any is to be sent.
     pub(crate) fn know(&self, repositories: BTreeMap<ProjectId, String>) -> bool {
         self.change_or_say("a project's workflows cannot be shared", |held| {
             let mut share = false;

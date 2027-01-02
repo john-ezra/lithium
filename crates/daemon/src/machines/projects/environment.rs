@@ -9,7 +9,8 @@ use crate::machines::{hub, lock, said};
 use crate::private_files;
 use crate::projects::no_such_project;
 use lithium_protocol::environment::{
-    CheckoutId, EnvironmentAction, EnvironmentCheckout, EnvironmentChoices, ProjectEnvironment, SharedFiles,
+    CheckoutId, EnvironmentAction, EnvironmentCheckout, EnvironmentChoices, ProjectEnvironment, ProjectSource,
+    SharedFiles,
 };
 use lithium_protocol::{ProjectId, encode};
 use serde::{Deserialize, Serialize};
@@ -80,7 +81,7 @@ fn validate(files: &BTreeSet<String>) -> Result<(), String> {
 
 impl Definitions {
     pub(in crate::machines) fn for_limited(&mut self, limited: PublicKey) {
-        // A matching repository is self-reported. Only a machine with full access can add the checkout to the sharing
+        // Project identity is self-reported. Only a machine with full access can add the checkout to the sharing
         // plan.
         let limited = limited.member_id();
         self.0.retain_mut(|definition| {
@@ -163,6 +164,7 @@ impl Local {
 }
 
 struct View {
+    identity: Option<lithium_protocol::SendId>,
     here: Checkout,
     folder: String,
     repository: Option<String>,
@@ -182,9 +184,11 @@ impl View {
         plan.participants.contains(&self.here.id()) && plan.files.contains(file) && !self.local.paths.contains(file)
     }
 
-    async fn verify(&self, git: &Git) -> Result<(), String> {
-        if self.repository.is_some() && git.repository(Path::new(&self.folder)).await != self.repository {
-            return Err("The Git remote no longer matches this project. Refresh the group before sharing files.".into());
+    fn verify(&self, machines: &Machines) -> Result<(), String> {
+        let projects = machines.project_view.get().and_then(std::sync::Weak::upgrade).ok_or(CHANGED)?;
+        let current = projects.get(self.here.project).ok_or(CHANGED)?;
+        if self.folder != current.folder || self.identity != current.identity {
+            return Err(CHANGED.into());
         }
         Ok(())
     }
@@ -193,7 +197,9 @@ impl View {
 impl Machines {
     fn environment_view(&self, project: ProjectId, roster: &Roster) -> Result<View, String> {
         let projects = self.project_view.get().and_then(std::sync::Weak::upgrade).ok_or("Projects unavailable.")?;
-        let folder = projects.get(project).ok_or_else(|| no_such_project(project))?.folder;
+        let project_here = projects.get(project).ok_or_else(|| no_such_project(project))?;
+        let identity = project_here.identity;
+        let folder = project_here.folder;
         let here = Checkout { owner: self.key()?.public(), project };
         let definition = roster
             .authority
@@ -201,6 +207,7 @@ impl Machines {
             .and_then(|authority| authority.projects.0.iter().find(|d| d.folders.contains(&here)));
         let local = Local::read(&self.directory, project)?;
         Ok(View {
+            identity,
             here,
             folder,
             local,
@@ -286,7 +293,7 @@ impl Machines {
         let _guard = self.environments.editing(project).await;
         let mut view = self.environment_view(project, &self.roster()?)?;
         let git = &self.environments.git;
-        view.verify(git).await?;
+        view.verify(self)?;
         match action {
             EnvironmentAction::Inspect => {}
             EnvironmentAction::Save { expected, choices } => self.select_files(&mut view, expected, choices).await?,
@@ -302,7 +309,13 @@ impl Machines {
         let roster = self.roster()?;
         let fresh = self.environment_view(project, &roster)?;
         let candidates = private_files::candidates(git, Path::new(&fresh.folder)).await?;
-        let source = git.source(Path::new(&fresh.folder)).await;
+        let mut source = git.source(Path::new(&fresh.folder)).await.unwrap_or_else(|| ProjectSource {
+            identity: None,
+            remote: String::new(),
+            within: None,
+            folder: format!("~/{}", crate::projects::title_of(&fresh.folder)),
+        });
+        source.identity = fresh.identity;
         Ok(ProjectEnvironment {
             here: fresh.here.id(),
             grouped: fresh.grouped,
@@ -311,7 +324,7 @@ impl Machines {
             folder: fresh.folder,
             candidates,
             status,
-            source,
+            source: Some(source),
         })
     }
 
@@ -347,7 +360,7 @@ impl Machines {
         if &view.sharing != expected || !expected.plan.participants.contains(&view.here.id()) {
             return Err("That checkout is still waiting for the hub. Check again before running setup.".into());
         }
-        view.verify(&self.environments.git).await?;
+        view.verify(self)?;
         let status = self.reconcile(&mut view, expected.plan.files.clone()).await;
         if &view.sharing != expected {
             return Err("That checkout published a new revision. Check again before running setup.".into());
@@ -379,7 +392,7 @@ impl Machines {
             return Ok(());
         }
         let git = &self.environments.git;
-        view.verify(git).await?;
+        view.verify(self)?;
         for name in paths {
             let bytes = private_files::read(git, Path::new(&view.folder), &name).await?.ok_or_else(|| {
                 format!("Missing {name}. Check the project environment in Settings before starting a worktree.")
@@ -404,7 +417,7 @@ impl Machines {
     ) -> Result<(), String> {
         let _guard = self.environments.editing(project).await;
         let mut view = self.environment_view(project, &self.roster()?)?;
-        view.verify(&self.environments.git).await?;
+        view.verify(self)?;
         self.set_secret(&mut view, expected, file, name, value, worktree).await?;
         if view.shares(file) {
             // Saving succeeds offline. The watcher retries a publication the hub cannot accept yet.

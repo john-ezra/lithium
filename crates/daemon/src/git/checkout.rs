@@ -129,7 +129,12 @@ impl Git {
         let name = remote.url.trim_end_matches('/').rsplit(['/', ':']).next()?;
         let under = under.filter(|under| !under.is_empty());
         let folder = format!("~/{}", under.as_deref().unwrap_or(name.strip_suffix(".git").unwrap_or(name)));
-        Some(ProjectSource { remote: remote.url, within: Some(within).filter(|within| !within.is_empty()), folder })
+        Some(ProjectSource {
+            identity: None,
+            remote: remote.url,
+            within: Some(within).filter(|within| !within.is_empty()),
+            folder,
+        })
     }
 
     /// Clones into an empty folder, and otherwise only checks that the folder is a checkout of the repository. Says

@@ -45,8 +45,8 @@ pub(crate) struct Record {
     pub(super) id: SendId,
     /// Milliseconds since the Unix epoch.
     pub(super) made: u64,
-    /// Those whose projects it belongs to, which is what the group knows a project by. More than one where a project's
-    /// remote changed. Empty while the group does not know the project, and the workflow then stays on this machine.
+    /// Group project identities. Also holds older repository names until all machines have upgraded.
+    /// Empty while the group does not know the project, and the workflow then stays on this machine.
     pub(super) repositories: BTreeSet<String>,
     pub(super) version: Version,
     /// The workflow this was a version of, where two machines changed that one while apart.

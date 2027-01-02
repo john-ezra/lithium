@@ -122,9 +122,14 @@ Once machines are linked, projects and threads from across your group appear in 
 
 Before sending the first message in a new thread, press `Leader p m` or open the machine picker to pick which machine runs it. If a project exists on several computers, open it under **Settings > Projects** and set its **Preferred machine** so new threads start there whenever that computer is online.
 
-### Cloning a project to another machine
+### Adding a project to another machine
 
-To put an existing Git project onto another computer in your group, select the project and press `Leader p a`, or open **Settings > Projects** and choose **Add to another machine**. Lithium clones the repository and its submodules from its Git remote. If an SSH remote fails, it tries HTTPS, and on GitHub it also falls back from HTTPS to SSH. It then joins the project's private file sync and runs its setup command. Existing checkouts and modified local files stay untouched.
+Select the project and press `Leader p a`, or open **Settings > Projects** and choose **Add to another machine**. Choose the machine and folder.
+
+- **Link an existing folder.** Choose the folder that holds this project on the other machine. If the project has a Git remote, turn on **Use existing folder** to skip cloning and checking the remote. Lithium leaves that folder’s source files in place. A folder already registered to another project stays separate.
+- **Clone a repository.** With a supported Git remote, Lithium can clone the repository and its submodules into an empty folder or use an existing matching checkout. If SSH fails, it tries HTTPS. On GitHub it also tries SSH when HTTPS fails.
+
+Review which private files to share and whether to run the setup command. Linked folders share project settings, workflows and Linear team choices, even without Git. When independently added Git checkouts first join the group, Lithium can recognize them by a unique matching remote. Changing a remote later leaves the project association intact.
 
 ### Test a site on another machine
 

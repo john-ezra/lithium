@@ -390,7 +390,7 @@ Open **Settings > Projects** and choose your project. These settings apply to it
 
 ### Cloning a project onto another machine
 
-From a new thread's machine picker or **Settings > Projects**, pick another machine to clone the project's Git remote with submodules, join private file sync, and run the project's setup command. If an SSH remote fails, Lithium retries over HTTPS; for GitHub remotes, it also falls back from HTTPS to SSH. Existing checkouts and differing local files stay untouched.
+From a new thread's machine picker or **Settings > Projects**, choose another machine. Link an existing folder or clone the project’s Git remote with submodules, choose private files to sync and decide whether to run setup. If an SSH remote fails, Lithium retries over HTTPS; for GitHub remotes, it also falls back from HTTPS to SSH. Existing checkouts and differing local files stay untouched.
 
 ### Relocating a moved project folder
 
@@ -417,8 +417,8 @@ Configure a setup command under **Settings > Projects**. The daemon runs it in y
 
 ### Private files and project secrets
 
-- **Private file sharing.** Under **Settings > Projects > Environment**, Lithium syncs selected untracked, Git-ignored regular files up to 1 MiB directly between opted-in checkouts and copies them into new worktrees before the setup command runs.
-- **Project secrets.** The masked secrets dialog writes values to a Git-ignored `.env`, `.env.*`, or `.dev.vars` file without recording them in chat history or logs. Commands and agents with file access can still read that file.
+- **Private file sharing.** Under **Settings > Projects > Environment**, Lithium syncs selected regular files up to 1 MiB directly between opted-in folders and copies them into new worktrees before the setup command runs. In a Git repository, each file must be untracked and ignored.
+- **Project secrets.** The masked secrets dialog writes values to a private `.env`, `.env.*`, or `.dev.vars` file without recording them in chat history or logs. Commands and agents with file access can still read that file.
 
 ### Workflows
 
@@ -426,7 +426,7 @@ Configure a setup command under **Settings > Projects**. The daemon runs it in y
 
 ### Linear and scheduled tasks
 
-- **Linear.** Connect one personal API key for machines with full access under **Settings > Group > Linear**, then press `Leader p i` and `t` to assign teams per project. Checkouts match across machines by primary Git remote.
+- **Linear.** Connect one personal API key for machines with full access under **Settings > Group > Linear**, then press `Leader p i` and `t` to assign teams per project. Teams follow the project across machines, including projects without a Git remote.
 - **Scheduled tasks.** Configure recurring prompts under **Settings > Scheduled tasks**. The minimum interval is 1 minute, or `60000` ms.
 
 ## Agent skills and paths
@@ -892,13 +892,13 @@ agent{thread = builder.thread, brief = "Commit what you changed and push it, and
 ```
 
 - The name is the one this machine's group has for the other machine, which the `environment_links` tool lists. This machine's own name means here, so a workflow the group shares works from whichever machine starts it.
-- The command runs, the file is read, and the agent works, in that machine's project of the same repository: in the project's own folder as it stands there, never in a worktree, whatever folder the run has here.
+- The command runs, the file is read, and the agent works, in the project’s own folder on that machine as it stands there, whatever folder the run has here. The same project can have folders on both machines without Git.
 - Lithium moves no file between the machines. What this run changed is on the other machine only once the script has put it there, as the example does with Git: committed and pushed here, fetched and checked out there. Files Git ignores, such as installed packages, are each machine's own.
 - Unless the run has full access, the user is asked before each command, and allowing one for the session allows it on that machine alone. `read` never asks.
 - An agent there has the run's permission mode and takes one of its `agents_at_once` places, as any agent of the run does. `agent`, `model` and `options` are that machine's, by the ids `orchestrator_capabilities` lists for it. Left out, the agent runs on that machine's own choice for the project.
 - A later brief goes to it with `thread` alone, as to any agent: `thread` says which machine the agent is on, and `machine` beside it is an error.
 - `answer` asks an agent there for an answer in a shape, as it asks one here. The agent hands it in on its own machine and Lithium brings it to the run. A machine whose Lithium is too old to do that raises an error that says so.
-- A machine that is not in the group, cannot be reached, takes no work, or has no project of the repository, or more than one, raises an error that says which, and `pcall` can catch it.
+- A machine that is not in the group, cannot be reached, takes no work, or has no matching project folder or more than one, raises an error that says which, and `pcall` can catch it.
 - A command goes on if the link to its machine drops, and the run waits for the link and then has what came of it. Stopping the run ends the command there. If the other machine's Lithium restarts, the command was cut off with it and starts again.
 - An agent goes on too if the link drops, and stopping the run stops it there. One that hands in its answer while the link is down may be told that nothing waits for it, and is then asked for the answer again once the link is back. If the other machine's Lithium restarts, the agent was cut off with it and its call fails, as for any agent that fails. Once the user resumes the run, the agent has its brief again in the same thread.
 - `run_workflow` takes no machine. The workflow it runs works on this run's machine, and names machines itself.

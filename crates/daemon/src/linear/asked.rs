@@ -14,7 +14,7 @@ pub(crate) async fn answer(daemon: Arc<Daemon>, ask: LinearAsk) -> (Result<Linea
         |done: Result<lithium_protocol::LinearStatus, String>| done.map(|status| LinearAnswer::Status { status });
     let projects = match &ask {
         LinearAsk::Sync | LinearAsk::Disconnect | LinearAsk::Link { .. } | LinearAsk::Unlink { .. } => Vec::new(),
-        _ => daemon.projects().repositories(daemon.git()).await,
+        _ => daemon.projects().listed(|| ()).0,
     };
     let changed = matches!(ask, LinearAsk::Connect { .. } | LinearAsk::Disconnect | LinearAsk::Bind { .. });
     let answered = match ask {
@@ -28,7 +28,7 @@ pub(crate) async fn answer(daemon: Arc<Daemon>, ask: LinearAsk) -> (Result<Linea
         LinearAsk::Connect { key } => linear.run(move |linear| status(linear.connect(&key, &projects))).await,
         LinearAsk::Disconnect => linear.run(move |linear| status(linear.disconnect())).await,
         LinearAsk::Bind { project, teams } => {
-            let Some(at) = projects.iter().position(|entry| entry.project == project) else {
+            let Some(at) = projects.iter().position(|entry| entry.id == project) else {
                 return refused(Failure::not_found(crate::projects::no_such_project(project)));
             };
             linear.run(move |linear| status(linear.bind(&projects[at], teams).map(|()| linear.status(&projects)))).await
