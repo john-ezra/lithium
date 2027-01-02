@@ -1,7 +1,8 @@
 //! The chooser: one dialog shown as several kinds, choosing the model and provider, the reasoning effort, the
-//! permission mode, and the machine and workspace of a new thread, for the thread the page shows or its new thread.
-//! What it lists and what a choice takes are the client library's, in [`lithium_client::chooser`]; this holds the
-//! field typed in where it searches, draws its rows, takes its keys and clicks, and carries out what was taken.
+//! permission mode, the workflow that runs, and the machine and workspace of a new thread, for the thread the page
+//! shows or its new thread. What it lists and what a choice takes are the client library's, in
+//! [`lithium_client::chooser`]; this holds the field typed in where it searches, draws its rows, takes its keys and
+//! clicks, and carries out what was taken.
 
 use crate::choices::{self, Line};
 use crate::daemons::Daemons;
@@ -183,7 +184,7 @@ impl View for Chooser {
                 cx.emit(Ask::PutUp(Opening::Welcome { on: page.on(), first: false }));
             }
             Command::Worktree => Self::want_worktree(!chooser::wants_worktree(&page), cx),
-            Command::Host | Command::Model | Command::Effort | Command::Mode => {
+            Command::Host | Command::Model | Command::Effort | Command::Mode | Command::Workflow => {
                 cx.emit(Ask::PutUp(Opening::Chooser(command, page.shown())));
             }
             _ => {}
@@ -320,6 +321,8 @@ impl View for Chooser {
         if self.choosing.is_first_permissions() {
             preferences::await_permissions(page.on(), page.new_thread().folder.clone(), cx);
         }
+        let asks = self.choosing.asks();
+        self.input.update(cx, |input, cx| input.set_placeholder(asks, window, cx));
         cx.notify();
     }
 }

@@ -561,6 +561,7 @@ In the message box, press `Enter` to send, and `Shift+Enter` on desktop or `Ctrl
 | Input | Action |
 | --- | --- |
 | `/model`, `/effort`, `/permissions` | Open the model, reasoning effort, or permissions picker |
+| `/workflow` | Choose the [workflow](GUIDE.md#starting-watching-and-stopping-a-run) a new thread runs, or the next one in a workflow's thread |
 | `/goal <text>` | Set the agent goal; edit or clear it with **Manage agent goal** in search |
 | `/compact` | Compact an idle conversation |
 | `/handoff` | Draft an editable briefing for a fresh thread |
@@ -656,6 +657,7 @@ In the message box, press `Enter` to send, and `Shift+Enter` on desktop or `Ctrl
 | Manage agent goal | `Leader a g` | Page, side chat | `thread.goal` |
 | Compact context | `Leader a c` | Idle started thread | `thread.compact` |
 | Request handoff | `Leader a h` | Idle conversation | `thread.handoff` |
+| Start a workflow | `Leader a f` | New thread, workflow thread, list | `composer.workflow` |
 | Resume workflow | `Leader a w` | Failed workflow run | `thread.resumeRun` |
 
 ### View and panes

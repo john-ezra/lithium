@@ -98,6 +98,7 @@ impl Chooser {
         self.window.to_first();
         self.view.visible(true);
         self.input.set_value("");
+        self.input.placeholder(self.choosing.asks());
         self.typing.visible(self.choosing.searches());
         if self.choosing.searches() {
             self.input.focus();
@@ -419,7 +420,7 @@ impl Feature for Chooser {
         match command {
             Command::Model if cx.model().needs_provider() => cx.queue(Ask::Providers(cx.model().on())),
             Command::Worktree => want_worktree(cx, !chooser::wants_worktree(&cx.model())),
-            Command::Host | Command::Model | Command::Effort | Command::Mode => {
+            Command::Host | Command::Model | Command::Effort | Command::Mode | Command::Workflow => {
                 cx.queue(Ask::OpenDialog(DialogOpen::Chooser(command, cx.model().shown())));
             }
             _ => {}

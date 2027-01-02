@@ -113,6 +113,7 @@ fn lacks(command: Command, standing: &Standing) -> &'static str {
         | Command::Handoff
         | Command::SideChat => "Focus the message box",
 
+        Command::Workflow => on_new_thread("No workflow can run here"),
         Command::Model | Command::Effort | Command::Mode => on_new_thread("No provider choices here"),
         Command::SignIn if standing.reachable => "This agent has no account to sign in to",
         Command::SignIn => RECONNECT,

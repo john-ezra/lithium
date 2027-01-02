@@ -15,6 +15,7 @@ pub const OWN: &[Own] = &[
     Own { name: "model", command: Command::Model, description: "Choose the response model", argument: false },
     Own { name: "effort", command: Command::Effort, description: "Choose reasoning effort", argument: false },
     Own { name: "permissions", command: Command::Mode, description: "Choose permissions", argument: false },
+    Own { name: "workflow", command: Command::Workflow, description: "Choose a workflow to run", argument: false },
     Own { name: "goal", command: Command::Goal, description: "Set, pause, resume or clear the agent's goal", argument: true },
     Own { name: "compact", command: Command::Compact, description: "Ask the agent to summarize the conversation", argument: false },
     Own { name: "handoff", command: Command::Handoff, description: "Ask the agent for an editable briefing", argument: false },
