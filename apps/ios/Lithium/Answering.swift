@@ -89,7 +89,7 @@ struct Answering: View {
         switch asked {
         case .approval(let text, _, let status, let retry, _):
             VStack(alignment: .leading, spacing: Size.unit * 2) {
-                Title(text: text)
+                Title(text: text, face: .emphasis)
                 if !asks.details.isEmpty {
                     Details(texts: asks.details)
                 }
@@ -110,7 +110,7 @@ struct Answering: View {
                 if !tabs.isEmpty {
                     Tabs(tabs: tabs, at: tab) { tap(.tab(tab: tab, to: $0)) }
                 }
-                Title(text: text)
+                Title(text: text, face: .regular)
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(rows.enumerated()), id: \.offset) { at, row in
                         if !(row.own && request.writes != nil) {
@@ -198,10 +198,11 @@ private struct Surface: ViewModifier {
 private struct Title: View {
     @Environment(\.look) private var look
     let text: String
+    let face: SansFace
 
     var body: some View {
         Text(verbatim: text)
-            .font(.sans(Size.text, relativeTo: .body, face: .emphasis))
+            .font(.sans(Size.text, relativeTo: .body, face: face))
             .foregroundStyle(Color(look.palette.foreground))
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityAddTraits(.isHeader)
