@@ -798,7 +798,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// The shell adds the margin, logo and buttons around Projects. Details keeps its own margin.
+    /// The shell adds the margin, logo and buttons around the thread list. Details keeps its own margin.
     fn column(&self, column: Column, wide: Pixels, cx: &mut Context<Self>) -> Div {
         let place = match column {
             Column::Threads => Place::Threads,

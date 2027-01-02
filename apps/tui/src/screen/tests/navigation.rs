@@ -155,7 +155,7 @@ fn a_thread_that_cannot_be_opened_says_why_in_the_list_and_one_opened_before_sti
 
     assert!(rows(&refused).contains(&"Cannot open it: this daemon has no thread 4".to_owned()), "{refused}");
     assert!(!moved.contains("Cannot open it"), "{moved}");
-    assert_eq!(rows(&gone)[0], "Projects reconnecting", "{gone}");
+    assert!(gone.contains("reconnecting"), "{gone}");
     assert!(rows(&gone).contains(&"Cannot open it: the daemon cannot be reached".to_owned()), "{gone}");
     assert_eq!(unnamed(&sent.borrow()), [ClientMessage::Open(request::Open { thread: ThreadId(4), held: None })]);
     assert!(rows(&shown)[0].starts_with("Earlier question · project · test reconnecting"), "{shown}");

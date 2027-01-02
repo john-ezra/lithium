@@ -14,7 +14,7 @@ use gpui::{
     AnyElement, App, Context, Div, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Stateful,
     Styled, Window, canvas, div, prelude::*, px,
 };
-use lithium_client::listing::{self, DRAFT, NEW_THREAD, NO_THREADS, PROJECTS, Row, Spot, UNTITLED};
+use lithium_client::listing::{self, DRAFT, NEW_THREAD, NO_THREADS, Row, Spot, UNTITLED};
 use lithium_client::machine::ThreadAt;
 use lithium_client::palette::Tone;
 use lithium_client::standing::ThreadStanding;
@@ -75,7 +75,7 @@ impl Threads {
             .flex()
             .items_center()
             .gap(UNIT * 2.)
-            .child(look::heading(PROJECTS).flex_none())
+            .child(look::heading(listing::SIDEBAR_HEADING).flex_none())
             .child(div().flex_1().min_w_0().flex().children(asking))
             .child(div().flex_none().flex().gap(UNIT / 2.).children(buttons));
         div().flex_none().mb(UNIT).child(line).when(!down.is_empty(), |head| {

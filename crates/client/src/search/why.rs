@@ -66,7 +66,7 @@ fn lacks(command: Command, standing: &Standing) -> &'static str {
     // The daemon is asked for these, so the machine is what they want first.
     let on_reached = |lacks| on_thread(if standing.reachable { lacks } else { RECONNECT });
     let on_new_thread = |lacks| if standing.thread { "Start a new thread first" } else { lacks };
-    let on_row = if listed || standing.thread { "Choose a suitable row in Projects" } else { NO_THREAD };
+    let on_row = if listed || standing.thread { "Choose a suitable row under Threads" } else { NO_THREAD };
     match command {
         Command::NewThread if !listed => "This is already a new thread",
         Command::NewThread

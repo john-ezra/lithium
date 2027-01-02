@@ -52,7 +52,7 @@ impl Here {
     pub fn heading(self) -> &'static str {
         match self {
             Here::Page => "Here, on the page",
-            Here::List => "Here, in the projects list",
+            Here::List => "Here, in the thread list",
             Here::Details => "Here, in the details",
             Here::Review => "Here, in review",
             Here::Pane(Reach::CHANGES) => "Here, in the changes",

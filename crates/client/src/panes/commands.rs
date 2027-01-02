@@ -66,8 +66,8 @@ pub fn title(
     match command {
         Command::Terminal if terminals => "Hide terminals",
         Command::HidePane if stack.companion() == Some(Companion::Browser) => "Hide browser",
-        Command::Threads if stack.place() == CommandPlace::List => "Hide projects",
-        Command::ThreadsColumn if !shows(Column::Threads) => "Show projects column",
+        Command::Threads if stack.place() == CommandPlace::List => "Leave thread list",
+        Command::ThreadsColumn if !shows(Column::Threads) => "Show thread list",
         Command::DetailsColumn if !shows(Column::Details) => "Show details column",
         Command::ChoosePane if !matches!(stack.companion(), Some(Companion::Launcher(_))) => "Change pane contents",
         command => entry_of(command).title,

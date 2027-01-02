@@ -116,11 +116,11 @@ Close the app whenever you want, even while an agent is mid-turn. Because `lithi
 > [!NOTE]
 > Quitting the app discards unsent drafts in the message box, so copy anything you haven't sent yet before closing it.
 
-When you reopen Lithium, select the thread in the **Projects** sidebar, or press `Ctrl+P`, type part of its title, and press `Enter`.
+When you reopen Lithium, select the conversation in the **Threads** sidebar, or press `Ctrl+P`, type part of its title, and press `Enter`.
 
 ![Search for Atlas with Run Atlas locally selected under Threads](FIRST-THREAD.png)
 
-To start a second task in the same project, click **+** next to **Projects** in the desktop sidebar, or press `Ctrl+K`, type `New thread`, and press `Enter`. You get a fresh conversation in the project. If you want two threads to edit files at the same time without colliding, use a [Git worktree](GUIDE.md#worktrees).
+To start a second task in the same project, click **+** next to **Threads** in the desktop sidebar, or press `Ctrl+K`, type `New thread`, and press `Enter`. You get a fresh conversation in the project. If you want two threads to edit files at the same time without colliding, use a [Git worktree](GUIDE.md#worktrees).
 
 ## Finding your way
 
@@ -128,9 +128,9 @@ The desktop and terminal apps share the same projects, conversations, and most s
 
 ### The workspace at a glance
 
-![The Lithium desktop workspace showing the Projects sidebar, the Atlas thread conversation, and the Details panel](WORKSPACE.png)
+![The Lithium desktop workspace showing the Threads sidebar, the Atlas thread conversation, and the Details panel](WORKSPACE.png)
 
-- **Projects** on the left lists your projects and threads, newest activity first, with **Settings**, **Usage**, and **Help** at the bottom.
+- **Threads** on the left groups conversations by project or [by status](GUIDE.md#organizing-threads). **Settings**, **Usage**, and **Help** are at the bottom.
 - **Workspace** in the center holds your active conversation and any companion panes you open beside it, such as diffs, files, or terminals.
 - **Details** on the right shows the thread's permissions, context size, live provider limits, tasks, running commands, subagents, linked pull requests and issues, and loaded skills. Quick buttons at the bottom under **Panes** open **New pane**, **Changes**, and **Terminal**.
 
@@ -151,7 +151,7 @@ After the leader, press a category letter and then an action letter. For example
 
 The terminal app uses the same categories in the [terminal shortcut menu](SHORTCUTS-TERMINAL.png). Press `Leader k` at any time to open [Keyboard shortcuts](KEYBOARD-SHORTCUTS.png), which puts the shortcuts for your current view at the top.
 
-In-app **Help** lives at the bottom of **Projects**, or press `Leader s h`. Typing in **Help** searches every topic and shortcut using your own keybindings.
+Click **Help** at the bottom of the **Threads** sidebar, or press `Leader s h`. Typing in **Help** searches every topic and shortcut using your own keybindings.
 
 ![Help in the desktop app on Getting started, showing the search box and list of feature topics](HELP.png)
 
