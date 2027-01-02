@@ -310,7 +310,8 @@ impl<T: Copy + Eq> MachinesPage<T> {
                     plan.access = plan.preview.invited_as.unwrap_or_else(|| self.own_access());
                     if !plan.access.has_full_access() {
                         self.show(Stage::Hub(plan));
-                        let none = "The hub needs full access, which this machine would not have. Make the other                                     machine the hub, or use a link that grants full access.";
+                        let none = "The hub needs full access, which this machine would not have. Make the other machine the \
+                                    hub, or use a link that grants full access.";
                         self.said = Some((none.into(), true));
                         return;
                     }
