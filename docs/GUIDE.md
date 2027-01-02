@@ -534,6 +534,7 @@ You can follow a script without knowing Lua. Look for these words:
 | --- | --- |
 | `agent{...}` | An agent gets the text after `brief`. With `thread = ...`, it is one from earlier, which remembers the conversation. |
 | `run("npm test")` | Lithium runs that command. |
+| `run{"git", "switch", branch}` | Lithium runs that program, here `git`, and gives it the rest one by one, exactly as they are. |
 | `read("report.md")` | Lithium reads that file. |
 | `{machine = "build-box"}` after a command or a file | It is run, or read, on that machine of your [group](MACHINES.md). |
 | `machine = "build-box"` in an `agent{...}` | The agent works on that machine. |

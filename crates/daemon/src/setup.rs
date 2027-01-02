@@ -136,6 +136,24 @@ pub(crate) fn shell_command(git: &Git, line: &str, folder: &str) -> Command {
     command
 }
 
+/// A program the daemon runs itself with the arguments as they are, found and run as [`shell_command`] runs one.
+#[cfg(unix)]
+pub(crate) fn program_command(git: &Git, program: &[String], folder: &str) -> Command {
+    let shell = login_shell();
+    let mut command = git.own_program(&shell);
+    crate::terminal::runs_program(&mut command, &shell, program).current_dir(folder).envs(PLAIN);
+    command
+}
+
+/// PowerShell and cmd pass no argument on as it is, so the daemon starts the program without one.
+#[cfg(windows)]
+pub(crate) fn program_command(git: &Git, program: &[String], folder: &str) -> Command {
+    let (name, arguments) = program.split_first().map_or(("", program), |(name, rest)| (name.as_str(), rest));
+    let mut command = git.own_program(lithium_protocol::program_named(name, None));
+    command.args(arguments).current_dir(folder).envs(PLAIN);
+    command
+}
+
 fn said(text: String) -> Attachment {
     Attachment::Inline { media_type: "text/plain".to_owned(), text }
 }

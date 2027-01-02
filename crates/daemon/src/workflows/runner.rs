@@ -3,6 +3,7 @@
 
 use super::Workflows;
 use super::answers::{self, Awaiting};
+use super::command::{self, shown, shown_in_a_line};
 use super::elsewhere;
 use super::played::Played;
 use super::record::{Answered, Begun, Earlier, HandedIn, RecordedRun, RunEnd, RunLine, digest};
@@ -15,13 +16,12 @@ use crate::attachments::with_paths;
 use crate::child::watched::{Stopping, failure, watched};
 use crate::daemon::Daemon;
 use crate::delegation::{self, Author, DelegationRequest, ModelRequest, Taken, TaskAgent, remote};
-use crate::setup::shell_command;
 use crate::store::RecordFailure;
 use crate::thread::{SentMessage, Thread};
 use crate::viewer;
 use lithium_protocol::{
     AcceptedAnswers, Action, Answer as Allowed, Choice, CommandEnd, ItemId, ItemKind, Question, Reply, RuntimeMode,
-    SendId, Task, TaskEnd, TaskStatus, ThreadEvent, ThreadId, Todo, TodoState,
+    SendId, Task, TaskEnd, TaskStatus, ThreadEvent, ThreadId, Todo, TodoState, WorkflowCommand,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -326,7 +326,7 @@ struct Hands<'a> {
     turn: &'a Turn,
     workflow: String,
     /// The commands the user allowed for the rest of the run, each with the other machine it was allowed on.
-    allowed: Mutex<HashSet<(Option<String>, String)>>,
+    allowed: Mutex<HashSet<(Option<String>, WorkflowCommand)>>,
     /// On record, by the call and the attempt.
     handed_in: Mutex<HashMap<(Vec<u32>, u32), Value>>,
     /// As [`RecordedRun::earlier`] says.
@@ -368,7 +368,7 @@ impl Hands<'_> {
         }
     }
 
-    fn allowed(&self) -> MutexGuard<'_, HashSet<(Option<String>, String)>> {
+    fn allowed(&self) -> MutexGuard<'_, HashSet<(Option<String>, WorkflowCommand)>> {
         self.allowed.lock().expect("a command is only ever added")
     }
 
@@ -407,19 +407,19 @@ impl Hands<'_> {
         }
     }
 
-    async fn run(&self, command: &str, machine: Option<String>, at: &[u32]) -> Result<Answer, Stopped> {
+    async fn run(&self, command: &WorkflowCommand, machine: Option<String>, at: &[u32]) -> Result<Answer, Stopped> {
         let thread = match self.thread() {
             Ok(thread) => thread,
             Err(why) => return Ok(Answer::Refused(why)),
         };
         let item = self.turn.start_item(ItemKind::ToolCall, &on(command_line(command), machine.as_deref()));
-        self.turn.give_input(&item, ItemInput::Command(command.to_owned())).await;
-        let allowed = (machine, command.to_owned());
+        self.turn.give_input(&item, ItemInput::Command(shown(command).into_owned())).await;
+        let allowed = (machine, command.clone());
         match self.unless_stopped(self.may_run(&allowed, &item)).await {
             Ok(true) => {}
             Ok(false) => {
                 self.turn.fail(item);
-                return Ok(Answer::Refused(format!("The user did not allow the command: {command}")));
+                return Ok(Answer::Refused(format!("The user did not allow the command: {}", shown(command))));
             }
             Err(Stopped) => {
                 self.turn.fail(item);
@@ -459,11 +459,11 @@ impl Hands<'_> {
     }
 
     /// Ended as the run stops.
-    async fn run_here(&self, command: &str, folder: &str) -> Result<Ran, String> {
-        let shell = shell_command(self.daemon.git(), command, folder);
+    async fn run_here(&self, command: &WorkflowCommand, folder: &str) -> Result<Ran, String> {
+        let starting = command::starting(self.daemon.git(), command, folder);
         let (git, own) = (self.daemon.git().clone(), self.turn.thread());
         let start = |command: &mut tokio::process::Command| git.start_own(Some(own), NAMED, command);
-        let (status, printed) = watched(shell, start, self.stopping.asked(), |_| {})
+        let (status, printed) = watched(starting, start, self.stopping.asked(), |_| {})
             .await
             .map_err(|error| format!("The command could not be started: {error}"))?;
         Ok(Ran { code: status.code(), failed: failure(status), printed: printed.whole() })
@@ -472,7 +472,7 @@ impl Hands<'_> {
     /// Ended there as the run stops, where the machine can be told.
     async fn run_there(
         &self,
-        command: &str,
+        command: &WorkflowCommand,
         source: lithium_protocol::ProjectId,
         machine: &str,
         at: &[u32],
@@ -538,7 +538,7 @@ impl Hands<'_> {
 
     /// The daemon runs a command as the user, with none of the limits a provider puts on its agent's. So only a run in
     /// full access runs one unasked, which is where an agent would too, and in every other mode the user is asked.
-    async fn may_run(&self, asked: &(Option<String>, String), item: &OpenItem) -> bool {
+    async fn may_run(&self, asked: &(Option<String>, WorkflowCommand), item: &OpenItem) -> bool {
         let selection = self.turn.selection();
         if selection.mode == RuntimeMode::FullAccess && !selection.plan {
             return true;
@@ -550,7 +550,7 @@ impl Hands<'_> {
         let (machine, command) = asked;
         let line = on(command_line(command), machine.as_deref());
         let takes = AcceptedAnswers { session: true, words: false };
-        let request = self.turn.ask(&line, Some(item), Some(command), takes).await;
+        let request = self.turn.ask(&line, Some(item), Some(&shown(command)), takes).await;
         loop {
             match heard(&mut user).await {
                 FromUser::Answer { request: answered, answer } if answered == request.id() => {
@@ -924,8 +924,8 @@ struct Ran {
     printed: Vec<u8>,
 }
 
-fn command_line(command: &str) -> String {
-    format!("Run {}", first_line(command).unwrap_or_default())
+fn command_line(command: &WorkflowCommand) -> String {
+    format!("Run {}", shown_in_a_line(command))
 }
 
 /// What a call does, with the other machine it does it on.

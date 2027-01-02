@@ -9,7 +9,7 @@ use super::record::RunEnd;
 use super::shape::{Part, Shape};
 use crate::agent;
 use branches::{Asked, Branches, bodies};
-use lithium_protocol::{ThreadId, WORKFLOW_AGENT};
+use lithium_protocol::{ThreadId, WORKFLOW_AGENT, WorkflowCommand};
 use mlua::chunk::ChunkMode;
 use mlua::thread::ThreadStatus;
 use mlua::{Function, HookTriggers, IntoLuaMulti, Lua, LuaOptions, MultiValue, StdLib, Table, Thread, Value, VmState};
@@ -70,7 +70,7 @@ pub(crate) enum Call {
     /// A workflow is a thread's agent, so this is the call of an agent, with the workflow's name for its model.
     Workflow(AgentCall),
     Run {
-        command: String,
+        command: WorkflowCommand,
         /// The machine of the group to run it on, where the script names one. Left out of the digest where it does
         /// not, as in the records of runs from before it could.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -434,8 +434,15 @@ fn read_call(name: &str, first: Value, second: Value) -> Result<Asked, String> {
         "step" => return text(first, "a step's name").map(Asked::Step),
         "say" => Call::Say(text(first, "what to say")?),
         "run" => {
-            let command = text(first, "a command")?;
-            if command.trim().is_empty() {
+            let command = match first {
+                Value::String(line) => WorkflowCommand::Line(line.to_string_lossy()),
+                Value::Table(list) => WorkflowCommand::Program(read_program(&list)?),
+                other => {
+                    let kind = other.type_name();
+                    return Err(format!("run takes a command, as text or as a list, not a {kind}"));
+                }
+            };
+            if matches!(&command, WorkflowCommand::Line(line) if line.trim().is_empty()) {
                 return Err("run takes a command, and this one is empty".to_owned());
             }
             Call::Run { command, machine: machine("run", "a command", second)? }
@@ -506,6 +513,34 @@ fn read_call(name: &str, first: Value, second: Value) -> Result<Asked, String> {
             Call::Agent(AgentCall { machine: call.machine.or(there.flatten()), ..call })
         }
     }))
+}
+
+/// Takes nothing it would have to change or leave out, since the program would then be given something else than the
+/// script wrote, and nothing would say so.
+fn read_program(list: &Table) -> Result<Vec<String>, String> {
+    let given = list.sequence_values::<Value>().enumerate().map(|(at, item)| {
+        let wrong = |what: &str| format!("run's list holds text and numbers, and item {} is {what}", at + 1);
+        match item.map_err(|error| said(&error))? {
+            Value::String(text) => match text.to_str() {
+                Ok(text) if text.contains('\0') => Err(wrong("text with a zero byte, which no program can be given")),
+                Ok(text) => Ok(text.to_owned()),
+                Err(_) => Err(wrong("not text, as its bytes are not UTF-8")),
+            },
+            Value::Integer(number) => Ok(number.to_string()),
+            Value::Number(number) => Ok(number.to_string()),
+            other => Err(wrong(&format!("a {}", other.type_name()))),
+        }
+    });
+    let given: Vec<String> = given.collect::<Result<_, _>>()?;
+    if given.len() != list.pairs::<Value, Value>().count() {
+        return Err("run's list is a program and then its arguments, with no nil between them and no named field. A \
+                    machine goes after the list, as run({...}, {machine = \"...\"})"
+            .to_owned());
+    }
+    if given.is_empty() {
+        return Err("run's list is a program and then its arguments, and this one is empty".to_owned());
+    }
+    Ok(given)
 }
 
 /// How a script holds the thread of an agent it started, which is text it passes on and never reads: the thread's

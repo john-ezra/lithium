@@ -4,7 +4,7 @@
 
 use super::record::{Answered, Begun, digest};
 use super::script::{Answer, Call, Called, Ending, Moved, Playing, Said};
-use lithium_protocol::{Todo, TodoState};
+use lithium_protocol::{Todo, TodoState, WorkflowCommand};
 use std::collections::HashSet;
 
 pub(super) struct Played {
@@ -14,7 +14,7 @@ pub(super) struct Played {
     pub(super) open: Vec<Open>,
     /// The commands the user allowed for the rest of the run, by the answers on record, each with the machine its call
     /// names.
-    pub(super) allowed: HashSet<(Option<String>, String)>,
+    pub(super) allowed: HashSet<(Option<String>, WorkflowCommand)>,
     pub(super) ended: Option<Ending>,
 }
 
