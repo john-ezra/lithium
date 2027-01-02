@@ -132,7 +132,8 @@ fn question_drawn(
     let number = asking.number;
     let heading = heading(number, call, questions, asker, cx);
     let shown = call.question(questions);
-    let title = shown.map(|question| div().line_height(LINE).font_weight(EMPHASIS).child(question.text.clone()));
+    let text = shown
+        .map(|question| div().line_height(LINE).font_weight(gpui::FontWeight::NORMAL).child(question.text.clone()));
     let rows: Vec<AnyElement> = match shown {
         Some(question) => choices(request, number, call, question, question::single(questions), cx),
         None => answered(call, questions, cx),
@@ -140,7 +141,7 @@ fn question_drawn(
     // A row keeps room at its sides for its ground, so the rows stand that much further out, their words under the
     // question's.
     let rows = div().id(("question", call.tab())).mx(-UNIT * 2.).flex().flex_col().children(rows);
-    let asked = div().flex().flex_col().gap(UNIT / 2.).children(heading).children(title);
+    let asked = div().flex().flex_col().gap(UNIT / 2.).children(heading).children(text);
     div().flex().flex_col().gap(UNIT * 2.).child(asked).child(rows)
 }
 
