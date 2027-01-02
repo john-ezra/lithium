@@ -44,8 +44,8 @@ pub(super) const READ: Tool = Tool {
 
 fn checkout_schema() -> Value {
     json!({"type": "string", "minLength": 1, "description": "Git checkout root, absolute or relative to this thread's \
-        folder (the default). Independent checkouts require Full Access outside Plan mode. Otherwise use a known \
-        project, this repository's worktree, an initialized submodule or its worktree."})
+        folder (the default). Use a known project, this repository, its submodules or their worktrees. Outside Plan \
+        mode you can also use nested repositories and their worktrees, or any checkout with Full Access."})
 }
 
 pub(super) const LIST: Tool = Tool {
@@ -264,20 +264,22 @@ async fn checkout(caller: &Caller, thread: &Thread, folder: Option<&str>) -> Res
     }
     let held = caller.held()?;
     let (_, running) = thread.runs_on();
-    let independent = held.mode == RuntimeMode::FullAccess
-        && !held.plan
-        && !running.plan
+    let planning = held.plan || running.plan;
+    let independent = !planning
+        && held.mode == RuntimeMode::FullAccess
         && running.runtime_mode.is_none_or(|mode| mode == RuntimeMode::FullAccess);
     // Git must still recognize this exact checkout. In Full Access its own repository can vouch for it.
     let repository = if independent { &path } else { &home };
-    if caller.daemon.git().owns_checkout(repository, &path).await {
+    if caller.daemon.git().owns_checkout(repository, &path, !planning).await {
         Ok(path)
     } else if independent {
         Err(invalid_root())
+    } else if planning {
+        Err(invalid("In Plan mode use a known project, this repository, a submodule or their worktrees."))
     } else {
         Err(invalid(
-            "Independent checkouts need Full Access outside Plan mode. Use a known project or a checkout of \
-             this thread's repository or its submodules.",
+            "Use a known project, a repository in this thread's folder or one of their worktrees. \
+             Other checkouts need Full Access outside Plan mode.",
         ))
     }
 }
@@ -1050,6 +1052,46 @@ esac
         thread.select(lithium_protocol::Selection { plan: true, ..Default::default() });
         let (remote, clone) = repository(&PathBuf::from(thread.folder()).join("other"));
         let arguments = json!({"folder": clone, "title": "Add the greeting", "body": ""});
+        let result = call(&CREATE, &caller, arguments).await;
+
+        assert_eq!(git(&remote, &["branch", "--list", "work"]), "");
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_supervised_thread_in_a_plain_folder_pushes_only_the_selected_repository() {
+        let home = TestDirectory::new();
+        let (caller, _, _, _) = served(&home).await;
+        let project = home.beside("project");
+        let (remote, clone) = repository(&project.join("core"));
+        let (other, _) = repository(&project.join("design"));
+        let thread =
+            caller.daemon.start(SendId::new().unwrap(), None, project.to_str().unwrap(), None, None).await.unwrap();
+        thread.select(lithium_protocol::Selection { mode: RuntimeMode::ApprovalRequired, ..Default::default() });
+        let caller = Caller { daemon: caller.daemon, thread: thread.id() };
+        let checkout = home.beside("core worktree");
+        git(&clone, &["switch", "main"]);
+        git(&clone, &["worktree", "add", checkout.to_str().unwrap(), "work"]);
+
+        call(&LIST, &caller, json!({"folder": "design/clone"})).await.map_err(|failure| failure.message).unwrap();
+        let arguments = json!({"folder": checkout, "title": "Add the greeting", "body": ""});
+        call(&CREATE, &caller, arguments).await.map_err(|failure| failure.message).unwrap();
+
+        assert_eq!(git(&remote, &["log", "-1", "--format=%s", "work"]), "Greet");
+        assert_eq!(git(&other, &["branch", "--list", "work"]), "");
+    }
+
+    #[tokio::test]
+    async fn a_worktree_inside_the_project_cannot_authorize_a_push_to_an_outside_repository() {
+        let home = TestDirectory::new();
+        let (caller, thread, _, _) = served(&home).await;
+        thread.select(lithium_protocol::Selection { mode: RuntimeMode::ApprovalRequired, ..Default::default() });
+        let (remote, clone) = repository(&home.beside("outside"));
+        let checkout = PathBuf::from(thread.folder()).join("other");
+        git(&clone, &["switch", "main"]);
+        git(&clone, &["worktree", "add", checkout.to_str().unwrap(), "work"]);
+
+        let arguments = json!({"folder": "other", "title": "Add the greeting", "body": ""});
         let result = call(&CREATE, &caller, arguments).await;
 
         assert_eq!(git(&remote, &["branch", "--list", "work"]), "");
