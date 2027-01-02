@@ -527,6 +527,7 @@ You can follow a script without knowing Lua. Look for these words:
 | `agent{...}` | An agent gets the text after `brief`. With `thread = ...`, it is one from earlier, which remembers the conversation. |
 | `run("npm test")` | Lithium runs that command. |
 | `read("report.md")` | Lithium reads that file. |
+| `{machine = "build-box"}` after a command or a file | It is run, or read, on that machine of your [group](MACHINES.md). |
 | `ask{...}` | The run waits for your answer. |
 | `for _ = 1, 3 do` | What follows repeats, at most three times. |
 | `error(...)` | The run ends as failed. |
@@ -566,7 +567,7 @@ You can resume a thread's last run only, and only if it failed. One you stopped,
 
 #### If the daemon restarts
 
-The run goes on by itself. Lithium keeps the result of every agent, command, and answer, so nothing that had finished is done twice. Work that was cut off starts again: an agent gets its brief again in the same conversation, unless it had already handed in the verdict it was asked for, and a command runs again from its beginning. If a command would do harm run twice, such as one that sends an email, tell the agent that writes the workflow. A question you had not answered is asked again.
+The run goes on by itself. Lithium keeps the result of every agent, command, and answer, so nothing that had finished is done twice. Work that was cut off starts again: an agent gets its brief again in the same conversation, unless it had already handed in the verdict it was asked for, and a command runs again from its beginning. A command on [another machine](#working-on-another-machine) was not cut off, and is waited for. If a command would do harm run twice, such as one that sends an email, tell the agent that writes the workflow. A question you had not answered is asked again.
 
 #### Limits
 
@@ -579,6 +580,16 @@ A run fails after 500 calls to Lithium. Every call the script makes counts: each
 Agents in a workflow get the permissions you gave its thread. Unless that is **Full access**, you are also asked before each command the script runs. **Allow for session** covers that same command for the rest of the run, and denying one fails the run unless the script says otherwise. A scheduled run has the permissions of its [task](#scheduled-tasks).
 
 A script can read files in the thread's folder without asking, and none outside it. If you are asked too often, have the agent use `read` in place of commands that only look at a file.
+
+### Working on another machine
+
+In a [group](MACHINES.md), a workflow can run a command or read a file on another machine. Ask for it by the machine's name: "then run the tests on build-box too." The machine must be one that runs work, a Worker or a Both, and needs the project: [add the project to it](MACHINES.md#cloning-a-project-to-another-machine) first.
+
+The command runs in that machine's own copy of the project, in the project's folder as it is there. Lithium sends the command and brings back what it printed, and copies no files between the two. So a change made on one machine reaches the other only if the workflow moves it, usually with Git: commit and push on the first, fetch on the second. Installed packages and other files Git ignores belong to each machine.
+
+You are asked before each command unless the run has **Full access**, and the request names the machine. **Allow for session** covers that command on that machine.
+
+If the link between the machines drops, the command keeps running and the run picks up its result when the link is back. The same is true if Lithium restarts on the machine running the workflow. If it restarts on the other machine, the command starts again from its beginning.
 
 ### Sharing workflows
 
