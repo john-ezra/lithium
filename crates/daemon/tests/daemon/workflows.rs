@@ -3,8 +3,8 @@ use crate::repository::{empty_repository, git};
 use crate::tools::{self, Bridged, HOLD, WAIT};
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
 use lithium_protocol::{
-    Item, ItemKind, ItemState, Model, ModelList, ProjectId, Selection, Setting, Settings, Thread, ThreadId, TodoState,
-    WORKFLOW_AGENT, request,
+    Item, ItemKind, ItemState, Model, ModelList, ProjectId, Reply, Selection, Setting, Settings, Thread, ThreadId,
+    TodoState, WORKFLOW_AGENT, request,
 };
 use lithiumd::{Agent, Agents, Lister, Turn, TurnFailed, TurnFuture, TurnStart};
 use std::path::{Path, PathBuf};
@@ -236,6 +236,39 @@ fn ran_through(script: &str) -> (Thread, Vec<String>) {
     let ended = run.block_on(async { ended(&path, begin(&path, &folder, "go").await).await });
     assert!(run.stop());
     (ended, sorted(&briefs))
+}
+
+#[test]
+fn a_written_answer_counts_as_the_choice_it_matches_and_any_other_reaches_the_script_as_written() {
+    let asks = r#"workflow("Holds", {steps = {"Agents"}}, function()
+      local heard = {}
+      local function asks(choices)
+        local answer = ask{title = "Ship it?", choices = choices}
+        heard[#heard + 1] = tostring(answer.choice) .. "/" .. answer.text
+      end
+      for _ = 1, 5 do asks{"Yes", "No"} end
+      for _ = 1, 2 do asks{"Go", "GO!"} end
+      say(table.concat(heard, "\n"))
+    end)"#;
+    let (path, briefs) = (SocketPath::new(), Briefs::default());
+    let (run, folder) = holds(&path, || agents(&briefs), &["Agents"], asks);
+    let ended = run.block_on(async {
+        let id = begin(&path, &folder, "go").await;
+        let mut client = Client::join(&path.0).await;
+        for written in ["no", " NO ", "No.", "n", "no, make it bold", "GO!", "go"] {
+            let item = until("the question", async || {
+                let open = |item: &Item| item.kind == ItemKind::Question && item.state == ItemState::Open;
+                thread(&path, id).await.items.into_iter().find(open).map(|item| item.id)
+            })
+            .await;
+            let replies = vec![Reply::Wrote(written.to_owned())];
+            client.call(request::Reply { thread: id, item, first: 0, replies }).await.unwrap();
+        }
+        ended(&path, id).await
+    });
+    assert!(run.stop());
+    let heard = "No/No\nNo/No\nNo/No\nnil/n\nnil/no, make it bold\nGO!/GO!\nnil/go";
+    assert_eq!(last_said(&ended), Some(heard));
 }
 
 #[test]

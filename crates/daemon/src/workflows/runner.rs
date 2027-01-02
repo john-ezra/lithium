@@ -399,10 +399,10 @@ impl Hands<'_> {
                 let label = chosen.first().and_then(|at| choices.get(*at as usize)).cloned();
                 Answer::Asked { text: label.clone().unwrap_or_default(), choice: label }
             }
-            Some(Reply::Wrote(text)) => {
-                let written = text.trim();
-                Answer::Asked { choice: choices.iter().find(|choice| *choice == written).cloned(), text }
-            }
+            Some(Reply::Wrote(text)) => match written_choice(&text, choices) {
+                Some(label) => Answer::Asked { choice: Some(label.clone()), text: label.clone() },
+                None => Answer::Asked { choice: None, text },
+            },
             None => Answer::Asked { choice: None, text: String::new() },
         }
     }
@@ -953,6 +953,21 @@ fn hand_in(shape: &Shape) -> String {
          other:\n\n```json\n{}\n```",
         shape.told()
     )
+}
+
+/// The choice that what the user wrote names. One that differs only in case or closing punctuation counts, because a
+/// script that took a written "no" for words of the user's own could go on with what they refused. Where that fits two
+/// choices, it says neither.
+fn written_choice<'a>(written: &str, choices: &'a [String]) -> Option<&'a String> {
+    let plain = |text: &str| {
+        text.trim_start().trim_end_matches(|end: char| end.is_whitespace() || ".!?".contains(end)).to_lowercase()
+    };
+    let exact = choices.iter().find(|choice| choice.trim() == written.trim());
+    exact.or_else(|| {
+        let meant = plain(written);
+        let mut alike = choices.iter().filter(|choice| plain(choice) == meant);
+        alike.next().filter(|_| alike.next().is_none())
+    })
 }
 
 async fn heard(user: &mut mpsc::UnboundedReceiver<FromUser>) -> FromUser {
